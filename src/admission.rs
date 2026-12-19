@@ -85,7 +85,7 @@ fn validating_policies(st: &Store, res: &Res, sub: &str, op: &str, ns: &str, nam
             return Ok(());
         }
         let p: Vec<Value> = g.list("validatingadmissionpolicies/").map(|(_, o)| o.value()).collect();
-        let l = if res.name == "namespaces" {
+        let l = if res.store() == "namespaces" {
             o.or(old).map(|x| x["metadata"]["labels"].clone()).unwrap_or(Value::Null)
         } else {
             g.value(&obj::key("namespaces", "", ns)).map(|n| n["metadata"]["labels"].clone()).unwrap_or(Value::Null)
@@ -234,7 +234,7 @@ fn hooks(st: &Store, res: &Res, sub: &str, op: &str, ns: &str, name: &str, objec
         if hooks.is_empty() {
             return Ok(());
         }
-        let ns_labels = if res.name == "namespaces" {
+        let ns_labels = if res.store() == "namespaces" {
             object.as_deref().or(old).map(|o| o["metadata"]["labels"].clone()).unwrap_or(Value::Null)
         } else if res.namespaced {
             g.value(&obj::key("namespaces", "", ns)).map(|n| n["metadata"]["labels"].clone()).unwrap_or(Value::Null)
@@ -251,7 +251,7 @@ fn hooks(st: &Store, res: &Res, sub: &str, op: &str, ns: &str, name: &str, objec
         if !rule_matches(w, res, sub, op) {
             continue;
         }
-        if (res.namespaced || res.name == "namespaces") && !selector_matches(&w["namespaceSelector"], &ns_labels) {
+        if (res.namespaced || res.store() == "namespaces") && !selector_matches(&w["namespaceSelector"], &ns_labels) {
             continue;
         }
         let labels = object.as_deref().map(|o| o["metadata"]["labels"].clone()).filter(|l| !l.is_null()).or_else(|| old.map(|o| o["metadata"]["labels"].clone())).unwrap_or(Value::Null);

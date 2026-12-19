@@ -2026,7 +2026,7 @@ impl Ctl {
         };
         if let Ok((v, still)) = out {
             let ka: Arc<str> = Arc::from(k);
-            if res.name == "pods" {
+            if res.store() == "pods" {
                 self.observe_pod(&ka, still.then(|| Pod::of(&v)));
             }
         }
