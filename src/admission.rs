@@ -333,7 +333,7 @@ fn hooks(st: &Store, res: &Res, sub: &str, op: &str, ns: &str, name: &str, objec
             return Err((code, format!("admission webhook \"{hook_name}\" denied the request{msg}")));
         }
         if let (true, Some(obj), Some(patch)) = (h.mutating, object.as_deref_mut(), resp["patch"].as_str()) {
-            let ops: Value = util::unb64(patch).and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or(Value::Null);
+            let ops = patch_ops(patch);
             if let Err(e) = obj::json_patch(obj, &ops) {
                 failure(format!("its patch does not apply: {e}"))?;
             } else if op != "DELETE" {
@@ -344,6 +344,16 @@ fn hooks(st: &Store, res: &Res, sub: &str, op: &str, ns: &str, name: &str, objec
         }
     }
     Ok(())
+}
+
+/// The operations of a webhook's base64 patch. None, or `null`, is nothing to change (Knative's
+/// webhooks answer so); what is not JSON is null, which is no patch and is refused.
+fn patch_ops(patch: &str) -> Value {
+    match util::unb64(patch) {
+        Some(b) if b.trim_ascii().is_empty() || b.trim_ascii() == b"null" => serde_json::json!([]),
+        Some(b) => serde_json::from_slice(&b).unwrap_or(Value::Null),
+        None => Value::Null,
+    }
 }
 
 /// MutatingAdmissionPolicies: for each binding, its policy when the request matches them both
@@ -525,6 +535,18 @@ fn call_at(addr: std::net::SocketAddr, server_name: &str, path: &str, ca: &[u8],
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_null_patch_changes_nothing() {
+        let apply = |p: &str| {
+            let mut o = serde_json::json!({"a": 1});
+            obj::json_patch(&mut o, &patch_ops(p)).map(|_| o)
+        };
+        let same = Ok(serde_json::json!({"a": 1}));
+        assert_eq!((apply("bnVsbA=="), apply(""), apply("W10=")), (same.clone(), same.clone(), same)); // null, nothing, []
+        assert_eq!(apply("W3sib3AiOiJhZGQiLCJwYXRoIjoiL2IiLCJ2YWx1ZSI6Mn1d"), Ok(serde_json::json!({"a": 1, "b": 2})));
+        assert!(apply("e30=").is_err() && apply("bm90IGpzb24=").is_err() && apply("!").is_err()); // {}, not JSON, not base64
+    }
 
     #[test]
     fn rules() {
