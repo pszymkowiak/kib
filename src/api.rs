@@ -2725,7 +2725,14 @@ fn change_of(res: &Res, cur: &Value, b: &Value, r: &Req, sub: &str, n: &str) -> 
             scale_obj = b.clone();
         }
         let mut new = cur.clone();
-        match scale_obj["spec"]["replicas"].as_i64() {
+        // Left out is 0, as the API server reads it: Go's clients do not write a zero (client-go's
+        // UpdateScale to 0). A body that is no Scale at all stays refused.
+        let of_scale = scale_obj["spec"].is_object() || scale_obj["metadata"]["name"].is_string();
+        let wanted = match &scale_obj["spec"]["replicas"] {
+            Value::Null if of_scale => Some(0),
+            v => v.as_i64(),
+        };
+        match wanted {
             Some(n) if n >= 0 => new["spec"]["replicas"] = json!(n),
             _ => return Err(fail(422, "Invalid", "spec.replicas must be a non-negative integer")),
         }
@@ -4164,6 +4171,9 @@ mod tests {
         assert_eq!(change(res, &cur, &json!({"spec": {"replicas": 6}}), &merge, "scale", "d").unwrap(), with(&|v| v["spec"]["replicas"] = json!(6)));
         assert_eq!(change(res, &cur, &json!({"spec": {"replicas": -1}}), &put, "scale", "d").unwrap_err().0, 422);
         assert_eq!(change(res, &cur, &json!({}), &put, "scale", "d").unwrap_err().0, 422);
+        assert_eq!(change(res, &cur, &json!({"spec": {"replicas": "2"}}), &put, "scale", "d").unwrap_err().0, 422);
+        // Go writes a Scale to zero without its replicas.
+        assert_eq!(change(res, &cur, &json!({"metadata": {"name": "d"}, "spec": {}}), &put, "scale", "d").unwrap(), with(&|v| v["spec"]["replicas"] = json!(0)));
     }
 
     #[test]
