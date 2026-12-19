@@ -121,6 +121,8 @@ pub const RES: &[Res] = &[
 impl Res {
     /// Where its objects sit in the store: its plural (events of events.k8s.io are the core
     /// ones, stored once, as the API server keeps them; see `event_to_v1`).
+    /// What is particular to a built-in kind goes by this, not by `name`: a custom resource may
+    /// have the same plural (Knative's services, Volcano's jobs).
     pub fn store(&self) -> &str {
         match self.custom {
             Some(c) => &c.store,
@@ -1016,7 +1018,7 @@ pub fn view_of(res: &Res) -> Option<(&'static Res, fn(Value) -> Value, fn(Value)
     match (res.group, res.version, res.name) {
         ("events.k8s.io", _, "events") => Some((self::res("events"), event_to_v1, event_from_v1)),
         ("autoscaling", "v1", "horizontalpodautoscalers") => {
-            let stored = all().find(|r| r.group == "autoscaling" && r.version == "v2" && r.name == "horizontalpodautoscalers")?;
+            let stored = all().find(|r| r.group == "autoscaling" && r.version == "v2" && r.store() == "horizontalpodautoscalers")?;
             Some((stored, hpa_to_v1, hpa_from_v1))
         }
         _ => None,
@@ -1044,7 +1046,7 @@ pub fn view_text(to: fn(Value) -> Value, text: &str) -> String {
 
 /// The checks of an object as sent, on create and on update (kube-apiserver's validation).
 pub fn validate(res: &Res, o: &Value) -> Result<(), String> {
-    match res.name {
+    match res.store() {
         "validatingwebhookconfigurations" | "mutatingwebhookconfigurations" => {
             // Every matchCondition must be CEL that compiles.
             let mut errs = Vec::new();
@@ -1124,11 +1126,11 @@ pub fn admit(res: &Res, o: &mut Value) -> Result<(), String> {
         crate::schema::rules(&c.schema, o, None)?;
         return Ok(());
     }
-    if res.name == "customresourcedefinitions" {
+    if res.store() == "customresourcedefinitions" {
         return crate::ctl::crd::admit(o);
     }
     let spec_obj = |o: &Value| o["spec"].is_object();
-    match res.name {
+    match res.store() {
         "pods" => {
             let n = o["spec"]["containers"].as_array().map_or(0, Vec::len);
             if n == 0 {
@@ -1170,7 +1172,7 @@ pub fn admit(res: &Res, o: &mut Value) -> Result<(), String> {
                 return Err("spec.template.metadata.labels: Invalid value: `selector` does not match template `labels`".into());
             }
             set_default(&mut o["spec"], "revisionHistoryLimit", json!(10));
-            if res.name == "daemonsets" {
+            if res.store() == "daemonsets" {
                 set_default(&mut o["spec"], "updateStrategy", json!({"type": "RollingUpdate"}));
                 if o["spec"]["updateStrategy"]["type"] == "RollingUpdate" {
                     set_default(&mut o["spec"]["updateStrategy"], "rollingUpdate", json!({}));
@@ -1226,7 +1228,7 @@ pub fn admit(res: &Res, o: &mut Value) -> Result<(), String> {
                 return Err("spec.replicas: must be a non-negative integer".into());
             }
             default_template(&mut o["spec"]["template"]);
-            if res.name == "deployments" {
+            if res.store() == "deployments" {
                 set_default(&mut o["spec"], "revisionHistoryLimit", json!(10));
                 set_default(&mut o["spec"], "progressDeadlineSeconds", json!(600));
                 set_default(&mut o["spec"], "strategy", json!({"type": "RollingUpdate"}));

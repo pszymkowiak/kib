@@ -45,18 +45,18 @@ fn pod_active(p: &Value) -> bool {
 fn uses(name: &str, res: &Res, o: &Value, quota: &Value) -> f64 {
     let count_name = if res.group.is_empty() { res.name.to_string() } else { format!("{}.{}", res.name, res.group) };
     let counted = |r: &str| r == res.name && res.group.is_empty();
-    if res.name == "pods" && (!pod_active(o) || !in_scope(quota, o)) {
+    if res.store() == "pods" && (!pod_active(o) || !in_scope(quota, o)) {
         return 0.0;
     }
     match name {
         n if n == format!("count/{count_name}") => 1.0,
         "pods" | "services" | "configmaps" | "secrets" | "persistentvolumeclaims" | "replicationcontrollers" | "resourcequotas" if counted(name) => 1.0,
-        "services.nodeports" if res.name == "services" && matches!(s(&o["spec"]["type"]), "NodePort" | "LoadBalancer") => {
+        "services.nodeports" if res.store() == "services" && matches!(s(&o["spec"]["type"]), "NodePort" | "LoadBalancer") => {
             o["spec"]["ports"].as_array().map_or(0, Vec::len) as f64
         }
-        "services.loadbalancers" if res.name == "services" && o["spec"]["type"] == "LoadBalancer" => 1.0,
-        "requests.storage" if res.name == "persistentvolumeclaims" => obj::quantity(&o["spec"]["resources"]["requests"]["storage"]).unwrap_or(0.0),
-        _ if res.name == "pods" => {
+        "services.loadbalancers" if res.store() == "services" && o["spec"]["type"] == "LoadBalancer" => 1.0,
+        "requests.storage" if res.store() == "persistentvolumeclaims" => obj::quantity(&o["spec"]["resources"]["requests"]["storage"]).unwrap_or(0.0),
+        _ if res.store() == "pods" => {
             let (what, kind) = match name.split_once('.') {
                 Some(("requests", w)) => (w, "requests"),
                 Some(("limits", w)) => (w, "limits"),
@@ -76,9 +76,9 @@ fn kinds_of(name: &str) -> Vec<&'static Res> {
     obj::RES.iter().filter(|r| {
         let cn = if r.group.is_empty() { r.name.to_string() } else { format!("{}.{}", r.name, r.group) };
         name == format!("count/{cn}") || (r.group.is_empty() && name == r.name)
-            || (r.name == "services" && name.starts_with("services."))
-            || (r.name == "persistentvolumeclaims" && name == "requests.storage")
-            || (r.name == "pods" && (name.starts_with("requests.") || name.starts_with("limits.") || matches!(name, "cpu" | "memory" | "ephemeral-storage")))
+            || (r.store() == "services" && name.starts_with("services."))
+            || (r.store() == "persistentvolumeclaims" && name == "requests.storage")
+            || (r.store() == "pods" && (name.starts_with("requests.") || name.starts_with("limits.") || matches!(name, "cpu" | "memory" | "ephemeral-storage")))
     }).collect()
 }
 
