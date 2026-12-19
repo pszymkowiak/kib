@@ -4570,6 +4570,46 @@ mod tests {
     }
 
     #[test]
+    fn a_daemonset_waits_for_its_old_pod_to_be_gone() {
+        let (st, dir) = bench_store();
+        kwok_nodes(&st, 1);
+        let mut c = Ctl::new(st.clone());
+        c.resync();
+        st.write_async(|g| {
+            api::create(g, obj::res("daemonsets"), "default", json!({"metadata": {"name": "agent"}, "spec": {"selector": {"matchLabels": {"app": "agent"}},
+                "template": {"metadata": {"labels": {"app": "agent"}}, "spec": {"tolerations": [{"operator": "Exists"}], "containers": [{"name": "c", "image": "one"}]}}}})).unwrap();
+        });
+        pump(&mut c);
+        let pods = || -> Vec<(String, Value)> { st.lock().list("pods/default/").map(|(k, o)| (k.to_string(), o.value())).collect() };
+        let first = pods();
+        assert_eq!(first.len(), 1);
+        let old = first[0].0.clone();
+        // It runs; then the image changes: told to stop, it takes its time.
+        st.write_async(|g| {
+            let mut p = g.value(&old).unwrap();
+            p["status"] = json!({"phase": "Running", "conditions": [{"type": "Ready", "status": "True"}]});
+            g.put(&old, p);
+        });
+        pump(&mut c);
+        st.write_async(|g| {
+            let mut d = g.value("daemonsets/default/agent").unwrap();
+            d["spec"]["template"]["spec"]["containers"][0]["image"] = json!("two");
+            g.put("daemonsets/default/agent", d);
+        });
+        for _ in 0..3 {
+            pump(&mut c);
+        }
+        let during = pods();
+        assert!(during.len() == 1 && during[0].0 == old && !during[0].1["metadata"]["deletionTimestamp"].is_null(), "{during:?}");
+        // Gone: the new one is made.
+        st.write_async(|g| drop(g.del(&old)));
+        pump(&mut c);
+        let after = pods();
+        assert!(after.len() == 1 && after[0].0 != old && after[0].1["spec"]["containers"][0]["image"] == "two", "{after:?}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn workloads_that_opted_in_roll_out_when_their_configuration_changes() {
         let (st, dir) = bench_store();
         kwok_nodes(&st, 1);
