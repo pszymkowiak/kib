@@ -774,6 +774,20 @@ fn selects(reqs: &[Req], labels: &[(Box<str>, Box<str>)]) -> bool {
     })
 }
 
+/// The labels of a service's Endpoints or slices: its own, as the API server's controllers copy
+/// them (Knative's activator finds its backends by them), one when it is headless, and `fixed`.
+fn endpoint_labels(sv: &Value, fixed: &[(&str, &str)]) -> Value {
+    let mut l = sv["metadata"]["labels"].as_object().cloned().unwrap_or_default();
+    l.remove("service.kubernetes.io/headless");
+    if sv["spec"]["clusterIP"] == "None" {
+        l.insert("service.kubernetes.io/headless".into(), json!(""));
+    }
+    for (k, v) in fixed {
+        l.insert((*k).into(), json!(v));
+    }
+    Value::Object(l)
+}
+
 /// The Services an EndpointSlice's text names as its own (`"kubernetes.io/service-name":"x"`),
 /// when it names the EndpointSlice controller too: whose the slice is, to the controller.
 fn slice_services(raw: &str) -> Box<[Box<str>]> {
@@ -3023,18 +3037,21 @@ impl Ctl {
         let subsets = Value::Array(subsets);
         let (ns, name) = (ns.to_string(), name.to_string());
         let svc_uid = s(&sv["metadata"]["uid"]).to_string();
+        let labels = endpoint_labels(&sv, &[("endpoints.kubernetes.io/managed-by", "kib")]);
+        let slice_labels = endpoint_labels(&sv, &[("kubernetes.io/service-name", &name), ("endpointslice.kubernetes.io/managed-by", "endpointslice-controller.k8s.io")]);
         let slice_names = &mut self.slice_names;
         let written: Vec<(String, u64)> = st.write_async(|g| {
             let mut written = Vec::new();
             match g.value(&ek) {
                 Some(mut e) => {
-                    if e["subsets"] != subsets {
+                    if e["subsets"] != subsets || e["metadata"]["labels"] != labels {
                         e["subsets"] = subsets;
+                        e["metadata"]["labels"] = labels;
                         g.put(&ek, e);
                     }
                 }
                 None => {
-                    let e = json!({"metadata": {"name": name, "labels": {"endpoints.kubernetes.io/managed-by": "kib"}}, "subsets": subsets});
+                    let e = json!({"metadata": {"name": name, "labels": labels}, "subsets": subsets});
                     if let Err((_, e)) = api::create(g, obj::res("endpoints"), &ns, e) {
                         debug!("service {ns}/{name}: no endpoints: {}", e["message"]);
                     }
@@ -3054,7 +3071,8 @@ impl Ctl {
                 body["ports"] = Value::Array(ports);
                 match g.value(&sk) {
                     Some(mut cur) => {
-                        if cur["endpoints"] != body["endpoints"] || cur["ports"] != body["ports"] {
+                        if cur["endpoints"] != body["endpoints"] || cur["ports"] != body["ports"] || cur["metadata"]["labels"] != slice_labels {
+                            cur["metadata"]["labels"] = slice_labels.clone();
                             cur["endpoints"] = body["endpoints"].take();
                             cur["ports"] = body["ports"].take();
                             let version = g.put(&sk, cur).1;
@@ -3063,7 +3081,7 @@ impl Ctl {
                     }
                     None => {
                         let mut slice = body;
-                        slice["metadata"] = json!({"name": sname, "labels": {"kubernetes.io/service-name": name, "endpointslice.kubernetes.io/managed-by": "endpointslice-controller.k8s.io"},
+                        slice["metadata"] = json!({"name": sname, "labels": slice_labels,
                             "ownerReferences": [{"apiVersion": "v1", "kind": "Service", "name": name, "uid": svc_uid, "controller": true, "blockOwnerDeletion": true}]});
                         if api::create(g, obj::res("endpointslices"), &ns, slice).is_ok() {
                             written.push((sk, g.rv));
@@ -4065,7 +4083,7 @@ mod tests {
                 let p = json!({"metadata": {"name": name, "labels": {"app": "a"}}, "spec": {"containers": [{"name": "c", "image": "i"}], "tolerations": [{"operator": "Exists"}]}});
                 api::create(g, obj::res("pods"), "default", p).unwrap();
             }
-            api::create(g, obj::res("services"), "default", json!({"metadata": {"name": "web"}, "spec": {"selector": {"app": "a"}, "ports": [{"port": 80}]}})).unwrap();
+            api::create(g, obj::res("services"), "default", json!({"metadata": {"name": "web", "labels": {"tier": "front"}}, "spec": {"selector": {"app": "a"}, "ports": [{"port": 80}]}})).unwrap();
         });
         pump(&mut c);
         run_pods(&st, usize::MAX);
@@ -4085,6 +4103,23 @@ mod tests {
         let slices = || -> Vec<(Arc<str>, Value)> { st.lock().list("endpointslices/default/web-").map(|(k, o)| (k.clone(), o.value())).collect() };
         let before = slices();
         assert_eq!((before.len(), before[0].1["endpoints"].as_array().map(Vec::len)), (1, Some(2)));
+        // The service's labels are theirs too, and follow when they change.
+        let labels = || {
+            let ep = st.lock().value("endpoints/default/web").unwrap();
+            (ep["metadata"]["labels"].clone(), slices()[0].1["metadata"]["labels"].clone())
+        };
+        let want = |tier: &str| (json!({"tier": tier, "endpoints.kubernetes.io/managed-by": "kib"}),
+            json!({"tier": tier, "kubernetes.io/service-name": "web", "endpointslice.kubernetes.io/managed-by": "endpointslice-controller.k8s.io"}));
+        assert_eq!(labels(), want("front"));
+        for tier in ["back", "front"] {
+            st.write_async(|g| {
+                let mut v = g.value("services/default/web").unwrap();
+                v["metadata"]["labels"]["tier"] = json!(tier);
+                g.put("services/default/web", v);
+            });
+            pump(&mut c);
+            assert_eq!(labels(), want(tier));
+        }
         // Emptied by someone else, then deleted: made again as it was.
         let sk = before[0].0.clone();
         st.write_async(|g| {
