@@ -1,0 +1,45 @@
+# nfpm (https://nfpm.goreleaser.com): one description, every Linux package format.
+#   cp dist/kib-linux-amd64 kib && ARCH=amd64 VERSION=0.3.0 nfpm package -f packaging/nfpm.yaml -p deb -t dist/
+# (the binary to package is ./kib: nfpm does not expand variables in source paths)
+name: kib
+arch: ${ARCH}
+platform: linux
+version: ${VERSION}
+section: admin
+priority: optional
+maintainer: kib maintainers <noreply@github.com>
+description: |
+  A small, fast, Kubernetes-compatible control plane and node agent in one static binary.
+vendor: kib
+homepage: https://github.com/pszymkowiak/kib
+license: Apache-2.0
+# The node runs pods through an OCI runtime and wires their network with iproute2/iptables.
+recommends:
+  - crun
+  - iproute2
+  - iptables
+overrides:
+  rpm:
+    recommends: [crun, iproute, iptables]
+  apk:
+    recommends: [crun, iproute2, iptables]
+contents:
+  - src: ./kib
+    dst: /usr/bin/kib
+    file_info: {mode: 0755}
+  - src: packaging/systemd/kib-server.service
+    dst: /usr/lib/systemd/system/kib-server.service
+  - src: packaging/systemd/kib-node.service
+    dst: /usr/lib/systemd/system/kib-node.service
+  - src: packaging/kib.toon
+    dst: /etc/kib/kib.toon
+    type: config|noreplace
+  - src: packaging/node.toon
+    dst: /etc/kib/node.toon
+    type: config|noreplace
+  - dst: /var/lib/kib
+    type: dir
+    file_info: {mode: 0700}
+scripts:
+  postinstall: packaging/scripts/postinstall.sh
+  preremove: packaging/scripts/preremove.sh

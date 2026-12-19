@@ -1,0 +1,288 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/logo-dark.png">
+    <img src="docs/logo-light.png" width="220" alt="kib">
+  </picture>
+</p>
+
+# kib
+
+**Kubernetes for your homelab and small clusters, in one static binary.** The same API
+(kubectl, Helm, operators all work), without the stack of components and the memory they eat.
+
+One static binary for x86-64 and arm64 Linux (8 MB at 0.5.51, against 133 MB for
+kubelet, containerd and its shim) · Kubernetes v1.37.3 conformance: **462 of 462** tests
+passed · runs a whole cluster, or joins your kubeadm cluster in place of kubelet and containerd · Apache-2.0.
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/stats-dark.png">
+    <img src="docs/stats-light.png" width="800" alt="kib against the best of k3s, k0s, MicroK8s, kubeadm and kind, measure by measure: 100% Kubernetes conformance (462 of 462 tests); 97% less memory at rest; 98% less CPU at rest; 96% less time to a Ready node; 98% less time to schedule 10,000 pods; 94% fewer processes; 89% less disk; 73% less memory per pod; install takes 9.3 s for kib against 1.8 s for k3s">
+  </picture>
+</p>
+
+<sub>Each percentage is against the best of the five on that measure, rounded down, computed
+from [docs/compare.md](docs/compare.md) by `hack/compare/stats.py`.</sub>
+
+<p align="center">
+  <img src="docs/compare.gif" width="800" alt="Animated bar charts, one measure at a time: kib against k3s, k0s, MicroK8s, kubeadm and kind (start to a Ready node, memory and CPU at rest, 80 pods Running, 10,000 pods scheduled), then kib's node agent against kubelet and containerd on a homelab (memory per pod). The figures are in docs/compare.md and docs/benchmarks.md.">
+</p>
+
+<sub>Every bar is a measured figure, read from [docs/compare.md](docs/compare.md) and
+[docs/benchmarks.md](docs/benchmarks.md) by `hack/compare/gif.py`; each scene's footer names
+its source, the kib version and the date.</sub>
+
+## Why
+
+Kubernetes is too heavy and too complex for a homelab. A kubeadm cluster is etcd,
+kube-apiserver, kube-controller-manager, kube-scheduler and CoreDNS, plus on every node
+kubelet, kube-proxy and containerd, which keeps a shim and a pause process per pod. On a real
+homelab node, kubelet, containerd and their shims took **1,616 MiB for 38 pods**; kib's node
+agent took **45 to 67 MiB for 65 to 77 pods** on two worker nodes of the same cluster
+(measured on 2026-12-16; [figures below](#numbers)).
+
+kib is all of it in one binary (one process with `kib serve`): API server, store (no etcd), scheduler, controllers, node
+agent, service proxy and cluster DNS. Pods are containers run by
+[crun](https://github.com/containers/crun), with kib itself as their init: no containerd, no
+shim, no pause container. And it is still Kubernetes: kib passes every conformance test of
+Kubernetes v1.37.3, your kubectl and Helm charts work unchanged (ten popular ones checked,
+[below](#works-with-your-kubernetes)), and what you learn on it is Kubernetes.
+
+## Quick start
+
+Linux, with cgroup v2 and overlayfs. One line installs kib as a service, control plane and
+node on this host: the latest release, its signature and checksum verified, `crun`,
+`iproute2` and `iptables` from the distribution, the systemd units started
+([docs/install.md](docs/install.md): joining nodes, TLS, uninstall):
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/pszymkowiak/kib/main/install.sh | sudo sh
+sudo kubectl --kubeconfig /etc/kib/admin.kubeconfig get nodes
+```
+
+Or by hand, as root; the state directory must not be on an overlayfs (as `/tmp` is inside
+most containers). The binary, from the [latest release](https://github.com/pszymkowiak/kib/releases)
+(x86-64 Linux):
+
+```sh
+VERSION=0.5.51
+curl -LO https://github.com/pszymkowiak/kib/releases/download/v$VERSION/kib-$VERSION-linux-amd64.tar.gz
+curl -LO https://github.com/pszymkowiak/kib/releases/download/v$VERSION/SHA256SUMS
+sha256sum -c --ignore-missing SHA256SUMS
+tar xzf kib-$VERSION-linux-amd64.tar.gz && sudo install kib /usr/local/bin/
+sudo apt install crun iproute2 iptables        # Debian, Ubuntu
+```
+
+A cluster of one machine, this machine its node. `kib cluster create` makes its CA and token,
+starts `kib serve` on a free port of 127.0.0.1 and makes its context, `kib-kib`, the current
+one in your kubeconfig (yours, under sudo):
+
+```sh
+sudo kib cluster create
+kubectl create deployment web --image=nginx --replicas=2
+kubectl get pods -o wide
+sudo kib cluster delete                         # stops it, removes its state and its context
+```
+
+Or, with docker or podman instead of root and crun on the host, nodes in containers, as kind
+makes them: `kib cluster create dev --nodes 3`, and `--servers 3` for three control planes
+sharing the state by Raft ([docs/cluster.md](docs/cluster.md)). A real cluster, with TLS and
+a token, systemd units, nodes joining it: [docs/running.md](docs/running.md). `kib` with no
+arguments prints every command and option.
+
+Packages (`.deb`, `.rpm`, `.apk`, Arch), the arm64 binary, the APT and YUM repositories and the
+Homebrew tap are made by the release workflow ([packaging/README.md](packaging/README.md));
+the releases since 0.5.35 were built without it and carry the x86-64 binary only.
+
+## Works with your Kubernetes
+
+- **Your tools.** kubectl, Helm and client-go talk to kib's API server (`kib server`, or
+  `kib serve` for server and node in one process) as to any cluster: discovery, watch,
+  server-side apply, protobuf, RBAC, CRDs, admission webhooks, the aggregation layer, exec,
+  attach, logs and port-forward.
+- **Your cluster.** `kib node --kubeconfig /etc/kubernetes/kubelet.conf` joins an existing
+  kubeadm (kube-apiserver) cluster in place of kubelet and containerd: the cluster's CNI
+  (Calico) with `--cni-conf-dir`, CSI drivers (Longhorn), and static pods with
+  `--pod-manifest-path`, so a kubeadm control plane (etcd, kube-apiserver,
+  controller-manager, scheduler) runs under kib. The node reports itself as kubelet
+  `v1.35.0-kib.<version>`; kib refuses to start beside a running kubelet unless told
+  `--take-over`.
+- **Proven on a real cluster.** Four of the five nodes of a homelab (Debian 13, kubeadm
+  1.35, Calico, Longhorn, CloudNativePG) run `kib node`, the control plane among them
+  ([figures below](#in-place-of-kubelet-on-a-homelab)).
+
+| Compatibility | Result |
+|---|---|
+| Kubernetes v1.37.3 conformance suite (`hack/conformance.sh`: every `[Conformance]` test, 433 parallel and 29 serial, none skipped, RBAC enforced) | **462 / 462 passed (100 %)**, on every release from kib 0.5.28 to 0.5.51 (2026-12-17 to 19) |
+| Ten widely used Helm charts (`hack/helm-bench.sh`: argo-cd, ingress-nginx, kube-prometheus-stack, cert-manager, external-secrets, keda, kyverno, cloudnative-pg, vault, headlamp), each installed and checked to work, cold and with images cached | **10 / 10 charts, 20 / 20 installs** |
+
+## Numbers
+
+Measured, never estimated; each table names what, where, when and with which kib.
+
+### In place of kubelet on a homelab
+
+Each node's agent against kubelet's stack on a kubelet node of the same cluster (38 pods,
+81 shims); Debian 13, kubeadm 1.35. Measured on 2026-12-16, recorded at kib 0.5.26
+([docs/benchmarks.md](docs/benchmarks.md#in-place-of-kubelet-on-a-real-cluster)):
+
+| | kib, 77 pods | kib, 65 pods | kib, control plane, 25 pods | kubelet + containerd, 38 pods |
+|---|---|---|---|---|
+| Node agent memory (RSS) | 67 MiB | 45 MiB | 48 MiB | 1,616 MiB (kubelet 188, containerd 239, shims 1,147) |
+| Per pod | 0.9 MiB | 0.7 MiB | 1.9 MiB | 42 MiB |
+| **Memory saved per pod** | **−98 %** | **−98 %** | **−95 %** | |
+| Agent CPU (average) | 4 % of a core | 3 % | 2 % | 69 % (kubelet 10 %, containerd 59 %, over 20 days) |
+| **CPU saved** | **−94 %** | **−95 %** | **−97 %** | |
+| Binaries | 6 MB | | | 133 MB (kubelet, containerd, shim): **−95 %** |
+
+A busybox pod (image already on the node), from `kubectl apply` to Running as kubectl sees
+it, polled every 50 ms from another node; measured on 2026-12-16, recorded at kib 0.5.21:
+
+| Pod start | kubelet (2 nodes) | kib (2 nodes) | |
+|---|---|---|---|
+| One pod, median of 10 | 1.85 s | 0.40 s | **−78 %** (4.6× faster) |
+| 20 pods at once | 4.05 s | 2.45 s | **−40 %** |
+
+Moving the control plane from kubelet to kib left the API down 10 s in all; since then,
+upgrades and restarts of kib leave etcd and kube-apiserver running and the API answering
+throughout (checked every second over three upgrades).
+
+### Against packaged Kubernetes
+
+Each distribution alone on a fresh Azure VM, installed as its documentation says and measured
+by the same script (`hack/compare.sh`); the versions, the date and every figure are in
+[docs/compare.md](docs/compare.md).
+
+<!-- compare -->
+kib's figure as a percentage of each distribution's (smaller is better; 50% = half), on identical Azure VMs (4 vCPU, 15 GiB, Ubuntu 24.04); – where either figure was not measured. Every figure, how it is measured, and what failed: [docs/compare.md](docs/compare.md).
+
+| | k3s | k0s | microk8s | kubeadm | kind |
+|---|---:|---:|---:|---:|---:|
+| Install, download included (s) | 525% | 443% | <1% | 26% | 27% |
+| Disk used by the install (MiB) | 10% | 3% | 3% | <1% | 2% |
+| Start to a Ready node (s) | 4% | 2% | 2% | 2% | <1% |
+| Memory at rest, fresh: anonymous, of its processes (MiB) | 2% | 3% | 2% | 3% | 2% |
+| Memory at rest, fresh: PSS of its processes (MiB) | 2% | 2% | 2% | 2% | 2% |
+| CPU at rest, fresh (100% = one vCPU of 4) (%) | 1% | 2% | <1% | <1% | <1% |
+| Processes at rest, fresh | 6% | 6% | 4% | 4% | 3% |
+| Memory at rest after the measures: anonymous, of its processes (MiB) | 9% | 18% | 12% | 18% | 17% |
+| 80 real pods: all Running (s) | 5% | 9% | 11% | 6% | 14% |
+| 1,000 pods, 100 kwok nodes: created (s) | 8% | 5% | 12% | 19% | 17% |
+| 1,000 pods: all scheduled (s) | 2% | 2% | 2% | 2% | 2% |
+| 1,000 pods: all Running (kwok's pace) (s) | 27% | 22% | 25% | 26% | 26% |
+| 1,000 pods: CPU used, machine (CPU·s) | 6% | 3% | 5% | 8% | 7% |
+| 10,000 pods, 100 kwok nodes: created (s) | 15% | – | 20% | 25% | 23% |
+| 10,000 pods: all scheduled (s) | 2% | 2% | 2% | 2% | 2% |
+| 10,000 pods: all Running (kwok's pace) (s) | 26% | 26% | 26% | 26% | 26% |
+| 10,000 pods: CPU used, machine (CPU·s) | 7% | 5% | 7% | 10% | 10% |
+| 10,000 pods: anonymous memory growth of its processes, peak (MiB) | 38% | 41% | 33% | 46% | 44% |
+| Applications (below): CPU used, machine (CPU·s) | 27% | 25% | 24% | 31% | 27% |
+| Density: time until all Running (s) | 19% | 19% | 13% | 17% | 22% |
+| Density: anonymous memory of its processes, per pod (MiB) | 18% | 21% | 23% | 26% | 22% |
+| Density: its processes, per pod | 67% | 67% | 67% | 67% | 67% |
+| Density: CPU used, machine (CPU·s) | 17% | 18% | 13% | 20% | 21% |
+
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/compare-curve-dark.svg">
+  <img alt="Seconds until 10 to 100,000 pods are scheduled, per distribution; the figures are in docs/compare.md" src="docs/compare-curve-light.svg">
+</picture>
+
+<!-- /compare -->
+
+Read with these in mind:
+- kib was measured as one server, without the Raft replication of several control planes
+  (measured apart: [docs/ha.md](docs/ha.md)).
+- The Kubernetes schedulers bind at most 50 pods a second as shipped (`--kube-api-qps=50`):
+  hence their 198 to 201 s for 10,000 pods.
+- kib's install includes `apt install crun`.
+
+What it costs, managed Kubernetes against kib on the same VMs, priced December 2026
+([docs/cost.md](docs/cost.md), computed from the earlier comparison run of 2026-12-12, kib 0.2.0): with many small pods (a 4 vCPU node holds 58 pods on EKS, 110
+on GKE, 250 on kib), the pods of 50 EKS nodes cost $8,534 a month there and $2,031 on 12 kib
+nodes (−76 %), those of 50 GKE nodes $6,242 and $2,714 on 22 kib nodes (−57 %); when memory
+is what fills the nodes, kib saves only the control plane's fee ($73 a month).
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/cost-pod-bound-dark.svg">
+  <img alt="Dollars a month by node count, managed Kubernetes and kib, for workloads of many small pods; the figures are in docs/cost.md" src="docs/cost-pod-bound-light.svg">
+</picture>
+
+## Features
+
+- **The Kubernetes API**, served and stored by kib: workloads and their controllers, RBAC,
+  CRDs with CEL validation, admission webhooks and policies, the aggregation layer, service
+  account tokens, CertificateSigningRequests, ResourceQuotas.
+- **Pods as crun containers** with kib as their init: images pulled and unpacked once per
+  node, overlays per pod, probes, crash-loop back-off, restarts that leave pods running,
+  privileged containers, seccomp, user namespaces: [docs/architecture.md](docs/architecture.md).
+- **Networking**: kib's own pod network, or the cluster's CNI; Services with ClusterIPs,
+  NodePorts and a node-local proxy; cluster DNS: [docs/architecture.md](docs/architecture.md).
+- **Storage**: hostPath, local, NFS and CSI volumes (Longhorn checked): [docs/limits.md](docs/limits.md).
+- **Several control planes**: three or five servers sharing the state by Raft, with election
+  and self-repair; a leader killed is replaced in 1.1 to 2.0 s (46 kills), no acknowledged
+  write lost: [docs/running.md](docs/running.md#several-control-planes-with-election-and-self-repair),
+  what was tested in [docs/ha.md](docs/ha.md).
+- **`kib cluster`**: local clusters as kind makes them, from the binary alone: one node on
+  this host, or nodes in docker or podman containers, with one or three control planes
+  (three nodes Ready in 3.1 s on a laptop): [docs/cluster.md](docs/cluster.md).
+- **Self-healing**: pods, namespaces and volumes that stay Terminating in Kubernetes, and
+  the pods of a lost node: [docs/self-healing.md](docs/self-healing.md).
+- **Autoscaling and gang scheduling**: the HorizontalPodAutoscaler (autoscaling/v2, scale
+  to zero) and PodGroups of the `gang` policy: [docs/architecture.md](docs/architecture.md).
+- **GPU nodes**, opt-in: kubelet's device plugin registration and CDI devices
+  ([docs/devices.md](docs/devices.md)); checkpoints of running containers with CRIU
+  ([docs/checkpoints.md](docs/checkpoints.md)).
+- **Annotations** a pod sets to ask its node for more: a signal, memory QoS, CPU burst, disk
+  I/O limits, its restart counts reset, liveness probes paused: [docs/annotations.md](docs/annotations.md).
+- **Manifests in YAML, JSON, TOML or TOON**, applied and converted by `kib apply` and
+  `kib convert`, read by the API server: [docs/formats.md](docs/formats.md).
+- **Logs** by level and module, text or JSON: [docs/logs.md](docs/logs.md).
+- **Metrics**: the API server's `/metrics`, and kubelet's pages on each node (cAdvisor,
+  probes, resource, Summary API) for Prometheus and metrics-server: [docs/metrics.md](docs/metrics.md).
+- **Extensions**, opt-in: rollouts on a change of configuration, StatefulSet claims that
+  follow their templates, staggered CronJobs: [docs/extensions.md](docs/extensions.md).
+- **`kib tui`**: a terminal view of a cluster (kib or any Kubernetes) and its everyday actions.
+- **Self-update**, daily and on by default, to Ed25519-signed releases, health-checked and
+  rolled back if the new version does not report healthy; `auto-update: off` turns it off:
+  [docs/update.md](docs/update.md).
+- **Telemetry**, anonymous, on by default: a usage report once a day, and one event the first
+  time a cluster reaches a milestone (first pod running, first Deployment, ...); no names,
+  images, addresses or contents; every field, and how to turn it off (`telemetry: off`, `DO_NOT_TRACK=1`), in
+  [TELEMETRY.md](TELEMETRY.md).
+
+## Status and limits
+
+kib runs four of the five nodes of a homelab (the first since 2026-12-16), the control plane among
+them, and it passes the full Kubernetes v1.37.3 conformance suite. It is young, its releases are frequent,
+and it has no stable version yet. What to know before relying on it:
+
+- Containers share the host kernel: not fit for tenants who do not trust each other.
+- One control plane by default; three or five with `--raft-peers`.
+- Services go through a proxy in userspace on each node, not kube-proxy's kernel rules; no
+  NetworkPolicy enforcement of kib's own; no block-mode volumes yet.
+- Nodes are Linux only (cgroup v2, overlayfs, crun). On macOS the client tools, `kib cluster`
+  (nodes in containers) and the control plane build, but none of it has run on a Mac yet.
+
+Every limit, in detail: [docs/limits.md](docs/limits.md). What is tested, and how:
+[docs/testing.md](docs/testing.md).
+
+## Development
+
+```sh
+cargo build --release --target x86_64-unknown-linux-musl   # the binary must be static
+cargo test --release                                        # the unit tests
+kib cluster create dev --nodes 3   # a kib cluster of 3 nodes in docker, as kind makes one
+hack/cluster.sh up 3          # the same from the repository's scripts
+hack/conformance.sh           # the Kubernetes conformance suite, against hack/cluster.sh's
+hack/helm-bench.sh OUT        # ten Helm charts, installed and checked
+hack/compare.sh up|run|report # kib against k3s, k0s, MicroK8s, kubeadm and kind, on Azure
+python3 hack/compare/gif.py   # docs/compare.gif, from docs/compare.md and docs/benchmarks.md
+```
+
+More in [docs/testing.md](docs/testing.md); releases and packages in
+[packaging/README.md](packaging/README.md).
+
+## License
+
+Apache-2.0: see [LICENSE](LICENSE).

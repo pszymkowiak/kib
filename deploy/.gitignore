@@ -1,0 +1,11 @@
+# Terraform and Pulumi working files, and what they write: state, variables, kubeconfigs.
+.terraform/
+.terraform.lock.hcl
+*.tfstate
+*.tfstate.*
+*.tfvars
+node_modules/
+bin/
+package-lock.json
+Pulumi.*.yaml
+kubeconfig

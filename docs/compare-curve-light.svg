@@ -1,0 +1,66 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 420" width="760" height="420" font-family="-apple-system,Segoe UI,Helvetica,Arial,sans-serif" font-size="12">
+<rect width="760" height="420" fill="#ffffff"/>
+<text x="64" y="22" fill="#191919" font-size="14" font-weight="600">Seconds until every pod is scheduled (lower is better)</text>
+<line x1="64" x2="640" y1="368.0" y2="368.0" stroke="#e6e6e6"/>
+<text x="56" y="372.0" fill="#666666" text-anchor="end">0.01 s</text>
+<line x1="64" x2="640" y1="313.3" y2="313.3" stroke="#e6e6e6"/>
+<text x="56" y="317.3" fill="#666666" text-anchor="end">0.10 s</text>
+<line x1="64" x2="640" y1="258.7" y2="258.7" stroke="#e6e6e6"/>
+<text x="56" y="262.7" fill="#666666" text-anchor="end">1.0 s</text>
+<line x1="64" x2="640" y1="204.0" y2="204.0" stroke="#e6e6e6"/>
+<text x="56" y="208.0" fill="#666666" text-anchor="end">10 s</text>
+<line x1="64" x2="640" y1="149.3" y2="149.3" stroke="#e6e6e6"/>
+<text x="56" y="153.3" fill="#666666" text-anchor="end">100 s</text>
+<line x1="64" x2="640" y1="94.7" y2="94.7" stroke="#e6e6e6"/>
+<text x="56" y="98.7" fill="#666666" text-anchor="end">1,000 s</text>
+<line x1="64" x2="640" y1="40.0" y2="40.0" stroke="#e6e6e6"/>
+<text x="56" y="44.0" fill="#666666" text-anchor="end">10,000 s</text>
+<text x="64.0" y="386" fill="#666666" text-anchor="middle">10</text>
+<text x="208.0" y="386" fill="#666666" text-anchor="middle">100</text>
+<text x="352.0" y="386" fill="#666666" text-anchor="middle">1,000</text>
+<text x="496.0" y="386" fill="#666666" text-anchor="middle">10,000</text>
+<text x="640.0" y="386" fill="#666666" text-anchor="middle">100,000</text>
+<text x="352.0" y="408" fill="#666666" text-anchor="middle">pods, on 1,000 kwok nodes</text>
+<path d="M64.0,339.6 L208.0,316.7 L352.0,282.2 L496.0,228.6 L640.0,174.7" fill="none" stroke="#257de0" stroke-width="3" stroke-linejoin="round" stroke-linecap="round"/>
+<circle cx="64.0" cy="339.6" r="4" fill="#257de0" stroke="#ffffff" stroke-width="2"><title>kib: 10 pods scheduled in 0.03 s</title></circle>
+<circle cx="208.0" cy="316.7" r="4" fill="#257de0" stroke="#ffffff" stroke-width="2"><title>kib: 100 pods scheduled in 0.09 s</title></circle>
+<circle cx="352.0" cy="282.2" r="4" fill="#257de0" stroke="#ffffff" stroke-width="2"><title>kib: 1,000 pods scheduled in 0.37 s</title></circle>
+<circle cx="496.0" cy="228.6" r="4" fill="#257de0" stroke="#ffffff" stroke-width="2"><title>kib: 10,000 pods scheduled in 3.5 s</title></circle>
+<circle cx="640.0" cy="174.7" r="4" fill="#257de0" stroke="#ffffff" stroke-width="2"><title>kib: 100,000 pods scheduled in 34 s</title></circle>
+<path d="M64.0,234.5 L208.0,255.3 L352.0,189.9 L496.0,133.1 L640.0,78.0" fill="none" stroke="#f47230" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>
+<circle cx="64.0" cy="234.5" r="4" fill="#f47230" stroke="#ffffff" stroke-width="2"><title>k3s: 10 pods scheduled in 2.8 s</title></circle>
+<circle cx="208.0" cy="255.3" r="4" fill="#f47230" stroke="#ffffff" stroke-width="2"><title>k3s: 100 pods scheduled in 1.2 s</title></circle>
+<circle cx="352.0" cy="189.9" r="4" fill="#f47230" stroke="#ffffff" stroke-width="2"><title>k3s: 1,000 pods scheduled in 18 s</title></circle>
+<circle cx="496.0" cy="133.1" r="4" fill="#f47230" stroke="#ffffff" stroke-width="2"><title>k3s: 10,000 pods scheduled in 198 s</title></circle>
+<circle cx="640.0" cy="78.0" r="4" fill="#f47230" stroke="#ffffff" stroke-width="2"><title>k3s: 100,000 pods scheduled in 2,018 s</title></circle>
+<path d="M64.0,256.0 L208.0,240.3 L352.0,185.6 L496.0,133.1 L640.0,77.6" fill="none" stroke="#00b894" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>
+<circle cx="64.0" cy="256.0" r="4" fill="#00b894" stroke="#ffffff" stroke-width="2"><title>k0s: 10 pods scheduled in 1.1 s</title></circle>
+<circle cx="208.0" cy="240.3" r="4" fill="#00b894" stroke="#ffffff" stroke-width="2"><title>k0s: 100 pods scheduled in 2.2 s</title></circle>
+<circle cx="352.0" cy="185.6" r="4" fill="#00b894" stroke="#ffffff" stroke-width="2"><title>k0s: 1,000 pods scheduled in 22 s</title></circle>
+<circle cx="496.0" cy="133.1" r="4" fill="#00b894" stroke="#ffffff" stroke-width="2"><title>k0s: 10,000 pods scheduled in 198 s</title></circle>
+<circle cx="640.0" cy="77.6" r="4" fill="#00b894" stroke="#ffffff" stroke-width="2"><title>k0s: 100,000 pods scheduled in 2,055 s</title></circle>
+<path d="M64.0,299.6 L208.0,262.3 L352.0,189.8 L496.0,133.1 L640.0,77.9" fill="none" stroke="#f2a600" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>
+<circle cx="64.0" cy="299.6" r="4" fill="#f2a600" stroke="#ffffff" stroke-width="2"><title>microk8s: 10 pods scheduled in 0.18 s</title></circle>
+<circle cx="208.0" cy="262.3" r="4" fill="#f2a600" stroke="#ffffff" stroke-width="2"><title>microk8s: 100 pods scheduled in 0.86 s</title></circle>
+<circle cx="352.0" cy="189.8" r="4" fill="#f2a600" stroke="#ffffff" stroke-width="2"><title>microk8s: 1,000 pods scheduled in 18 s</title></circle>
+<circle cx="496.0" cy="133.1" r="4" fill="#f2a600" stroke="#ffffff" stroke-width="2"><title>microk8s: 10,000 pods scheduled in 198 s</title></circle>
+<circle cx="640.0" cy="77.9" r="4" fill="#f2a600" stroke="#ffffff" stroke-width="2"><title>microk8s: 100,000 pods scheduled in 2,027 s</title></circle>
+<path d="M64.0,322.7 L208.0,271.2 L352.0,187.8 L496.0,133.1 L640.0,78.2" fill="none" stroke="#ee7fac" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>
+<circle cx="64.0" cy="322.7" r="4" fill="#ee7fac" stroke="#ffffff" stroke-width="2"><title>kubeadm: 10 pods scheduled in 0.07 s</title></circle>
+<circle cx="208.0" cy="271.2" r="4" fill="#ee7fac" stroke="#ffffff" stroke-width="2"><title>kubeadm: 100 pods scheduled in 0.59 s</title></circle>
+<circle cx="352.0" cy="187.8" r="4" fill="#ee7fac" stroke="#ffffff" stroke-width="2"><title>kubeadm: 1,000 pods scheduled in 20 s</title></circle>
+<circle cx="496.0" cy="133.1" r="4" fill="#ee7fac" stroke="#ffffff" stroke-width="2"><title>kubeadm: 10,000 pods scheduled in 198 s</title></circle>
+<circle cx="640.0" cy="78.2" r="4" fill="#ee7fac" stroke="#ffffff" stroke-width="2"><title>kubeadm: 100,000 pods scheduled in 1,998 s</title></circle>
+<path d="M64.0,321.8 L208.0,273.9 L352.0,187.6 L496.0,133.1 L640.0,78.2" fill="none" stroke="#008a17" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>
+<circle cx="64.0" cy="321.8" r="4" fill="#008a17" stroke="#ffffff" stroke-width="2"><title>kind: 10 pods scheduled in 0.07 s</title></circle>
+<circle cx="208.0" cy="273.9" r="4" fill="#008a17" stroke="#ffffff" stroke-width="2"><title>kind: 100 pods scheduled in 0.53 s</title></circle>
+<circle cx="352.0" cy="187.6" r="4" fill="#008a17" stroke="#ffffff" stroke-width="2"><title>kind: 1,000 pods scheduled in 20 s</title></circle>
+<circle cx="496.0" cy="133.1" r="4" fill="#008a17" stroke="#ffffff" stroke-width="2"><title>kind: 10,000 pods scheduled in 198 s</title></circle>
+<circle cx="640.0" cy="78.2" r="4" fill="#008a17" stroke="#ffffff" stroke-width="2"><title>kind: 100,000 pods scheduled in 1,998 s</title></circle>
+<text x="650.0" y="81.6" fill="#191919" font-weight="400">k0s</text>
+<text x="650.0" y="95.6" fill="#191919" font-weight="400">microk8s</text>
+<text x="650.0" y="109.6" fill="#191919" font-weight="400">k3s</text>
+<text x="650.0" y="123.6" fill="#191919" font-weight="400">kubeadm</text>
+<text x="650.0" y="137.6" fill="#191919" font-weight="400">kind</text>
+<text x="650.0" y="178.7" fill="#191919" font-weight="600">kib</text>
+</svg>

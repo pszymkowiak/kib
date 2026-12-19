@@ -1,0 +1,1 @@
+{"apiVersion":"apps/v1","kind":"ReplicaSet","metadata":{"name":"x","labels":{"test-rs":"patched"}},"spec":{"replicas":3,"selector":{"matchLabels":{"a":"b"}},"template":{"metadata":{"labels":{"a":"b"}},"spec":{"terminationGracePeriodSeconds":0,"containers":[{"name":"c","image":"i"}]}}},"status":{"replicas":3,"readyReplicas":3,"availableReplicas":3}}

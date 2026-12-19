@@ -1,0 +1,9 @@
+name: kib-azure
+description: A kib cluster on Azure (control plane behind a Standard Load Balancer, nodes in a Flexible scale set). See ../../README.md.
+runtime:
+  name: nodejs
+  options:
+    typescript: true
+config:
+  azure:location:
+    value: westeurope

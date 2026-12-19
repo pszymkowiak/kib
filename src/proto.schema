@@ -1,0 +1,2768 @@
+@0 v1/Pod
+1 metadata o m 79
+2 spec o m 80
+3 status o m 81
+@1 v1/Namespace
+1 metadata o m 79
+2 spec o m 82
+3 status o m 83
+@2 v1/Node
+1 metadata o m 79
+2 spec o m 84
+3 status o m 85
+@3 v1/ComponentStatus
+1 metadata o m 79
+2 conditions or m 86
+@4 v1/Service
+1 metadata o m 79
+2 spec o m 87
+3 status o m 88
+@5 v1/Endpoints
+1 metadata o m 79
+2 subsets or m 89
+@6 v1/ConfigMap
+1 metadata o m 79
+4 immutable op u
+2 data o M s s
+3 binaryData o M s b
+@7 v1/Secret
+1 metadata o m 79
+5 immutable op u
+2 data o M s b
+4 stringData o M s s
+3 type o s
+@8 v1/ServiceAccount
+1 metadata o m 79
+2 secrets or m 90
+3 imagePullSecrets or m 91
+4 automountServiceAccountToken op u
+@9 v1/Event
+1 metadata - m 79
+2 involvedObject - m 90
+3 reason o s
+4 message o s
+5 source o m 92
+6 firstTimestamp o T
+7 lastTimestamp o T
+8 count o v
+9 type o s
+10 eventTime o U
+11 series op m 93
+12 action o s
+13 related op m 90
+14 reportingComponent - s
+15 reportingInstance - s
+@10 v1/Binding
+1 metadata o m 79
+2 target - m 90
+@11 apps/v1/Deployment
+1 metadata o m 79
+2 spec o m 94
+3 status o m 95
+@12 apps/v1/ReplicaSet
+1 metadata o m 79
+2 spec o m 96
+3 status o m 97
+@13 coordination.k8s.io/v1/Lease
+1 metadata o m 79
+2 spec o m 98
+@14 v1/DeleteOptions
+1 gracePeriodSeconds op v
+2 preconditions op m 99
+3 orphanDependents op u
+4 propagationPolicy op s
+5 dryRun or s
+6 ignoreStoreReadErrorWithClusterBreakingPotential op u
+@15 policy/v1/Eviction
+1 metadata o m 79
+2 deleteOptions op m 14
+@16 autoscaling/v1/Scale
+1 metadata o m 79
+2 spec o m 100
+3 status o m 101
+@17 v1/Status
+1 metadata o m 102
+2 status o s
+3 message o s
+4 reason o s
+5 details op m 103
+6 code o v
+@18 v1/LimitRange
+1 metadata o m 79
+2 spec o m 104
+@19 v1/PersistentVolumeClaim
+1 metadata o m 79
+2 spec o m 105
+3 status o m 106
+@20 v1/PersistentVolume
+1 metadata o m 79
+2 spec o m 107
+3 status o m 108
+@21 v1/PodTemplate
+1 metadata o m 79
+2 template o m 109
+@22 v1/ReplicationController
+1 metadata o m 79
+2 spec o m 110
+3 status o m 111
+@23 v1/ResourceQuota
+1 metadata o m 79
+2 spec o m 112
+3 status o m 113
+@24 apps/v1/ControllerRevision
+1 metadata o m 79
+2 data - R
+3 revision - v
+@25 apps/v1/DaemonSet
+1 metadata o m 79
+2 spec o m 114
+3 status o m 115
+@26 apps/v1/StatefulSet
+1 metadata o m 79
+2 spec o m 116
+3 status o m 117
+@27 batch/v1/Job
+1 metadata o m 79
+2 spec o m 118
+3 status o m 119
+@28 batch/v1/CronJob
+1 metadata o m 79
+2 spec o m 120
+3 status o m 121
+@29 autoscaling/v2/HorizontalPodAutoscaler
+1 metadata o m 79
+2 spec o m 122
+3 status o m 123
+@30 policy/v1/PodDisruptionBudget
+1 metadata o m 79
+2 spec o m 124
+3 status o m 125
+@31 networking.k8s.io/v1/Ingress
+1 metadata o m 79
+2 spec o m 126
+3 status o m 127
+@32 networking.k8s.io/v1/IngressClass
+1 metadata o m 79
+2 spec o m 128
+@33 networking.k8s.io/v1/NetworkPolicy
+1 metadata o m 79
+2 spec o m 129
+@34 networking.k8s.io/v1/ServiceCIDR
+1 metadata o m 79
+2 spec o m 130
+3 status o m 131
+@35 networking.k8s.io/v1/IPAddress
+1 metadata o m 79
+2 spec o m 132
+@36 discovery.k8s.io/v1/EndpointSlice
+1 metadata o m 79
+4 addressType - s
+2 endpoints r m 133
+3 ports r m 134
+@37 rbac.authorization.k8s.io/v1/Role
+1 metadata o m 79
+2 rules r m 135
+@38 rbac.authorization.k8s.io/v1/RoleBinding
+1 metadata o m 79
+2 subjects or m 136
+3 roleRef - m 137
+@39 rbac.authorization.k8s.io/v1/ClusterRole
+1 metadata o m 79
+2 rules r m 135
+3 aggregationRule op m 138
+@40 rbac.authorization.k8s.io/v1/ClusterRoleBinding
+1 metadata o m 79
+2 subjects or m 136
+3 roleRef - m 137
+@41 storage.k8s.io/v1/StorageClass
+1 metadata o m 79
+2 provisioner - s
+3 parameters o M s s
+4 reclaimPolicy op s
+5 mountOptions or s
+6 allowVolumeExpansion op u
+7 volumeBindingMode op s
+8 allowedTopologies or m 139
+@42 storage.k8s.io/v1/VolumeAttachment
+1 metadata o m 79
+2 spec - m 140
+3 status o m 141
+@43 storage.k8s.io/v1/CSIDriver
+1 metadata o m 79
+2 spec - m 142
+@44 storage.k8s.io/v1/CSINode
+1 metadata o m 79
+2 spec - m 143
+3 status o m 144
+@45 storage.k8s.io/v1/CSIStorageCapacity
+1 metadata o m 79
+2 nodeTopology op m 145
+3 storageClassName - s
+4 capacity op Q
+5 maximumVolumeSize op Q
+@46 scheduling.k8s.io/v1/PriorityClass
+1 metadata o m 79
+2 value - v
+3 globalDefault o u
+4 description o s
+5 preemptionPolicy op s
+@47 node.k8s.io/v1/RuntimeClass
+1 metadata o m 79
+2 handler - s
+3 overhead op m 146
+4 scheduling op m 147
+@48 certificates.k8s.io/v1/CertificateSigningRequest
+1 metadata o m 79
+2 spec - m 148
+3 status o m 149
+@49 certificates.k8s.io/v1/ClusterTrustBundle
+1 metadata o m 79
+2 spec - m 150
+@50 certificates.k8s.io/v1/PodCertificateRequest
+1 metadata o m 79
+2 spec - m 151
+3 status o m 152
+@51 admissionregistration.k8s.io/v1/ValidatingWebhookConfiguration
+1 metadata o m 79
+2 webhooks or m 153
+@52 admissionregistration.k8s.io/v1/MutatingWebhookConfiguration
+1 metadata o m 79
+2 webhooks or m 154
+@53 admissionregistration.k8s.io/v1/ValidatingAdmissionPolicy
+1 metadata o m 79
+2 spec o m 155
+3 status o m 156
+@54 admissionregistration.k8s.io/v1/ValidatingAdmissionPolicyBinding
+1 metadata o m 79
+2 spec o m 157
+@55 flowcontrol.apiserver.k8s.io/v1/FlowSchema
+1 metadata o m 79
+2 spec o m 158
+3 status o m 159
+@56 flowcontrol.apiserver.k8s.io/v1/PriorityLevelConfiguration
+1 metadata o m 79
+2 spec o m 160
+3 status o m 161
+@57 apiregistration.k8s.io/v1/APIService
+1 metadata o m 79
+2 spec o m 162
+3 status o m 163
+@58 events.k8s.io/v1/Event
+1 metadata - m 79
+2 eventTime - U
+3 series op m 164
+4 reportingController o s
+5 reportingInstance o s
+6 action o s
+7 reason o s
+8 regarding o m 90
+9 related op m 90
+10 note o s
+11 type o s
+12 deprecatedSource o m 92
+13 deprecatedFirstTimestamp o T
+14 deprecatedLastTimestamp o T
+15 deprecatedCount o v
+@59 authorization.k8s.io/v1/SubjectAccessReview
+1 metadata o m 79
+2 spec - m 165
+3 status o m 166
+@60 authorization.k8s.io/v1/SelfSubjectAccessReview
+1 metadata o m 79
+2 spec - m 167
+3 status o m 166
+@61 authorization.k8s.io/v1/LocalSubjectAccessReview
+1 metadata o m 79
+2 spec - m 165
+3 status o m 166
+@62 authorization.k8s.io/v1/SelfSubjectRulesReview
+1 metadata o m 79
+2 spec - m 168
+3 status o m 169
+@63 authentication.k8s.io/v1/TokenReview
+1 metadata o m 79
+2 spec - m 170
+3 status o m 171
+@64 authentication.k8s.io/v1/SelfSubjectReview
+1 metadata o m 79
+2 status o m 172
+@65 apiextensions.k8s.io/v1/CustomResourceDefinition
+1 metadata o m 79
+2 spec - m 173
+3 status o m 174
+@66 authentication.k8s.io/v1/TokenRequest
+1 metadata o m 79
+2 spec - m 175
+3 status o m 176
+@67 admissionregistration.k8s.io/v1/MutatingAdmissionPolicy
+1 metadata o m 79
+2 spec o m 177
+@68 admissionregistration.k8s.io/v1/MutatingAdmissionPolicyBinding
+1 metadata o m 79
+2 spec o m 178
+@69 storage.k8s.io/v1/VolumeAttributesClass
+1 metadata o m 79
+2 driverName - s
+3 parameters o M s s
+@70 resource.k8s.io/v1/ResourceClaim
+1 metadata o m 79
+2 spec - m 179
+3 status o m 180
+@71 resource.k8s.io/v1/ResourceClaimTemplate
+1 metadata o m 79
+2 spec - m 181
+@72 resource.k8s.io/v1/ResourceSlice
+1 metadata o m 79
+2 spec - m 182
+@73 resource.k8s.io/v1/DeviceClass
+1 metadata o m 79
+2 spec - m 183
+@74 resource.k8s.io/v1/DeviceTaintRule
+1 metadata o m 79
+2 spec - m 184
+3 status o m 185
+@75 storagemigration.k8s.io/v1/StorageVersionMigration
+1 metadata o m 79
+2 spec o m 186
+3 status o m 187
+@76 autoscaling/v1/HorizontalPodAutoscaler
+1 metadata o m 79
+2 spec o m 188
+3 status o m 189
+@77 scheduling.k8s.io/v1alpha3/Workload
+1 metadata o m 79
+2 spec - m 190
+@78 scheduling.k8s.io/v1alpha3/PodGroup
+1 metadata o m 79
+2 spec - m 191
+3 status o m 192
+@79 -
+1 name o s
+2 generateName o s
+3 namespace o s
+4 selfLink o s
+5 uid o s
+6 resourceVersion o s
+7 generation o v
+8 creationTimestamp o T
+9 deletionTimestamp op T
+10 deletionGracePeriodSeconds op v
+11 labels o M s s
+12 annotations o M s s
+13 ownerReferences or m 193
+14 finalizers or s
+17 managedFields or m 194
+@80 -
+1 volumes or m 195
+20 initContainers or m 196
+2 containers r m 196
+34 ephemeralContainers or m 197
+3 restartPolicy o s
+4 terminationGracePeriodSeconds op v
+5 activeDeadlineSeconds op v
+6 dnsPolicy o s
+7 nodeSelector o M s s
+8 serviceAccountName o s
+9 serviceAccount o s
+21 automountServiceAccountToken op u
+10 nodeName o s
+11 hostNetwork o u
+12 hostPID o u
+13 hostIPC o u
+27 shareProcessNamespace op u
+14 securityContext op m 198
+15 imagePullSecrets or m 91
+16 hostname o s
+17 subdomain o s
+18 affinity op m 199
+19 schedulerName o s
+22 tolerations or m 200
+23 hostAliases or m 201
+24 priorityClassName o s
+25 priority op v
+26 dnsConfig op m 202
+28 readinessGates or m 203
+29 runtimeClassName op s
+30 enableServiceLinks op u
+31 preemptionPolicy op s
+32 overhead o M s Q
+33 topologySpreadConstraints or m 204
+35 setHostnameAsFQDN op u
+36 os op m 205
+37 hostUsers op u
+38 schedulingGates or m 206
+39 resourceClaims or m 207
+40 resources op m 208
+41 hostnameOverride op s
+43 schedulingGroup op m 209
+44 evictionResponders or m 210
+@81 -
+17 observedGeneration o v
+1 phase o s
+2 conditions or m 211
+3 message o s
+4 reason o s
+11 nominatedNodeName o s
+5 hostIP o s
+16 hostIPs or m 212
+6 podIP o s
+12 podIPs or m 213
+7 startTime op T
+10 initContainerStatuses or m 214
+8 containerStatuses or m 214
+9 qosClass o s
+13 ephemeralContainerStatuses or m 214
+14 resize o s
+15 resourceClaimStatuses or m 215
+18 extendedResourceClaimStatus op m 216
+19 allocatedResources o M s Q
+20 resources op m 208
+21 nodeAllocatableResourceClaimStatuses or m 217
+22 volumeHealth or m 218
+@82 -
+1 finalizers or s
+@83 -
+1 phase o s
+2 conditions or m 219
+@84 -
+1 podCIDR o s
+7 podCIDRs or s
+3 providerID o s
+4 unschedulable o u
+5 taints or m 220
+6 configSource op m 221
+2 externalID o s
+8 podPreemptionPolicy op m 222
+@85 -
+1 capacity o M s Q
+2 allocatable o M s Q
+3 phase o s
+4 conditions or m 223
+5 addresses or m 224
+6 daemonEndpoints o m 225
+7 nodeInfo o m 226
+8 images or m 227
+9 volumesInUse or s
+10 volumesAttached or m 228
+11 config op m 229
+12 runtimeHandlers or m 230
+13 features op m 231
+14 declaredFeatures or s
+@86 -
+1 type - s
+2 status - s
+3 message o s
+4 error o s
+@87 -
+1 ports or m 232
+2 selector o M s s
+3 clusterIP o s
+18 clusterIPs or s
+4 type o s
+5 externalIPs or s
+7 sessionAffinity o s
+8 loadBalancerIP o s
+9 loadBalancerSourceRanges or s
+10 externalName o s
+11 externalTrafficPolicy o s
+12 healthCheckNodePort o v
+13 publishNotReadyAddresses o u
+14 sessionAffinityConfig op m 233
+19 ipFamilies or s
+17 ipFamilyPolicy op s
+20 allocateLoadBalancerNodePorts op u
+21 loadBalancerClass op s
+22 internalTrafficPolicy op s
+23 trafficDistribution op s
+@88 -
+1 loadBalancer o m 234
+2 conditions or m 235
+@89 -
+1 addresses or m 236
+2 notReadyAddresses or m 236
+3 ports or m 237
+@90 -
+1 kind o s
+2 namespace o s
+3 name o s
+4 uid o s
+5 apiVersion o s
+6 resourceVersion o s
+7 fieldPath o s
+@91 -
+1 name o s
+@92 -
+1 component o s
+2 host o s
+@93 -
+1 count o v
+2 lastObservedTime o U
+@94 -
+1 replicas op v
+2 selector p m 145
+3 template - m 109
+4 strategy o m 238
+5 minReadySeconds o v
+6 revisionHistoryLimit op v
+7 paused o u
+9 progressDeadlineSeconds op v
+@95 -
+1 observedGeneration o v
+2 replicas o v
+3 updatedReplicas o v
+7 readyReplicas o v
+4 availableReplicas o v
+5 unavailableReplicas o v
+9 terminatingReplicas op v
+6 conditions or m 239
+8 collisionCount op v
+@96 -
+1 replicas op v
+4 minReadySeconds o v
+2 selector p m 145
+3 template o m 109
+@97 -
+1 replicas - v
+2 fullyLabeledReplicas o v
+4 readyReplicas o v
+5 availableReplicas o v
+7 terminatingReplicas op v
+3 observedGeneration o v
+6 conditions or m 240
+@98 -
+1 holderIdentity op s
+2 leaseDurationSeconds op v
+3 acquireTime op U
+4 renewTime op U
+5 leaseTransitions op v
+6 strategy op s
+7 preferredHolder op s
+@99 -
+1 uid op s
+2 resourceVersion op s
+@100 -
+1 replicas o v
+@101 -
+1 replicas - v
+2 selector o s
+@102 -
+1 selfLink o s
+2 resourceVersion o s
+3 continue o s
+4 remainingItemCount op v
+5 shardInfo op m 241
+@103 -
+1 name o s
+2 group o s
+3 kind o s
+6 uid o s
+4 causes or m 242
+5 retryAfterSeconds o v
+@104 -
+1 limits r m 243
+@105 -
+1 accessModes or s
+4 selector op m 145
+2 resources o m 244
+3 volumeName o s
+5 storageClassName op s
+6 volumeMode op s
+7 dataSource op m 245
+8 dataSourceRef op m 246
+9 volumeAttributesClassName op s
+@106 -
+1 phase o s
+2 accessModes or s
+3 capacity o M s Q
+4 conditions or m 247
+5 allocatedResources o M s Q
+7 allocatedResourceStatuses o M s s
+8 currentVolumeAttributesClassName op s
+9 modifyVolumeStatus op m 248
+10 healthStatus op m 249
+@107 -
+1 capacity o M s Q
+2 - i m 250
+3 accessModes or s
+4 claimRef op m 90
+5 persistentVolumeReclaimPolicy o s
+6 storageClassName o s
+7 mountOptions or s
+8 volumeMode op s
+9 nodeAffinity op m 251
+10 volumeAttributesClassName op s
+@108 -
+1 phase o s
+2 message o s
+3 reason o s
+4 lastPhaseTransitionTime op T
+@109 -
+1 metadata o m 79
+2 spec o m 80
+@110 -
+1 replicas op v
+4 minReadySeconds o v
+2 selector o M s s
+3 template op m 109
+@111 -
+1 replicas - v
+2 fullyLabeledReplicas o v
+4 readyReplicas o v
+5 availableReplicas o v
+3 observedGeneration o v
+6 conditions or m 252
+@112 -
+1 hard o M s Q
+2 scopes or s
+3 scopeSelector op m 253
+@113 -
+1 hard o M s Q
+2 used o M s Q
+@114 -
+1 selector p m 145
+2 template - m 109
+3 updateStrategy o m 254
+4 minReadySeconds o v
+6 revisionHistoryLimit op v
+@115 -
+1 currentNumberScheduled - v
+2 numberMisscheduled - v
+3 desiredNumberScheduled - v
+4 numberReady - v
+5 observedGeneration o v
+6 updatedNumberScheduled o v
+7 numberAvailable o v
+8 numberUnavailable o v
+9 collisionCount op v
+10 conditions or m 255
+@116 -
+1 replicas op v
+2 selector p m 145
+3 template - m 109
+4 volumeClaimTemplates or m 19
+5 serviceName - s
+6 podManagementPolicy o s
+7 updateStrategy o m 256
+8 revisionHistoryLimit op v
+9 minReadySeconds o v
+10 persistentVolumeClaimRetentionPolicy op m 257
+11 ordinals op m 258
+@117 -
+1 observedGeneration o v
+2 replicas - v
+3 readyReplicas o v
+4 currentReplicas o v
+5 updatedReplicas o v
+6 currentRevision o s
+7 updateRevision o s
+9 collisionCount op v
+10 conditions or m 259
+11 availableReplicas - v
+@118 -
+1 parallelism op v
+2 completions op v
+3 activeDeadlineSeconds op v
+11 podFailurePolicy op m 260
+16 successPolicy op m 261
+7 backoffLimit op v
+12 backoffLimitPerIndex op v
+13 maxFailedIndexes op v
+4 selector op m 145
+5 manualSelector op u
+6 template - m 109
+8 ttlSecondsAfterFinished op v
+9 completionMode op s
+10 suspend op u
+14 podReplacementPolicy op s
+15 managedBy op s
+17 scheduling op m 262
+@119 -
+1 conditions or m 263
+2 startTime op T
+3 completionTime op T
+4 active o v
+5 succeeded o v
+6 failed o v
+11 terminating op v
+7 completedIndexes o s
+10 failedIndexes op s
+8 uncountedTerminatedPods op m 264
+9 ready op v
+@120 -
+1 schedule - s
+8 timeZone op s
+2 startingDeadlineSeconds op v
+3 concurrencyPolicy o s
+4 suspend op u
+5 jobTemplate - m 265
+6 successfulJobsHistoryLimit op v
+7 failedJobsHistoryLimit op v
+@121 -
+1 active or m 90
+4 lastScheduleTime op T
+5 lastSuccessfulTime op T
+@122 -
+1 scaleTargetRef - m 266
+2 minReplicas op v
+3 maxReplicas - v
+4 metrics or m 267
+5 behavior op m 268
+@123 -
+1 observedGeneration op v
+2 lastScaleTime op T
+3 currentReplicas o v
+4 desiredReplicas - v
+5 currentMetrics r m 269
+6 conditions or m 270
+@124 -
+1 minAvailable op I
+2 selector op m 145
+3 maxUnavailable op I
+4 unhealthyPodEvictionPolicy op s
+@125 -
+1 observedGeneration o v
+2 disruptedPods o M s T
+3 disruptionsAllowed - v
+4 currentHealthy - v
+5 desiredHealthy - v
+6 expectedPods - v
+7 conditions or m 235
+@126 -
+4 ingressClassName op s
+1 defaultBackend op m 271
+2 tls or m 272
+3 rules or m 273
+@127 -
+1 loadBalancer o m 274
+@128 -
+1 controller o s
+2 parameters op m 275
+@129 -
+1 podSelector - m 145
+2 ingress or m 276
+3 egress or m 277
+4 policyTypes or s
+@130 -
+1 cidrs or s
+@131 -
+1 conditions or m 235
+@132 -
+1 parentRef op m 278
+@133 -
+1 addresses r s
+2 conditions o m 279
+3 hostname op s
+4 targetRef op m 90
+5 deprecatedTopology o M s s
+6 nodeName op s
+7 zone op s
+8 hints op m 280
+@134 -
+1 name op s
+2 protocol op s
+3 port op v
+4 appProtocol op s
+@135 -
+1 verbs r s
+2 apiGroups or s
+3 resources or s
+4 resourceNames or s
+5 nonResourceURLs or s
+@136 -
+1 kind - s
+2 apiGroup o s
+3 name - s
+4 namespace o s
+@137 -
+1 apiGroup - s
+2 kind - s
+3 name - s
+@138 -
+1 clusterRoleSelectors or m 145
+@139 -
+1 matchLabelExpressions or m 281
+@140 -
+1 attacher - s
+2 source - m 282
+3 nodeName - s
+@141 -
+1 attached - u
+2 attachmentMetadata o M s s
+3 attachError op m 283
+4 detachError op m 283
+@142 -
+1 attachRequired op u
+2 podInfoOnMount op u
+3 volumeLifecycleModes or s
+4 storageCapacity op u
+5 fsGroupPolicy op s
+6 tokenRequests or m 284
+7 requiresRepublish op u
+8 seLinuxMount op u
+9 nodeAllocatableUpdatePeriodSeconds op v
+10 serviceAccountTokenInSecrets op u
+11 preventPodSchedulingIfMissing op u
+@143 -
+1 drivers r m 285
+@144 -
+1 storageHealth or m 286
+@145 -
+1 matchLabels o M s s
+2 matchExpressions or m 287
+@146 -
+1 podFixed o M s Q
+@147 -
+1 nodeSelector o M s s
+2 tolerations or m 200
+@148 -
+1 request - b
+7 signerName - s
+8 expirationSeconds op v
+5 usages or s
+2 username o s
+3 uid o s
+4 groups or s
+6 extra o M s L
+@149 -
+1 conditions or m 288
+2 certificate o b
+@150 -
+1 signerName o s
+2 trustBundle - s
+@151 -
+1 signerName - s
+2 podName - s
+3 podUID - s
+4 serviceAccountName - s
+5 serviceAccountUID - s
+6 nodeName - s
+7 nodeUID - s
+8 maxExpirationSeconds op v
+12 stubPKCS10Request - b
+11 unverifiedUserAnnotations o M s s
+@152 -
+1 conditions or m 235
+2 certificateChain o s
+4 notBefore op T
+5 beginRefreshAt op T
+6 notAfter op T
+@153 -
+1 name - s
+2 clientConfig - m 289
+3 rules or m 290
+4 failurePolicy op s
+9 matchPolicy op s
+5 namespaceSelector op m 145
+10 objectSelector op m 145
+6 sideEffects p s
+7 timeoutSeconds op v
+8 admissionReviewVersions r s
+11 matchConditions or m 291
+@154 -
+1 name - s
+2 clientConfig - m 289
+3 rules or m 290
+4 failurePolicy op s
+9 matchPolicy op s
+5 namespaceSelector op m 145
+11 objectSelector op m 145
+6 sideEffects p s
+7 timeoutSeconds op v
+8 admissionReviewVersions r s
+10 reinvocationPolicy op s
+12 matchConditions or m 291
+@155 -
+1 paramKind op m 292
+2 matchConstraints op m 293
+3 validations or m 294
+4 failurePolicy op s
+5 auditAnnotations or m 295
+6 matchConditions or m 291
+7 variables or m 296
+@156 -
+1 observedGeneration o v
+2 typeChecking op m 297
+3 conditions or m 235
+@157 -
+1 policyName o s
+2 paramRef op m 298
+3 matchResources op m 293
+4 validationActions or s
+@158 -
+1 priorityLevelConfiguration - m 299
+2 matchingPrecedence - v
+3 distinguisherMethod op m 300
+4 rules or m 301
+@159 -
+1 conditions or m 302
+@160 -
+1 type - s
+2 limited op m 303
+3 exempt op m 304
+@161 -
+1 conditions or m 305
+@162 -
+1 service op m 306
+2 group o s
+3 version o s
+4 insecureSkipTLSVerify o u
+5 caBundle o b
+7 groupPriorityMinimum - v
+8 versionPriority - v
+@163 -
+1 conditions or m 307
+@164 -
+1 count - v
+2 lastObservedTime - U
+@165 -
+1 resourceAttributes op m 308
+2 nonResourceAttributes op m 309
+3 user o s
+4 groups or s
+5 extra o M s L
+6 uid o s
+@166 -
+1 allowed - u
+4 denied o u
+2 reason o s
+3 evaluationError o s
+@167 -
+1 resourceAttributes op m 308
+2 nonResourceAttributes op m 309
+@168 -
+1 namespace o s
+@169 -
+1 resourceRules r m 310
+2 nonResourceRules r m 311
+3 incomplete - u
+4 evaluationError o s
+@170 -
+1 token o s
+2 audiences or s
+@171 -
+1 authenticated o u
+2 user o m 312
+4 audiences or s
+3 error o s
+@172 -
+1 userInfo o m 312
+@173 -
+1 group - s
+3 names - m 313
+4 scope - s
+7 versions r m 314
+9 conversion op m 315
+10 preserveUnknownFields o u
+@174 -
+1 conditions r m 316
+2 acceptedNames - m 313
+3 storedVersions r s
+4 observedGeneration o v
+@175 -
+1 audiences r s
+4 expirationSeconds p v
+3 boundObjectRef p m 317
+5 attestations o M s L
+@176 -
+1 token - s
+2 expirationTimestamp - T
+@177 -
+1 paramKind op m 292
+2 matchConstraints op m 293
+3 variables or m 296
+4 mutations or m 318
+5 failurePolicy op s
+6 matchConditions or m 291
+7 reinvocationPolicy o s
+@178 -
+1 policyName o s
+2 paramRef op m 298
+3 matchResources op m 293
+@179 -
+1 devices - m 319
+@180 -
+1 allocation op m 320
+2 reservedFor or m 321
+4 devices or m 322
+@181 -
+1 metadata o m 79
+2 spec - m 179
+@182 -
+1 driver - s
+2 pool - m 323
+3 nodeName op s
+4 nodeSelector op m 324
+5 allNodes op u
+6 devices or m 325
+7 perDeviceNodeSelection op u
+8 sharedCounters or m 326
+9 partitionTypeAttribute op s
+10 skipNodeOperations or s
+@183 -
+1 selectors or m 327
+2 config or m 328
+4 extendedResourceName op s
+@184 -
+1 deviceSelector op m 329
+2 taint o m 330
+@185 -
+1 conditions or m 235
+@186 -
+1 resource - m 331
+@187 -
+1 conditions or m 235
+2 resourceVersion o s
+@188 -
+1 scaleTargetRef - m 332
+2 minReplicas op v
+3 maxReplicas - v
+4 targetCPUUtilizationPercentage op v
+@189 -
+1 observedGeneration op v
+2 lastScaleTime op T
+3 currentReplicas - v
+4 desiredReplicas - v
+5 currentCPUUtilizationPercentage op v
+@190 -
+1 controllerRef op m 333
+2 podGroupTemplates r m 334
+3 compositePodGroupTemplates or m 335
+@191 -
+1 parentCompositePodGroupName op s
+2 workloadRef op m 336
+3 schedulingPolicy - m 337
+4 schedulingConstraints op m 338
+5 resourceClaims or m 339
+6 disruptionMode op m 340
+7 priorityClassName o s
+8 priority op v
+9 preemptionPolicy op s
+@192 -
+1 conditions or m 235
+2 resourceClaimStatuses or m 341
+@193 -
+5 apiVersion - s
+1 kind - s
+3 name - s
+4 uid - s
+6 controller op u
+7 blockOwnerDeletion op u
+@194 -
+1 manager o s
+2 operation o s
+3 apiVersion o s
+4 time op T
+6 fieldsType o s
+7 fieldsV1 op R
+8 subresource o s
+@195 -
+1 name - s
+2 - i m 342
+@196 -
+1 name - s
+2 image o s
+3 command or s
+4 args or s
+5 workingDir o s
+6 ports or m 343
+19 envFrom or m 344
+7 env or m 345
+8 resources o m 208
+23 resizePolicy or m 346
+24 restartPolicy op s
+25 restartPolicyRules or m 347
+9 volumeMounts or m 348
+21 volumeDevices or m 349
+10 livenessProbe op m 350
+11 readinessProbe op m 350
+22 startupProbe op m 350
+12 lifecycle op m 351
+13 terminationMessagePath o s
+20 terminationMessagePolicy o s
+14 imagePullPolicy o s
+15 securityContext op m 352
+16 stdin o u
+17 stdinOnce o u
+18 tty o u
+@197 -
+1 - i m 353
+2 targetContainerName o s
+@198 -
+1 seLinuxOptions op m 354
+8 windowsOptions op m 355
+2 runAsUser op v
+6 runAsGroup op v
+3 runAsNonRoot op u
+4 supplementalGroups or v
+12 supplementalGroupsPolicy op s
+5 fsGroup op v
+7 sysctls or m 356
+9 fsGroupChangePolicy op s
+10 seccompProfile op m 357
+11 appArmorProfile op m 358
+13 seLinuxChangePolicy op s
+@199 -
+1 nodeAffinity op m 359
+2 podAffinity op m 360
+3 podAntiAffinity op m 361
+@200 -
+1 key o s
+2 operator o s
+3 value o s
+4 effect o s
+5 tolerationSeconds op v
+@201 -
+1 ip - s
+2 hostnames or s
+@202 -
+1 nameservers or s
+2 searches or s
+3 options or m 362
+@203 -
+1 conditionType - s
+@204 -
+1 maxSkew - v
+2 topologyKey - s
+3 whenUnsatisfiable - s
+4 labelSelector op m 145
+5 minDomains op v
+6 nodeAffinityPolicy op s
+7 nodeTaintsPolicy op s
+8 matchLabelKeys or s
+@205 -
+1 name - s
+@206 -
+1 name - s
+@207 -
+1 name - s
+3 resourceClaimName op s
+4 resourceClaimTemplateName op s
+@208 -
+1 limits o M s Q
+2 requests o M s Q
+3 claims or m 363
+@209 -
+1 podGroupName op s
+@210 -
+1 name - s
+2 priority p v
+@211 -
+1 type - s
+7 observedGeneration o v
+2 status - s
+3 lastProbeTime o T
+4 lastTransitionTime o T
+5 reason o s
+6 message o s
+@212 -
+1 ip - s
+@213 -
+1 ip - s
+@214 -
+1 name - s
+2 state o m 364
+3 lastState o m 364
+4 ready - u
+5 restartCount - v
+6 image - s
+7 imageID - s
+8 containerID o s
+9 started op u
+10 allocatedResources o M s Q
+11 resources op m 208
+12 volumeMounts or m 365
+13 user op m 366
+14 allocatedResourcesStatus or m 367
+15 stopSignal op s
+@215 -
+1 name - s
+2 resourceClaimName op s
+@216 -
+1 requestMappings r m 368
+2 resourceClaimName - s
+@217 -
+1 resourceClaimName - s
+2 containers or s
+4 mapping or m 369
+5 overhead or m 370
+@218 -
+1 name - s
+2 healthConditions or m 371
+3 lastTransitionTime o T
+@219 -
+1 type - s
+2 status - s
+4 lastTransitionTime o T
+5 reason o s
+6 message o s
+@220 -
+1 key - s
+2 value o s
+3 effect - s
+4 timeAdded op T
+@221 -
+2 configMap op m 372
+@222 -
+1 disableResizePreemption or s
+@223 -
+1 type - s
+2 status - s
+3 lastHeartbeatTime o T
+4 lastTransitionTime o T
+5 reason o s
+6 message o s
+@224 -
+1 type - s
+2 address - s
+@225 -
+1 kubeletEndpoint o m 373
+@226 -
+1 machineID - s
+2 systemUUID - s
+3 bootID - s
+4 kernelVersion - s
+5 osImage - s
+6 containerRuntimeVersion - s
+7 kubeletVersion - s
+8 kubeProxyVersion - s
+9 operatingSystem - s
+10 architecture - s
+11 swap op m 374
+12 runningInUserNamespace op u
+@227 -
+1 names r s
+2 sizeBytes o v
+@228 -
+1 name - s
+2 devicePath - s
+@229 -
+1 assigned op m 221
+2 active op m 221
+3 lastKnownGood op m 221
+4 error o s
+@230 -
+1 name - s
+2 features op m 375
+@231 -
+1 supplementalGroupsPolicy op u
+@232 -
+1 name o s
+2 protocol o s
+6 appProtocol op s
+3 port - v
+4 targetPort o I
+5 nodePort o v
+@233 -
+1 clientIP op m 376
+@234 -
+1 ingress or m 377
+@235 -
+1 type - s
+2 status - s
+3 observedGeneration o v
+4 lastTransitionTime - T
+5 reason - s
+6 message - s
+@236 -
+1 ip - s
+3 hostname o s
+4 nodeName op s
+2 targetRef op m 90
+@237 -
+1 name o s
+2 port - v
+3 protocol o s
+4 appProtocol op s
+@238 -
+1 type o s
+2 rollingUpdate op m 378
+@239 -
+1 type - s
+2 status - s
+6 lastUpdateTime o T
+7 lastTransitionTime o T
+4 reason o s
+5 message o s
+@240 -
+1 type - s
+2 status - s
+3 lastTransitionTime o T
+4 reason o s
+5 message o s
+@241 -
+1 selector - s
+@242 -
+1 reason o s
+2 message o s
+3 field o s
+@243 -
+1 type - s
+2 max o M s Q
+3 min o M s Q
+4 default o M s Q
+5 defaultRequest o M s Q
+6 maxLimitRequestRatio o M s Q
+@244 -
+1 limits o M s Q
+2 requests o M s Q
+@245 -
+1 apiGroup p s
+2 kind - s
+3 name - s
+@246 -
+1 apiGroup p s
+2 kind - s
+3 name - s
+4 namespace op s
+@247 -
+1 type - s
+2 status - s
+3 lastProbeTime o T
+4 lastTransitionTime o T
+5 reason o s
+6 message o s
+@248 -
+1 targetVolumeAttributesClassName o s
+2 status - s
+@249 -
+1 healthConditions or m 371
+2 lastTransitionTime o T
+@250 -
+1 gcePersistentDisk op m 379
+2 awsElasticBlockStore op m 380
+3 hostPath op m 381
+4 glusterfs op m 382
+5 nfs op m 383
+6 rbd op m 384
+7 iscsi op m 385
+8 cinder op m 386
+9 cephfs op m 387
+10 fc op m 388
+11 flocker op m 389
+12 flexVolume op m 390
+13 azureFile op m 391
+14 vsphereVolume op m 392
+15 quobyte op m 393
+16 azureDisk op m 394
+17 photonPersistentDisk op m 395
+18 portworxVolume op m 396
+19 scaleIO op m 397
+20 local op m 398
+21 storageos op m 399
+22 csi op m 400
+@251 -
+1 required op m 324
+@252 -
+1 type - s
+2 status - s
+3 lastTransitionTime o T
+4 reason o s
+5 message o s
+@253 -
+1 matchExpressions or m 401
+@254 -
+1 type o s
+2 rollingUpdate op m 402
+@255 -
+1 type - s
+2 status - s
+3 lastTransitionTime o T
+4 reason o s
+5 message o s
+@256 -
+1 type o s
+2 rollingUpdate op m 403
+@257 -
+1 whenDeleted o s
+2 whenScaled o s
+@258 -
+1 start - v
+@259 -
+1 type - s
+2 status - s
+3 lastTransitionTime o T
+4 reason o s
+5 message o s
+@260 -
+1 rules r m 404
+@261 -
+1 rules r m 405
+@262 -
+1 schedulingPolicy op m 406
+2 schedulingConstraints op m 407
+3 disruptionMode op m 408
+4 resourceClaims or m 409
+@263 -
+1 type - s
+2 status - s
+3 lastProbeTime o T
+4 lastTransitionTime o T
+5 reason o s
+6 message o s
+@264 -
+1 succeeded or s
+2 failed or s
+@265 -
+1 metadata o m 79
+2 spec o m 118
+@266 -
+1 kind - s
+2 name - s
+3 apiVersion o s
+@267 -
+1 type - s
+2 object op m 410
+3 pods op m 411
+4 resource op m 412
+7 containerResource op m 413
+5 external op m 414
+@268 -
+1 scaleUp op m 415
+2 scaleDown op m 415
+@269 -
+1 type - s
+2 object op m 416
+3 pods op m 417
+4 resource op m 418
+7 containerResource op m 419
+5 external op m 420
+@270 -
+1 type - s
+2 status - s
+3 lastTransitionTime o T
+4 reason o s
+5 message o s
+6 observedGeneration op v
+@271 -
+4 service op m 421
+3 resource op m 245
+@272 -
+1 hosts or s
+2 secretName o s
+@273 -
+1 host o s
+2 - i m 422
+@274 -
+1 ingress or m 423
+@275 -
+1 apiGroup op s
+2 kind - s
+3 name - s
+4 scope p s
+5 namespace op s
+@276 -
+1 ports or m 424
+2 from or m 425
+@277 -
+1 ports or m 424
+2 to or m 425
+@278 -
+1 group o s
+2 resource o s
+3 namespace o s
+4 name o s
+@279 -
+1 ready op u
+2 serving op u
+3 terminating op u
+@280 -
+1 forZones or m 426
+2 forNodes or m 427
+@281 -
+1 key - s
+2 values r s
+@282 -
+1 persistentVolumeName op s
+2 inlineVolumeSpec op m 107
+@283 -
+1 time o T
+2 message o s
+3 errorCode op v
+@284 -
+1 audience - s
+2 expirationSeconds op v
+@285 -
+1 name - s
+2 nodeID - s
+3 topologyKeys r s
+4 allocatable op m 428
+@286 -
+1 name - s
+2 healthConditions or m 429
+@287 -
+1 key - s
+2 operator - s
+3 values or s
+@288 -
+1 type - s
+6 status - s
+2 reason o s
+3 message o s
+4 lastUpdateTime o T
+5 lastTransitionTime o T
+@289 -
+3 url op s
+1 service op m 430
+2 caBundle o b
+@290 -
+1 operations or s
+2 - i m 431
+@291 -
+1 name - s
+2 expression - s
+@292 -
+1 apiVersion o s
+2 kind o s
+@293 -
+1 namespaceSelector op m 145
+2 objectSelector op m 145
+3 resourceRules or m 432
+4 excludeResourceRules or m 432
+7 matchPolicy op s
+@294 -
+1 expression - s
+2 message o s
+3 reason op s
+4 messageExpression o s
+@295 -
+1 key - s
+2 valueExpression - s
+@296 -
+1 name - s
+2 expression - s
+@297 -
+1 expressionWarnings or m 433
+@298 -
+1 name o s
+2 namespace o s
+3 selector op m 145
+4 parameterNotFoundAction op s
+@299 -
+1 name - s
+@300 -
+1 type - s
+@301 -
+1 subjects r m 434
+2 resourceRules or m 435
+3 nonResourceRules or m 436
+@302 -
+1 type o s
+2 status o s
+3 lastTransitionTime o T
+4 reason o s
+5 message o s
+@303 -
+1 nominalConcurrencyShares p v
+2 limitResponse o m 437
+3 lendablePercent op v
+4 borrowingLimitPercent op v
+@304 -
+1 nominalConcurrencyShares op v
+2 lendablePercent op v
+@305 -
+1 type o s
+2 status o s
+3 lastTransitionTime o T
+4 reason o s
+5 message o s
+@306 -
+1 namespace o s
+2 name o s
+3 port op v
+@307 -
+1 type - s
+2 status - s
+3 lastTransitionTime o T
+4 reason o s
+5 message o s
+@308 -
+1 namespace o s
+2 verb o s
+3 group o s
+4 version o s
+5 resource o s
+6 subresource o s
+7 name o s
+8 fieldSelector op m 438
+9 labelSelector op m 439
+@309 -
+1 path o s
+2 verb o s
+@310 -
+1 verbs r s
+2 apiGroups or s
+3 resources or s
+4 resourceNames or s
+@311 -
+1 verbs r s
+2 nonResourceURLs or s
+@312 -
+1 username o s
+2 uid o s
+3 groups or s
+4 extra o M s L
+@313 -
+1 plural - s
+2 singular o s
+3 shortNames or s
+4 kind - s
+5 listKind o s
+6 categories or s
+@314 -
+1 name - s
+2 served - u
+3 storage - u
+7 deprecated o u
+8 deprecationWarning op s
+4 schema op m 440
+5 subresources op m 441
+6 additionalPrinterColumns or m 442
+9 selectableFields or m 443
+@315 -
+1 strategy - s
+2 webhook op m 444
+@316 -
+1 type - s
+2 status - s
+3 lastTransitionTime o T
+4 reason o s
+5 message o s
+6 observedGeneration o v
+@317 -
+1 kind o s
+2 apiVersion o s
+3 name o s
+4 uid o s
+@318 -
+2 patchType - s
+3 applyConfiguration op m 445
+4 jsonPatch op m 446
+@319 -
+1 requests r m 447
+2 constraints or m 448
+3 config or m 449
+@320 -
+1 devices o m 450
+3 nodeSelector op m 324
+5 allocationTimestamp op T
+@321 -
+1 apiGroup o s
+3 resource - s
+4 name - s
+5 uid - s
+@322 -
+1 driver - s
+2 pool - s
+3 device - s
+7 shareID op s
+4 conditions r m 235
+5 data op R
+6 networkData op m 451
+@323 -
+1 name - s
+2 generation - v
+3 resourceSliceCount - v
+@324 -
+1 nodeSelectorTerms r m 452
+@325 -
+1 name - s
+2 attributes o M s m 453
+3 capacity o M s m 454
+4 consumesCounters or m 455
+5 nodeName op s
+6 nodeSelector op m 324
+7 allNodes op u
+8 taints or m 330
+9 bindsToNode op u
+10 bindingConditions or s
+11 bindingFailureConditions or s
+12 allowMultipleAllocations op u
+14 nodeAllocatableResources o M s m 456
+@326 -
+1 name - s
+2 counters o M s m 457
+@327 -
+1 cel op m 458
+@328 -
+1 - i m 459
+@329 -
+2 driver op s
+3 pool op s
+4 device op s
+@330 -
+1 key - s
+2 value o s
+3 effect - s
+4 timeAdded op T
+@331 -
+1 group - s
+2 resource - s
+@332 -
+1 kind - s
+2 name - s
+3 apiVersion o s
+@333 -
+1 apiGroup o s
+2 kind - s
+3 name - s
+@334 -
+1 name - s
+2 schedulingPolicy - m 337
+3 schedulingConstraints p m 338
+4 resourceClaims or m 339
+5 disruptionMode op m 340
+6 priorityClassName o s
+7 priority op v
+8 preemptionPolicy op s
+@335 -
+1 name - s
+2 schedulingPolicy - m 460
+3 schedulingConstraints op m 461
+4 disruptionMode op m 462
+5 priorityClassName o s
+6 priority op v
+7 preemptionPolicy op s
+8 podGroupTemplates or m 334
+9 compositePodGroupTemplates or m 335
+@336 -
+1 workloadName - s
+2 templateName - s
+@337 -
+1 basic op m 463
+2 gang op m 464
+@338 -
+1 topology or m 465
+@339 -
+1 name - s
+2 resourceClaimName op s
+3 resourceClaimTemplateName op s
+@340 -
+1 single op m 466
+2 all op m 467
+@341 -
+1 name - s
+2 resourceClaimName op s
+@342 -
+1 hostPath op m 381
+2 emptyDir op m 468
+3 gcePersistentDisk op m 379
+4 awsElasticBlockStore op m 380
+5 gitRepo op m 469
+6 secret op m 470
+7 nfs op m 383
+8 iscsi op m 471
+9 glusterfs op m 472
+10 persistentVolumeClaim op m 473
+11 rbd op m 474
+12 flexVolume op m 475
+13 cinder op m 476
+14 cephfs op m 477
+15 flocker op m 389
+16 downwardAPI op m 478
+17 fc op m 388
+18 azureFile op m 479
+19 configMap op m 480
+20 vsphereVolume op m 392
+21 quobyte op m 393
+22 azureDisk op m 394
+23 photonPersistentDisk op m 395
+26 projected op m 481
+24 portworxVolume op m 396
+25 scaleIO op m 482
+27 storageos op m 483
+28 csi op m 484
+29 ephemeral op m 485
+30 image op m 486
+@343 -
+1 name o s
+2 hostPort o v
+3 containerPort - v
+4 protocol o s
+5 hostIP o s
+@344 -
+1 prefix o s
+2 configMapRef op m 487
+3 secretRef op m 488
+@345 -
+1 name - s
+2 value o s
+3 valueFrom op m 489
+@346 -
+1 resourceName - s
+2 restartPolicy - s
+@347 -
+1 action o s
+2 exitCodes op m 490
+@348 -
+1 name - s
+2 readOnly o u
+7 recursiveReadOnly op s
+3 mountPath - s
+4 subPath o s
+5 mountPropagation op s
+6 subPathExpr o s
+8 bindMountOptions or s
+@349 -
+1 name - s
+2 devicePath - s
+@350 -
+1 - i m 491
+2 initialDelaySeconds o v
+3 timeoutSeconds o v
+4 periodSeconds o v
+5 successThreshold o v
+6 failureThreshold o v
+7 terminationGracePeriodSeconds op v
+@351 -
+1 postStart op m 492
+2 preStop op m 492
+3 stopSignal op s
+@352 -
+1 capabilities op m 493
+2 privileged op u
+3 seLinuxOptions op m 354
+10 windowsOptions op m 355
+4 runAsUser op v
+8 runAsGroup op v
+5 runAsNonRoot op u
+6 readOnlyRootFilesystem op u
+7 allowPrivilegeEscalation op u
+9 procMount op s
+11 seccompProfile op m 357
+12 appArmorProfile op m 358
+@353 -
+1 name - s
+2 image o s
+3 command or s
+4 args or s
+5 workingDir o s
+6 ports or m 343
+19 envFrom or m 344
+7 env or m 345
+8 resources o m 208
+23 resizePolicy or m 346
+24 restartPolicy op s
+25 restartPolicyRules or m 347
+9 volumeMounts or m 348
+21 volumeDevices or m 349
+10 livenessProbe op m 350
+11 readinessProbe op m 350
+22 startupProbe op m 350
+12 lifecycle op m 351
+13 terminationMessagePath o s
+20 terminationMessagePolicy o s
+14 imagePullPolicy o s
+15 securityContext op m 352
+16 stdin o u
+17 stdinOnce o u
+18 tty o u
+@354 -
+1 user o s
+2 role o s
+3 type o s
+4 level o s
+@355 -
+1 gmsaCredentialSpecName op s
+2 gmsaCredentialSpec op s
+3 runAsUserName op s
+4 hostProcess op u
+@356 -
+1 name - s
+2 value - s
+@357 -
+1 type - s
+2 localhostProfile op s
+@358 -
+1 type - s
+2 localhostProfile op s
+@359 -
+1 requiredDuringSchedulingIgnoredDuringExecution op m 324
+2 preferredDuringSchedulingIgnoredDuringExecution or m 494
+@360 -
+1 requiredDuringSchedulingIgnoredDuringExecution or m 495
+2 preferredDuringSchedulingIgnoredDuringExecution or m 496
+@361 -
+1 requiredDuringSchedulingIgnoredDuringExecution or m 495
+2 preferredDuringSchedulingIgnoredDuringExecution or m 496
+@362 -
+1 name o s
+2 value op s
+@363 -
+1 name - s
+2 request o s
+@364 -
+1 waiting op m 497
+2 running op m 498
+3 terminated op m 499
+@365 -
+1 name - s
+2 mountPath - s
+3 readOnly o u
+4 recursiveReadOnly op s
+5 volumeStatus op m 500
+@366 -
+1 linux op m 501
+@367 -
+1 name - s
+2 resources or m 502
+@368 -
+1 containerName - s
+2 resourceName - s
+3 requestName - s
+@369 -
+1 name - s
+2 quantity p Q
+@370 -
+1 name - s
+2 perPod op Q
+3 perContainer op Q
+@371 -
+1 status - s
+2 reason - s
+3 message o s
+@372 -
+1 namespace - s
+2 name - s
+3 uid o s
+4 resourceVersion o s
+5 kubeletConfigKey - s
+@373 -
+1 Port - v
+@374 -
+1 capacity op v
+@375 -
+1 recursiveReadOnlyMounts op u
+2 userNamespaces op u
+@376 -
+1 timeoutSeconds op v
+@377 -
+1 ip o s
+2 hostname o s
+3 ipMode op s
+4 ports or m 503
+@378 -
+1 maxUnavailable op I
+2 maxSurge op I
+@379 -
+1 pdName - s
+2 fsType o s
+3 partition o v
+4 readOnly o u
+@380 -
+1 volumeID - s
+2 fsType o s
+3 partition o v
+4 readOnly o u
+@381 -
+1 path - s
+2 type op s
+@382 -
+1 endpoints - s
+2 path - s
+3 readOnly o u
+4 endpointsNamespace op s
+@383 -
+1 server - s
+2 path - s
+3 readOnly o u
+@384 -
+1 monitors r s
+2 image - s
+3 fsType o s
+4 pool o s
+5 user o s
+6 keyring o s
+7 secretRef op m 504
+8 readOnly o u
+@385 -
+1 targetPortal - s
+2 iqn - s
+3 lun - v
+4 iscsiInterface o s
+5 fsType o s
+6 readOnly o u
+7 portals or s
+8 chapAuthDiscovery o u
+11 chapAuthSession o u
+10 secretRef op m 504
+12 initiatorName op s
+@386 -
+1 volumeID - s
+2 fsType o s
+3 readOnly o u
+4 secretRef op m 504
+@387 -
+1 monitors r s
+2 path o s
+3 user o s
+4 secretFile o s
+5 secretRef op m 504
+6 readOnly o u
+@388 -
+1 targetWWNs or s
+2 lun op v
+3 fsType o s
+4 readOnly o u
+5 wwids or s
+@389 -
+1 datasetName o s
+2 datasetUUID o s
+@390 -
+1 driver - s
+2 fsType o s
+3 secretRef op m 504
+4 readOnly o u
+5 options o M s s
+@391 -
+1 secretName - s
+2 shareName - s
+3 readOnly o u
+4 secretNamespace p s
+@392 -
+1 volumePath - s
+2 fsType o s
+3 storagePolicyName o s
+4 storagePolicyID o s
+@393 -
+1 registry - s
+2 volume - s
+3 readOnly o u
+4 user o s
+5 group o s
+6 tenant o s
+@394 -
+1 diskName - s
+2 diskURI - s
+3 cachingMode op s
+4 fsType op s
+5 readOnly op u
+6 kind op s
+@395 -
+1 pdID - s
+2 fsType o s
+@396 -
+1 volumeID - s
+2 fsType o s
+3 readOnly o u
+@397 -
+1 gateway - s
+2 system - s
+3 secretRef p m 504
+4 sslEnabled o u
+5 protectionDomain o s
+6 storagePool o s
+7 storageMode o s
+8 volumeName o s
+9 fsType o s
+10 readOnly o u
+@398 -
+1 path - s
+2 fsType op s
+@399 -
+1 volumeName o s
+2 volumeNamespace o s
+3 fsType o s
+4 readOnly o u
+5 secretRef op m 90
+@400 -
+1 driver - s
+2 volumeHandle - s
+3 readOnly o u
+4 fsType o s
+5 volumeAttributes o M s s
+6 controllerPublishSecretRef op m 504
+7 nodeStageSecretRef op m 504
+8 nodePublishSecretRef op m 504
+9 controllerExpandSecretRef op m 504
+10 nodeExpandSecretRef op m 504
+@401 -
+1 scopeName - s
+2 operator - s
+3 values or s
+@402 -
+1 maxUnavailable op I
+2 maxSurge op I
+@403 -
+1 partition op v
+2 maxUnavailable op I
+@404 -
+1 action - s
+2 onExitCodes op m 505
+3 onPodConditions or m 506
+@405 -
+1 succeededIndexes op s
+2 succeededCount op v
+@406 -
+1 basic op m 507
+2 gang op m 508
+@407 -
+1 topology or m 465
+@408 -
+1 single op m 509
+2 all op m 510
+@409 -
+1 name - s
+2 resourceClaimName op s
+3 resourceClaimTemplateName op s
+@410 -
+1 describedObject - m 266
+2 target - m 511
+3 metric - m 512
+@411 -
+1 metric - m 512
+2 target - m 511
+@412 -
+1 name - s
+2 target - m 511
+@413 -
+1 name - s
+2 target - m 511
+3 container - s
+@414 -
+1 metric - m 512
+2 target - m 511
+@415 -
+3 stabilizationWindowSeconds op v
+1 selectPolicy op s
+2 policies or m 513
+4 tolerance op Q
+@416 -
+1 metric - m 512
+2 current - m 514
+3 describedObject - m 266
+@417 -
+1 metric - m 512
+2 current - m 514
+@418 -
+1 name - s
+2 current - m 514
+@419 -
+1 name - s
+2 current - m 514
+3 container - s
+@420 -
+1 metric - m 512
+2 current - m 514
+@421 -
+1 name - s
+2 port o m 515
+@422 -
+1 http op m 516
+@423 -
+1 ip o s
+2 hostname o s
+4 ports or m 517
+@424 -
+1 protocol op s
+2 port op I
+3 endPort op v
+@425 -
+1 podSelector op m 145
+2 namespaceSelector op m 145
+3 ipBlock op m 518
+@426 -
+1 name - s
+@427 -
+1 name - s
+@428 -
+1 count op v
+@429 -
+1 status - s
+2 reason - s
+3 message o s
+4 accessMode op s
+5 volumeMode op s
+6 lastTransitionTime o T
+@430 -
+1 namespace - s
+2 name - s
+3 path op s
+4 port op v
+@431 -
+1 apiGroups or s
+2 apiVersions or s
+3 resources or s
+4 scope op s
+@432 -
+1 resourceNames or s
+2 - i m 290
+@433 -
+2 fieldRef - s
+3 warning - s
+@434 -
+1 kind - s
+2 user op m 519
+3 group op m 520
+4 serviceAccount op m 521
+@435 -
+1 verbs r s
+2 apiGroups r s
+3 resources r s
+4 clusterScope o u
+5 namespaces r s
+@436 -
+1 verbs r s
+6 nonResourceURLs r s
+@437 -
+1 type - s
+2 queuing op m 522
+@438 -
+1 rawSelector o s
+2 requirements or m 523
+@439 -
+1 rawSelector o s
+2 requirements or m 287
+@440 -
+1 openAPIV3Schema op m 524
+@441 -
+1 status op m 525
+2 scale op m 526
+@442 -
+1 name - s
+2 type - s
+3 format o s
+4 description o s
+5 priority o v
+6 jsonPath - s
+@443 -
+1 jsonPath - s
+@444 -
+2 clientConfig op m 527
+3 conversionReviewVersions r s
+@445 -
+1 expression o s
+@446 -
+1 expression o s
+@447 -
+1 name - s
+2 exactly op m 528
+3 firstAvailable or m 529
+@448 -
+1 requests or s
+2 matchAttribute op s
+3 distinctAttribute op s
+@449 -
+1 requests or s
+2 - i m 459
+@450 -
+1 results or m 530
+2 config or m 531
+@451 -
+1 interfaceName o s
+2 ips or s
+3 hardwareAddress o s
+@452 -
+1 matchExpressions or m 532
+2 matchFields or m 532
+@453 -
+2 int op v
+3 bool op u
+4 string op s
+5 version op s
+6 ints or v
+7 bools or u
+8 strings or s
+9 versions or s
+@454 -
+1 value - Q
+2 requestPolicy op m 533
+@455 -
+1 counterSet - s
+2 counters o M s m 457
+3 compatibilityGroups or s
+@456 -
+3 mapping op m 534
+4 overhead op m 535
+@457 -
+1 value - Q
+@458 -
+1 expression - s
+@459 -
+1 opaque op m 536
+@460 -
+1 basic op m 537
+2 gang op m 538
+@461 -
+1 topology or m 465
+@462 -
+1 single op m 539
+2 all op m 540
+@463 -
+@464 -
+1 minCount - v
+@465 -
+1 key - s
+@466 -
+@467 -
+@468 -
+1 medium o s
+2 sizeLimit op Q
+3 mode op v
+@469 -
+1 repository - s
+2 revision o s
+3 directory o s
+@470 -
+1 secretName o s
+2 items or m 541
+3 defaultMode op v
+4 optional op u
+5 defaultUser op v
+@471 -
+1 targetPortal - s
+2 iqn - s
+3 lun - v
+4 iscsiInterface o s
+5 fsType o s
+6 readOnly o u
+7 portals or s
+8 chapAuthDiscovery o u
+11 chapAuthSession o u
+10 secretRef op m 91
+12 initiatorName op s
+@472 -
+1 endpoints - s
+2 path - s
+3 readOnly o u
+@473 -
+1 claimName - s
+2 readOnly o u
+@474 -
+1 monitors r s
+2 image - s
+3 fsType o s
+4 pool o s
+5 user o s
+6 keyring o s
+7 secretRef op m 91
+8 readOnly o u
+@475 -
+1 driver - s
+2 fsType o s
+3 secretRef op m 91
+4 readOnly o u
+5 options o M s s
+@476 -
+1 volumeID - s
+2 fsType o s
+3 readOnly o u
+4 secretRef op m 91
+@477 -
+1 monitors r s
+2 path o s
+3 user o s
+4 secretFile o s
+5 secretRef op m 91
+6 readOnly o u
+@478 -
+1 items or m 542
+2 defaultMode op v
+3 defaultUser op v
+@479 -
+1 secretName - s
+2 shareName - s
+3 readOnly o u
+@480 -
+1 - i m 91
+2 items or m 541
+3 defaultMode op v
+4 optional op u
+5 defaultUser op v
+@481 -
+1 sources r m 543
+2 defaultMode op v
+3 defaultUser op v
+@482 -
+1 gateway - s
+2 system - s
+3 secretRef p m 91
+4 sslEnabled o u
+5 protectionDomain o s
+6 storagePool o s
+7 storageMode o s
+8 volumeName o s
+9 fsType o s
+10 readOnly o u
+@483 -
+1 volumeName o s
+2 volumeNamespace o s
+3 fsType o s
+4 readOnly o u
+5 secretRef op m 91
+@484 -
+1 driver - s
+2 readOnly op u
+3 fsType op s
+4 volumeAttributes o M s s
+5 nodePublishSecretRef op m 91
+@485 -
+1 volumeClaimTemplate op m 544
+@486 -
+1 reference o s
+2 pullPolicy o s
+@487 -
+1 - i m 91
+2 optional op u
+@488 -
+1 - i m 91
+2 optional op u
+@489 -
+1 fieldRef op m 545
+2 resourceFieldRef op m 546
+3 configMapKeyRef op m 547
+4 secretKeyRef op m 548
+5 fileKeyRef op m 549
+@490 -
+1 operator o s
+2 values or v
+@491 -
+1 exec op m 550
+2 httpGet op m 551
+3 tcpSocket op m 552
+4 grpc op m 553
+@492 -
+1 exec op m 550
+2 httpGet op m 551
+3 tcpSocket op m 552
+4 sleep op m 554
+@493 -
+1 add or s
+2 drop or s
+@494 -
+1 weight - v
+2 preference - m 452
+@495 -
+1 labelSelector op m 145
+2 namespaces or s
+3 topologyKey - s
+4 namespaceSelector op m 145
+5 matchLabelKeys or s
+6 mismatchLabelKeys or s
+@496 -
+1 weight - v
+2 podAffinityTerm - m 495
+@497 -
+1 reason o s
+2 message o s
+@498 -
+1 startedAt o T
+@499 -
+1 exitCode - v
+2 signal o v
+3 reason o s
+4 message o s
+5 startedAt o T
+6 finishedAt o T
+7 containerID o s
+@500 -
+1 image op m 555
+@501 -
+1 uid - v
+2 gid - v
+3 supplementalGroups or v
+@502 -
+1 resourceID - s
+2 health o s
+6 message op s
+@503 -
+1 port - v
+2 protocol - s
+3 error op s
+@504 -
+1 name o s
+2 namespace o s
+@505 -
+1 containerName op s
+2 operator - s
+3 values r v
+@506 -
+1 type - s
+2 status - s
+@507 -
+@508 -
+1 minCount op v
+@509 -
+@510 -
+@511 -
+1 type - s
+2 value op Q
+3 averageValue op Q
+4 averageUtilization op v
+@512 -
+1 name - s
+2 selector op m 145
+@513 -
+1 type - s
+2 value - v
+3 periodSeconds - v
+@514 -
+1 value op Q
+2 averageValue op Q
+3 averageUtilization op v
+@515 -
+1 name o s
+2 number o v
+@516 -
+1 paths r m 556
+@517 -
+1 port - v
+2 protocol - s
+3 error op s
+@518 -
+1 cidr - s
+2 except or s
+@519 -
+1 name - s
+@520 -
+1 name - s
+@521 -
+1 namespace - s
+2 name - s
+@522 -
+1 queues - v
+2 handSize - v
+3 queueLengthLimit - v
+@523 -
+1 key - s
+2 operator - s
+3 values or s
+@524 -
+1 id o s
+2 $schema o s
+3 $ref op s
+4 description o s
+5 type o s
+6 format o s
+7 title o s
+8 default op R
+9 maximum op d
+10 exclusiveMaximum o u
+11 minimum op d
+12 exclusiveMinimum o u
+13 maxLength op v
+14 minLength op v
+15 pattern o s
+16 maxItems op v
+17 minItems op v
+18 uniqueItems o u
+19 multipleOf op d
+20 enum or R
+21 maxProperties op v
+22 minProperties op v
+23 required or s
+24 items op Y 524
+25 allOf or m 524
+26 oneOf or m 524
+27 anyOf or m 524
+28 not op m 524
+29 properties o M s m 524
+30 additionalProperties op X 524
+31 patternProperties o M s m 524
+32 dependencies o M s Z 524
+33 additionalItems op X 524
+34 definitions o M s m 524
+35 externalDocs op m 557
+36 example op R
+37 nullable o u
+38 x-kubernetes-preserve-unknown-fields op u
+39 x-kubernetes-embedded-resource o u
+40 x-kubernetes-int-or-string o u
+41 x-kubernetes-list-map-keys or s
+42 x-kubernetes-list-type op s
+43 x-kubernetes-map-type op s
+44 x-kubernetes-validations or m 558
+@525 -
+@526 -
+1 specReplicasPath - s
+2 statusReplicasPath - s
+3 labelSelectorPath op s
+@527 -
+3 url op s
+1 service op m 559
+2 caBundle o b
+@528 -
+1 deviceClassName - s
+2 selectors or m 327
+3 allocationMode o s
+4 count o v
+5 adminAccess op u
+6 tolerations or m 560
+7 capacity op m 561
+8 derivedAttributes or m 562
+@529 -
+1 name - s
+2 deviceClassName - s
+3 selectors or m 327
+4 allocationMode o s
+5 count o v
+6 tolerations or m 560
+7 capacity op m 561
+8 derivedAttributes or m 562
+@530 -
+1 request - s
+2 driver - s
+3 pool - s
+4 device - s
+5 adminAccess op u
+6 tolerations or m 560
+7 bindingConditions or s
+8 bindingFailureConditions or s
+9 shareID op s
+10 consumedCapacity o M s Q
+11 skipNodeOperations or s
+@531 -
+1 source - s
+2 requests or s
+3 - i m 459
+@532 -
+1 key - s
+2 operator - s
+3 values or s
+@533 -
+1 default p Q
+3 validValues or Q
+4 validRange op m 563
+@534 -
+1 capacityKey op s
+2 capacityMultiplier op Q
+3 deviceMultiplier op Q
+@535 -
+1 perPod op Q
+2 perContainer op Q
+@536 -
+1 driver - s
+2 parameters - R
+@537 -
+@538 -
+1 minGroupCount - v
+@539 -
+@540 -
+@541 -
+1 key - s
+2 path - s
+3 mode op v
+4 user op v
+@542 -
+1 path - s
+2 fieldRef op m 545
+3 resourceFieldRef op m 546
+4 mode op v
+5 user op v
+@543 -
+1 secret op m 564
+2 downwardAPI op m 565
+3 configMap op m 566
+4 serviceAccountToken op m 567
+5 clusterTrustBundle op m 568
+6 podCertificate op m 569
+@544 -
+1 metadata o m 79
+2 spec - m 105
+@545 -
+1 apiVersion o s
+2 fieldPath - s
+@546 -
+1 containerName o s
+2 resource - s
+3 divisor o Q
+@547 -
+1 - i m 91
+2 key - s
+3 optional op u
+@548 -
+1 - i m 91
+2 key - s
+3 optional op u
+@549 -
+1 volumeName - s
+2 path - s
+3 key - s
+4 optional op u
+@550 -
+1 command or s
+@551 -
+1 path o s
+2 port - I
+3 host o s
+4 scheme o s
+5 httpHeaders or m 570
+6 protocol op s
+@552 -
+1 port - I
+2 host o s
+@553 -
+1 port - v
+2 service p s
+3 mode op s
+@554 -
+1 seconds - v
+@555 -
+1 imageRef o s
+@556 -
+1 path o s
+3 pathType p s
+2 backend - m 271
+@557 -
+1 description o s
+2 url o s
+@558 -
+1 rule - s
+2 message o s
+3 messageExpression o s
+4 reason op s
+5 fieldPath o s
+6 optionalOldSelf op u
+@559 -
+1 namespace - s
+2 name - s
+3 path op s
+4 port op v
+@560 -
+1 key o s
+2 operator o s
+3 value o s
+4 effect o s
+5 tolerationSeconds op v
+@561 -
+1 requests o M s Q
+@562 -
+1 name - s
+2 expression - s
+@563 -
+1 min op Q
+2 max op Q
+3 step op Q
+@564 -
+1 - i m 91
+2 items or m 541
+4 optional op u
+@565 -
+1 items or m 542
+@566 -
+1 - i m 91
+2 items or m 541
+4 optional op u
+@567 -
+1 audience o s
+2 expirationSeconds op v
+3 path - s
+4 user op v
+@568 -
+1 name op s
+2 signerName op s
+3 labelSelector op m 145
+5 optional op u
+4 path - s
+6 user op v
+@569 -
+1 signerName o s
+2 keyType o s
+3 maxExpirationSeconds op v
+4 credentialBundlePath o s
+5 keyPath o s
+6 certificateChainPath o s
+7 userAnnotations o M s s
+8 user op v
+@570 -
+1 name - s
+2 value - s

@@ -1,0 +1,146 @@
+[
+ {
+  "scenario": "memory-bound",
+  "cloud": "AWS",
+  "nodes": 5,
+  "managed": 919.07,
+  "kib": 846.07,
+  "kib_nodes": 5
+ },
+ {
+  "scenario": "memory-bound",
+  "cloud": "AWS",
+  "nodes": 15,
+  "managed": 2611.2100000000005,
+  "kib": 2538.21,
+  "kib_nodes": 15
+ },
+ {
+  "scenario": "memory-bound",
+  "cloud": "AWS",
+  "nodes": 50,
+  "managed": 8533.699999999999,
+  "kib": 8460.7,
+  "kib_nodes": 50
+ },
+ {
+  "scenario": "memory-bound",
+  "cloud": "GCP",
+  "nodes": 5,
+  "managed": 689.85,
+  "kib": 616.85,
+  "kib_nodes": 5
+ },
+ {
+  "scenario": "memory-bound",
+  "cloud": "GCP",
+  "nodes": 15,
+  "managed": 1923.5500000000002,
+  "kib": 1850.5500000000002,
+  "kib_nodes": 15
+ },
+ {
+  "scenario": "memory-bound",
+  "cloud": "GCP",
+  "nodes": 50,
+  "managed": 6241.500000000001,
+  "kib": 6168.500000000001,
+  "kib_nodes": 50
+ },
+ {
+  "scenario": "memory-bound",
+  "cloud": "Azure",
+  "nodes": 5,
+  "managed": 737.3,
+  "kib": 664.3,
+  "kib_nodes": 5
+ },
+ {
+  "scenario": "memory-bound",
+  "cloud": "Azure",
+  "nodes": 15,
+  "managed": 2065.9,
+  "kib": 1992.9,
+  "kib_nodes": 15
+ },
+ {
+  "scenario": "memory-bound",
+  "cloud": "Azure",
+  "nodes": 50,
+  "managed": 6715.999999999999,
+  "kib": 6643.0,
+  "kib_nodes": 50
+ },
+ {
+  "scenario": "pod-bound",
+  "cloud": "AWS",
+  "nodes": 5,
+  "managed": 919.07,
+  "kib": 338.428,
+  "kib_nodes": 2
+ },
+ {
+  "scenario": "pod-bound",
+  "cloud": "AWS",
+  "nodes": 15,
+  "managed": 2611.2100000000005,
+  "kib": 676.856,
+  "kib_nodes": 4
+ },
+ {
+  "scenario": "pod-bound",
+  "cloud": "AWS",
+  "nodes": 50,
+  "managed": 8533.699999999999,
+  "kib": 2030.568,
+  "kib_nodes": 12
+ },
+ {
+  "scenario": "pod-bound",
+  "cloud": "GCP",
+  "nodes": 5,
+  "managed": 689.85,
+  "kib": 370.11,
+  "kib_nodes": 3
+ },
+ {
+  "scenario": "pod-bound",
+  "cloud": "GCP",
+  "nodes": 15,
+  "managed": 1923.5500000000002,
+  "kib": 863.59,
+  "kib_nodes": 7
+ },
+ {
+  "scenario": "pod-bound",
+  "cloud": "GCP",
+  "nodes": 50,
+  "managed": 6241.500000000001,
+  "kib": 2714.1400000000003,
+  "kib_nodes": 22
+ },
+ {
+  "scenario": "pod-bound",
+  "cloud": "Azure",
+  "nodes": 5,
+  "managed": 737.3,
+  "kib": 664.3,
+  "kib_nodes": 5
+ },
+ {
+  "scenario": "pod-bound",
+  "cloud": "Azure",
+  "nodes": 15,
+  "managed": 2065.9,
+  "kib": 1992.9,
+  "kib_nodes": 15
+ },
+ {
+  "scenario": "pod-bound",
+  "cloud": "Azure",
+  "nodes": 50,
+  "managed": 6715.999999999999,
+  "kib": 6643.0,
+  "kib_nodes": 50
+ }
+]

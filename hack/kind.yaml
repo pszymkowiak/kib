@@ -1,0 +1,21 @@
+# kind with 3 nodes, as hack/cluster.sh makes kib: one control plane, two
+# workers. Two limits are raised so that a million pods is possible at all:
+# kube-scheduler's client (50 requests/s by default, i.e. hours for 1M pods)
+# and etcd's quota (2 GiB by default).
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+nodes:
+- role: control-plane
+  kubeadmConfigPatches:
+  - |
+    kind: ClusterConfiguration
+    scheduler:
+      extraArgs:
+      - {name: kube-api-qps, value: "10000"}
+      - {name: kube-api-burst, value: "10000"}
+    etcd:
+      local:
+        extraArgs:
+        - {name: quota-backend-bytes, value: "8589934592"}
+- role: worker
+- role: worker

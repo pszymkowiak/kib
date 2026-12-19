@@ -1,0 +1,9 @@
+name: kib-aws
+description: A kib cluster on AWS (control plane behind an NLB, nodes in an Auto Scaling group). See ../../README.md.
+runtime:
+  name: nodejs
+  options:
+    typescript: true
+config:
+  aws:region:
+    value: eu-west-1

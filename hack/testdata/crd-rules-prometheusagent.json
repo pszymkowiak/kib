@@ -1,0 +1,86 @@
+{
+ "_source": "kube-prometheus-stack 96.8.1 charts/crds/crds/crd-prometheusagents.yaml (monitoring.coreos.com/v1alpha1 PrometheusAgent), trimmed to spec.x-kubernetes-validations[13] and [14] and the fields they use",
+ "openAPIV3Schema": {
+  "type": "object",
+  "required": [
+   "spec"
+  ],
+  "properties": {
+   "apiVersion": {
+    "type": "string"
+   },
+   "kind": {
+    "type": "string"
+   },
+   "metadata": {
+    "type": "object"
+   },
+   "spec": {
+    "type": "object",
+    "properties": {
+     "remoteWrite": {
+      "items": {
+       "properties": {
+        "url": {
+         "pattern": "^(http|https)://.+$",
+         "type": "string"
+        },
+        "mode": {
+         "enum": [
+          "None",
+          "Stateless",
+          "StatelessST"
+         ],
+         "type": "string"
+        },
+        "messageVersion": {
+         "enum": [
+          "V1.0",
+          "V2.0"
+         ],
+         "type": "string"
+        },
+        "sendNativeHistograms": {
+         "type": "boolean"
+        }
+       },
+       "required": [
+        "url"
+       ],
+       "type": "object",
+       "x-kubernetes-validations": [
+        {
+         "message": "mode 'Stateless' or 'StatelessST' requires messageVersion to be 'V2.0'",
+         "rule": "!has(self.mode) || self.mode == 'None' || (has(self.messageVersion) && self.messageVersion == 'V2.0')"
+        },
+        {
+         "message": "sendNativeHistograms cannot be false when mode is 'Stateless' or 'StatelessST'",
+         "rule": "!has(self.mode) || self.mode == 'None' || !has(self.sendNativeHistograms) || self.sendNativeHistograms"
+        }
+       ]
+      },
+      "type": "array"
+     },
+     "enableFeatures": {
+      "items": {
+       "minLength": 1,
+       "type": "string"
+      },
+      "type": "array",
+      "x-kubernetes-list-type": "set"
+     }
+    },
+    "x-kubernetes-validations": [
+     {
+      "message": "remoteWrite mode 'Stateless' or 'StatelessST' requires enabling 'metadata-wal-records' or 'type-and-unit-labels' in enableFeatures",
+      "rule": "!has(self.remoteWrite) || !self.remoteWrite.exists(rw, has(rw.mode) && (rw.mode == 'Stateless' || rw.mode == 'StatelessST')) || (has(self.enableFeatures) && ('metadata-wal-records' in self.enableFeatures || 'type-and-unit-labels' in self.enableFeatures))"
+     },
+     {
+      "message": "remoteWrite mode 'StatelessST' requires enabling 'st-storage' in enableFeatures",
+      "rule": "!has(self.remoteWrite) || !self.remoteWrite.exists(rw, has(rw.mode) && rw.mode == 'StatelessST') || (has(self.enableFeatures) && 'st-storage' in self.enableFeatures)"
+     }
+    ]
+   }
+  }
+ }
+}

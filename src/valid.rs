@@ -1,0 +1,472 @@
+//! The checks kube-apiserver makes on what it is sent (k8s.io/kubernetes/pkg/apis/core/validation),
+//! with its messages: clients and tests look for the field and the value in them. Every error
+//! is collected, as the API server does, into one `field: Invalid value: ...` list.
+use crate::obj::s;
+use serde_json::Value;
+
+struct Errs(Vec<String>);
+
+impl Errs {
+    fn invalid(&mut self, field: &str, value: &str, why: &str) {
+        self.0.push(format!("{field}: Invalid value: {}: {why}", Value::String(value.into())));
+    }
+    fn required(&mut self, field: &str) {
+        self.0.push(format!("{field}: Required value"));
+    }
+    fn duplicate(&mut self, field: &str, value: &str) {
+        self.0.push(format!("{field}: Duplicate value: {}", Value::String(value.into())));
+    }
+    fn unsupported(&mut self, field: &str, value: &str, allowed: &[&str]) {
+        let list: Vec<String> = allowed.iter().map(|a| format!("\"{a}\"")).collect();
+        self.0.push(format!("{field}: Unsupported value: {}: supported values: {}", Value::String(value.into()), list.join(", ")));
+    }
+    fn result(self) -> Result<(), String> {
+        match self.0.len() {
+            0 => Ok(()),
+            1 => Err(self.0.into_iter().next().unwrap_or_default()),
+            _ => Err(format!("[{}]", self.0.join(", "))),
+        }
+    }
+}
+
+fn dns_label(n: &str) -> bool {
+    !n.is_empty() && n.len() <= 63 && n.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        && !n.starts_with('-') && !n.ends_with('-')
+}
+
+const LABEL_MSG: &str = "a lowercase RFC 1123 label must consist of lower case alphanumeric characters or '-', and must start and end with an alphanumeric character (e.g. 'my-name',  or '123-abc', regex used for validation is '[a-z0-9]([-a-z0-9]*[a-z0-9])?')";
+
+/// A key of a ConfigMap or Secret (IsConfigMapKey).
+fn config_key(errs: &mut Errs, field: &str, k: &str) {
+    let ok = !k.is_empty() && k.len() <= 253 && k.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'));
+    if !ok {
+        errs.invalid(field, k, "a valid config key must consist of alphanumeric characters, '-', '_' or '.' (e.g. 'key.name',  or 'KEY_NAME',  or 'key-name', regex used for validation is '[-._a-zA-Z0-9]+')");
+    } else if k == "." || k == ".." || k.starts_with("..") {
+        errs.invalid(field, k, "must not be '.' or '..' or start with '..'");
+    }
+}
+
+/// The data of a ConfigMap (`data`, `binaryData`) or a Secret (`data`, `stringData`).
+pub fn config(kind: &str, o: &Value) -> Result<(), String> {
+    let mut errs = Errs(Vec::new());
+    let fields: &[&str] = if kind == "ConfigMap" { &["data", "binaryData"] } else { &["data", "stringData"] };
+    let mut seen = std::collections::HashSet::new();
+    for f in fields {
+        for k in o[f].as_object().into_iter().flatten().map(|(k, _)| k) {
+            config_key(&mut errs, &format!("{f}[{k}]"), k);
+            if kind == "ConfigMap" && !seen.insert(k.clone()) {
+                errs.invalid(&format!("data[{k}]"), k, "duplicate of key present in binaryData");
+            }
+        }
+    }
+    errs.result()
+}
+
+/// A sysctl's name, as `IsValidSysctlName`.
+fn sysctl_name(n: &str) -> bool {
+    if n.is_empty() || n.len() > 253 {
+        return false;
+    }
+    // Segments of [a-z0-9]([-_a-z0-9]*[a-z0-9])? separated by '.' or '/'.
+    n.split(['.', '/']).all(|seg| {
+        !seg.is_empty() && seg.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
+            && seg.as_bytes()[0].is_ascii_alphanumeric() && seg.as_bytes()[seg.len() - 1].is_ascii_alphanumeric()
+    })
+}
+
+/// An environment variable's name: printable, no '=' (relaxed validation, the default since 1.32).
+fn env_name(n: &str) -> bool {
+    !n.is_empty() && !n.contains('=') && n.bytes().all(|b| (32..127).contains(&b))
+}
+
+/// A pod's spec, at `path` (`spec`, or `spec.template.spec` in a controller).
+pub fn pod_spec(spec: &Value, path: &str) -> Result<(), String> {
+    pod_spec_with(spec, path, &[])
+}
+
+/// As `pod_spec`, with more volume names the containers may mount: a StatefulSet's
+/// volumeClaimTemplates become volumes of its pods.
+pub fn pod_spec_with(spec: &Value, path: &str, claims: &[&str]) -> Result<(), String> {
+    let mut errs = Errs(Vec::new());
+    let volumes: Vec<&str> = spec["volumes"].as_array().into_iter().flatten().map(|v| s(&v["name"])).collect();
+    // Pod certificates: a lifetime between one hour and 91 days, a key type the API knows.
+    for (i, v) in spec["volumes"].as_array().into_iter().flatten().enumerate() {
+        for (j, src) in v["projected"]["sources"].as_array().into_iter().flatten().enumerate() {
+            let pc = &src["podCertificate"];
+            if !pc.is_object() {
+                continue;
+            }
+            let at = format!("{path}.volumes[{i}].projected.sources[{j}].podCertificate");
+            if let Some(m) = pc["maxExpirationSeconds"].as_i64() {
+                if m < 3600 {
+                    errs.0.push(format!("{at}.maxExpirationSeconds: Invalid value: {m}: if provided, maxExpirationSeconds must be >= 3600"));
+                } else if m > 91 * 86400 {
+                    errs.0.push(format!("{at}.maxExpirationSeconds: Invalid value: {m}: if provided, maxExpirationSeconds must be <= 7862400"));
+                }
+            }
+            let kt = s(&pc["keyType"]);
+            if !["RSA3072", "RSA4096", "ECDSAP256", "ECDSAP384", "ECDSAP521", "ED25519"].contains(&kt) {
+                errs.unsupported(&format!("{at}.keyType"), kt, &["ECDSAP256", "ECDSAP384", "ECDSAP521", "ED25519", "RSA3072", "RSA4096"]);
+            }
+            if s(&pc["signerName"]).is_empty() {
+                errs.0.push(format!("{at}.signerName: Required value"));
+            }
+        }
+    }
+    let mut seen = std::collections::HashSet::new();
+    for (i, v) in volumes.iter().enumerate() {
+        let f = format!("{path}.volumes[{i}].name");
+        if v.is_empty() {
+            errs.required(&f);
+        } else if !dns_label(v) {
+            errs.invalid(&f, v, LABEL_MSG);
+        } else if !seen.insert(*v) {
+            errs.duplicate(&f, v);
+        }
+    }
+    let mut names = std::collections::HashSet::new();
+    for list in ["initContainers", "containers", "ephemeralContainers"] {
+        for (i, c) in spec[list].as_array().into_iter().flatten().enumerate() {
+            let at = format!("{path}.{list}[{i}]");
+            let name = s(&c["name"]);
+            if name.is_empty() {
+                errs.required(&format!("{at}.name"));
+            } else if !dns_label(name) {
+                errs.invalid(&format!("{at}.name"), name, LABEL_MSG);
+            } else if !names.insert(name.to_string()) {
+                errs.duplicate(&format!("{at}.name"), name);
+            }
+            if list != "ephemeralContainers" && s(&c["image"]).trim().is_empty() {
+                errs.required(&format!("{at}.image"));
+            }
+            if list == "containers" {
+                container_restart(&mut errs, &at, c);
+            }
+            // lifecycle.stopSignal (ContainerStopSignals): only with the pod's OS named, one of its signals.
+            if let Some(sig) = c["lifecycle"]["stopSignal"].as_str() {
+                let f = format!("{at}.lifecycle.stopSignal");
+                match s(&spec["os"]["name"]) {
+                    "" => errs.0.push(format!("{f}: Forbidden: may not be set for containers with empty `spec.os.name`")),
+                    "windows" if !["SIGKILL", "SIGTERM"].contains(&sig) => errs.unsupported(&f, sig, &["SIGKILL", "SIGTERM"]),
+                    "windows" => {}
+                    _ => {
+                        let linux = crate::sig::linux_stop_signals();
+                        if !linux.iter().any(|x| x == sig) {
+                            errs.unsupported(&f, sig, &linux.iter().map(String::as_str).collect::<Vec<_>>());
+                        }
+                    }
+                }
+            }
+            for (j, e) in c["env"].as_array().into_iter().flatten().enumerate() {
+                let n = s(&e["name"]);
+                if n.is_empty() {
+                    errs.required(&format!("{at}.env[{j}].name"));
+                } else if !env_name(n) {
+                    errs.invalid(&format!("{at}.env[{j}].name"), n, "a valid environment variable name must consist only of printable ASCII characters other than '='");
+                }
+            }
+            for (j, p) in c["ports"].as_array().into_iter().flatten().enumerate() {
+                let port = p["containerPort"].as_i64().unwrap_or(0);
+                if !(1..=65535).contains(&port) {
+                    errs.invalid(&format!("{at}.ports[{j}].containerPort"), &port.to_string(), "must be between 1 and 65535, inclusive");
+                }
+                let proto = p["protocol"].as_str().unwrap_or("TCP");
+                if !["TCP", "UDP", "SCTP"].contains(&proto) {
+                    errs.unsupported(&format!("{at}.ports[{j}].protocol"), proto, &["SCTP", "TCP", "UDP"]);
+                }
+            }
+            for (j, m) in c["volumeMounts"].as_array().into_iter().flatten().enumerate() {
+                let n = s(&m["name"]);
+                if !volumes.contains(&n) && !claims.contains(&n) {
+                    errs.0.push(format!("{at}.volumeMounts[{j}].name: Not found: {}", Value::String(n.into())));
+                }
+                if s(&m["mountPath"]).is_empty() {
+                    errs.required(&format!("{at}.volumeMounts[{j}].mountPath"));
+                }
+            }
+        }
+    }
+    if spec["containers"].as_array().map_or(true, Vec::is_empty) {
+        errs.required(&format!("{path}.containers"));
+    }
+    if let Some(p) = spec["restartPolicy"].as_str() {
+        if !["Always", "OnFailure", "Never"].contains(&p) {
+            errs.unsupported(&format!("{path}.restartPolicy"), p, &["Always", "OnFailure", "Never"]);
+        }
+    }
+    if let Some(p) = spec["dnsPolicy"].as_str() {
+        if !["ClusterFirst", "ClusterFirstWithHostNet", "Default", "None"].contains(&p) {
+            errs.unsupported(&format!("{path}.dnsPolicy"), p, &["ClusterFirst", "ClusterFirstWithHostNet", "Default", "None"]);
+        }
+        if p == "None" && !spec["dnsConfig"].is_object() {
+            errs.required(&format!("{path}.dnsConfig"));
+        }
+    }
+    let mut sysctls = std::collections::HashSet::new();
+    for (i, x) in spec["securityContext"]["sysctls"].as_array().into_iter().flatten().enumerate() {
+        let n = s(&x["name"]);
+        let f = format!("{path}.securityContext.sysctls[{i}].name");
+        if n.is_empty() {
+            errs.required(&f);
+        } else if !sysctl_name(n) {
+            errs.invalid(&f, n, "must have at most 253 characters and match regex ^([a-z0-9]([-_a-z0-9]*[a-z0-9])?[\\./])*[a-z0-9]([-_a-z0-9]*[a-z0-9])?$");
+        } else if !sysctls.insert(n) {
+            errs.duplicate(&f, n);
+        }
+    }
+    // A user namespace with one of the node's: refused, as kube-apiserver does (validateHostUsers).
+    if spec["hostUsers"] == false {
+        for (f, name) in [("hostNetwork", "hostNetwork"), ("hostPID", "HostPID"), ("hostIPC", "HostIPC")] {
+            if spec[f] == true {
+                errs.0.push(format!("{path}.{name}: Forbidden: when `pod.Spec.HostUsers` is false"));
+            }
+        }
+    }
+    if let Some(g) = spec["terminationGracePeriodSeconds"].as_i64() {
+        if g < 0 {
+            errs.invalid(&format!("{path}.terminationGracePeriodSeconds"), &g.to_string(), "must be greater than or equal to 0");
+        }
+    }
+    if let Some(d) = spec["activeDeadlineSeconds"].as_i64() {
+        if d <= 0 {
+            errs.invalid(&format!("{path}.activeDeadlineSeconds"), &d.to_string(), "must be greater than 0");
+        }
+    }
+    // The PodGroup the pod is scheduled with (GenericWorkload): one of the union, named.
+    let group = &spec["schedulingGroup"];
+    if !group.is_null() {
+        match group["podGroupName"].as_str() {
+            None => errs.0.push(format!("{path}.schedulingGroup: Invalid value: \"\": must specify one of: `podGroupName`")),
+            Some(n) if !crate::obj::valid_name(n, false) => errs.invalid(&format!("{path}.schedulingGroup.podGroupName"), n, SUBDOMAIN_MSG),
+            Some(_) => {}
+        }
+    }
+    errs.result()
+}
+
+/// A regular container's own restartPolicy and restartPolicyRules (KEP-5307), as
+/// kube-apiserver checks them.
+fn container_restart(errs: &mut Errs, at: &str, c: &Value) {
+    if let Some(p) = c["restartPolicy"].as_str() {
+        if !["Always", "OnFailure", "Never"].contains(&p) {
+            errs.unsupported(&format!("{at}.restartPolicy"), p, &["Always", "OnFailure", "Never"]);
+        }
+    }
+    let rules = c["restartPolicyRules"].as_array().map(Vec::as_slice).unwrap_or_default();
+    if rules.is_empty() {
+        return;
+    }
+    if c["restartPolicy"].as_str().is_none() {
+        errs.0.push(format!("{at}.restartPolicyRules: Invalid value: must be set together with restartPolicy"));
+    }
+    if rules.len() > 20 {
+        errs.0.push(format!("{at}.restartPolicyRules: Too many: {}: must have at most 20 items", rules.len()));
+    }
+    for (k, r) in rules.iter().enumerate() {
+        let rat = format!("{at}.restartPolicyRules[{k}]");
+        match r["action"].as_str() {
+            None | Some("") => errs.required(&format!("{rat}.action")),
+            Some("Restart") => {}
+            Some(a) => errs.unsupported(&format!("{rat}.action"), a, &["Restart"]),
+        }
+        let codes = &r["exitCodes"];
+        if !codes.is_object() {
+            errs.required(&format!("{rat}.exitCodes"));
+            continue;
+        }
+        match codes["operator"].as_str() {
+            None | Some("") => errs.required(&format!("{rat}.exitCodes.operator")),
+            Some("In" | "NotIn") => {}
+            Some(o) => errs.unsupported(&format!("{rat}.exitCodes.operator"), o, &["In", "NotIn"]),
+        }
+        let values = codes["values"].as_array().map(Vec::as_slice).unwrap_or_default();
+        if values.len() > 255 {
+            errs.0.push(format!("{rat}.exitCodes.values: Too many: {}: must have at most 255 items", values.len()));
+        }
+        let mut seen = std::collections::HashSet::new();
+        for (j, v) in values.iter().enumerate() {
+            match v.as_i64() {
+                None => errs.invalid(&format!("{rat}.exitCodes.values[{j}]"), &v.to_string(), "must be an integer"),
+                Some(n) if !seen.insert(n) => errs.duplicate(&format!("{rat}.exitCodes.values[{j}]"), &n.to_string()),
+                Some(_) => {}
+            }
+        }
+    }
+}
+
+const SUBDOMAIN_MSG: &str = "a lowercase RFC 1123 subdomain must consist of lower case alphanumeric characters, '-' or '.', and must start and end with an alphanumeric character (e.g. 'example.com', regex used for validation is '[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*')";
+
+/// A PodGroupSchedulingPolicy (scheduling.k8s.io/v1alpha3): `basic` or `gang`, and a gang's
+/// minCount of at least 1.
+fn scheduling_policy(errs: &mut Errs, p: &Value, at: &str) {
+    let set: Vec<&str> = ["basic", "gang"].into_iter().filter(|f| !p[*f].is_null()).collect();
+    match set.len() {
+        0 => errs.0.push(format!("{at}: Invalid value: \"\": must specify one of: `basic`, `gang`")),
+        1 => {}
+        _ => errs.0.push(format!("{at}: Invalid value: \"{{{}}}\": must specify exactly one of: `basic`, `gang`", set.join(", "))),
+    }
+    if p["gang"].is_object() {
+        match p["gang"]["minCount"].as_i64() {
+            None => errs.required(&format!("{at}.gang.minCount")),
+            Some(n) if n < 1 => errs.0.push(format!("{at}.gang.minCount: Invalid value: {n}: must be greater than or equal to 1")),
+            Some(_) => {}
+        }
+    }
+}
+
+/// A Workload (scheduling.k8s.io/v1alpha3): its PodGroup templates, at most 8, named.
+pub fn workload(o: &Value) -> Result<(), String> {
+    let mut errs = Errs(Vec::new());
+    let spec = &o["spec"];
+    if !spec["compositePodGroupTemplates"].is_null() {
+        errs.0.push("spec.compositePodGroupTemplates: Forbidden: disabled by feature gate CompositePodGroup".to_string());
+    }
+    let templates = spec["podGroupTemplates"].as_array().cloned().unwrap_or_default();
+    if templates.is_empty() && spec["compositePodGroupTemplates"].is_null() {
+        errs.0.push("spec: Invalid value: \"\": must specify one of: `compositePodGroupTemplates`, `podGroupTemplates`".to_string());
+    }
+    if templates.len() > 8 {
+        errs.0.push(format!("spec.podGroupTemplates: Too many: {}: must have at most 8 items", templates.len()));
+    }
+    let mut seen = std::collections::HashSet::new();
+    for (i, t) in templates.iter().enumerate() {
+        let at = format!("spec.podGroupTemplates[{i}]");
+        let n = s(&t["name"]);
+        if n.is_empty() {
+            errs.required(&format!("{at}.name"));
+        } else if !dns_label(n) {
+            errs.invalid(&format!("{at}.name"), n, LABEL_MSG);
+        } else if !seen.insert(n) {
+            errs.duplicate(&format!("{at}.name"), n);
+        }
+        scheduling_policy(&mut errs, &t["schedulingPolicy"], &format!("{at}.schedulingPolicy"));
+    }
+    errs.result()
+}
+
+/// A PodGroup (scheduling.k8s.io/v1alpha3): its policy, and the Workload template it was made of.
+pub fn pod_group(o: &Value) -> Result<(), String> {
+    let mut errs = Errs(Vec::new());
+    let spec = &o["spec"];
+    scheduling_policy(&mut errs, &spec["schedulingPolicy"], "spec.schedulingPolicy");
+    let w = &spec["workloadRef"];
+    if !w.is_null() {
+        match s(&w["workloadName"]) {
+            "" => errs.required("spec.workloadRef.workloadName"),
+            n if !crate::obj::valid_name(n, false) => errs.invalid("spec.workloadRef.workloadName", n, SUBDOMAIN_MSG),
+            _ => {}
+        }
+        match s(&w["templateName"]) {
+            "" => errs.required("spec.workloadRef.templateName"),
+            n if !dns_label(n) => errs.invalid("spec.workloadRef.templateName", n, LABEL_MSG),
+            _ => {}
+        }
+    }
+    errs.result()
+}
+
+/// What an update may not change: a pod's PodGroup; a PodGroup's policy (but a gang's
+/// minCount) and template; a Workload's controller and its templates' names.
+pub fn immutable(kind: &str, new: &Value, cur: &Value) -> Result<(), String> {
+    let fixed = |f: &str, a: &Value, b: &Value| if a != b { Err(format!("{f}: Invalid value: null: field is immutable")) } else { Ok(()) };
+    match kind {
+        "pods" => fixed("spec.schedulingGroup", &new["spec"]["schedulingGroup"], &cur["spec"]["schedulingGroup"]),
+        "podgroups" => {
+            let (n, c) = (&new["spec"], &cur["spec"]);
+            fixed("spec.schedulingPolicy.basic", &n["schedulingPolicy"]["basic"], &c["schedulingPolicy"]["basic"])?;
+            match (n["schedulingPolicy"]["gang"].is_null(), c["schedulingPolicy"]["gang"].is_null()) {
+                (false, true) => return Err("spec.schedulingPolicy.gang: Invalid value: null: field cannot be set once created".into()),
+                (true, false) => return Err("spec.schedulingPolicy.gang: Invalid value: null: field cannot be cleared once set".into()),
+                _ => {}
+            }
+            fixed("spec.workloadRef", &n["workloadRef"], &c["workloadRef"])
+        }
+        "workloads" => {
+            fixed("spec.controllerRef", &new["spec"]["controllerRef"], &cur["spec"]["controllerRef"])?;
+            let names = |v: &Value| v["spec"]["podGroupTemplates"].as_array().into_iter().flatten().map(|t| s(&t["name"]).to_string()).collect::<Vec<_>>();
+            let (n, c) = (names(new), names(cur));
+            if let Some(i) = n.iter().position(|x| !c.contains(x)) {
+                return Err(format!("spec.podGroupTemplates[{i}]: Forbidden: item may not be added"));
+            }
+            if c.iter().any(|x| !n.contains(x)) {
+                return Err("spec.podGroupTemplates: Forbidden: item may not be removed".into());
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn config_keys() {
+        assert!(config("Secret", &json!({"data": {"a.b": "x", "A_B-c": "y"}})).is_ok());
+        assert!(config("Secret", &json!({"data": {"": "x"}})).unwrap_err().contains("data[]: Invalid value: \"\""));
+        assert!(config("ConfigMap", &json!({"data": {"a": "x"}, "binaryData": {"a": "eA=="}})).is_err());
+        assert!(config("ConfigMap", &json!({"data": {"..x": "y"}})).is_err());
+    }
+
+    #[test]
+    fn pod_specs() {
+        let ok = json!({"containers": [{"name": "c", "image": "busybox", "volumeMounts": [{"name": "v", "mountPath": "/v"}]}], "volumes": [{"name": "v"}]});
+        assert!(pod_spec(&ok, "spec").is_ok());
+        let bad = json!({"containers": [{"name": "c", "image": "busybox"}],
+            "securityContext": {"sysctls": [{"name": "foo-", "value": "bar"}, {"name": "kernel.shmmax", "value": "1"}, {"name": "bar..", "value": "42"}]}});
+        let e = pod_spec(&bad, "spec").unwrap_err();
+        assert!(e.contains("\"foo-\"") && e.contains("\"bar..\"") && !e.contains("kernel.shmmax"), "{e}");
+        let dup = json!({"containers": [{"name": "c", "image": "a"}, {"name": "c", "image": "b"}]});
+        assert!(pod_spec(&dup, "spec").unwrap_err().contains("Duplicate value"));
+        assert!(pod_spec(&json!({"containers": [{"name": "c", "image": "a", "volumeMounts": [{"name": "nope", "mountPath": "/x"}]}]}), "spec").is_err());
+    }
+
+    #[test]
+    fn host_namespaces_without_host_users() {
+        let c = json!([{"name": "c", "image": "busybox"}]);
+        assert!(pod_spec(&json!({"containers": c, "hostUsers": false}), "spec").is_ok());
+        assert!(pod_spec(&json!({"containers": c, "hostUsers": true, "hostNetwork": true}), "spec").is_ok());
+        let e = pod_spec(&json!({"containers": c, "hostUsers": false, "hostNetwork": true, "hostPID": true}), "spec").unwrap_err();
+        assert!(e.contains("spec.hostNetwork: Forbidden: when `pod.Spec.HostUsers` is false") && e.contains("spec.HostPID: Forbidden"), "{e}");
+    }
+
+    #[test]
+    fn stop_signals() {
+        let with = |os: Value, sig: &str| json!({"os": os, "containers": [{"name": "c", "image": "a", "lifecycle": {"stopSignal": sig}}]});
+        assert!(pod_spec(&with(json!({"name": "linux"}), "SIGUSR1"), "spec").is_ok());
+        assert!(pod_spec(&with(json!({"name": "linux"}), "SIGRTMIN+3"), "spec").is_ok());
+        let e = pod_spec(&with(Value::Null, "SIGUSR1"), "spec").unwrap_err();
+        assert_eq!(e, "spec.containers[0].lifecycle.stopSignal: Forbidden: may not be set for containers with empty `spec.os.name`");
+        let e = pod_spec(&with(json!({"name": "linux"}), "USR1"), "spec").unwrap_err();
+        assert!(e.starts_with("spec.containers[0].lifecycle.stopSignal: Unsupported value: \"USR1\": supported values: \"SIGABRT\""), "{e}");
+        assert!(pod_spec(&with(json!({"name": "windows"}), "SIGKILL"), "spec").is_ok());
+        assert!(pod_spec(&with(json!({"name": "windows"}), "SIGUSR1"), "spec").is_err());
+    }
+
+    #[test]
+    fn container_restart_rules() {
+        let spec = |c: Value| json!({"containers": [c]});
+        let ok = json!({"name": "c", "image": "a", "restartPolicy": "Never",
+            "restartPolicyRules": [{"action": "Restart", "exitCodes": {"operator": "In", "values": [42, 43]}}]});
+        assert!(pod_spec(&spec(ok), "spec").is_ok());
+        assert!(pod_spec(&spec(json!({"name": "c", "image": "a", "restartPolicy": "OnFailure"})), "spec").is_ok());
+        let e = pod_spec(&spec(json!({"name": "c", "image": "a", "restartPolicy": "Sometimes"})), "spec").unwrap_err();
+        assert!(e.contains("spec.containers[0].restartPolicy: Unsupported value: \"Sometimes\""), "{e}");
+        let bad = json!({"name": "c", "image": "a",
+            "restartPolicyRules": [{"action": "Kill", "exitCodes": {"operator": "Maybe", "values": [1, 1]}}, {"action": "Restart"}]});
+        let e = pod_spec(&spec(bad), "spec").unwrap_err();
+        for want in ["must be set together with restartPolicy", "restartPolicyRules[0].action: Unsupported value: \"Kill\"",
+            "restartPolicyRules[0].exitCodes.operator: Unsupported value", "restartPolicyRules[0].exitCodes.values[1]: Duplicate value", "restartPolicyRules[1].exitCodes: Required value"] {
+            assert!(e.contains(want), "{want}: {e}");
+        }
+    }
+
+    #[test]
+    fn a_statefulset_mounts_its_claims() {
+        let spec = serde_json::json!({"containers": [{"name": "pg", "image": "postgres", "volumeMounts": [{"name": "data", "mountPath": "/data"}]}]});
+        assert!(super::pod_spec(&spec, "spec.template.spec").is_err());
+        assert!(super::pod_spec_with(&spec, "spec.template.spec", &["data"]).is_ok());
+    }
+}

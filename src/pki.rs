@@ -1,0 +1,533 @@
+//! The cluster's signer: certificates for approved CertificateSigningRequests, issued by the
+//! cluster CA (an ECDSA P-256 key), as kube-controller-manager's signers do; and the names of a
+//! client certificate (CN the user, O the groups) for the API server's authentication.
+//! DER is read and written by hand: only the few structures this needs.
+use crate::util;
+use std::sync::OnceLock;
+
+/// The SHA-256 of the node server's certificate, as the Node object names it.
+pub const SERVING_ANNOTATION: &str = "kib.io/serving-cert-sha256";
+
+/// The CA that signs: its certificate (DER) and its key (PKCS#8).
+struct Ca {
+    cert: Vec<u8>,
+    key: Vec<u8>,
+}
+
+static CA: OnceLock<Ca> = OnceLock::new();
+
+/// Sets the signing CA from its PEM certificate and PEM PKCS#8 key.
+pub fn set_ca(cert_pem: &str, key_pem: &str) -> Result<(), String> {
+    let cert = pem_block(cert_pem, "CERTIFICATE").ok_or("no CERTIFICATE in the signing certificate file")?;
+    let key = pem_block(key_pem, "PRIVATE KEY").ok_or("the signing key must be a PKCS#8 PRIVATE KEY (an ECDSA P-256 one)")?;
+    let rng = ring::rand::SystemRandom::new();
+    ring::signature::EcdsaKeyPair::from_pkcs8(&ring::signature::ECDSA_P256_SHA256_ASN1_SIGNING, &key, &rng).map_err(|e| format!("signing key: {e}"))?;
+    let _ = CA.set(Ca { cert, key });
+    Ok(())
+}
+
+pub fn enabled() -> bool {
+    CA.get().is_some()
+}
+
+/// The bytes of the first PEM block with this label.
+pub fn pem_block(text: &str, label: &str) -> Option<Vec<u8>> {
+    let begin = format!("-----BEGIN {label}-----");
+    let end = format!("-----END {label}-----");
+    let start = text.find(&begin)? + begin.len();
+    let stop = start + text[start..].find(&end)?;
+    let b64: String = text[start..stop].chars().filter(|c| !c.is_whitespace()).collect();
+    util::unb64(&b64)
+}
+
+/// One DER element: its tag, and where its content and the whole of it lie.
+struct Tlv {
+    tag: u8,
+    start: usize,
+    body: usize,
+    end: usize,
+}
+
+fn tlv(b: &[u8], at: usize) -> Option<Tlv> {
+    let tag = *b.get(at)?;
+    let first = *b.get(at + 1)? as usize;
+    let (len, head) = if first < 0x80 {
+        (first, 2)
+    } else {
+        let n = first & 0x7f;
+        if n == 0 || n > 4 {
+            return None;
+        }
+        let mut l = 0usize;
+        for i in 0..n {
+            l = (l << 8) | *b.get(at + 2 + i)? as usize;
+        }
+        (l, 2 + n)
+    };
+    let end = at.checked_add(head)?.checked_add(len)?;
+    (end <= b.len()).then_some(Tlv { tag, start: at, body: at + head, end })
+}
+
+/// The elements inside a constructed one.
+fn children(b: &[u8], t: &Tlv) -> Vec<Tlv> {
+    let mut out = Vec::new();
+    let mut at = t.body;
+    while at < t.end {
+        match tlv(b, at) {
+            Some(c) => {
+                at = c.end;
+                out.push(c);
+            }
+            None => break,
+        }
+    }
+    out
+}
+
+fn der(tag: u8, body: &[u8]) -> Vec<u8> {
+    let mut out = vec![tag];
+    let n = body.len();
+    if n < 0x80 {
+        out.push(n as u8);
+    } else {
+        let bytes: Vec<u8> = n.to_be_bytes().iter().copied().skip_while(|b| *b == 0).collect();
+        out.push(0x80 | bytes.len() as u8);
+        out.extend(bytes);
+    }
+    out.extend_from_slice(body);
+    out
+}
+
+fn seq(parts: &[Vec<u8>]) -> Vec<u8> {
+    der(0x30, &parts.concat())
+}
+
+/// An OID from its dotted form.
+fn oid(dotted: &str) -> Vec<u8> {
+    let n: Vec<u64> = dotted.split('.').filter_map(|x| x.parse().ok()).collect();
+    let mut body = vec![(n[0] * 40 + n[1]) as u8];
+    for &v in &n[2..] {
+        let mut chunk = vec![(v & 0x7f) as u8];
+        let mut v = v >> 7;
+        while v > 0 {
+            chunk.push(0x80 | (v & 0x7f) as u8);
+            v >>= 7;
+        }
+        chunk.reverse();
+        body.extend(chunk);
+    }
+    der(0x06, &body)
+}
+
+/// A PKCS#10 request: its subject and public key, as they are written (DER).
+pub fn parse_csr(b: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
+    let top = tlv(b, 0)?;
+    let info = children(b, &top).into_iter().next()?;
+    let parts = children(b, &info);
+    let (subject, spki) = (parts.get(1)?, parts.get(2)?);
+    (subject.tag == 0x30 && spki.tag == 0x30).then(|| (b[subject.start..subject.end].to_vec(), b[spki.start..spki.end].to_vec()))
+}
+
+/// A certificate's subject (DER), and its notAfter in seconds.
+fn cert_subject(b: &[u8]) -> Option<Vec<u8>> {
+    let top = tlv(b, 0)?;
+    let tbs = children(b, &top).into_iter().next()?;
+    let parts = children(b, &tbs);
+    // [0] version, serial, signature, issuer, validity, subject
+    let skip = usize::from(parts.first()?.tag == 0xa0);
+    let subject = parts.get(skip + 4)?;
+    Some(b[subject.start..subject.end].to_vec())
+}
+
+/// The key identifier of a SubjectPublicKeyInfo (DER): the SHA-1 of its subjectPublicKey bits,
+/// RFC 5280 4.2.1.2 method 1, as openssl and kubeadm compute it.
+fn key_id(spki: &[u8]) -> Option<Vec<u8>> {
+    let top = tlv(spki, 0)?;
+    let bits = children(spki, &top).into_iter().nth(1)?;
+    (bits.tag == 0x03 && bits.end > bits.body).then_some(())?;
+    Some(ring::digest::digest(&ring::digest::SHA1_FOR_LEGACY_USE_ONLY, &spki[bits.body + 1..bits.end]).as_ref().to_vec())
+}
+
+/// A certificate's extensions (DER, each a SEQUENCE of OID, critical?, OCTET STRING), and its
+/// SubjectPublicKeyInfo.
+fn cert_parts(b: &[u8]) -> Option<(Vec<Tlv>, Vec<u8>)> {
+    let top = tlv(b, 0)?;
+    let tbs = children(b, &top).into_iter().next()?;
+    let parts = children(b, &tbs);
+    let skip = usize::from(parts.first()?.tag == 0xa0);
+    let spki = parts.get(skip + 5)?;
+    let exts = parts.iter().find(|p| p.tag == 0xa3).and_then(|e| children(b, e).into_iter().next()).map(|s| children(b, &s)).unwrap_or_default();
+    Some((exts, b[spki.start..spki.end].to_vec()))
+}
+
+/// The value (inside its OCTET STRING) of a certificate's extension with this OID (its DER body).
+fn cert_ext(b: &[u8], oid_body: &[u8]) -> Option<Vec<u8>> {
+    let (exts, _) = cert_parts(b)?;
+    exts.iter().find_map(|e| {
+        let kv = children(b, e);
+        let k = kv.first()?;
+        let v = kv.last()?;
+        (k.tag == 0x06 && &b[k.body..k.end] == oid_body && v.tag == 0x04).then(|| b[v.body..v.end].to_vec())
+    })
+}
+
+/// The key identifier a certificate issued by this CA names (authorityKeyIdentifier): the CA's
+/// own subjectKeyIdentifier when it has one (a CA made by another tool may compute it
+/// otherwise), else the identifier of its key.
+fn ca_key_id(cert: &[u8]) -> Option<Vec<u8>> {
+    if let Some(v) = cert_ext(cert, &[0x55, 0x1d, 0x0e]) {
+        let t = tlv(&v, 0)?;
+        if t.tag == 0x04 {
+            return Some(v[t.body..t.end].to_vec());
+        }
+    }
+    key_id(&cert_parts(cert)?.1)
+}
+
+/// The common name and the organizations of a Name (DER).
+pub fn names(b: &[u8]) -> (String, Vec<String>) {
+    let (mut cn, mut orgs) = (String::new(), Vec::new());
+    let Some(top) = tlv(b, 0) else { return (cn, orgs) };
+    for set in children(b, &top) {
+        for atv in children(b, &set) {
+            let kv = children(b, &atv);
+            let (Some(k), Some(v)) = (kv.first(), kv.get(1)) else { continue };
+            let text = String::from_utf8_lossy(&b[v.body..v.end]).into_owned();
+            match &b[k.body..k.end] {
+                [0x55, 0x04, 0x03] => cn = text,
+                [0x55, 0x04, 0x0a] => orgs.push(text),
+                _ => {}
+            }
+        }
+    }
+    (cn, orgs)
+}
+
+/// The user and groups of a client certificate (DER).
+pub fn cert_user(cert: &[u8]) -> Option<(String, Vec<String>)> {
+    let (cn, orgs) = names(&cert_subject(cert)?);
+    (!cn.is_empty()).then_some((cn, orgs))
+}
+
+fn time(secs: i64) -> Vec<u8> {
+    let st = util::stamp(secs); // 2026-12-12T22:00:00Z
+    let digits: String = st.chars().filter(|c| c.is_ascii_digit()).collect();
+    let year: i64 = st[..4].parse().unwrap_or(2000);
+    if (1950..2050).contains(&year) {
+        der(0x17, format!("{}Z", &digits[2..]).as_bytes())
+    } else {
+        der(0x18, format!("{digits}Z").as_bytes())
+    }
+}
+
+/// The key usages of a CSR (spec.usages): the keyUsage bits and the extended usages' OIDs.
+fn usages(list: &[String]) -> (u16, Vec<&'static str>) {
+    let mut bits = 0u16;
+    let mut ext = Vec::new();
+    for u in list {
+        match u.as_str() {
+            "digital signature" => bits |= 1 << 15,
+            "content commitment" => bits |= 1 << 14,
+            "key encipherment" => bits |= 1 << 13,
+            "data encipherment" => bits |= 1 << 12,
+            "key agreement" => bits |= 1 << 11,
+            "cert sign" => bits |= 1 << 10,
+            "crl sign" => bits |= 1 << 9,
+            "client auth" => ext.push("1.3.6.1.5.5.7.3.2"),
+            "server auth" => ext.push("1.3.6.1.5.5.7.3.1"),
+            "code signing" => ext.push("1.3.6.1.5.5.7.3.3"),
+            "email protection" => ext.push("1.3.6.1.5.5.7.3.4"),
+            _ => {}
+        }
+    }
+    (bits, ext)
+}
+
+/// A certificate for the request (DER), valid from five minutes ago (clocks differ) for
+/// `seconds`, with the usages asked; PEM.
+pub fn sign(csr: &[u8], seconds: i64, usage: &[String]) -> Result<String, String> {
+    let (subject, spki) = parse_csr(csr).ok_or("the request is not a PKCS#10 certificate request")?;
+    sign_parts(subject, spki, seconds, usage)
+}
+
+/// The CA's certificate, PEM.
+pub fn ca_pem() -> Option<String> {
+    CA.get().map(|ca| pem("CERTIFICATE", &ca.cert))
+}
+
+fn pem(label: &str, der: &[u8]) -> String {
+    let b64 = util::b64(der);
+    let lines: Vec<&str> = b64.as_bytes().chunks(64).map(|c| std::str::from_utf8(c).unwrap_or("")).collect();
+    format!("-----BEGIN {label}-----\n{}\n-----END {label}-----\n", lines.join("\n"))
+}
+
+/// The front proxy's client certificate (CN front-proxy-client), the API server's identity to
+/// extension API servers, made once from a new key: certificate and PKCS#8 key, PEM.
+pub fn front_proxy() -> Option<&'static (String, String)> {
+    static FP: OnceLock<Option<(String, String)>> = OnceLock::new();
+    FP.get_or_init(|| {
+        CA.get()?;
+        let rng = ring::rand::SystemRandom::new();
+        let pkcs8 = ring::signature::EcdsaKeyPair::generate_pkcs8(&ring::signature::ECDSA_P256_SHA256_ASN1_SIGNING, &rng).ok()?;
+        let pair = ring::signature::EcdsaKeyPair::from_pkcs8(&ring::signature::ECDSA_P256_SHA256_ASN1_SIGNING, pkcs8.as_ref(), &rng).ok()?;
+        use ring::signature::KeyPair;
+        let mut bits = vec![0u8];
+        bits.extend_from_slice(pair.public_key().as_ref());
+        let spki = seq(&[seq(&[oid("1.2.840.10045.2.1"), oid("1.2.840.10045.3.1.7")]), der(0x03, &bits)]);
+        let subject = seq(&[der(0x31, &seq(&[oid("2.5.4.3"), der(0x0c, b"front-proxy-client")]))]);
+        let cert = sign_parts(subject, spki, 10 * 365 * 86400, &["digital signature".into(), "client auth".into()]).ok()?;
+        Some((cert, pem("PRIVATE KEY", pkcs8.as_ref())))
+    }).as_ref()
+}
+
+/// A server's client certificate to the other servers of a replicated control plane: CN
+/// kib-raft-<id> (which member it is, checked on what it sends), O system:masters (it passes
+/// writes on to the leader, impersonating their user). Made once per process.
+pub fn peer_client(id: u64) -> Option<&'static (String, String)> {
+    static PC: OnceLock<Option<(String, String)>> = OnceLock::new();
+    PC.get_or_init(|| {
+        CA.get()?;
+        let rng = ring::rand::SystemRandom::new();
+        let pkcs8 = ring::signature::EcdsaKeyPair::generate_pkcs8(&ring::signature::ECDSA_P256_SHA256_ASN1_SIGNING, &rng).ok()?;
+        let pair = ring::signature::EcdsaKeyPair::from_pkcs8(&ring::signature::ECDSA_P256_SHA256_ASN1_SIGNING, pkcs8.as_ref(), &rng).ok()?;
+        use ring::signature::KeyPair;
+        let mut bits = vec![0u8];
+        bits.extend_from_slice(pair.public_key().as_ref());
+        let spki = seq(&[seq(&[oid("1.2.840.10045.2.1"), oid("1.2.840.10045.3.1.7")]), der(0x03, &bits)]);
+        let cn = format!("kib-raft-{id}");
+        let subject = seq(&[der(0x31, &seq(&[oid("2.5.4.10"), der(0x0c, b"system:masters")])), der(0x31, &seq(&[oid("2.5.4.3"), der(0x0c, cn.as_bytes())]))]);
+        let cert = sign_parts(subject, spki, 10 * 365 * 86400, &["digital signature".into(), "client auth".into()]).ok()?;
+        Some((cert, pem("PRIVATE KEY", pkcs8.as_ref())))
+    }).as_ref()
+}
+
+/// The API server's client certificate to kubelets and kib nodes (CN
+/// kube-apiserver-kubelet-client, O system:masters, as kubeadm makes it), made once.
+pub fn kubelet_client() -> Option<&'static (String, String)> {
+    static KC: OnceLock<Option<(String, String)>> = OnceLock::new();
+    KC.get_or_init(|| {
+        CA.get()?;
+        let rng = ring::rand::SystemRandom::new();
+        let pkcs8 = ring::signature::EcdsaKeyPair::generate_pkcs8(&ring::signature::ECDSA_P256_SHA256_ASN1_SIGNING, &rng).ok()?;
+        let pair = ring::signature::EcdsaKeyPair::from_pkcs8(&ring::signature::ECDSA_P256_SHA256_ASN1_SIGNING, pkcs8.as_ref(), &rng).ok()?;
+        use ring::signature::KeyPair;
+        let mut bits = vec![0u8];
+        bits.extend_from_slice(pair.public_key().as_ref());
+        let spki = seq(&[seq(&[oid("1.2.840.10045.2.1"), oid("1.2.840.10045.3.1.7")]), der(0x03, &bits)]);
+        let subject = seq(&[der(0x31, &seq(&[oid("2.5.4.10"), der(0x0c, b"system:masters")])), der(0x31, &seq(&[oid("2.5.4.3"), der(0x0c, b"kube-apiserver-kubelet-client")]))]);
+        let cert = sign_parts(subject, spki, 10 * 365 * 86400, &["digital signature".into(), "client auth".into()]).ok()?;
+        Some((cert, pem("PRIVATE KEY", pkcs8.as_ref())))
+    }).as_ref()
+}
+
+fn sign_parts(subject: Vec<u8>, spki: Vec<u8>, seconds: i64, usage: &[String]) -> Result<String, String> {
+    let ca = CA.get().ok_or("no signing CA")?;
+    let issuer = cert_subject(&ca.cert).ok_or("the signing certificate cannot be read")?;
+    let issuer_id = ca_key_id(&ca.cert).ok_or("the signing certificate cannot be read")?;
+    build(subject, spki, issuer, issuer_id, &ca.key, seconds, usage, Vec::new(), false)
+}
+
+/// A new P-256 key: its PKCS#8 document and its SubjectPublicKeyInfo.
+fn new_key() -> Result<(Vec<u8>, Vec<u8>), String> {
+    let rng = ring::rand::SystemRandom::new();
+    let pkcs8 = ring::signature::EcdsaKeyPair::generate_pkcs8(&ring::signature::ECDSA_P256_SHA256_ASN1_SIGNING, &rng).map_err(|e| e.to_string())?;
+    let pair = ring::signature::EcdsaKeyPair::from_pkcs8(&ring::signature::ECDSA_P256_SHA256_ASN1_SIGNING, pkcs8.as_ref(), &rng).map_err(|e| e.to_string())?;
+    use ring::signature::KeyPair;
+    let mut bits = vec![0u8];
+    bits.extend_from_slice(pair.public_key().as_ref());
+    let spki = seq(&[seq(&[oid("1.2.840.10045.2.1"), oid("1.2.840.10045.3.1.7")]), der(0x03, &bits)]);
+    Ok((pkcs8.as_ref().to_vec(), spki))
+}
+
+fn common_name(cn: &str) -> Vec<u8> {
+    seq(&[der(0x31, &seq(&[oid("2.5.4.3"), der(0x0c, cn.as_bytes())]))])
+}
+
+/// The subjectAltName extension for these addresses and names.
+fn alt_names(ips: &[std::net::IpAddr], names: &[String]) -> Vec<u8> {
+    let mut alt: Vec<Vec<u8>> = names.iter().map(|n| der(0x82, n.as_bytes())).collect();
+    for ip in ips {
+        alt.push(match ip {
+            std::net::IpAddr::V4(a) => der(0x87, &a.octets()),
+            std::net::IpAddr::V6(a) => der(0x87, &a.octets()),
+        });
+    }
+    seq(&[oid("2.5.29.17"), der(0x04, &seq(&alt))])
+}
+
+/// A self-signed certificate of a new P-256 key, for a server reached by these addresses and
+/// names: certificate and PKCS#8 key, PEM. Who connects pins it (its SHA-256) rather than a CA.
+pub fn self_signed(cn: &str, ips: &[std::net::IpAddr], names: &[String], seconds: i64) -> Result<(String, String), String> {
+    let (pkcs8, spki) = new_key()?;
+    let subject = common_name(cn);
+    let id = key_id(&spki).ok_or("bad key")?;
+    let cert = build(subject.clone(), spki, subject, id, &pkcs8, seconds, &["digital signature".into(), "server auth".into()], vec![alt_names(ips, names)], false)?;
+    Ok((cert, pem("PRIVATE KEY", &pkcs8)))
+}
+
+/// A new CA, as `openssl req -x509` makes one for kib (hack/cluster.sh): a P-256 key and its
+/// self-signed certificate, allowed to sign others. Certificate and PKCS#8 key, PEM.
+pub fn new_ca(cn: &str, seconds: i64) -> Result<(String, String), String> {
+    let (pkcs8, spki) = new_key()?;
+    let subject = common_name(cn);
+    let id = key_id(&spki).ok_or("bad key")?;
+    let cert = build(subject.clone(), spki, subject, id, &pkcs8, seconds, &["cert sign".into(), "crl sign".into()], Vec::new(), true)?;
+    Ok((cert, pem("PRIVATE KEY", &pkcs8)))
+}
+
+/// A server certificate of a new P-256 key issued by this CA (PEM certificate and PKCS#8 key),
+/// for these addresses and names: certificate and PKCS#8 key, PEM.
+pub fn issue_server(ca_cert: &str, ca_key: &str, cn: &str, ips: &[std::net::IpAddr], names: &[String], seconds: i64) -> Result<(String, String), String> {
+    let cert = pem_block(ca_cert, "CERTIFICATE").ok_or("no CERTIFICATE in the CA's certificate")?;
+    let key = pem_block(ca_key, "PRIVATE KEY").ok_or("the CA's key must be a PKCS#8 PRIVATE KEY")?;
+    let issuer = cert_subject(&cert).ok_or("the CA's certificate cannot be read")?;
+    let issuer_id = ca_key_id(&cert).ok_or("the CA's certificate cannot be read")?;
+    let (pkcs8, spki) = new_key()?;
+    let usage = ["digital signature".into(), "server auth".into()];
+    let cert = build(common_name(cn), spki, issuer, issuer_id, &key, seconds, &usage, vec![alt_names(ips, names)], false)?;
+    Ok((cert, pem("PRIVATE KEY", &pkcs8)))
+}
+
+#[allow(clippy::too_many_arguments)]
+/// A certificate; `issuer_id`: the issuer's key identifier (authorityKeyIdentifier; strict
+/// verifiers, such as Python 3.13's ssl, refuse a certificate without it); `ca`: one that may
+/// sign others (basicConstraints CA:TRUE). Never set for a requested certificate: a CSR asking
+/// for the cert sign usage does not make a CA.
+fn build(subject: Vec<u8>, spki: Vec<u8>, issuer: Vec<u8>, issuer_id: Vec<u8>, key: &[u8], seconds: i64, usage: &[String], more: Vec<Vec<u8>>, ca: bool) -> Result<String, String> {
+    let now = util::unix();
+    let mut serial = util::random(16);
+    serial[0] = (serial[0] & 0x7f) | 0x01;
+    let alg = seq(&[oid("1.2.840.10045.4.3.2")]);
+    let (bits, ext) = usages(usage);
+    let constraints = if ca { seq(&[der(0x01, &[0xff])]) } else { seq(&[]) };
+    let mut exts = vec![seq(&[oid("2.5.29.19"), der(0x01, &[0xff]), der(0x04, &constraints)])];
+    if bits != 0 {
+        let bytes = bits.to_be_bytes();
+        let used = if bytes[1] == 0 { &bytes[..1] } else { &bytes[..] };
+        let unused = used.last().map_or(0, |b| b.trailing_zeros().min(7) as u8);
+        let mut body = vec![unused];
+        body.extend_from_slice(used);
+        exts.push(seq(&[oid("2.5.29.15"), der(0x01, &[0xff]), der(0x04, &der(0x03, &body))]));
+    }
+    if !ext.is_empty() {
+        let oids: Vec<Vec<u8>> = ext.iter().map(|o| oid(o)).collect();
+        exts.push(seq(&[oid("2.5.29.37"), der(0x04, &seq(&oids))]));
+    }
+    let subject_id = key_id(&spki).ok_or("the public key cannot be read")?;
+    exts.push(seq(&[oid("2.5.29.14"), der(0x04, &der(0x04, &subject_id))]));
+    exts.push(seq(&[oid("2.5.29.35"), der(0x04, &seq(&[der(0x80, &issuer_id)]))]));
+    exts.extend(more);
+    let tbs = seq(&[
+        der(0xa0, &der(0x02, &[2])),
+        der(0x02, &serial),
+        alg.clone(),
+        issuer,
+        seq(&[time(now - 300), time(now + seconds)]),
+        subject,
+        spki,
+        der(0xa3, &seq(&exts)),
+    ]);
+    let rng = ring::rand::SystemRandom::new();
+    let key = ring::signature::EcdsaKeyPair::from_pkcs8(&ring::signature::ECDSA_P256_SHA256_ASN1_SIGNING, key, &rng).map_err(|e| e.to_string())?;
+    let sig = key.sign(&rng, &tbs).map_err(|e| e.to_string())?;
+    let mut bitstr = vec![0u8];
+    bitstr.extend_from_slice(sig.as_ref());
+    let cert = seq(&[tbs, alg, der(0x03, &bitstr)]);
+    Ok(pem("CERTIFICATE", &cert))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::process::Command;
+
+    #[test]
+    fn signs_a_request_openssl_accepts() {
+        let dir = std::env::temp_dir().join(format!("kib-pki-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let run = |args: &[&str]| Command::new("openssl").args(args).current_dir(&dir).output();
+        let Ok(o) = run(&["req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes", "-keyout", "ca-key.pem", "-out", "ca.pem", "-days", "2", "-subj", "/CN=test-ca", "-addext", "basicConstraints=critical,CA:TRUE", "-addext", "keyUsage=critical,keyCertSign,cRLSign"]) else { return };
+        if !o.status.success() {
+            return; // no openssl here
+        }
+        run(&["req", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes", "-keyout", "k.pem", "-outform", "DER", "-out", "r.der", "-subj", "/CN=alice/O=dev/O=ops"]).unwrap();
+        let ca_cert = std::fs::read_to_string(dir.join("ca.pem")).unwrap();
+        let ca_key = std::fs::read_to_string(dir.join("ca-key.pem")).unwrap();
+        set_ca(&ca_cert, &ca_key).unwrap();
+        let csr = std::fs::read(dir.join("r.der")).unwrap();
+        let (subject, _) = parse_csr(&csr).unwrap();
+        assert_eq!(names(&subject), ("alice".to_string(), vec!["dev".to_string(), "ops".to_string()]));
+        let pem = sign(&csr, 3600, &["digital signature".into(), "client auth".into()]).unwrap();
+        std::fs::write(dir.join("c.pem"), &pem).unwrap();
+        let v = run(&["verify", "-x509_strict", "-CAfile", "ca.pem", "-purpose", "sslclient", "c.pem"]).unwrap();
+        assert!(v.status.success(), "{}", String::from_utf8_lossy(&v.stderr));
+        let der = pem_block(&pem, "CERTIFICATE").unwrap();
+        // Names openssl's CA by the identifier openssl gave it.
+        let openssl_ca = pem_block(&ca_cert, "CERTIFICATE").unwrap();
+        assert_eq!(authority_id(&der), Some(subject_id(&openssl_ca).unwrap()));
+        assert_eq!(cert_user(&der).unwrap().0, "alice");
+        let (fp, _) = front_proxy().unwrap();
+        std::fs::write(dir.join("fp.pem"), fp).unwrap();
+        let v = run(&["verify", "-x509_strict", "-CAfile", "ca.pem", "-purpose", "sslclient", "fp.pem"]).unwrap();
+        assert!(v.status.success(), "{}", String::from_utf8_lossy(&v.stderr));
+        assert_eq!(cert_user(&pem_block(fp, "CERTIFICATE").unwrap()).unwrap().0, "front-proxy-client");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The subjectKeyIdentifier of a certificate (DER).
+    fn subject_id(cert: &[u8]) -> Option<Vec<u8>> {
+        let v = cert_ext(cert, &[0x55, 0x1d, 0x0e])?;
+        let t = tlv(&v, 0)?;
+        (t.tag == 0x04).then(|| v[t.body..t.end].to_vec())
+    }
+
+    /// The keyIdentifier of a certificate's authorityKeyIdentifier (DER).
+    fn authority_id(cert: &[u8]) -> Option<Vec<u8>> {
+        let v = cert_ext(cert, &[0x55, 0x1d, 0x23])?;
+        let top = tlv(&v, 0)?;
+        let id = children(&v, &top).into_iter().find(|c| c.tag == 0x80)?;
+        Some(v[id.body..id.end].to_vec())
+    }
+
+    #[test]
+    fn every_certificate_names_its_key_and_its_issuers() {
+        let (ca, ca_key) = new_ca("kib-ca", 3600).unwrap();
+        let ca_der = pem_block(&ca, "CERTIFICATE").unwrap();
+        let ca_id = subject_id(&ca_der).expect("the CA has a subjectKeyIdentifier");
+        assert_eq!(ca_id.len(), 20);
+        assert_eq!(Some(ca_id.clone()), key_id(&cert_parts(&ca_der).unwrap().1));
+        assert_eq!(authority_id(&ca_der), Some(ca_id.clone()));
+        let ips: [std::net::IpAddr; 1] = ["10.96.0.1".parse().unwrap()];
+        let (server, _) = issue_server(&ca, &ca_key, "kib-1", &ips, &["kubernetes".into()], 3600).unwrap();
+        let server = pem_block(&server, "CERTIFICATE").unwrap();
+        assert_eq!(authority_id(&server), Some(ca_id.clone()), "the server certificate names the CA's key");
+        let own = subject_id(&server).expect("the server certificate has a subjectKeyIdentifier");
+        assert_ne!(own, ca_id);
+        assert_eq!(Some(own), key_id(&cert_parts(&server).unwrap().1));
+        let (pinned, _) = self_signed("system:node:n1", &ips, &["n1".into()], 3600).unwrap();
+        let pinned = pem_block(&pinned, "CERTIFICATE").unwrap();
+        assert_eq!(authority_id(&pinned), subject_id(&pinned));
+        assert!(subject_id(&pinned).is_some());
+    }
+
+    #[test]
+    fn a_new_ca_issues_a_server_certificate_openssl_accepts() {
+        let dir = std::env::temp_dir().join(format!("kib-pki-ca-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let (ca, ca_key) = new_ca("kib-ca", 3600).unwrap();
+        let ips: [std::net::IpAddr; 1] = ["127.0.0.1".parse().unwrap()];
+        let (cert, key) = issue_server(&ca, &ca_key, "kib-1", &ips, &["kib-1".into(), "localhost".into()], 3600).unwrap();
+        assert!(key.starts_with("-----BEGIN PRIVATE KEY-----"));
+        // The server's certificate is no CA.
+        let issued = pem_block(&cert, "CERTIFICATE").unwrap();
+        assert!(!issued.windows(5).any(|w| w == [0x30, 0x03, 0x01, 0x01, 0xff]));
+        std::fs::write(dir.join("ca.pem"), &ca).unwrap();
+        std::fs::write(dir.join("server.pem"), &cert).unwrap();
+        let Ok(v) = Command::new("openssl").args(["verify", "-x509_strict", "-CAfile", "ca.pem", "-purpose", "sslserver", "server.pem"]).current_dir(&dir).output() else { return };
+        assert!(v.status.success(), "{}", String::from_utf8_lossy(&v.stderr));
+        let t = Command::new("openssl").args(["x509", "-noout", "-ext", "subjectAltName", "-in", "server.pem"]).current_dir(&dir).output().unwrap();
+        let text = String::from_utf8_lossy(&t.stdout);
+        assert!(text.contains("DNS:kib-1") && text.contains("IP Address:127.0.0.1"), "{text}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

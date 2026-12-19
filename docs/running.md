@@ -1,0 +1,86 @@
+# Running kib
+
+Linux, as root, with cgroup v2 and overlayfs. You need `crun` (packaged in
+Debian and Ubuntu), `ip` (iproute2) and `iptables`. No KVM. The state
+directory must not itself sit on an overlayfs (as `/tmp` does inside most
+containers).
+
+The binary is a release's (the README's Quick start), or built:
+
+```sh
+cargo build --release --target x86_64-unknown-linux-musl   # the binary must be static
+kib serve --dir /var/lib/kib --root-ca-file ca.pem
+kubectl -s http://127.0.0.1:8080 apply -f deployment.yaml
+kubectl -s http://127.0.0.1:8080 get pods -o wide
+```
+
+Pods get a service account token volume that takes the CA from the `kube-root-ca.crt`
+ConfigMap, which kib publishes in every namespace only when it has a CA (`--root-ca-file`, else
+`--ca-file`); without one, such pods wait in ContainerCreating (`volumes not ready` in the
+debug log). On loopback any certificate does (the README's Quick start makes one with openssl).
+
+Beyond loopback kib insists on TLS and a bearer token:
+
+```sh
+kib serve --listen 0.0.0.0:6443 --tls-cert cert.pem --tls-key key.pem --token-file token
+kubectl --server https://host:6443 --certificate-authority cert.pem --token "$(cat token)" get pods
+```
+
+`kib` with no arguments prints every command and option; `kib version` its version.
+
+On macOS, kib builds (`cargo build --release`) with the client tools (`kib tui`,
+`kib apply`, `kib convert`, `kib cluster` with docker or podman) and the control plane
+(`kib server`, for Linux nodes to join); `kib node`, `kib serve` and `kib pull` need
+Linux and say so. The Homebrew tap (`brew install pszymkowiak/tap/kib`) is not
+published yet.
+
+kib sends an anonymous usage report once a day, and one event the first time a cluster reaches a milestone (first pod running, first Deployment, ...), with no names, images, addresses or contents; [TELEMETRY.md](../TELEMETRY.md) lists every field and how to turn it off (`telemetry: off`).
+
+kib updates itself once a day (on by default; `auto-update: off` in its configuration turns it
+off) to releases signed with the release key, restarting with its pods kept and rolling back
+if the new version does not report healthy: [update.md](update.md).
+
+## Several control planes, with election and self-repair
+
+Three (or five) servers share the state by Raft ([ha.md](ha.md)): one leads and
+runs the controllers and the scheduler, the others serve reads and pass writes
+on to it. A write is acknowledged once most servers have it on disk.
+
+```sh
+# on each of kib-1, kib-2, kib-3 (same CA, token and service account key):
+kib serve --listen 0.0.0.0:6443 --tls-cert server.pem --tls-key server-key.pem --token-file token \
+  --ca-file ca.pem --cluster-signing-cert-file ca.pem --cluster-signing-key-file ca-key.pem \
+  --service-account-key-file sa.key --raft-id 1 --raft-peers 1=kib-1:6443,2=kib-2:6443,3=kib-3:6443 \
+  --control-plane-size 3
+# other nodes, with every server, promotable to the control plane:
+kib node --server https://kib-1:6443,https://kib-2:6443,https://kib-3:6443 --token-file token --ca-file ca.pem \
+  --labels node-role.kubernetes.io/control-plane-candidate= --control-plane-args "--listen 0.0.0.0:6443 ..."
+kubectl get --raw /raft/v1/status     # term, leader, members
+```
+
+What a local cluster (`kib cluster create ha --nodes 3 --servers 3`, nodes in
+containers on one machine) showed; the details in [ha.md](ha.md) ("Tested"):
+
+| | |
+|---|---|
+| the leader killed | a new leader in 1.1 to 2.0 s (46 kills); no acknowledged write lost, the servers' copies the same; a write in flight sent again to the new leader, or a 504 whose outcome is unknown; watches on followers go on; the leader Leases (`kube-system/kube-scheduler`, `kube-controller-manager`) follow |
+| a network partition | the majority elects in 1.6 s and goes on; the minority refuses writes (503, saying why); one history once healed |
+| a follower far behind | gets the leader's snapshot and the log after it: caught up 1 s after its restart, 8,000 entries behind |
+| two servers of three lost | writes and consistent reads refused after 5 s, never a false success (reads at resourceVersion=0 still answered); `kib serve --force-new-cluster` on the survivor makes a cluster of one with its data, grown back to `--control-plane-size` from candidate nodes (in 20 s) |
+| a server lost for good | after `--repair-after` (5 min by default), a candidate node is promoted in its place: it joins as a learner, votes once caught up, and only then is the lost member removed (37 to 40 s with a 30 s delay) |
+
+Kubernetes has no such repair: a lost control-plane member is replaced by hand,
+and a second loss before that stops every write. Losing the majority is not
+repaired automatically by kib either (two clusters could then diverge): that is
+`--force-new-cluster`, by hand, and the lost servers must not come back with
+their old state.
+
+## On AWS, Azure and Google Cloud
+
+[deploy/](../deploy/README.md) has Terraform and Pulumi (TypeScript) examples for
+each: a control plane of 1, 3 or 5 VMs behind the cloud's load balancer, the
+nodes in an Auto Scaling group, a Flexible scale set or a Managed Instance
+Group that installs kib at boot and joins by itself. The first server makes the
+CA, token and keys and keeps them in the cloud's secret store; a node leaving
+the group drains itself and deletes its Node. kib has no cluster autoscaler:
+the groups scale on their own CPU metric.

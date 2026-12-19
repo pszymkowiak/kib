@@ -1,0 +1,17 @@
+[Unit]
+Description=kib control plane (API, store, scheduler, controllers)
+Documentation=https://github.com/pszymkowiak/kib
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStart=/usr/bin/kib server --config /etc/kib/kib.toon
+Restart=always
+RestartSec=2
+LimitNOFILE=1048576
+# The state lives here; the API is reached on the address in the configuration.
+StateDirectory=kib
+TimeoutStopSec=30
+
+[Install]
+WantedBy=multi-user.target

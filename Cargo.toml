@@ -1,0 +1,39 @@
+[package]
+name = "kib"
+version = "0.5.51"
+license = "Apache-2.0"
+edition = "2021"
+description = "kube in a box: one binary, a Kubernetes control plane and node agent, every pod a container run by crun"
+
+[dependencies]
+serde = { version = "1", default-features = false, features = ["derive", "std"] }
+serde_json = { version = "1", features = ["raw_value"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+webpki = { package = "rustls-webpki", version = "0.103", default-features = false, features = ["ring", "std"] }
+flate2 = "1"
+sha2 = "0.10"
+ring = "0.17"
+libc = "0.2"
+mimalloc = { version = "0.1.52", default-features = false }
+
+# Images are unpacked only by the node, which needs Linux.
+[target.'cfg(target_os = "linux")'.dependencies]
+tar = { version = "0.4", default-features = false }
+ruzstd = { version = "0.8", default-features = false, features = ["std"] }
+
+[features]
+# `kib fake-device-plugin`: a device plugin for end-to-end checks of --device-plugins.
+fake-device-plugin = []
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true
+panic = "unwind"
+
+# For perf: the release build with symbols and line tables.
+[profile.prof]
+inherits = "release"
+strip = false
+debug = "line-tables-only"

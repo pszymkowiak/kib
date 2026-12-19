@@ -1,0 +1,1165 @@
+//! The object store. Every object lives in memory as its JSON text; every
+//! change gets the next resource version, goes into a ring of recent events
+//! for watchers, and is appended to a log on disk by one committer thread
+//! that syncs whole batches at once (group commit). A write is acknowledged,
+//! and seen by watchers, only once it is on disk. When the log outgrows the
+//! live data a snapshot is written beside it and the old files go.
+//!
+//! Files in the state directory: `snap.N` (every object at version N, ending
+//! with an `{"end":N}` line) and `log.N` (changes, one JSON line each), each
+//! line ending with `"c"`, the FNV-1a hash of what comes before it; `lock`,
+//! held by the one server using the directory.
+//!
+//! A damaged line is refused: the store does not start from less than it had.
+//! Only the last line of the last log may be cut short (a crash while writing
+//! it, never acknowledged): it is dropped and the log truncated before more
+//! is appended.
+use serde::Deserialize;
+use serde_json::value::RawValue;
+use serde_json::Value;
+use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, BufRead, BufReader, BufWriter, Write};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::time::Duration;
+
+/// One stored object: its JSON text and, for pods, the node it is bound to.
+#[derive(Debug)]
+pub struct Obj {
+    pub raw: Box<str>,
+    pub node: Option<Box<str>>,
+    /// Its labels, read from `raw` the first time a label selector asks.
+    labels: std::sync::OnceLock<Box<[(Box<str>, Box<str>)]>>,
+    /// `raw` parsed, the first time `tree` asks.
+    tree: std::sync::OnceLock<Box<Value>>,
+}
+
+#[derive(Deserialize)]
+struct LabelsOf {
+    #[serde(default)]
+    metadata: Option<MetaOf>,
+}
+
+#[derive(Deserialize)]
+struct MetaOf {
+    #[serde(default)]
+    labels: Option<std::collections::BTreeMap<String, String>>,
+}
+
+impl Obj {
+    pub fn new(raw: Box<str>, node: Option<Box<str>>) -> Obj {
+        Obj { raw, node, labels: std::sync::OnceLock::new(), tree: std::sync::OnceLock::new() }
+    }
+
+    pub fn value(&self) -> Value {
+        serde_json::from_str(&self.raw).unwrap_or(Value::Null)
+    }
+
+    /// `value`, parsed once and kept with the object: for the few kinds read on every request
+    /// (RBAC's roles and bindings), not for the many, whose trees are several times their text.
+    pub fn tree(&self) -> &Value {
+        self.tree.get_or_init(|| Box::new(self.value()))
+    }
+
+    /// Its labels, read once however many watches filter on them.
+    pub fn labels(&self) -> &[(Box<str>, Box<str>)] {
+        self.labels.get_or_init(|| {
+            let l = serde_json::from_str::<LabelsOf>(&self.raw).ok().and_then(|o| o.metadata?.labels).unwrap_or_default();
+            l.into_iter().map(|(k, v)| (k.into(), v.into())).collect()
+        })
+    }
+}
+
+pub type O = Arc<Obj>;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Kind {
+    Added,
+    Modified,
+    Deleted,
+}
+
+impl Kind {
+    pub fn name(self) -> &'static str {
+        match self {
+            Kind::Added => "ADDED",
+            Kind::Modified => "MODIFIED",
+            Kind::Deleted => "DELETED",
+        }
+    }
+}
+
+pub struct Event {
+    pub rv: u64,
+    pub kind: Kind,
+    pub key: Arc<str>,
+    /// The object after the change; for a deletion, as it was last.
+    pub obj: O,
+    /// The object before the change, for watchers whose selector it left or entered.
+    pub prev: Option<O>,
+    /// `obj` in protobuf, made by the first protobuf watcher and shared by the others.
+    pub proto: Arc<std::sync::OnceLock<Option<Box<[u8]>>>>,
+}
+
+pub struct Inner {
+    /// Keyed `resource/namespace/name`; the namespace is empty for cluster-scoped kinds.
+    objs: BTreeMap<Arc<str>, O>,
+    events: VecDeque<Event>,
+    /// When each event of the ring was made and the bytes of its objects; their sum.
+    event_meta: VecDeque<(std::time::Instant, usize)>,
+    event_bytes: usize,
+    /// The last version given out, and the last one on disk.
+    pub rv: u64,
+    pub durable: u64,
+    pending: Vec<u8>,
+    live_bytes: u64,
+    /// Uids whose dependents are to be orphaned rather than deleted with them.
+    pub orphans: HashSet<String>,
+    pub(crate) failed: Option<String>,
+    /// With a replicated control plane: the last Raft index applied (markers in the log).
+    pub raft_applied: u64,
+    /// A new log the committer is to start at this version (after a snapshot was restored).
+    rotate: Option<u64>,
+}
+
+/// What a batch goes through before it is written (a replicated control plane's leader puts it
+/// through Raft); an error stops this server, whose memory then holds what was not committed.
+pub type Replicate = Box<dyn Fn(&[u8]) -> Result<(), String> + Send + Sync>;
+
+pub struct Store {
+    replicate: std::sync::OnceLock<Replicate>,
+    inner: Mutex<Inner>,
+    /// Signalled when `durable` moves; watchers and controllers wait on it.
+    pub changed: Condvar,
+    work: Condvar,
+    dir: PathBuf,
+    /// The durable version again, for writers waiting on their own write: they wait
+    /// on a lock of their own, so a commit does not set them all upon `inner`.
+    on_disk: std::sync::atomic::AtomicU64,
+    disk_lock: Mutex<()>,
+    disk: Condvar,
+}
+
+/// The ring of recent events, for watches that resume from a resource version: at most
+/// EVENTS, and no older than EVENTS_AGE nor more than EVENTS_BYTES of objects (as etcd
+/// compacts its history every 5 minutes), but always the last EVENTS_MIN. A watch from an
+/// older version gets 410 Gone and lists again, as from Kubernetes.
+const EVENTS: usize = 100_000;
+const EVENTS_MIN: usize = 1_000;
+const EVENTS_AGE: std::time::Duration = std::time::Duration::from_secs(300);
+const EVENTS_BYTES: usize = 64 << 20;
+
+/// Where writers' time goes, for KIB_STORE_STATS: waiting for the lock, holding it, waiting for the log.
+struct Stats {
+    on: std::sync::atomic::AtomicBool,
+    n: std::sync::atomic::AtomicU64,
+    wait: std::sync::atomic::AtomicU64,
+    hold: std::sync::atomic::AtomicU64,
+    disk: std::sync::atomic::AtomicU64,
+}
+
+static STATS: Stats = Stats { on: std::sync::atomic::AtomicBool::new(false), n: std::sync::atomic::AtomicU64::new(0),
+    wait: std::sync::atomic::AtomicU64::new(0), hold: std::sync::atomic::AtomicU64::new(0), disk: std::sync::atomic::AtomicU64::new(0) };
+
+impl Stats {
+    fn add(&self, wait: Duration, hold: Duration, disk: Duration) {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.n.fetch_add(1, Relaxed);
+        self.wait.fetch_add(wait.as_nanos() as u64, Relaxed);
+        self.hold.fetch_add(hold.as_nanos() as u64, Relaxed);
+        self.disk.fetch_add(disk.as_nanos() as u64, Relaxed);
+    }
+
+    /// The averages since the last call, in microseconds.
+    fn take(&self) -> String {
+        use std::sync::atomic::Ordering::Relaxed;
+        let n = self.n.swap(0, Relaxed).max(1);
+        let us = |a: &std::sync::atomic::AtomicU64| a.swap(0, Relaxed) / n / 1000;
+        format!("{n} writes: lock wait {} us, held {} us, log wait {} us", us(&self.wait), us(&self.hold), us(&self.disk))
+    }
+}
+
+/// When a write counts as done: `fsync` (on disk, the default), `buffered` (in the
+/// kernel's cache, made durable every 100 ms: a crash of kib loses nothing, a crash of
+/// the machine at most the last 100 ms), `none` (never synced: for tests).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum LogSync {
+    Fsync,
+    Buffered,
+    None,
+}
+
+impl LogSync {
+    pub fn parse(s: &str) -> Option<LogSync> {
+        Some(match s {
+            "fsync" => LogSync::Fsync,
+            "buffered" => LogSync::Buffered,
+            "none" => LogSync::None,
+            _ => return None,
+        })
+    }
+}
+
+static LOG_SYNC: std::sync::OnceLock<LogSync> = std::sync::OnceLock::new();
+
+/// Sets how the state log syncs, once, before the store opens.
+pub fn set_log_sync(mode: LogSync) {
+    let _ = LOG_SYNC.set(mode);
+}
+
+fn log_sync() -> LogSync {
+    *LOG_SYNC.get().unwrap_or(&LogSync::Fsync)
+}
+
+#[derive(Deserialize)]
+struct Line<'a> {
+    #[serde(default)]
+    rv: u64,
+    /// A key with an escape in its JSON (a `"` or `\` in a name) is read too.
+    #[serde(default, borrow)]
+    k: Option<std::borrow::Cow<'a, str>>,
+    #[serde(default, borrow)]
+    o: Option<&'a RawValue>,
+    #[serde(default)]
+    end: Option<u64>,
+    /// A marker: the replicated log (Raft) applied up to this index.
+    #[serde(default)]
+    raft: Option<u64>,
+}
+
+#[derive(Deserialize)]
+struct NodeOf {
+    #[serde(default)]
+    spec: Option<SpecOf>,
+}
+
+#[derive(Deserialize)]
+struct SpecOf {
+    #[serde(default, rename = "nodeName")]
+    node_name: Option<String>,
+}
+
+/// An object's text made outside the store's lock, its resourceVersion still to fill in.
+pub struct Ready {
+    raw: String,
+    /// Where the stand-in for the version is in `raw`: found here, not under the lock.
+    at: Option<usize>,
+    node: Option<Box<str>>,
+}
+
+/// The stand-in for the version: random, so no object's own text can hold it; as a value, then as JSON text.
+fn mark() -> &'static (String, String) {
+    static M: std::sync::OnceLock<(String, String)> = std::sync::OnceLock::new();
+    M.get_or_init(|| {
+        let v = format!("\u{1}rv-{}", crate::util::hex(&crate::util::random(12)));
+        let text = Value::String(v.clone()).to_string();
+        (v, text)
+    })
+}
+
+/// Serializes `obj` for `put_ready`: the costly part of a write, done without the lock.
+pub fn ready(key: &str, obj: Value) -> Ready {
+    ready_of(key, obj).0
+}
+
+/// `ready`, and the object it was made of (the stand-in for its version still in it).
+fn ready_of(key: &str, mut obj: Value) -> (Ready, Value) {
+    obj["metadata"]["resourceVersion"] = Value::String(mark().0.clone());
+    let raw = obj.to_string();
+    (Ready { node: node_of(key, &obj), at: raw.find(mark().1.as_str()), raw }, obj)
+}
+
+fn node_of(key: &str, v: &Value) -> Option<Box<str>> {
+    if !key.starts_with("pods/") {
+        return None;
+    }
+    v["spec"]["nodeName"].as_str().filter(|n| !n.is_empty()).map(Into::into)
+}
+
+fn node_of_raw(key: &str, raw: &str) -> Option<Box<str>> {
+    if !key.starts_with("pods/") {
+        return None;
+    }
+    serde_json::from_str::<NodeOf>(raw).ok()?.spec?.node_name.filter(|n| !n.is_empty()).map(Into::into)
+}
+
+/// Writes through to `w`, hashing what passes (FNV-1a).
+struct Hashing<'w, W: Write> {
+    w: &'w mut W,
+    h: u64,
+}
+
+impl<W: Write> Write for Hashing<'_, W> {
+    fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+        let n = self.w.write(b)?;
+        self.h = b[..n].iter().fold(self.h, |h, x| (h ^ *x as u64).wrapping_mul(0x100000001b3));
+        Ok(n)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.w.flush()
+    }
+}
+
+/// One line of the log or of a snapshot, written straight to where it goes, with its hash.
+fn line(out: &mut impl Write, rv: u64, key: &str, raw: Option<&str>) -> io::Result<()> {
+    let mut hw = Hashing { w: out, h: 0xcbf29ce484222325 };
+    write!(hw, "{{\"rv\":{rv},\"k\":")?;
+    serde_json::to_writer(&mut hw, key)?;
+    hw.write_all(b",\"o\":")?;
+    hw.write_all(raw.unwrap_or("null").as_bytes())?;
+    let h = hw.h;
+    write!(out, ",\"c\":\"{h:016x}\"}}\n")
+}
+
+/// The marker of how far the replicated log is applied, with its hash.
+fn raft_line(out: &mut impl Write, index: u64) -> io::Result<()> {
+    let body = format!("{{\"raft\":{index}");
+    write!(out, "{body},\"c\":\"{:016x}\"}}\n", crate::util::fnv(body.as_bytes()))
+}
+
+/// Whether a line read back is whole: its hash, when it has one, is that of what precedes it.
+fn intact(l: &str) -> bool {
+    // A hashed line ends `,"c":"<16 hex>"}`; a line from before hashes ends with its object's
+    // `}}` or `null}`, never so (nor does the end marker).
+    let b = l.as_bytes();
+    let n = b.len();
+    let hashed = n >= 24 && &b[n - 24..n - 18] == b",\"c\":\"" && &b[n - 2..] == b"\"}" && b[n - 18..n - 2].iter().all(u8::is_ascii_hexdigit);
+    !hashed || format!("{:016x}", crate::util::fnv(&b[..n - 24])) == l[n - 18..n - 2]
+}
+
+/// The numbered files of one kind in the state directory, oldest first.
+fn numbered(dir: &Path, prefix: &str) -> Vec<(u64, PathBuf)> {
+    let mut out: Vec<(u64, PathBuf)> = fs::read_dir(dir).into_iter().flatten().flatten()
+        .filter_map(|e| {
+            let name = e.file_name().into_string().ok()?;
+            let n = name.strip_prefix(prefix)?.parse::<u64>().ok()?;
+            Some((n, e.path()))
+        })
+        .collect();
+    out.sort();
+    out
+}
+
+/// Reads a snapshot: its version, or why it cannot be read whole (a snapshot is renamed into
+/// place only once complete and synced, so a damaged one is damage, not a crash).
+fn read_snap(path: &Path, objs: &mut BTreeMap<Arc<str>, O>, raft: &mut u64) -> Result<u64, String> {
+    let f = File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut tmp = BTreeMap::new();
+    for (i, l) in BufReader::with_capacity(1 << 20, f).lines().enumerate() {
+        let bad = |why: &str| format!("{} line {}: {why}", path.display(), i + 1);
+        let l = l.map_err(|e| bad(&e.to_string()))?;
+        if !intact(&l) {
+            return Err(bad("its hash does not match"));
+        }
+        let line: Line = serde_json::from_str(&l).map_err(|e| bad(&e.to_string()))?;
+        if let Some(r) = line.raft {
+            *raft = r;
+        }
+        if let Some(end) = line.end {
+            *objs = tmp;
+            return Ok(end);
+        }
+        let (Some(k), Some(o)) = (line.k, line.o) else { continue };
+        let raw: Box<str> = o.get().into();
+        tmp.insert(Arc::from(&*k), {
+            let node = node_of_raw(&k, &raw);
+            Arc::new(Obj::new(raw, node))
+        });
+    }
+    Err(format!("{}: no end marker (cut short)", path.display()))
+}
+
+/// Applies a log on top of the objects: the last version seen, and the length of the log's
+/// whole lines. Only its last line may be damaged (cut short by a crash, so never
+/// acknowledged), and only in the last log (`last`); damage anywhere else is an error.
+fn replay(path: &Path, after: u64, objs: &mut BTreeMap<Arc<str>, O>, last: bool, raft: &mut u64) -> io::Result<(u64, u64)> {
+    let mut rv = after;
+    let text = fs::read(path)?;
+    let mut good = 0u64;
+    let mut at = 0usize;
+    while at < text.len() {
+        let end = text[at..].iter().position(|b| *b == b'\n').map(|i| at + i);
+        let l = &text[at..end.unwrap_or(text.len())];
+        let parsed = std::str::from_utf8(l).ok().filter(|l| intact(l)).and_then(|l| serde_json::from_str::<Line>(l).ok());
+        let Some(line) = parsed.filter(|_| end.is_some()) else {
+            let tail = end.is_none() || end == Some(text.len() - 1);
+            if tail && last {
+                break;
+            }
+            return Err(io::Error::other(format!("{}: damaged line at byte {at}; the state is not read further, nothing is started from less", path.display())));
+        };
+        at = end.map_or(text.len(), |e| e + 1);
+        good = at as u64;
+        if let Some(r) = line.raft {
+            *raft = (*raft).max(r);
+        }
+        let Some(k) = line.k else { continue };
+        if line.rv <= after {
+            continue;
+        }
+        rv = rv.max(line.rv);
+        match line.o.map(|o| o.get()).filter(|o| *o != "null") {
+            Some(o) => {
+                objs.insert(Arc::from(&*k), Arc::new(Obj::new(o.into(), node_of_raw(&k, o))));
+            }
+            None => {
+                objs.remove(&*k);
+            }
+        }
+    }
+    Ok((rv, good))
+}
+
+fn sync_dir(dir: &Path) {
+    if let Ok(d) = File::open(dir) {
+        let _ = d.sync_all();
+    }
+}
+
+/// Writes every object at version `rv` to `snap.rv`, then removes the files it makes useless.
+fn write_snap(dir: &Path, rv: u64, objs: &[(Arc<str>, O)], raft: u64) -> io::Result<()> {
+    let tmp = dir.join(format!("snap.{rv}.tmp"));
+    let mut f = BufWriter::with_capacity(1 << 20, File::create(&tmp)?);
+    for (k, o) in objs {
+        line(&mut f, rv, k, Some(&o.raw))?;
+    }
+    if raft > 0 {
+        raft_line(&mut f, raft)?;
+    }
+    f.write_all(format!("{{\"end\":{rv}}}\n").as_bytes())?;
+    let f = f.into_inner().map_err(|e| e.into_error())?;
+    f.sync_all()?;
+    fs::rename(&tmp, dir.join(format!("snap.{rv}")))?;
+    sync_dir(dir);
+    for (n, p) in numbered(dir, "snap.").into_iter().chain(numbered(dir, "log.")) {
+        if n < rv {
+            let _ = fs::remove_file(p);
+        }
+    }
+    Ok(())
+}
+
+impl Store {
+    /// Opens the state in `dir`, reading `legacy` (a v0 `state.jsonl`) first if it exists.
+    pub fn open(dir: &Path, legacy: Option<&Path>) -> io::Result<Arc<Store>> {
+        fs::create_dir_all(dir)?;
+        // One server per directory: two would interleave their logs. The lock is the process's,
+        // held as long as it lives (a store reopened by the same process keeps it).
+        {
+            use std::os::fd::AsRawFd;
+            static HELD: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+            let mut held = HELD.lock().unwrap_or_else(|e| e.into_inner());
+            let at = fs::canonicalize(dir)?;
+            if !held.contains(&at) {
+                let lock = OpenOptions::new().create(true).truncate(false).write(true).open(dir.join("lock"))?;
+                if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+                    return Err(io::Error::other(format!("{}: another kib server uses this state directory", dir.display())));
+                }
+                std::mem::forget(lock);
+                held.push(at);
+            }
+        }
+        let mut objs = BTreeMap::new();
+        let mut rv = 0;
+        let mut raft = 0u64;
+        // The newest snapshot: if it cannot be read whole, the store does not start (starting
+        // from the logs alone would lose all it held, and the nodes would then stop every pod).
+        if let Some((_, p)) = numbered(dir, "snap.").into_iter().next_back() {
+            rv = read_snap(&p, &mut objs, &mut raft).map_err(|e| io::Error::other(format!("{e}; the store does not start from less than it had (move the file away to start without it)")))?;
+        }
+        if let Some(l) = legacy.filter(|l| l.exists() && rv == 0) {
+            rv = replay(l, 0, &mut objs, true, &mut raft)?.0;
+        }
+        let base = rv;
+        let logs = numbered(dir, "log.");
+        let n = logs.len();
+        for (i, (_, p)) in logs.into_iter().enumerate() {
+            let (r, good) = replay(&p, base, &mut objs, i + 1 == n, &mut raft)?;
+            rv = rv.max(r);
+            // A last line cut short is cut off, so nothing is ever appended to it.
+            if fs::metadata(&p).is_ok_and(|m| m.len() > good) {
+                OpenOptions::new().write(true).open(&p).and_then(|f| f.set_len(good).and_then(|_| f.sync_all()))?;
+            }
+        }
+        // Start from a clean snapshot of what was read, so the next start has one file to read.
+        let all: Vec<(Arc<str>, O)> = objs.iter().map(|(k, o)| (k.clone(), o.clone())).collect();
+        write_snap(dir, rv, &all, raft)?;
+        if let Some(l) = legacy.filter(|l| l.exists()) {
+            match fs::rename(l, l.with_extension("jsonl.migrated")) {
+                Ok(()) => info!("store: {} migrated", l.display()),
+                Err(e) => warn!("store: {} read, but not renamed: {e}; it is read again at the next start", l.display()),
+            }
+        }
+        for (_, p) in numbered(dir, "snap.").into_iter().filter(|(n, _)| *n < rv) {
+            let _ = fs::remove_file(p);
+        }
+        let log = OpenOptions::new().create(true).append(true).open(dir.join(format!("log.{rv}")))?;
+        sync_dir(dir);
+        let live_bytes = objs.values().map(|o| o.raw.len() as u64).sum();
+        info!("store: {} objects ({} kB) at version {rv} in {}{}", objs.len(), live_bytes / 1024, dir.display(), if raft > 0 { format!(", raft applied up to {raft}") } else { String::new() });
+        let inner = Inner { objs, events: VecDeque::new(), event_meta: VecDeque::new(), event_bytes: 0, rv, durable: rv, pending: Vec::new(), live_bytes, orphans: HashSet::new(), failed: None, raft_applied: raft, rotate: None };
+        let st = Arc::new(Store { replicate: std::sync::OnceLock::new(), inner: Mutex::new(inner), changed: Condvar::new(), work: Condvar::new(), dir: dir.to_path_buf(),
+            on_disk: std::sync::atomic::AtomicU64::new(rv), disk_lock: Mutex::new(()), disk: Condvar::new() });
+        let s = st.clone();
+        std::thread::Builder::new().name("commit".into()).spawn(move || s.commit(log))?;
+        Ok(st)
+    }
+
+    pub fn lock(&self) -> MutexGuard<'_, Inner> {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The committer: writes what is pending, syncs it, tells everyone waiting.
+    fn commit(&self, mut log: File) {
+        // What the log holds: a failed write is cut back to it.
+        let mut log_bytes = log.metadata().map_or(0, |m| m.len());
+        let compacting = Arc::new(Mutex::new(()));
+        // KIB_STORE_STATS=1: every 5 s, how the log keeps up (for tuning).
+        let stats = std::env::var_os("KIB_STORE_STATS").is_some();
+        STATS.on.store(stats, std::sync::atomic::Ordering::Relaxed);
+        let (mut n, mut bytes, mut busy, mut since) = (0u64, 0u64, Duration::ZERO, std::time::Instant::now());
+        let mut last_sync = std::time::Instant::now();
+        // In buffered mode: written but not yet synced.
+        let mut dirty = false;
+        // The buffer of the batch before, given back to the writers: they then fill it
+        // without growing it, which they would do under the lock.
+        let mut spare: Vec<u8> = Vec::new();
+        loop {
+            let (mut buf, rv) = {
+                let mut g = self.lock();
+                while g.pending.is_empty() {
+                    if dirty {
+                        // Nothing new: what is written gets its sync within 100 ms all the same.
+                        let (ng, t) = self.work.wait_timeout(g, Duration::from_millis(100)).unwrap_or_else(|e| e.into_inner());
+                        g = ng;
+                        if t.timed_out() && g.pending.is_empty() {
+                            drop(g);
+                            match log.sync_data() {
+                                Ok(()) => {
+                                    dirty = false;
+                                    last_sync = std::time::Instant::now();
+                                }
+                                Err(e) => warn!("state log: sync: {e}; tried again"),
+                            }
+                            g = self.lock();
+                        }
+                    } else {
+                        g = self.work.wait(g).unwrap_or_else(|e| e.into_inner());
+                    }
+                }
+                // A snapshot restored: what follows goes into a log of its own, after it.
+                if let Some(at) = g.rotate.take() {
+                    match OpenOptions::new().create(true).append(true).open(self.dir.join(format!("log.{at}"))) {
+                        Ok(f) => {
+                            log = f;
+                            log_bytes = 0;
+                            sync_dir(&self.dir);
+                        }
+                        Err(e) => error!("new state log: {e}"),
+                    }
+                }
+                (std::mem::replace(&mut g.pending, std::mem::take(&mut spare)), g.rv)
+            };
+            // Replicated first (the leader's batches through Raft), then on this server's disk.
+            if let Some(r) = self.replicate.get() {
+                if let Err(e) = r(&buf) {
+                    error!("state log: the batch up to version {rv} was not replicated ({e}); this server stops, its memory holding what was not committed");
+                    std::process::exit(75);
+                }
+            }
+            let t = std::time::Instant::now();
+            let mode = log_sync();
+            let due = mode == LogSync::Buffered && last_sync.elapsed() >= Duration::from_millis(100);
+            let res = log.write_all(&buf).and_then(|_| if mode == LogSync::Fsync || due { log.sync_data() } else { Ok(()) });
+            if due {
+                last_sync = std::time::Instant::now();
+            }
+            dirty = mode == LogSync::Buffered && !due;
+            if stats {
+                (n, bytes, busy) = (n + 1, bytes + buf.len() as u64, busy + t.elapsed());
+                if since.elapsed() > Duration::from_secs(5) {
+                    info!("store: {n} commits, {} kB each, {:.2} ms each, log busy {:.0}%; {}", bytes / n.max(1) / 1024,
+                        busy.as_secs_f64() * 1e3 / n.max(1) as f64, busy.as_secs_f64() * 100.0 / since.elapsed().as_secs_f64(), STATS.take());
+                    (n, bytes, busy, since) = (0, 0, Duration::ZERO, std::time::Instant::now());
+                }
+            }
+            let mut g = self.lock();
+            match res {
+                Ok(()) => {
+                    log_bytes += buf.len() as u64;
+                    g.durable = rv;
+                    g.failed = None;
+                }
+                Err(e) => {
+                    // Nothing more is acknowledged until the disk takes writes again; what part
+                    // of the batch got written is cut off, so the batch is written again whole.
+                    let _ = log.set_len(log_bytes);
+                    error!("state log: {e}");
+                    g.failed = Some(e.to_string());
+                    let mut back = buf;
+                    back.extend_from_slice(&g.pending);
+                    g.pending = back;
+                    drop(g);
+                    std::thread::sleep(Duration::from_millis(500));
+                    continue;
+                }
+            }
+            // Written: the buffer goes back, unless a burst made it large.
+            if buf.capacity() <= 1 << 20 {
+                buf.clear();
+                spare = buf;
+            }
+            let big = log_bytes > (64 << 20).max(g.live_bytes);
+            let free = compacting.try_lock().is_ok();
+            // The snapshot and what is still pending are taken together: the old log then ends exactly at `at`.
+            let snapshot = (big && free).then(|| (g.rv, g.objs.iter().map(|(k, o)| (k.clone(), o.clone())).collect::<Vec<_>>(), std::mem::take(&mut g.pending), g.raft_applied));
+            let durable = g.durable;
+            let live = g.live_bytes;
+            drop(g);
+            self.on_disk(durable);
+            self.changed.notify_all();
+            if let Some((at, objs, tail, raft)) = snapshot {
+                info!("store: compacting at version {at}: the log is {} MB, {} objects ({} MB) live", log_bytes >> 20, objs.len(), live >> 20);
+                if let (false, Some(r)) = (tail.is_empty(), self.replicate.get()) {
+                    if let Err(e) = r(&tail) {
+                        error!("state log: the batch up to version {at} was not replicated ({e}); this server stops");
+                        std::process::exit(75);
+                    }
+                }
+                if !tail.is_empty() {
+                    if let Err(e) = log.write_all(&tail).and_then(|_| log.sync_data()) {
+                        // Put it back for the next round (what got written cut off); compaction waits.
+                        let _ = log.set_len(log_bytes);
+                        error!("state log: {e}");
+                        let mut g = self.lock();
+                        let mut back = tail;
+                        back.extend_from_slice(&g.pending);
+                        g.pending = back;
+                        continue;
+                    }
+                    self.lock().durable = at;
+                    self.on_disk(at);
+                    self.changed.notify_all();
+                }
+                match OpenOptions::new().create(true).append(true).open(self.dir.join(format!("log.{at}"))) {
+                    Ok(f) => {
+                        log = f;
+                        log_bytes = 0;
+                        sync_dir(&self.dir);
+                        let (dir, lock) = (self.dir.clone(), compacting.clone());
+                        std::thread::spawn(move || {
+                            let _held = lock.lock();
+                            let t = std::time::Instant::now();
+                            match write_snap(&dir, at, &objs, raft) {
+                                Ok(()) => debug!("store: the snapshot at version {at} written in {} ms", t.elapsed().as_millis()),
+                                Err(e) => error!("snapshot: {e}"),
+                            }
+                        });
+                    }
+                    Err(e) => error!("new state log: {e}"),
+                }
+            }
+        }
+    }
+
+    /// Blocks until version `rv` is on disk.
+    pub fn sync(&self, rv: u64) -> Result<(), String> {
+        use std::sync::atomic::Ordering::SeqCst;
+        if self.on_disk.load(SeqCst) >= rv {
+            return Ok(());
+        }
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let mut g = self.disk_lock.lock().unwrap_or_else(|e| e.into_inner());
+        while self.on_disk.load(SeqCst) < rv {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() {
+                drop(g);
+                return Err(self.lock().failed.clone().unwrap_or_else(|| "the state log is not keeping up".into()));
+            }
+            g = self.disk.wait_timeout(g, left).unwrap_or_else(|e| e.into_inner()).0;
+        }
+        Ok(())
+    }
+
+    /// Tells the writers waiting in `sync` that everything up to `rv` is on disk.
+    fn on_disk(&self, rv: u64) {
+        self.on_disk.fetch_max(rv, std::sync::atomic::Ordering::SeqCst);
+        let _g = self.disk_lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.disk.notify_all();
+    }
+
+    pub fn get(&self, key: &str) -> Option<O> {
+        self.lock().objs.get(key).cloned()
+    }
+}
+
+impl Inner {
+    pub fn get(&self, key: &str) -> Option<&O> {
+        self.objs.get(key)
+    }
+
+    pub fn value(&self, key: &str) -> Option<Value> {
+        self.objs.get(key).map(|o| o.value())
+    }
+
+    pub fn contains(&self, key: &str) -> bool {
+        self.objs.contains_key(key)
+    }
+
+    #[cfg(test)]
+    pub fn len(&self) -> usize {
+        self.objs.len()
+    }
+
+    pub fn list<'a>(&'a self, prefix: &'a str) -> impl Iterator<Item = (&'a Arc<str>, &'a O)> + 'a {
+        self.list_after(prefix, "")
+    }
+
+    /// Objects under `prefix` with keys after `after`, in key order.
+    pub fn list_after<'a>(&'a self, prefix: &'a str, after: &'a str) -> impl Iterator<Item = (&'a Arc<str>, &'a O)> + 'a {
+        use std::ops::Bound::{Excluded, Included, Unbounded};
+        let start = if after.is_empty() { Included(prefix) } else { Excluded(after) };
+        self.objs.range::<str, _>((start, Unbounded)).take_while(move |(k, _)| k.starts_with(prefix))
+    }
+
+    fn record(&mut self, kind: Kind, key: Arc<str>, obj: O, prev: Option<O>) {
+        let raw = (kind != Kind::Deleted).then(|| &*obj.raw);
+        // Into memory: it cannot fail. Room for the whole line first, not found by doubling.
+        self.pending.reserve(key.len() + raw.map_or(4, str::len) + 48);
+        let _ = line(&mut self.pending, self.rv, &key, raw);
+        let bytes = obj.raw.len() + prev.as_ref().map_or(0, |p| p.raw.len());
+        self.events.push_back(Event { rv: self.rv, kind, key, obj, prev, proto: Arc::default() });
+        self.event_meta.push_back((std::time::Instant::now(), bytes));
+        self.event_bytes += bytes;
+        while let Some(&(at, b)) = self.event_meta.front() {
+            let n = self.events.len();
+            if !(n > EVENTS || (n > EVENTS_MIN && (self.event_bytes > EVENTS_BYTES || at.elapsed() > EVENTS_AGE))) {
+                break;
+            }
+            self.events.pop_front();
+            self.event_meta.pop_front();
+            self.event_bytes -= b;
+        }
+    }
+
+    /// Stores `obj` under `key` at the next version; returns the stored text and its version.
+    pub fn put(&mut self, key: &str, obj: Value) -> (O, u64) {
+        self.put_ready(key, ready(key, obj))
+    }
+
+    /// Stores an object made ready by `ready`, outside the lock: only its version is filled in here.
+    pub fn put_ready(&mut self, key: &str, r: Ready) -> (O, u64) {
+        self.rv += 1;
+        // The version takes the stand-in's place in the text itself: no search and no copy
+        // of the object here, where every other writer waits.
+        let mut raw = r.raw;
+        if let Some(at) = r.at {
+            raw.replace_range(at..at + mark().1.len(), &format!("\"{}\"", self.rv));
+        }
+        let o = Arc::new(Obj::new(raw.into(), r.node));
+        let k: Arc<str> = Arc::from(key);
+        self.live_bytes += o.raw.len() as u64;
+        let prev = self.objs.insert(k.clone(), o.clone());
+        if let Some(p) = &prev {
+            self.live_bytes -= p.raw.len() as u64;
+        }
+        let kind = if prev.is_some() { Kind::Modified } else { Kind::Added };
+        self.record(kind, k, o.clone(), prev);
+        (o, self.rv)
+    }
+
+    /// `put`, giving the object back as it is now stored (its version filled in) instead of
+    /// its text: for a caller that goes on with it, which would else parse what was just written.
+    pub fn put_back(&mut self, key: &str, obj: Value) -> (Value, u64) {
+        let (r, mut obj) = ready_of(key, obj);
+        let (_, rv) = self.put_ready(key, r);
+        obj["metadata"]["resourceVersion"] = Value::String(rv.to_string());
+        (obj, rv)
+    }
+
+    pub fn del(&mut self, key: &str) -> Option<(Value, u64)> {
+        let v = self.objs.get(key)?.value();
+        self.del_parsed(key, v).ok()
+    }
+
+    /// `del`, for a caller that holds the object parsed already, as it is stored: it is not
+    /// parsed again here. The object is given back untouched if nothing is stored under the key.
+    pub fn del_parsed(&mut self, key: &str, mut v: Value) -> Result<(Value, u64), Value> {
+        let Some((k, old)) = self.objs.remove_entry(key) else { return Err(v) };
+        self.live_bytes -= old.raw.len() as u64;
+        self.rv += 1;
+        v["metadata"]["resourceVersion"] = Value::String(self.rv.to_string());
+        let o = Arc::new(Obj::new(v.to_string().into(), old.node.clone()));
+        self.record(Kind::Deleted, k, o, Some(old));
+        Ok((v, self.rv))
+    }
+
+    /// A batch of the log, as another server wrote it (the leader's, replicated): each line
+    /// applied at its own version, with the events watchers get, and written to this store's
+    /// own log as it was. Lines at or below the current version are skipped (already here);
+    /// a damaged line stops the batch with an error, nothing after it applied.
+    pub fn apply_replicated(&mut self, batch: &[u8]) -> Result<u64, String> {
+        for l in batch.split(|b| *b == b'\n').filter(|l| !l.is_empty()) {
+            let text = std::str::from_utf8(l).map_err(|e| e.to_string())?;
+            if !intact(text) {
+                return Err("a replicated line's hash does not match".into());
+            }
+            let line: Line = serde_json::from_str(text).map_err(|e| format!("a replicated line: {e}"))?;
+            let Some(k) = line.k else { continue };
+            if line.rv <= self.rv {
+                continue;
+            }
+            trace!("store: replicated {k} at {}", line.rv);
+            self.rv = line.rv;
+            match line.o.map(|o| o.get()).filter(|o| *o != "null") {
+                Some(raw) => {
+                    let o = Arc::new(Obj::new(raw.into(), node_of_raw(&k, raw)));
+                    let key: Arc<str> = Arc::from(&*k);
+                    self.live_bytes += o.raw.len() as u64;
+                    let prev = self.objs.insert(key.clone(), o.clone());
+                    if let Some(p) = &prev {
+                        self.live_bytes -= p.raw.len() as u64;
+                    }
+                    let kind = if prev.is_some() { Kind::Modified } else { Kind::Added };
+                    self.record(kind, key, o, prev);
+                }
+                None => {
+                    // A deletion: the event carries the object as it was, at this version.
+                    let Some((key, old)) = self.objs.remove_entry(&*k) else { continue };
+                    self.live_bytes -= old.raw.len() as u64;
+                    let mut v = old.value();
+                    v["metadata"]["resourceVersion"] = Value::String(self.rv.to_string());
+                    let o = Arc::new(Obj::new(v.to_string().into(), old.node.clone()));
+                    self.record(Kind::Deleted, key, o, Some(old));
+                }
+            }
+        }
+        Ok(self.rv)
+    }
+
+    /// The replicated log applied up to `index`: a marker in this store's log, read back on start.
+    pub fn mark_applied(&mut self, index: u64) {
+        if index > self.raft_applied {
+            self.raft_applied = index;
+            let _ = raft_line(&mut self.pending, index);
+        }
+    }
+
+    /// Every object at the current version, with the applied index: a snapshot to send to a
+    /// server that is too far behind (the same lines as a snap.N file).
+    pub fn snapshot_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(self.live_bytes as usize + self.objs.len() * 64);
+        for (k, o) in &self.objs {
+            let _ = line(&mut out, self.rv, k, Some(&o.raw));
+        }
+        let _ = raft_line(&mut out, self.raft_applied);
+        let _ = writeln!(out, "{{\"end\":{}}}", self.rv);
+        out
+    }
+
+    /// The events after `rv` that are on disk; `None` if the oldest kept is already past it.
+    pub fn since(&self, rv: u64) -> Option<impl Iterator<Item = &Event>> {
+        let first = self.events.front().map_or(self.rv + 1, |e| e.rv);
+        if rv + 1 < first && rv < self.durable {
+            return None;
+        }
+        let skip = (rv + 1).saturating_sub(first) as usize;
+        let durable = self.durable;
+        Some(self.events.iter().skip(skip).take_while(move |e| e.rv <= durable))
+    }
+
+    /// Tells the committer there is something to write.
+    pub fn kick(&self, st: &Store) {
+        if !self.pending.is_empty() {
+            st.work.notify_one();
+        }
+    }
+}
+
+impl Store {
+    /// Makes every batch go through `f` before it is written (once).
+    pub fn set_replicate(&self, f: Replicate) {
+        let _ = self.replicate.set(f);
+    }
+
+    /// Replaces the whole state with a snapshot of another server's (`snapshot_bytes`): written
+    /// as this store's snapshot and synced, then taken in; watchers start over (their history is
+    /// gone: they get 410 Gone and list again). The committer's next log starts after it.
+    pub fn restore(&self, bytes: &[u8]) -> Result<u64, String> {
+        let mut objs = BTreeMap::new();
+        let mut raft = 0;
+        let tmp = self.dir.join("restore.tmp");
+        fs::write(&tmp, bytes).map_err(|e| e.to_string())?;
+        let rv = read_snap(&tmp, &mut objs, &mut raft)?;
+        let snap = self.dir.join(format!("snap.{rv}"));
+        File::open(&tmp).and_then(|f| f.sync_all()).map_err(|e| e.to_string())?;
+        fs::rename(&tmp, &snap).map_err(|e| e.to_string())?;
+        sync_dir(&self.dir);
+        let mut g = self.lock();
+        g.live_bytes = objs.values().map(|o| o.raw.len() as u64).sum();
+        g.objs = objs;
+        g.events.clear();
+        g.event_meta.clear();
+        g.event_bytes = 0;
+        g.pending.clear();
+        g.rv = rv;
+        g.durable = rv;
+        g.raft_applied = raft;
+        g.rotate = Some(rv);
+        drop(g);
+        for (n, p) in numbered(&self.dir, "snap.").into_iter().chain(numbered(&self.dir, "log.")) {
+            if n < rv {
+                let _ = fs::remove_file(p);
+            }
+        }
+        self.on_disk(rv);
+        self.changed.notify_all();
+        self.work.notify_one();
+        info!("store: restored from a snapshot at version {rv} ({} kB), raft applied up to {raft}; watchers start over", bytes.len() / 1024);
+        Ok(rv)
+    }
+
+    /// Takes the lock, runs `f`, wakes the committer and waits until what `f` wrote is on disk.
+    pub fn write<T>(&self, f: impl FnOnce(&mut Inner) -> T) -> Result<T, String> {
+        let t0 = std::time::Instant::now();
+        let mut g = self.lock();
+        let t1 = std::time::Instant::now();
+        let before = g.rv;
+        let out = f(&mut g);
+        let rv = g.rv;
+        g.kick(self);
+        drop(g);
+        let t2 = std::time::Instant::now();
+        if rv != before {
+            if let Err(e) = self.sync(rv) {
+                debug!("store: version {rv} not on disk: {e}");
+                return Err(e);
+            }
+        }
+        if STATS.on.load(std::sync::atomic::Ordering::Relaxed) {
+            STATS.add(t1 - t0, t2 - t1, t2.elapsed());
+        }
+        Ok(out)
+    }
+
+    /// Like `write`, without waiting for the disk: for controllers, whose writes watchers see once durable.
+    pub fn write_async<T>(&self, f: impl FnOnce(&mut Inner) -> T) -> T {
+        let mut g = self.lock();
+        let out = f(&mut g);
+        g.kick(self);
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn tmp() -> PathBuf {
+        let d = std::env::temp_dir().join(format!("kib-store-{}", crate::util::hex(&crate::util::random(6))));
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn damage_is_refused_and_a_cut_tail_cut_off() {
+        let d = tmp();
+        let st = Store::open(&d, None).unwrap();
+        st.write(|g| {
+            for i in 0..20 {
+                g.put(&format!("configmaps/default/c{i}"), json!({"metadata": {"name": format!("c{i}")}, "data": {"c": "x"}}));
+            }
+            // A key needing escapes survives too.
+            g.put("events/default/a\"b", json!({"metadata": {"name": "a\"b"}}));
+        }).unwrap();
+        drop(st);
+        // Reopened: a snapshot of everything; a byte of it changed refuses the start.
+        let st = Store::open(&d, None).unwrap();
+        assert_eq!(st.lock().len(), 21);
+        drop(st);
+        let (_, snap) = numbered(&d, "snap.").pop().unwrap();
+        let mut b = fs::read(&snap).unwrap();
+        let i = b.windows(3).position(|w| w == b"c10").unwrap();
+        b[i + 1] = b'9';
+        fs::write(&snap, &b).unwrap();
+        let err = Store::open(&d, None).err().unwrap().to_string();
+        assert!(err.contains("does not match") && err.contains("does not start from less"), "{err}");
+        // Put back, then a log whose last line is cut short: dropped, and cut off the file.
+        b[i + 1] = b'1';
+        fs::write(&snap, &b).unwrap();
+        let rv: u64 = snap.extension().map_or(0, |_| 0) + snap.file_name().unwrap().to_string_lossy().trim_start_matches("snap.").parse::<u64>().unwrap();
+        let log = d.join(format!("log.{rv}"));
+        let mut text = Vec::new();
+        line(&mut text, rv + 1, "configmaps/default/new", Some(r#"{"metadata":{"name":"new"}}"#)).unwrap();
+        text.extend_from_slice(br#"{"rv":99,"k":"configmaps/default/torn","o":{"meta"#);
+        fs::write(&log, &text).unwrap();
+        let st = Store::open(&d, None).unwrap();
+        assert!(st.get("configmaps/default/new").is_some() && st.get("configmaps/default/torn").is_none());
+        assert_eq!(st.lock().len(), 22);
+        drop(st);
+        // Damage in the middle of a log is refused.
+        let (_, snap) = numbered(&d, "snap.").pop().unwrap();
+        let rv: u64 = snap.file_name().unwrap().to_string_lossy().trim_start_matches("snap.").parse().unwrap();
+        let mut text = b"{\"rv\":1,garbage\n".to_vec();
+        line(&mut text, rv + 1, "configmaps/default/z", Some("{}")).unwrap();
+        fs::write(d.join(format!("log.{rv}")), &text).unwrap();
+        assert!(Store::open(&d, None).err().unwrap().to_string().contains("damaged line"));
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn a_snapshot_with_its_applied_index_restores_another_store() {
+        let (a, b) = (tmp(), tmp());
+        let one = Store::open(&a, None).unwrap();
+        one.write(|g| {
+            for i in 0..5 {
+                g.put(&format!("configmaps/default/c{i}"), json!({"metadata": {"name": format!("c{i}")}}));
+            }
+            g.mark_applied(42);
+        }).unwrap();
+        let bytes = one.lock().snapshot_bytes();
+        let two = Store::open(&b, None).unwrap();
+        two.write(|g| g.put("configmaps/default/old", json!({"metadata": {"name": "old"}}))).unwrap();
+        assert_eq!(two.restore(&bytes).unwrap(), 5);
+        {
+            let g = two.lock();
+            assert_eq!((g.len(), g.raft_applied, g.rv), (5, 42, 5));
+            assert!(g.get("configmaps/default/old").is_none());
+        }
+        // Written after it, and all of it there again on reopening.
+        two.write(|g| {
+            g.put("configmaps/default/new", json!({"metadata": {"name": "new"}}));
+            g.mark_applied(43);
+        }).unwrap();
+        drop((one, two));
+        let again = Store::open(&b, None).unwrap();
+        let g = again.lock();
+        assert_eq!((g.len(), g.raft_applied, g.rv), (6, 43, 6));
+        drop(g);
+        let _ = (fs::remove_dir_all(&a), fs::remove_dir_all(&b));
+    }
+
+    #[test]
+    fn a_replicated_batch_is_applied_as_written() {
+        let (a, b) = (tmp(), tmp());
+        let leader = Store::open(&a, None).unwrap();
+        let follower = Store::open(&b, None).unwrap();
+        leader.write(|g| {
+            g.put("configmaps/default/x", json!({"metadata": {"name": "x"}, "data": {"k": "1"}}));
+            g.put("pods/default/p", json!({"metadata": {"name": "p"}, "spec": {"nodeName": "n1"}}));
+            g.del("configmaps/default/x");
+        }).unwrap();
+        drop(leader);
+        let batch = fs::read(a.join("log.0")).unwrap();
+        let rv = follower.write(|g| g.apply_replicated(&batch)).unwrap().unwrap();
+        assert_eq!(rv, 3);
+        assert_eq!(fs::read(b.join("log.0")).unwrap(), batch, "the follower's log is the leader's");
+        let g = follower.lock();
+        assert!(g.get("configmaps/default/x").is_none());
+        assert_eq!(g.get("pods/default/p").unwrap().node.as_deref(), Some("n1"));
+        let kinds: Vec<(u64, Kind)> = g.since(0).unwrap().map(|e| (e.rv, e.kind)).collect();
+        assert_eq!(kinds, vec![(1, Kind::Added), (2, Kind::Added), (3, Kind::Deleted)]);
+        drop(g);
+        // Again: nothing applied twice.
+        assert_eq!(follower.write(|g| g.apply_replicated(&batch)).unwrap().unwrap(), 3);
+        let _ = (fs::remove_dir_all(&a), fs::remove_dir_all(&b));
+    }
+
+    #[test]
+    fn writes_survive_reopening_and_compaction() {
+        let d = tmp();
+        let st = Store::open(&d, None).unwrap();
+        st.write(|g| {
+            g.put("pods/default/a", json!({"metadata": {"name": "a"}, "spec": {"nodeName": "n1"}}));
+            g.put("pods/default/b", json!({"metadata": {"name": "b"}}));
+            g.del("pods/default/b");
+        }).unwrap();
+        assert_eq!(st.lock().durable, 3);
+        assert_eq!(st.get("pods/default/a").unwrap().node.as_deref(), Some("n1"));
+        drop(st);
+        let st = Store::open(&d, None).unwrap();
+        let g = st.lock();
+        assert_eq!((g.rv, g.len()), (3, 1));
+        assert_eq!(g.value("pods/default/a").unwrap()["metadata"]["resourceVersion"], "1");
+        assert_eq!(g.get("pods/default/a").unwrap().node.as_deref(), Some("n1"));
+        drop(g);
+        assert_eq!(numbered(&d, "snap.").len(), 1);
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn the_version_takes_its_place_in_the_text_the_log_and_the_snapshot() {
+        let d = tmp();
+        let st = Store::open(&d, None).unwrap();
+        let (a, b) = st.write(|g| {
+            let a = g.put("configmaps/default/a", json!({"data": {"resourceVersion": "x"}, "metadata": {"name": "a", "resourceVersion": "old"}})).0;
+            let b = g.put_ready("pods/default/p", ready("pods/default/p", json!({"metadata": {"name": "p"}, "spec": {"nodeName": "n1"}}))).0;
+            g.del("pods/default/p");
+            (a, b)
+        }).unwrap();
+        let cm = r#"{"data":{"resourceVersion":"x"},"metadata":{"name":"a","resourceVersion":"1"}}"#;
+        let pod = r#"{"metadata":{"name":"p","resourceVersion":"2"},"spec":{"nodeName":"n1"}}"#;
+        assert_eq!((&*a.raw, &*b.raw, b.node.as_deref()), (cm, pod, Some("n1")));
+        let l = |rv: u64, k: &str, o: Option<&str>| {
+            let body = format!("{{\"rv\":{rv},\"k\":\"{k}\",\"o\":{}", o.unwrap_or("null"));
+            format!("{body},\"c\":\"{:016x}\"}}\n", crate::util::fnv(body.as_bytes()))
+        };
+        let log = format!("{}{}{}", l(1, "configmaps/default/a", Some(cm)), l(2, "pods/default/p", Some(pod)), l(3, "pods/default/p", None));
+        assert_eq!(fs::read_to_string(d.join("log.0")).unwrap(), log);
+        // A second batch, into the buffer the first one left.
+        st.write(|g| g.put("pods/default/q", json!({"metadata": {}}))).unwrap();
+        assert_eq!(fs::read_to_string(d.join("log.0")).unwrap(), format!("{log}{}", l(4, "pods/default/q", Some(r#"{"metadata":{"resourceVersion":"4"}}"#))));
+        st.write(|g| g.del("pods/default/q")).unwrap();
+        drop(st);
+        Store::open(&d, None).unwrap();
+        assert_eq!(fs::read_to_string(d.join("snap.5")).unwrap(), format!("{}{{\"end\":5}}\n", l(5, "configmaps/default/a", Some(cm))));
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn an_object_parsed_is_stored_and_removed_without_parsing_it_again() {
+        let d = tmp();
+        let st = Store::open(&d, None).unwrap();
+        st.write(|g| {
+            let (v, rv) = g.put_back("pods/default/r", json!({"metadata": {"name": "r", "resourceVersion": "old"}, "spec": {"nodeName": "n1", "n": [1, -2, 1.5, 1e30, 2.0]}}));
+            assert_eq!((Some(&v), rv, g.get("pods/default/r").unwrap().node.as_deref()), (g.value("pods/default/r").as_ref(), g.rv, Some("n1")));
+            assert_eq!(g.del_parsed("pods/default/nope", json!({"a": 1})), Err(json!({"a": 1})));
+            let mut last = v.clone();
+            last["metadata"]["resourceVersion"] = json!("2");
+            assert_eq!(g.del_parsed("pods/default/r", v), Ok((last.clone(), 2)));
+            assert!(!g.contains("pods/default/r") && g.del("pods/default/r").is_none());
+            let e = g.events.back().unwrap();
+            assert_eq!((e.kind, e.obj.value(), e.obj.node.as_deref(), e.prev.as_ref().map(|p| p.value()["metadata"]["resourceVersion"].clone())), (Kind::Deleted, last, Some("n1"), Some(json!("1"))));
+        }).unwrap();
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn events_are_seen_once_durable_and_expire() {
+        let d = tmp();
+        let st = Store::open(&d, None).unwrap();
+        st.write(|g| {
+            for i in 0..5 {
+                g.put(&format!("pods/default/p{i}"), json!({"metadata": {}}));
+            }
+        }).unwrap();
+        let g = st.lock();
+        assert_eq!(g.since(0).unwrap().count(), 5);
+        assert_eq!(g.since(3).unwrap().map(|e| e.rv).collect::<Vec<_>>(), vec![4, 5]);
+        drop(g);
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn a_legacy_state_file_is_migrated() {
+        let d = tmp();
+        let legacy = d.join("state.jsonl");
+        fs::write(&legacy, "{\"rv\":4,\"k\":\"namespaces//default\",\"o\":{\"metadata\":{\"name\":\"default\"}}}\n{\"rv\":5,\"k\":\"x\",\"o\"").unwrap();
+        let st = Store::open(&d.join("state"), Some(&legacy)).unwrap();
+        assert_eq!(st.lock().rv, 4);
+        assert!(st.get("namespaces//default").is_some());
+        fs::remove_dir_all(&d).unwrap();
+    }
+}

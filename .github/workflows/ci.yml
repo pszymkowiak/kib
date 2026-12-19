@@ -1,0 +1,134 @@
+# Every push and pull request: build, unit tests, static binaries for x86_64 and arm64,
+# the macOS build (client and control plane) run against itself,
+# a 3-node cluster in Docker with the pod smoke test. Nightly (or by hand): the Kubernetes
+# conformance suite against that cluster.
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: "0 2 * * *"
+  workflow_dispatch:
+    inputs:
+      conformance:
+        description: "Run the conformance suite"
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+      - uses: Swatinem/rust-cache@v2
+      - name: Unit tests
+        run: cargo test --locked
+      - name: install.sh is POSIX sh
+        run: shellcheck -s sh install.sh
+      - name: Static binary (x86_64)
+        run: cargo build --release --locked --target x86_64-unknown-linux-musl
+      - name: Size
+        run: |
+          size=$(stat -c %s target/x86_64-unknown-linux-musl/release/kib)
+          echo "kib: $size bytes" | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kib-linux-amd64
+          path: target/x86_64-unknown-linux-musl/release/kib
+
+  arm64:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-unknown-linux-musl
+      - uses: Swatinem/rust-cache@v2
+      - name: Zig as the cross C compiler (ring and mimalloc have C)
+        run: |
+          pip install ziglang
+          cargo install --locked cargo-zigbuild
+      - name: Static binary (arm64)
+        run: cargo zigbuild --release --locked --target aarch64-unknown-linux-musl
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kib-linux-arm64
+          path: target/aarch64-unknown-linux-musl/release/kib
+
+  # The node needs Linux; on macOS kib is the client and the control plane. Built natively,
+  # then a server on loopback, a ConfigMap applied and read back, and the node refused.
+  macos:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build, tests compiled
+        run: cargo build --release --locked && cargo test --release --locked --no-run
+      - name: Client and control plane on macOS
+        run: |
+          kib=target/release/kib
+          "$kib" version
+          if "$kib" node 2>err; then exit 1; fi
+          grep 'needs Linux' err
+          dir=$(mktemp -d)
+          "$kib" server --dir "$dir" --listen 127.0.0.1:18080 --log-sync none > "$dir/server.log" 2>&1 &
+          for _ in $(seq 50); do curl -sf http://127.0.0.1:18080/healthz && break; sleep 0.2; done
+          printf 'apiVersion: v1\nkind: ConfigMap\nmetadata: {name: mac}\ndata: {k: v}\n' > "$dir/cm.yaml"
+          "$kib" convert -f "$dir/cm.yaml" --to toon
+          "$kib" apply -f "$dir/cm.yaml" --server http://127.0.0.1:18080
+          curl -sf http://127.0.0.1:18080/api/v1/namespaces/default/configmaps/mac | grep '"k": *"v"'
+          "$kib" tui --server http://127.0.0.1:18080 --once pods
+          kill %1
+
+  cluster:
+    needs: test
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+      - uses: Swatinem/rust-cache@v2
+      - uses: azure/setup-kubectl@v4
+      - name: A 3-node kib cluster in Docker
+        run: hack/cluster.sh up 3
+      - name: Pod smoke test (init containers, volumes, probes, exec)
+        run: KUBECONFIG=$PWD/.kib/kubeconfig hack/smoke.sh
+      - name: Logs on failure
+        if: failure()
+        run: for c in kib-1 kib-2 kib-3; do echo "== $c"; docker logs "$c" 2>&1 | tail -100; done
+
+  conformance:
+    if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.conformance)
+    needs: test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+      - uses: Swatinem/rust-cache@v2
+      - uses: azure/setup-kubectl@v4
+      - run: hack/cluster.sh up 3
+      - name: Kubernetes conformance (e2e [Conformance])
+        run: PROCS=8 TIMEOUT=5h hack/conformance.sh | tail -5 | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: conformance
+          path: |
+            .kib/conformance/*.xml
+            .kib/conformance/failed.txt

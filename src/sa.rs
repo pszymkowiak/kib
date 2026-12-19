@@ -1,0 +1,166 @@
+//! Service account tokens, as the API server issues and checks them: JWTs signed with the
+//! server's key (ES256, kept in its state directory), bound to a service account and
+//! optionally a pod, with an audience and an expiry; TokenRequest, TokenReview, the
+//! OIDC discovery document and its JWKS (/.well-known/openid-configuration, /openid/v1/jwks).
+use ring::rand::SystemRandom;
+use ring::signature::{EcdsaKeyPair, KeyPair, UnparsedPublicKey, ECDSA_P256_SHA256_FIXED, ECDSA_P256_SHA256_FIXED_SIGNING};
+use serde_json::{json, Value};
+use std::path::Path;
+use std::sync::OnceLock;
+
+/// Who issues: the name pods reach the API server by, as kubeadm sets it.
+pub const ISSUER: &str = "https://kubernetes.default.svc.cluster.local";
+
+struct Key {
+    pair: EcdsaKeyPair,
+    kid: String,
+}
+
+static KEY: OnceLock<Key> = OnceLock::new();
+
+/// The server's signing key: read from `dir/sa.key` (PKCS#8), made there the first time.
+pub fn init(dir: &Path) -> Result<(), String> {
+    init_at(&dir.join("sa.key"))
+}
+
+/// `init` with the key at this path (`--service-account-key-file`): the servers of a
+/// replicated control plane share one, so each takes the tokens of the others.
+pub fn init_at(path: &Path) -> Result<(), String> {
+    let path = path.to_path_buf();
+    let rng = SystemRandom::new();
+    let pkcs8 = match std::fs::read(&path) {
+        Ok(b) => b,
+        Err(_) => {
+            let doc = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng).map_err(|_| "cannot make a signing key")?;
+            let b = doc.as_ref().to_vec();
+            std::fs::write(&path, &b).map_err(|e| format!("{}: {e}", path.display()))?;
+            let _ = std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o600));
+            b
+        }
+    };
+    let pair = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &pkcs8, &rng).map_err(|_| format!("{}: not an ES256 key", path.display()))?;
+    let kid = b64url(&crate::util::sha1(pair.public_key().as_ref()));
+    let _ = KEY.set(Key { pair, kid });
+    Ok(())
+}
+
+fn b64url(b: &[u8]) -> String {
+    crate::util::b64(b).trim_end_matches('=').replace('+', "-").replace('/', "_")
+}
+
+fn unb64url(s: &str) -> Option<Vec<u8>> {
+    let mut t = s.replace('-', "+").replace('_', "/");
+    while t.len() % 4 != 0 {
+        t.push('=');
+    }
+    crate::util::unb64(&t)
+}
+
+/// What a token is bound to.
+pub struct Binding<'a> {
+    pub namespace: &'a str,
+    pub account: &'a str,
+    pub account_uid: &'a str,
+    pub pod: Option<(&'a str, &'a str)>,
+    pub node: Option<(&'a str, &'a str)>,
+    /// A token kept in a Secret (kubernetes.io/service-account-token): valid while it is.
+    pub secret: Option<(&'a str, &'a str)>,
+}
+
+/// A signed token for the service account; its expiry (unix seconds).
+pub fn issue(b: &Binding, audiences: &[String], seconds: i64) -> Result<(String, i64), String> {
+    let key = KEY.get().ok_or("the API server has no service account key")?;
+    let now = crate::util::unix();
+    let exp = now + seconds;
+    let mut k8s = json!({"namespace": b.namespace, "serviceaccount": {"name": b.account, "uid": b.account_uid}});
+    if let Some((name, uid)) = b.pod {
+        k8s["pod"] = json!({"name": name, "uid": uid});
+    }
+    if let Some((name, uid)) = b.node {
+        k8s["node"] = json!({"name": name, "uid": uid});
+    }
+    if let Some((name, uid)) = b.secret {
+        k8s["secret"] = json!({"name": name, "uid": uid});
+    }
+    let claims = json!({"iss": ISSUER, "sub": format!("system:serviceaccount:{}:{}", b.namespace, b.account), "aud": audiences,
+        "exp": exp, "iat": now, "nbf": now, "jti": crate::util::uid(), "kubernetes.io": k8s});
+    let head = json!({"alg": "ES256", "typ": "JWT", "kid": key.kid});
+    let signing = format!("{}.{}", b64url(head.to_string().as_bytes()), b64url(claims.to_string().as_bytes()));
+    let sig = key.pair.sign(&SystemRandom::new(), signing.as_bytes()).map_err(|_| "cannot sign")?;
+    Ok((format!("{signing}.{}", b64url(sig.as_ref())), exp))
+}
+
+/// The claims of a token this server signed, still valid; None otherwise.
+pub fn verify(token: &str) -> Option<Value> {
+    let key = KEY.get()?;
+    let mut parts = token.split('.');
+    let (h, c, sig) = (parts.next()?, parts.next()?, parts.next()?);
+    if parts.next().is_some() {
+        return None;
+    }
+    let public = UnparsedPublicKey::new(&ECDSA_P256_SHA256_FIXED, key.pair.public_key().as_ref());
+    public.verify(format!("{h}.{c}").as_bytes(), &unb64url(sig)?).ok()?;
+    let claims: Value = serde_json::from_slice(&unb64url(c)?).ok()?;
+    let now = crate::util::unix();
+    (claims["iss"] == ISSUER && claims["exp"].as_i64().map_or(false, |e| e > now) && claims["nbf"].as_i64().map_or(true, |n| n <= now + 60)).then_some(claims)
+}
+
+/// The audiences a token's claims name (one string or a list).
+pub fn audiences(claims: &Value) -> Vec<String> {
+    match &claims["aud"] {
+        Value::String(a) => vec![a.clone()],
+        v => v.as_array().into_iter().flatten().filter_map(|a| a.as_str().map(String::from)).collect(),
+    }
+}
+
+/// The user a token's claims name, as TokenReview reports it.
+pub fn user(claims: &Value) -> Value {
+    let k = &claims["kubernetes.io"];
+    let ns = k["namespace"].as_str().unwrap_or("");
+    let mut extra = json!({});
+    if let Some(p) = k["pod"].as_object() {
+        extra["authentication.kubernetes.io/pod-name"] = json!([p.get("name")]);
+        extra["authentication.kubernetes.io/pod-uid"] = json!([p.get("uid")]);
+    }
+    if let Some(n) = k["node"].as_object() {
+        extra["authentication.kubernetes.io/node-name"] = json!([n.get("name")]);
+        extra["authentication.kubernetes.io/node-uid"] = json!([n.get("uid")]);
+    }
+    extra["authentication.kubernetes.io/credential-id"] = json!([format!("JTI={}", claims["jti"].as_str().unwrap_or(""))]);
+    json!({"username": claims["sub"], "uid": k["serviceaccount"]["uid"], "groups": ["system:serviceaccounts", format!("system:serviceaccounts:{ns}"), "system:authenticated"], "extra": extra})
+}
+
+pub fn discovery() -> Value {
+    json!({"issuer": ISSUER, "jwks_uri": format!("{ISSUER}/openid/v1/jwks"), "response_types_supported": ["id_token"],
+        "subject_types_supported": ["public"], "id_token_signing_alg_values_supported": ["ES256"]})
+}
+
+pub fn jwks() -> Value {
+    let Some(key) = KEY.get() else { return json!({"keys": []}) };
+    // An uncompressed P-256 point: 0x04, then x and y.
+    let p = key.pair.public_key().as_ref();
+    json!({"keys": [{"use": "sig", "kty": "EC", "kid": key.kid, "crv": "P-256", "alg": "ES256", "x": b64url(&p[1..33]), "y": b64url(&p[33..65])}]})
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tokens_round_trip() {
+        let dir = std::env::temp_dir().join(format!("kib-sa-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        init(&dir).unwrap();
+        let b = Binding { namespace: "ns", account: "default", account_uid: "u1", pod: Some(("p", "u2")), node: None, secret: None };
+        let (t, exp) = issue(&b, &["api".to_string()], 600).unwrap();
+        assert!(exp > crate::util::unix());
+        let c = verify(&t).unwrap();
+        assert_eq!(c["sub"], "system:serviceaccount:ns:default");
+        assert_eq!(user(&c)["extra"]["authentication.kubernetes.io/pod-name"], json!(["p"]));
+        let mut bad = t.clone();
+        bad.push('x');
+        assert!(verify(&bad).is_none());
+        assert_eq!(jwks()["keys"][0]["crv"], "P-256");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

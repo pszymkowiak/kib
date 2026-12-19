@@ -1,0 +1,9 @@
+name: kib-gcp
+description: A kib cluster on Google Cloud (control plane behind a passthrough NLB, nodes in a regional MIG). See ../../README.md.
+runtime:
+  name: nodejs
+  options:
+    typescript: true
+config:
+  gcp:region:
+    value: europe-west1
