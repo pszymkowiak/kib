@@ -1,0 +1,18 @@
+[Unit]
+Description=kib node agent (runs this machine's pods)
+Documentation=https://github.com/pszymkowiak/kib
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStart=/usr/bin/kib node --config /etc/kib/node.toon
+Restart=always
+RestartSec=2
+LimitNOFILE=1048576
+# Pods keep running when the agent restarts: it takes them back.
+KillMode=process
+Delegate=yes
+StateDirectory=kib
+
+[Install]
+WantedBy=multi-user.target

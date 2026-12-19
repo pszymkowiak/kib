@@ -1,0 +1,295 @@
+# A kib cluster on Google Cloud: the control plane on 1, 3 or 5 VMs (Raft) behind an external
+# passthrough Network Load Balancer, the nodes in a regional Managed Instance Group that
+# installs kib at boot. The cluster's CA, token and service-account key are made by the first
+# server and kept in Secret Manager. See ../../README.md.
+
+terraform {
+  required_version = ">= 1.5"
+  required_providers {
+    google = {
+      source  = "hashicorp/google"
+      version = "~> 6.0"
+    }
+  }
+}
+
+provider "google" {
+  project = var.project
+  region  = var.region
+}
+
+locals {
+  server_ips = [for i in range(var.servers) : cidrhost(var.subnet_cidr, 10 + i)]
+  raft_peers = var.servers > 1 ? join(",", [for i, ip in local.server_ips : "${i + 1}=${ip}:6443"]) : ""
+  pod_cidr   = "${var.pod_network}.0.0/16"
+  secrets    = ["ca-crt", "token", "ca-key", "sa-key"]
+  common = {
+    KIB_CLOUD         = "gcp"
+    KIB_CLUSTER       = var.name
+    KIB_VERSION       = var.kib_version
+    KIB_SHA256        = var.kib_sha256
+    KIB_DOWNLOAD_URL  = var.kib_download_url
+    KIB_POD_NETWORK   = var.pod_network
+    KIB_SERVERS       = join(",", local.server_ips)
+    KIB_PROJECT       = var.project
+    KIB_SECRET_PREFIX = "${var.name}-"
+    # A deleted VM gets about 90 s of shutdown.
+    KIB_DRAIN_TIMEOUT = "60"
+  }
+  lib      = file("${path.module}/../../cloud-init/lib.sh")
+  image    = "ubuntu-os-cloud/ubuntu-2404-lts-amd64"
+  ssh_keys = var.ssh_public_key == "" ? {} : { ssh-keys = "ubuntu:${var.ssh_public_key}" }
+}
+
+# The network: each VM gets a /24 of the pods' secondary range as an alias IP range (its pod
+# network, routed to it by the VPC); no public address, outbound through Cloud NAT.
+resource "google_compute_network" "main" {
+  name                    = var.name
+  auto_create_subnetworks = false
+}
+
+resource "google_compute_subnetwork" "main" {
+  name          = var.name
+  network       = google_compute_network.main.id
+  region        = var.region
+  ip_cidr_range = var.subnet_cidr
+  secondary_ip_range {
+    range_name    = "pods"
+    ip_cidr_range = local.pod_cidr
+  }
+}
+
+resource "google_compute_router" "main" {
+  name    = var.name
+  network = google_compute_network.main.id
+  region  = var.region
+}
+
+resource "google_compute_router_nat" "main" {
+  name                               = var.name
+  router                             = google_compute_router.main.name
+  region                             = var.region
+  nat_ip_allocate_option             = "AUTO_ONLY"
+  source_subnetwork_ip_ranges_to_nat = "ALL_SUBNETWORKS_ALL_IP_RANGES"
+}
+
+resource "google_compute_firewall" "internal" {
+  name          = "${var.name}-internal"
+  network       = google_compute_network.main.id
+  source_ranges = [var.subnet_cidr, local.pod_cidr]
+  target_tags   = [var.name]
+  allow {
+    protocol = "all"
+  }
+}
+
+# The API from api_allowed_cidrs (the load balancer keeps the client's address) and from
+# Google's health checks.
+resource "google_compute_firewall" "api" {
+  name          = "${var.name}-api"
+  network       = google_compute_network.main.id
+  source_ranges = concat(var.api_allowed_cidrs, ["35.191.0.0/16", "209.85.152.0/22", "209.85.204.0/22"])
+  target_tags   = ["${var.name}-server"]
+  allow {
+    protocol = "tcp"
+    ports    = ["6443"]
+  }
+}
+
+resource "google_compute_firewall" "ssh" {
+  count         = length(var.ssh_allowed_cidrs) > 0 ? 1 : 0
+  name          = "${var.name}-ssh"
+  network       = google_compute_network.main.id
+  source_ranges = var.ssh_allowed_cidrs
+  target_tags   = [var.name]
+  allow {
+    protocol = "tcp"
+    ports    = ["22"]
+  }
+}
+
+# The secrets, empty: server 1 adds their versions.
+resource "google_secret_manager_secret" "kib" {
+  for_each  = toset(local.secrets)
+  secret_id = "${var.name}-${each.value}"
+  replication {
+    auto {}
+  }
+}
+
+# Identities: servers read and add to the four secrets; nodes read the CA certificate and the
+# token only.
+resource "google_service_account" "server" {
+  account_id   = "${var.name}-server"
+  display_name = "kib control plane"
+}
+
+resource "google_service_account" "node" {
+  account_id   = "${var.name}-node"
+  display_name = "kib node"
+}
+
+resource "google_secret_manager_secret_iam_member" "server" {
+  for_each  = { for p in setproduct(local.secrets, ["roles/secretmanager.secretAccessor", "roles/secretmanager.secretVersionAdder"]) : "${p[0]} ${p[1]}" => p }
+  secret_id = google_secret_manager_secret.kib[each.value[0]].id
+  role      = each.value[1]
+  member    = "serviceAccount:${google_service_account.server.email}"
+}
+
+resource "google_secret_manager_secret_iam_member" "node" {
+  for_each  = toset(["ca-crt", "token"])
+  secret_id = google_secret_manager_secret.kib[each.value].id
+  role      = "roles/secretmanager.secretAccessor"
+  member    = "serviceAccount:${google_service_account.node.email}"
+}
+
+# The control plane: fixed private addresses (the Raft members and the nodes name them).
+resource "google_compute_instance" "server" {
+  count          = var.servers
+  name           = "${var.name}-server-${count.index + 1}"
+  zone           = var.zone
+  machine_type   = var.server_type
+  can_ip_forward = true
+  tags           = [var.name, "${var.name}-server"]
+  boot_disk {
+    initialize_params {
+      image = local.image
+      size  = 30
+      type  = "pd-balanced"
+    }
+  }
+  network_interface {
+    subnetwork = google_compute_subnetwork.main.id
+    network_ip = local.server_ips[count.index]
+    alias_ip_range {
+      ip_cidr_range         = "/24"
+      subnetwork_range_name = "pods"
+    }
+  }
+  service_account {
+    email  = google_service_account.server.email
+    scopes = ["cloud-platform"]
+  }
+  metadata = merge(local.ssh_keys, {
+    user-data = join("\n", [
+      "#!/bin/bash",
+      join("\n", [for k, v in merge(local.common, {
+        KIB_RAFT_ID    = tostring(count.index + 1)
+        KIB_RAFT_PEERS = local.raft_peers
+        KIB_API_HOST   = google_compute_address.api.address
+      }) : "${k}='${v}'"]),
+      local.lib,
+      file("${path.module}/../../cloud-init/server.sh"),
+    ])
+  })
+  # The state is on this disk: a new image or boot script does not replace a server.
+  lifecycle {
+    ignore_changes = [metadata["user-data"], boot_disk[0].initialize_params[0].image]
+  }
+  depends_on = [google_secret_manager_secret_iam_member.server, google_compute_router_nat.main]
+}
+
+# The API's load balancer, for clients (kubectl); nodes talk to the servers directly.
+resource "google_compute_address" "api" {
+  name   = "${var.name}-api"
+  region = var.region
+}
+
+resource "google_compute_instance_group" "servers" {
+  name      = "${var.name}-servers"
+  zone      = var.zone
+  instances = google_compute_instance.server[*].self_link
+}
+
+resource "google_compute_region_health_check" "api" {
+  name   = "${var.name}-api"
+  region = var.region
+  tcp_health_check {
+    port = 6443
+  }
+}
+
+resource "google_compute_region_backend_service" "api" {
+  name                  = "${var.name}-api"
+  region                = var.region
+  protocol              = "TCP"
+  load_balancing_scheme = "EXTERNAL"
+  health_checks         = [google_compute_region_health_check.api.id]
+  backend {
+    group          = google_compute_instance_group.servers.id
+    balancing_mode = "CONNECTION"
+  }
+}
+
+resource "google_compute_forwarding_rule" "api" {
+  name                  = "${var.name}-api"
+  region                = var.region
+  ip_address            = google_compute_address.api.address
+  ip_protocol           = "TCP"
+  ports                 = ["6443"]
+  load_balancing_scheme = "EXTERNAL"
+  backend_service       = google_compute_region_backend_service.api.id
+}
+
+# The nodes: identical VMs from a template, kib installed at boot.
+resource "google_compute_instance_template" "node" {
+  name_prefix    = "${var.name}-node-"
+  machine_type   = var.node_type
+  can_ip_forward = true
+  tags           = [var.name]
+  disk {
+    source_image = local.image
+    disk_size_gb = 30
+    disk_type    = "pd-balanced"
+    boot         = true
+    auto_delete  = true
+  }
+  network_interface {
+    subnetwork = google_compute_subnetwork.main.id
+    alias_ip_range {
+      ip_cidr_range         = "/24"
+      subnetwork_range_name = "pods"
+    }
+  }
+  service_account {
+    email  = google_service_account.node.email
+    scopes = ["cloud-platform"]
+  }
+  metadata = merge(local.ssh_keys, {
+    user-data = join("\n", [
+      "#!/bin/bash",
+      join("\n", [for k, v in local.common : "${k}='${v}'"]),
+      local.lib,
+      file("${path.module}/../../cloud-init/node.sh"),
+    ])
+  })
+  lifecycle {
+    create_before_destroy = true
+  }
+}
+
+resource "google_compute_region_instance_group_manager" "nodes" {
+  name               = "${var.name}-nodes"
+  region             = var.region
+  base_instance_name = "${var.name}-node"
+  version {
+    instance_template = google_compute_instance_template.node.id
+  }
+  depends_on = [google_compute_instance.server, google_secret_manager_secret_iam_member.node]
+}
+
+# The group's own scaling, on its average CPU: kib has no cluster autoscaler (pending pods
+# do not add nodes).
+resource "google_compute_region_autoscaler" "nodes" {
+  name   = "${var.name}-nodes"
+  region = var.region
+  target = google_compute_region_instance_group_manager.nodes.id
+  autoscaling_policy {
+    min_replicas    = var.nodes_min
+    max_replicas    = var.nodes_max
+    cooldown_period = 180
+    cpu_utilization {
+      target = var.cpu_target / 100
+    }
+  }
+}

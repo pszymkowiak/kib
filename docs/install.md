@@ -1,0 +1,120 @@
+# Installing kib
+
+`install.sh`, at the root of the repository, installs kib the way the k3s or rustup
+scripts do, on Debian, Ubuntu, Fedora, RHEL, Rocky, Alma, openSUSE, Alpine and Arch, x86_64
+or aarch64:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/pszymkowiak/kib/main/install.sh | sudo sh
+```
+
+or from a checkout: `sudo sh install.sh`. With no setting it makes a working single-host
+cluster (the control plane and a node on this machine, the API on `127.0.0.1:6443`) and ends
+with the command to use it:
+
+```sh
+sudo kubectl --kubeconfig /etc/kib/admin.kubeconfig get nodes
+```
+
+## What it does
+
+Every step is printed as it runs; `--dry-run` prints them (the files' content too, secrets
+excepted) and changes nothing:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/pszymkowiak/kib/main/install.sh | sh -s -- --dry-run
+```
+
+1. Refuses to set up a node where kubelet runs (`systemctl is-active kubelet`, or a kubelet
+   process): two node agents would fight over the same pods, their network and volumes, and
+   `kib node` refuses as well. `KIB_TAKE_OVER=1` writes `take-over: true` in `node.toon`
+   (`kib node --take-over`) instead.
+2. Installs what the node calls, with the distribution's package manager: `crun`, `iproute2`
+   (`iproute` on Fedora/RHEL), `iptables`, and `openssl` for `KIB_TLS=self-signed`.
+   `KIB_SKIP_DEPS=1` installs nothing and prints the command that would.
+3. Reads the latest release from the GitHub API (or takes `KIB_VERSION`), downloads
+   `kib-<version>-linux-<arch>.tar.gz`, `SHA256SUMS` and `SHA256SUMS.sig` from it. It checks
+   the signature of `SHA256SUMS` with the release key (Ed25519, the key kib's self-update uses,
+   [update.md](update.md)), then the archive's checksum, and refuses to install on a bad
+   signature, a checksum mismatch, or a missing `SHA256SUMS`. The signature check needs
+   OpenSSL 3, and releases before 0.5.46 are unsigned: then only the checksum is verified, and
+   the script warns so. A release built without CI may have no
+   arm64 archive: the script says so, with what the release has.
+4. Installs `/usr/local/bin/kib` (`KIB_BIN_DIR`), by moving a new file over the old one.
+5. Writes `/etc/kib/kib.toon` and `/etc/kib/node.toon` (the files the packages ship, see
+   [packaging](../packaging/README.md)) and the units `kib-server` and `kib-node` in
+   `/etc/systemd/system`, with `ExecStart` pointing at the installed binary. An existing
+   `*.toon` is kept: `KIB_RECONFIGURE=1` replaces it (the old one saved as `.bak`).
+6. Enables and starts the units (or restarts them, to run the new binary), unless
+   `KIB_NO_START=1` or systemd does not run (then it prints the commands to run).
+7. Writes `/etc/kib/admin.kubeconfig` (mode 600) for this host's API.
+
+Nothing is sent anywhere but the requests to GitHub for the release.
+
+## Settings
+
+All are environment variables, all optional. With `curl … | sudo sh`, put them after `sudo`:
+`curl … | sudo KIB_ROLE=server KIB_TLS=self-signed sh`.
+
+| Variable | Default | |
+|---|---|---|
+| `KIB_ROLE` | `serve` | `serve`: control plane and node on this host; `server`: control plane only; `node`: join a control plane |
+| `KIB_VERSION` | latest | a release, `0.5.36` or `v0.5.36` |
+| `KIB_BIN_DIR` | `/usr/local/bin` | where the binary goes |
+| `KIB_SKIP_DEPS` | | `1`: install no package, only say what lacks |
+| `KIB_ISCSI` | | `1`: also install and start `iscsid` (`open-iscsi`), for CSI drivers such as Longhorn |
+| `KIB_NO_START` | | `1`: write everything, start nothing |
+| `KIB_RECONFIGURE` | | `1`: replace existing `/etc/kib/*.toon` |
+| `KIB_TAKE_OVER` | | `1`: set up the node although kubelet runs here |
+| `KIB_TLS` | | `self-signed`: listen on `0.0.0.0:6443` with TLS and a token (server, serve) |
+| `KIB_SANS` | | more names or addresses for the server certificate, comma-separated |
+| `KIB_SERVER` | | node: the control plane's URL, required |
+| `KIB_TOKEN`, `KIB_TOKEN_FILE` | | node: the server's token (its `/etc/kib/token`) |
+| `KIB_CA`, `KIB_CA_FILE` | | node: the CA of the server's certificate, PEM or its base64 |
+| `KIB_NODE_NAME` | the hostname | node name |
+| `KIB_NODE_ADDRESS` | this host's address toward the server | the address the node reports |
+| `KIB_GITHUB_TOKEN` | | only while the repository is private: a token for the API and the download |
+| `KIB_REPO` | `pszymkowiak/kib` | another fork's releases |
+
+## A cluster of several machines
+
+kib refuses to serve its API beyond loopback without TLS and a token (anyone who reaches it
+could run code on the host). `KIB_TLS=self-signed` makes both with openssl in `/etc/kib`:
+a CA (`ca.pem`, kept on later runs so the nodes keep trusting it), a server certificate for
+the host's names and addresses plus `KIB_SANS`, and a token. On the first machine:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/pszymkowiak/kib/main/install.sh | sudo KIB_TLS=self-signed sh
+```
+
+It ends with the exact command a node joins with (it holds the token: keep it secret):
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/pszymkowiak/kib/main/install.sh | sudo KIB_ROLE=node KIB_SERVER=https://192.168.1.10:6443 KIB_TOKEN=… KIB_CA=… KIB_VERSION=0.5.36 sh
+```
+
+A node without `KIB_SERVER` is refused; with an `https://` server it needs the token. Without
+a CA it checks the server's certificate against the system's CAs (a certificate of your own,
+from a public CA).
+
+A server installed without TLS is opened later with
+`KIB_TLS=self-signed KIB_RECONFIGURE=1`. With a certificate of your own, set `tls-cert`,
+`tls-key` and `token-file` in `/etc/kib/kib.toon` instead.
+
+## Uninstall
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/pszymkowiak/kib/main/install.sh | sudo sh -s -- --uninstall
+```
+
+(or `KIB_UNINSTALL=1`) stops and removes the units, the binary and `/etc/kib`. It keeps
+`/var/lib/kib` (the state, images and pod data) and the pods' containers, which outlive the
+node agent: `KIB_PURGE=1` also stops those, unmounts what is mounted under `/var/lib/kib`,
+deletes it, and removes the pods' network namespaces and the `kib0` bridge. The iptables nat
+chains `KIB-SERVICES`, `KIB-DNS` and `KIB-HOSTPORTS` stay until reboot.
+
+## Packages
+
+The same units and configuration come as `.deb`, `.rpm`, `.apk` and Arch packages, in signed
+APT and YUM repositories, and as a Homebrew formula: see [packaging](../packaging/README.md).
+They install the binary in `/usr/bin` and start nothing.

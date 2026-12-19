@@ -1,0 +1,774 @@
+//! Pulls a container image from its registry and unpacks it into one
+//! directory, built once per image reference and shared read-only, as the
+//! lower layer of an overlay, by every pod that uses it.
+use crate::{client, util};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use std::fs;
+use std::cell::RefCell;
+use std::io::{self, BufRead, Read};
+use std::path::{Component, Path, PathBuf};
+
+type R<T> = Result<T, String>;
+
+fn e(x: impl std::fmt::Display) -> String {
+    x.to_string()
+}
+
+const MANIFESTS: &str = "application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json";
+
+struct Registry {
+    host: String,
+    repo: String,
+    /// The Authorization header, once the registry asked for one.
+    auth: Option<String>,
+    /// `user:password` for this registry, from the pod's pull secrets.
+    login: Option<String>,
+}
+
+/// A registry's credentials, from a pull secret: its host (as the secret names it, without
+/// scheme or path) and `user:password`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Cred {
+    pub host: String,
+    pub login: String,
+}
+
+/// Registries reached over plain HTTP (`--insecure-registries`), besides localhost.
+static INSECURE: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+
+pub fn set_insecure(hosts: Vec<String>) {
+    let _ = INSECURE.set(hosts);
+}
+
+/// Registries containerd reaches over plain HTTP, as its hosts.toml files say
+/// (`/etc/containerd/certs.d/<host>/hosts.toml` with `server = "http://..."`): a node taken
+/// over from kubelet pulls from them as it did.
+pub fn containerd_http_hosts(dir: &std::path::Path) -> Vec<String> {
+    let mut out = Vec::new();
+    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let Ok(toml) = std::fs::read_to_string(e.path().join("hosts.toml")) else { continue };
+        let http = toml.lines().map(str::trim).any(|l| {
+            let v = l.strip_prefix("server").map(|r| r.trim_start().trim_start_matches('=').trim().trim_matches('"'));
+            v.is_some_and(|v| v.starts_with("http://"))
+        });
+        if http {
+            out.push(e.file_name().to_string_lossy().to_ascii_lowercase());
+        }
+    }
+    out.sort();
+    out
+}
+
+/// A host as a pull secret's key names it: `https://index.docker.io/v1/`, `ghcr.io`, `r.lan:5000`.
+fn host_of(key: &str) -> String {
+    let h = key.split("://").last().unwrap_or(key).split('/').next().unwrap_or("").to_ascii_lowercase();
+    match h.as_str() {
+        "index.docker.io" | "docker.io" => "registry-1.docker.io".into(),
+        _ => h,
+    }
+}
+
+/// The credentials of pull secrets (kubernetes.io/dockerconfigjson or dockercfg), in order.
+pub fn creds(secrets: &[Value]) -> Vec<Cred> {
+    let mut out = Vec::new();
+    for sec in secrets {
+        let decoded = |k: &str| sec["data"][k].as_str().and_then(util::unb64).and_then(|b| serde_json::from_slice::<Value>(&b).ok());
+        let auths = match decoded(".dockerconfigjson") {
+            Some(c) => c["auths"].clone(),
+            None => decoded(".dockercfg").unwrap_or(Value::Null),
+        };
+        for (k, v) in auths.as_object().into_iter().flatten() {
+            let login = match (v["username"].as_str(), v["password"].as_str()) {
+                (Some(u), Some(p)) if !u.is_empty() => Some(format!("{u}:{p}")),
+                _ => v["auth"].as_str().and_then(util::unb64).and_then(|b| String::from_utf8(b).ok()).filter(|l| l.contains(':')),
+            };
+            if let Some(login) = login {
+                out.push(Cred { host: host_of(k), login });
+            }
+        }
+    }
+    out
+}
+
+impl Registry {
+    /// GET under `/v2/<repo>/`, answering the registry's challenge: Basic with the pod's
+    /// credentials, or Bearer with a pull token (asked with them, or anonymously).
+    fn get(&mut self, path: &str, accept: &str) -> R<(client::Response, client::Reader)> {
+        let plain = self.host.starts_with("localhost") || self.host.starts_with("127.") || INSECURE.get().is_some_and(|l| l.iter().any(|h| *h == self.host));
+        let url = format!("{}://{}/v2/{}/{path}", if plain { "http" } else { "https" }, self.host, self.repo);
+        for _ in 0..2 {
+            let mut hs = vec![("Accept", accept)];
+            if let Some(a) = &self.auth {
+                hs.push(("Authorization", a.as_str()));
+            }
+            let (resp, body) = client::get(&url, &hs).map_err(|x| format!("{url}: {x}"))?;
+            debug!("registry {}: GET /v2/{}/{path}: HTTP {}", self.host, self.repo, resp.status);
+            match resp.status {
+                200..=299 => return Ok((resp, body)),
+                401 if self.auth.is_none() => {
+                    let h = resp.header("www-authenticate").unwrap_or("").to_string();
+                    let basic = self.login.as_ref().map(|l| format!("Basic {}", util::b64(l.as_bytes())));
+                    if h.to_ascii_lowercase().starts_with("basic") {
+                        debug!("registry {}: basic auth asked, {}", self.host, if basic.is_some() { "with the pod's pull secret" } else { "and no pull secret" });
+                        self.auth = Some(basic.ok_or(format!("{url}: the registry asks for credentials, and the pod's pull secrets have none for {}", self.host))?);
+                        continue;
+                    }
+                    let field = |k: &str| h.split(&format!("{k}=\"")).nth(1).and_then(|x| x.split('"').next()).unwrap_or("").to_string();
+                    let scope = format!("repository:{}:pull", self.repo);
+                    let realm = format!("{}?service={}&scope={}", field("realm"), client::q(&field("service")), client::q(&scope));
+                    let mut th = Vec::new();
+                    if let Some(b) = &basic {
+                        th.push(("Authorization", b.as_str()));
+                    }
+                    let (r, b) = client::get(&realm, &th).map_err(|x| format!("registry token: {x}"))?;
+                    // The realm without its query: the scope is in the line above, never a secret.
+                    debug!("registry {}: token from {}: HTTP {}{}", self.host, field("realm"), r.status, if basic.is_some() { " (with the pod's pull secret)" } else { "" });
+                    if r.status != 200 {
+                        return Err(format!("registry token: HTTP {}{}", r.status, if basic.is_some() { " (with the pod's pull secret)" } else { "" }));
+                    }
+                    let t = json(b)?;
+                    let token = t["token"].as_str().or(t["access_token"].as_str()).ok_or("the registry gave no token")?;
+                    self.auth = Some(format!("Bearer {token}"));
+                }
+                401 if self.login.is_none() => return Err(format!("{url}: unauthorized (no pull secret for {})", self.host)),
+                code => return Err(format!("{url}: HTTP {code}")),
+            }
+        }
+        Err(format!("{url}: unauthorized"))
+    }
+}
+
+fn json(mut r: client::Reader) -> R<Value> {
+    let mut b = Vec::new();
+    r.read_to_end(&mut b).map_err(e)?;
+    serde_json::from_slice(&b).map_err(e)
+}
+
+/// Registry host, repository and tag or digest of an image reference, with Docker Hub's defaults.
+fn parse(image: &str) -> (String, String, String) {
+    let (name, reference) = match (image.rsplit_once('@'), image.rsplit_once(':')) {
+        // name:tag@digest: the digest says which image; the tag is only a label then.
+        (Some((n, digest)), _) => (n.rsplit_once(':').filter(|(_, t)| !t.contains('/')).map_or(n, |(n, _)| n), digest),
+        (None, Some((n, tag))) if !tag.contains('/') => (n, tag),
+        _ => (image, "latest"),
+    };
+    let (host, repo) = match name.split_once('/') {
+        Some((h, r)) if h.contains('.') || h.contains(':') || h == "localhost" => (h, r.to_string()),
+        _ => ("docker.io", name.to_string()),
+    };
+    let (host, repo) = match host {
+        "docker.io" if repo.contains('/') => ("registry-1.docker.io", repo),
+        "docker.io" => ("registry-1.docker.io", format!("library/{repo}")),
+        h => (h, repo),
+    };
+    (host.to_string(), repo, reference.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hard_links_inside_the_image() {
+        let d = std::env::temp_dir().join(format!("kib-links-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        let root = fs::canonicalize(&d).unwrap();
+        let mut b = tar::Builder::new(Vec::new());
+        let file = |b: &mut tar::Builder<Vec<u8>>, p: &str, body: &[u8]| {
+            let mut h = tar::Header::new_gnu();
+            h.set_size(body.len() as u64);
+            h.set_mode(0o644);
+            // The test's own user: owners are kept, and only root may give files away.
+            h.set_uid(unsafe { libc::getuid() } as u64);
+            h.set_gid(unsafe { libc::getgid() } as u64);
+            h.set_mtime(0);
+            h.set_entry_type(tar::EntryType::Regular);
+            b.append_data(&mut h, p, body).unwrap();
+        };
+        let link = |b: &mut tar::Builder<Vec<u8>>, p: &str, to: &str| {
+            let mut h = tar::Header::new_gnu();
+            h.set_size(0);
+            h.set_mode(0o644);
+            // The test's own user: owners are kept, and only root may give files away.
+            h.set_uid(unsafe { libc::getuid() } as u64);
+            h.set_gid(unsafe { libc::getgid() } as u64);
+            h.set_mtime(0);
+            h.set_entry_type(tar::EntryType::Link);
+            b.append_link(&mut h, p, to).unwrap();
+        };
+        file(&mut b, "etc/terminfo/v/vt200", b"vt");
+        // Its directory not listed (the tar has none for it), the target absolute: in the image.
+        link(&mut b, "etc/terminfo/w/vt220", "/etc/terminfo/v/vt200");
+        link(&mut b, "etc/terminfo/v/vt102", "etc/terminfo/v/vt200");
+        // Out of the image: left out, by its target, or through a symlink the image planted.
+        link(&mut b, "etc/escape", "../../../etc/hostname");
+        let outside = std::env::temp_dir().join(format!("kib-links-out-{}", std::process::id()));
+        fs::create_dir_all(&outside).unwrap();
+        let mut h = tar::Header::new_gnu();
+        h.set_size(0);
+        h.set_mode(0o777);
+        h.set_uid(unsafe { libc::getuid() } as u64);
+        h.set_gid(unsafe { libc::getgid() } as u64);
+        h.set_mtime(0);
+        h.set_entry_type(tar::EntryType::Symlink);
+        b.append_link(&mut h, "etc/out", &outside).unwrap();
+        link(&mut b, "etc/out/planted", "etc/terminfo/v/vt200");
+        let data = b.into_inner().unwrap();
+        let digest = format!("sha256:{}", util::hex(&Sha256::digest(&data)));
+        layer(&data[..], &digest, &root).unwrap();
+        assert_eq!(fs::read(root.join("etc/terminfo/w/vt220")).unwrap(), b"vt");
+        assert_eq!(fs::read(root.join("etc/terminfo/v/vt102")).unwrap(), b"vt");
+        use std::os::unix::fs::MetadataExt;
+        assert_eq!(fs::metadata(root.join("etc/terminfo/w/vt220")).unwrap().ino(), fs::metadata(root.join("etc/terminfo/v/vt200")).unwrap().ino());
+        assert!(fs::symlink_metadata(root.join("etc/escape")).is_err());
+        assert!(fs::symlink_metadata(outside.join("planted")).is_err(), "nothing made outside the image");
+        fs::remove_dir_all(&outside).unwrap();
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn image_gc() {
+        let d = std::env::temp_dir().join(format!("kib-gc-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        let img = |safe: &str, age: u64| {
+            fs::create_dir_all(d.join(format!("{safe}.root/etc"))).unwrap();
+            fs::write(d.join(format!("{safe}.json")), "{}").unwrap();
+            fs::write(d.join(format!("{safe}.digest")), "sha256:x").unwrap();
+            let f = fs::File::options().append(true).open(d.join(format!("{safe}.json"))).unwrap();
+            f.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(age)).unwrap();
+        };
+        img("old", 3000);
+        img("older", 9000);
+        img("used", 99999);
+        img("recent", 10);
+        fs::create_dir_all(d.join("busybox.old.ab12cd34/bin")).unwrap();
+        fs::create_dir_all(d.join("nginx.tmp")).unwrap();
+        let keep: std::collections::HashSet<String> = ["used".to_string()].into();
+        // No pressure: only what a moved tag left (no mount holds it); a fresh .tmp stays.
+        assert_eq!(gc_with(&d, &keep, 85, 80, &|| 50), vec!["busybox.old.ab12cd34".to_string()]);
+        assert!(d.join("nginx.tmp").exists() && d.join("older.root").exists());
+        // Under pressure: unused images, least recently used first, until below the low mark.
+        let left = std::cell::Cell::new(3);
+        let used = || if left.get() > 1 { left.set(left.get() - 1); 90 } else { 70 };
+        assert_eq!(gc_with(&d, &keep, 85, 80, &used), vec!["older.root".to_string()]);
+        assert!(!d.join("older.json").exists() && d.join("old.root").exists() && d.join("used.root").exists());
+        // Pressure that stays: every image no pod names goes, never one a pod names.
+        let mut all = gc_with(&d, &keep, 85, 80, &|| 95);
+        all.sort();
+        assert_eq!(all, vec!["old.root".to_string(), "recent.root".to_string()]);
+        assert!(d.join("used.root").exists());
+        assert!(used_percent(&d).is_some_and(|p| p <= 100));
+        assert!(fs_bytes(&d).is_some_and(|b| b > 0));
+        assert_eq!(safe_name("ghcr.io/org/app:1.2@sha256:ab"), "ghcr.io_org_app_1.2_sha256_ab");
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn containerd_http_registries() {
+        let d = std::env::temp_dir().join(format!("kib-certsd-{}", std::process::id()));
+        for (h, t) in [("10.0.0.5:30500", "server = \"http://10.0.0.5:30500\"\n\n[host.\"http://10.0.0.3:30500\"]\n  skip_verify = true\n"),
+            ("ghcr.io", "server = \"https://ghcr.io\"\n"), ("R.lan:5000", "server=\"http://r.lan:5000\"\n")] {
+            std::fs::create_dir_all(d.join(h)).unwrap();
+            std::fs::write(d.join(h).join("hosts.toml"), t).unwrap();
+        }
+        std::fs::create_dir_all(d.join("empty")).unwrap();
+        assert_eq!(containerd_http_hosts(&d), vec!["10.0.0.5:30500".to_string(), "r.lan:5000".to_string()]);
+        assert!(containerd_http_hosts(&d.join("none")).is_empty());
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn pull_secrets() {
+        let cfg = serde_json::json!({"auths": {"https://index.docker.io/v1/": {"auth": util::b64(b"me:pw")}, "r.lan:5000": {"username": "u", "password": "p:x"}, "ghcr.io/org": {"auth": util::b64(b"nocolon")}}});
+        let old = serde_json::json!({"ghcr.io": {"auth": util::b64(b"g:t")}});
+        let secrets = [serde_json::json!({"data": {".dockerconfigjson": util::b64(cfg.to_string().as_bytes())}}), serde_json::json!({"data": {".dockercfg": util::b64(old.to_string().as_bytes())}})];
+        let mut got = creds(&secrets);
+        got.sort_by(|a, b| a.host.cmp(&b.host));
+        assert_eq!(got, vec![Cred { host: "ghcr.io".into(), login: "g:t".into() }, Cred { host: "r.lan:5000".into(), login: "u:p:x".into() }, Cred { host: "registry-1.docker.io".into(), login: "me:pw".into() }]);
+    }
+
+    /// A gzip layer of the entries given (`Some` contents: a file; a target: a symlink; neither: a directory), and its digest.
+    fn layer_of(entries: &[(&str, Option<&str>, Option<&str>)]) -> (Vec<u8>, String) {
+        let mut b = tar::Builder::new(flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast()));
+        for (path, data, target) in entries {
+            let mut h = tar::Header::new_gnu();
+            // Owned by whoever runs the test: the owner is restored.
+            h.set_uid(unsafe { libc::getuid() } as u64);
+            h.set_gid(unsafe { libc::getgid() } as u64);
+            h.set_mode(0o755);
+            match (data, target) {
+                // A path that climbs out: the builder would refuse it, so it is written as it is.
+                (Some(d), _) if path.contains("..") || path.starts_with('/') => {
+                    h.set_size(d.len() as u64);
+                    h.as_mut_bytes()[..path.len()].copy_from_slice(path.as_bytes());
+                    h.set_cksum();
+                    b.append(&h, d.as_bytes()).unwrap();
+                }
+                (Some(d), _) => {
+                    h.set_size(d.len() as u64);
+                    b.append_data(&mut h, path, d.as_bytes()).unwrap();
+                }
+                (None, Some(t)) => {
+                    h.set_entry_type(tar::EntryType::Symlink);
+                    h.set_size(0);
+                    b.append_link(&mut h, path, t).unwrap();
+                }
+                (None, None) => {
+                    h.set_entry_type(tar::EntryType::Directory);
+                    h.set_size(0);
+                    b.append_data(&mut h, path, &[][..]).unwrap();
+                }
+            }
+        }
+        let gz = b.into_inner().unwrap().finish().unwrap();
+        let digest = format!("sha256:{}", util::hex(&Sha256::digest(&gz)));
+        (gz, digest)
+    }
+
+    #[test]
+    fn layers_unpack_over_each_other_and_stay_inside() {
+        let base = std::env::temp_dir().join(format!("kib-layer-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(base.join("root")).unwrap();
+        fs::create_dir_all(base.join("outside")).unwrap();
+        fs::write(base.join("outside/victim"), "v").unwrap();
+        let root = fs::canonicalize(base.join("root")).unwrap();
+        let outside = fs::canonicalize(base.join("outside")).unwrap();
+        let read = |p: &str| fs::read_to_string(root.join(p)).ok();
+        let (gz, digest) = layer_of(&[("a/", None, None), ("a/f1", Some("1"), None), ("a/f2", Some("2"), None), ("b/keep", Some("k"), None), ("b/gone", Some("g"), None),
+            ("c/x", Some("x"), None), ("c/y", Some("y"), None), ("d/sub/z", Some("z"), None), ("e/old", Some("o"), None)]);
+        layer(&gz[..], &digest, &root).unwrap();
+        assert_eq!((read("a/f1"), read("a/f2"), read("b/gone"), read("d/sub/z")), (Some("1".into()), Some("2".into()), Some("g".into()), Some("z".into())));
+        // The next layer: files beside and over the old ones, one deleted, a directory emptied, a
+        // file where a directory was; and a directory turned into a link out of the root, through
+        // which nothing is deleted, though files had just gone into that directory.
+        let out = outside.to_string_lossy().into_owned();
+        let (gz, digest) = layer_of(&[("a/f1", Some("one"), None), ("a/f3", Some("3"), None), ("b/.wh.gone", Some(""), None), ("e/.wh..wh..opq", Some(""), None), ("e/new", Some("n"), None),
+            ("d/sub", Some("file"), None), ("c/w", Some("w"), None), ("c/v", Some("v"), None), ("c", None, Some(&out)), ("c/.wh.victim", Some(""), None), ("c/.wh..wh..opq", Some(""), None),
+            ("../escape", Some("no"), None), ("/abs/bin", Some("ko"), None)]);
+        layer(&gz[..], &digest, &root).unwrap();
+        assert_eq!((read("a/f1"), read("a/f2"), read("a/f3")), (Some("one".into()), Some("2".into()), Some("3".into())));
+        assert_eq!((read("b/keep"), read("b/gone")), (Some("k".into()), None));
+        assert_eq!((read("e/old"), read("e/new"), read("d/sub")), (None, Some("n".into()), Some("file".into())));
+        assert_eq!(fs::read_link(root.join("c")).unwrap(), outside);
+        assert_eq!(fs::read_to_string(outside.join("victim")).unwrap(), "v");
+        assert!(!base.join("escape").exists() && !root.join("escape").exists());
+        // An absolute path is taken from the root (ko's images: /ko-app/<binary>).
+        assert_eq!(read("abs/bin"), Some("ko".into()));
+        // A layer that is not what its digest says is refused.
+        let (gz, _) = layer_of(&[("a/f4", Some("4"), None)]);
+        assert!(layer(&gz[..], "sha256:0000", &root).unwrap_err().contains("digest mismatch"));
+        // The same tar plain, and in zstd: two frames with a skippable one between (zstd:chunked).
+        let tar = {
+            let mut d = Vec::new();
+            flate2::read::GzDecoder::new(&layer_of(&[("z/plain", Some("p"), None), ("z/big", Some(&"zstd ".repeat(50_000)), None)]).0[..]).read_to_end(&mut d).unwrap();
+            d
+        };
+        let sha = |b: &[u8]| format!("sha256:{}", util::hex(&Sha256::digest(b)));
+        layer(&tar[..], &sha(&tar), &root).unwrap();
+        assert_eq!(read("z/plain"), Some("p".into()));
+        fs::remove_dir_all(root.join("z")).unwrap();
+        let level = ruzstd::encoding::CompressionLevel::Fastest;
+        let (a, b) = tar.split_at(tar.len() / 3);
+        let mut zst = ruzstd::encoding::compress_to_vec(a, level);
+        zst.extend([0x50, 0x2a, 0x4d, 0x18, 3, 0, 0, 0, 1, 2, 3]);
+        zst.extend(ruzstd::encoding::compress_to_vec(b, level));
+        assert!(zst.len() < tar.len() / 10);
+        layer(&zst[..], &sha(&zst), &root).unwrap();
+        assert_eq!((read("z/plain"), read("z/big").map(|s| s.len())), (Some("p".into()), Some(250_000)));
+        assert!(layer(&zst[..], "sha256:0000", &root).unwrap_err().contains("digest mismatch"));
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn references() {
+        let p = |i| { let (h, r, t) = parse(i); format!("{h} {r} {t}") };
+        assert_eq!(p("nginx"), "registry-1.docker.io library/nginx latest");
+        assert_eq!(p("nginx:alpine"), "registry-1.docker.io library/nginx alpine");
+        assert_eq!(p("grafana/grafana:11"), "registry-1.docker.io grafana/grafana 11");
+        assert_eq!(p("docker.io/library/redis"), "registry-1.docker.io library/redis latest");
+        assert_eq!(p("ghcr.io/a/b:v1"), "ghcr.io a/b v1");
+        assert_eq!(p("localhost:5000/app"), "localhost:5000 app latest");
+        assert_eq!(p("quay.io/x/y@sha256:abc"), "quay.io x/y sha256:abc");
+        assert_eq!(p("registry.k8s.io/ingress-nginx/kube-webhook-certgen:v1.6.9@sha256:abc"), "registry.k8s.io ingress-nginx/kube-webhook-certgen sha256:abc");
+        assert_eq!(p("localhost:5000/app@sha256:abc"), "localhost:5000 app sha256:abc");
+    }
+
+    #[test]
+    fn whiteouts_of_dot_and_dot_dot_remove_nothing() {
+        let x = std::env::temp_dir().join(format!("kib-whiteout-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&x);
+        fs::create_dir_all(x.join("root/a")).unwrap();
+        fs::write(x.join("sibling"), "s").unwrap();
+        fs::write(x.join("root/keep"), "k").unwrap();
+        let root = fs::canonicalize(x.join("root")).unwrap();
+        for path in [".wh...", ".wh..", ".wh.", "a/.wh..."] {
+            let (gz, digest) = layer_of(&[(path, Some(""), None)]);
+            layer(&gz[..], &digest, &root).unwrap();
+            assert!(x.join("sibling").exists() && root.join("keep").exists() && root.join("a").is_dir(), "{path} removed something");
+        }
+        let _ = fs::remove_dir_all(&x);
+    }
+}
+
+/// Sets a file's capabilities (the security.capability attribute), not following links.
+fn set_file_caps(path: &Path, value: &[u8]) {
+    use std::os::unix::ffi::OsStrExt;
+    let (Ok(p), Ok(n)) = (std::ffi::CString::new(path.as_os_str().as_bytes()), std::ffi::CString::new("security.capability")) else { return };
+    unsafe {
+        libc::lsetxattr(p.as_ptr(), n.as_ptr(), value.as_ptr().cast(), value.len(), 0);
+    }
+}
+
+/// The root directory for `image`, pulled and unpacked if `cache` does not have it yet.
+/// With `always`, the registry is asked whether the tag moved, as for `imagePullPolicy: Always`;
+/// a cached image is used when the registry cannot be reached.
+/// The name an image's files go by in the cache: `<name>.root`, `.json`, `.digest`.
+pub fn safe_name(image: &str) -> String {
+    image.chars().map(|c| if c.is_ascii_alphanumeric() || c == '.' || c == '-' { c } else { '_' }).collect()
+}
+
+/// Marks an image used now (its config's time), the order the image GC removes them in.
+fn touch(out: &Path) {
+    if let Ok(f) = fs::File::options().append(true).open(out.with_extension("json")) {
+        let _ = f.set_modified(std::time::SystemTime::now());
+    }
+}
+
+pub fn pull(image: &str, cache: &Path, always: bool, creds: &[Cred]) -> R<PathBuf> {
+    let safe = safe_name(image);
+    let out = cache.join(format!("{safe}.root"));
+    if out.exists() && (!always || image.contains("@sha256:")) {
+        debug!("image {image}: cached");
+        touch(&out);
+        return Ok(out);
+    }
+    let begun = std::time::Instant::now();
+    let (host, repo, reference) = parse(image);
+    let login = creds.iter().find(|c| c.host == host).map(|c| c.login.clone());
+    let mut reg = Registry { host, repo, auth: None, login };
+    let first = match reg.get(&format!("manifests/{reference}"), MANIFESTS) {
+        Ok(r) => r,
+        Err(x) if out.exists() => {
+            warn!("image {image}: registry unreachable ({x}); using the cached copy");
+            touch(&out);
+            return Ok(out);
+        }
+        Err(x) => return Err(x),
+    };
+    let top = first.0.header("docker-content-digest").unwrap_or("").to_string();
+    let digest_file = out.with_extension("digest");
+    if out.exists() && !top.is_empty() && fs::read_to_string(&digest_file).map_or(false, |d| d == top) {
+        debug!("image {image}: cached, {top} unchanged");
+        touch(&out);
+        return Ok(out);
+    }
+    let mut manifest = json(first.1)?;
+    if let Some(list) = manifest["manifests"].as_array() {
+        let arch = match std::env::consts::ARCH {
+            "x86_64" => "amd64",
+            "aarch64" => "arm64",
+            a => a,
+        };
+        let entry = list.iter().find(|m| m["platform"]["os"] == "linux" && m["platform"]["architecture"] == arch);
+        let digest = entry.and_then(|m| m["digest"].as_str()).ok_or(format!("{image} has no linux/{arch} variant"))?.to_string();
+        debug!("image {image}: linux/{arch} is {digest}");
+        manifest = json(reg.get(&format!("manifests/{digest}"), MANIFESTS)?.1)?;
+    }
+    let config = manifest["config"]["digest"].as_str().ok_or("the manifest names no config")?;
+    let config = json(reg.get(&format!("blobs/{config}"), "*/*")?.1)?;
+
+    fs::create_dir_all(cache).map_err(e)?;
+    let root = cache.join(format!("{safe}.tmp"));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(&root).map_err(e)?;
+    let root = fs::canonicalize(&root).map_err(e)?;
+    let layers = manifest["layers"].as_array().ok_or("the manifest lists no layers")?;
+    for l in layers {
+        let (digest, media) = (l["digest"].as_str().unwrap_or(""), l["mediaType"].as_str().unwrap_or(""));
+        // Gzip, zstd or plain tar: told apart by the blob's first bytes, as containerd does.
+        if !media.contains("tar") {
+            crate::telemetry::unsupported("layer_type");
+            return Err(format!("layer type {media} is not supported, only tar, gzip and zstd"));
+        }
+        let t = std::time::Instant::now();
+        layer(reg.get(&format!("blobs/{digest}"), "*/*")?.1, digest, &root)?;
+        debug!("image {image}: layer {digest} ({} bytes, {media}) unpacked in {:.1} s", l["size"].as_u64().unwrap_or(0), t.elapsed().as_secs_f64());
+    }
+    // The image's defaults (entrypoint, env, user) go beside it, for the container's init.
+    fs::write(out.with_extension("json"), config["config"].to_string()).map_err(e)?;
+    // A moved tag: the new root replaces the old one; pods running on the old keep their mounts.
+    if out.exists() {
+        let old = cache.join(format!("{safe}.old.{}", util::hex(&util::random(4))));
+        fs::rename(&out, &old).map_err(e)?;
+        debug!("image {image}: the tag moved, the old root kept as {}", old.display());
+    }
+    fs::rename(&root, &out).map_err(e)?;
+    if let Err(x) = fs::write(&digest_file, &top) {
+        warn!("image {image}: cannot record its digest in {}: {x}", digest_file.display());
+    }
+    let bytes: u64 = layers.iter().filter_map(|l| l["size"].as_u64()).sum();
+    crate::telemetry::image_pulled(bytes, begun.elapsed());
+    info!("image {image} pulled: {}, {} layers, {bytes} bytes in {:.1} s", if top.is_empty() { "no digest" } else { top.as_str() }, layers.len(), begun.elapsed().as_secs_f64());
+    Ok(out)
+}
+
+/// The size in bytes of the filesystem holding `dir` (what kubelet reports as the node's
+/// ephemeral-storage).
+pub fn fs_bytes(dir: &Path) -> Option<u64> {
+    let c = std::ffi::CString::new(dir.as_os_str().as_encoded_bytes()).ok()?;
+    let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::statvfs(c.as_ptr(), &mut st) } != 0 {
+        return None;
+    }
+    Some(st.f_blocks as u64 * st.f_frsize as u64)
+}
+
+/// How full the filesystem holding `dir` is, in percent (used / (used + available), as df).
+pub fn used_percent(dir: &Path) -> Option<u64> {
+    let c = std::ffi::CString::new(dir.as_os_str().as_encoded_bytes()).ok()?;
+    let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::statvfs(c.as_ptr(), &mut st) } != 0 {
+        return None;
+    }
+    let used = (st.f_blocks - st.f_bfree) as u64;
+    let total = used + st.f_bavail as u64;
+    (total > 0).then(|| used * 100 / total)
+}
+
+/// The image GC, as kubelet's: what tag moves and failed pulls left (`.old.*` once no mount
+/// holds them, `.tmp` after an hour) always; and from `high` percent of the disk used, images
+/// no pod here names and no mount holds, least recently used first, down to `low`. `keep`:
+/// the cache names of the images the node's pods name. Returns what it removed.
+pub fn gc(cache: &Path, keep: &std::collections::HashSet<String>, high: u64, low: u64) -> Vec<String> {
+    gc_with(cache, keep, high, low, &|| used_percent(cache).unwrap_or(0))
+}
+
+fn gc_with(cache: &Path, keep: &std::collections::HashSet<String>, high: u64, low: u64, used: &dyn Fn() -> u64) -> Vec<String> {
+    let mounts = fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
+    // A container's overlay names its image's root as it was mounted (a moved tag's old root
+    // still under the `.root` name), an image volume its bind's source likewise.
+    let held = |safe: &str| mounts.contains(&format!("{}/{safe}.root", cache.display()));
+    let mut removed = Vec::new();
+    let mut roots = Vec::new();
+    for e in fs::read_dir(cache).into_iter().flatten().flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        if let Some(i) = name.find(".old.") {
+            if !held(&name[..i]) && fs::remove_dir_all(e.path()).is_ok() {
+                removed.push(name);
+            }
+        } else if let Some(safe) = name.strip_suffix(".tmp") {
+            let old = e.metadata().and_then(|m| m.modified()).is_ok_and(|t| t.elapsed().is_ok_and(|d| d.as_secs() > 3600));
+            if old && !keep.contains(safe) && fs::remove_dir_all(e.path()).is_ok() {
+                removed.push(name);
+            }
+        } else if let Some(safe) = name.strip_suffix(".root") {
+            if !keep.contains(safe) && !held(safe) {
+                let last = fs::metadata(cache.join(format!("{safe}.json"))).and_then(|m| m.modified()).unwrap_or(std::time::UNIX_EPOCH);
+                roots.push((last, safe.to_string()));
+            }
+        }
+    }
+    if used() >= high {
+        roots.sort();
+        for (_, safe) in roots {
+            if used() < low {
+                break;
+            }
+            if fs::remove_dir_all(cache.join(format!("{safe}.root"))).is_ok() {
+                let _ = fs::remove_file(cache.join(format!("{safe}.json")));
+                let _ = fs::remove_file(cache.join(format!("{safe}.digest")));
+                removed.push(format!("{safe}.root"));
+            }
+        }
+    }
+    removed
+}
+
+/// Whether `dir`, or the nearest of its parents that exists, resolves inside `root`.
+fn within(root: &Path, dir: &Path) -> bool {
+    let mut d = dir;
+    loop {
+        if let Ok(real) = fs::canonicalize(d) {
+            return real.starts_with(root);
+        }
+        match d.parent() {
+            Some(p) if p.starts_with(root) || p == root => d = p,
+            _ => return false,
+        }
+    }
+}
+
+struct Hashing<'a, T> {
+    inner: T,
+    hash: &'a RefCell<Sha256>,
+}
+
+impl<T: Read> Read for Hashing<'_, T> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        self.hash.borrow_mut().update(&buf[..n]);
+        Ok(n)
+    }
+}
+
+const ZSTD_MAGIC: [u8; 4] = [0x28, 0xb5, 0x2f, 0xfd];
+
+/// The frames of a zstd stream one after another, skippable ones passed over: zstd:chunked
+/// layers are many frames, with their table of contents in a skippable one.
+struct Zstd<T> {
+    src: T,
+    dec: ruzstd::decoding::FrameDecoder,
+    open: bool,
+}
+
+impl<T: Read> Read for Zstd<T> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        use ruzstd::decoding::errors::{FrameDecoderError as F, ReadFrameHeaderError as H};
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        loop {
+            if !self.open {
+                match self.dec.init(&mut self.src) {
+                    Ok(()) => self.open = true,
+                    Err(F::ReadFrameHeaderError(H::MagicNumberReadError(x))) if x.kind() == io::ErrorKind::UnexpectedEof => return Ok(0),
+                    Err(F::ReadFrameHeaderError(H::SkipFrame { length, .. })) => {
+                        if io::copy(&mut (&mut self.src).take(length.into()), &mut io::sink())? < length.into() {
+                            return Err(io::ErrorKind::UnexpectedEof.into());
+                        }
+                        continue;
+                    }
+                    Err(x) => return Err(io::Error::other(x)),
+                }
+            }
+            while self.dec.can_collect() < buf.len() && !self.dec.is_finished() {
+                let want = buf.len() - self.dec.can_collect();
+                self.dec.decode_blocks(&mut self.src, ruzstd::decoding::BlockDecodingStrategy::UptoBytes(want)).map_err(io::Error::other)?;
+            }
+            match self.dec.read(buf)? {
+                0 => self.open = false,
+                n => return Ok(n),
+            }
+        }
+    }
+}
+
+/// Unpacks one layer (a tar, gzip or zstd compressed) over `root`, applying its whiteouts, and checks its digest.
+fn layer(blob: impl Read, digest: &str, root: &Path) -> R<()> {
+    let hash = RefCell::new(Sha256::new());
+    let mut src = io::BufReader::with_capacity(1 << 16, Hashing { inner: blob, hash: &hash });
+    let head = src.fill_buf().map_err(e)?;
+    let unpacked: Box<dyn Read + '_> = if head.starts_with(&[0x1f, 0x8b]) {
+        Box::new(flate2::read::GzDecoder::new(src))
+    } else if head.starts_with(&ZSTD_MAGIC) {
+        Box::new(Zstd { src, dec: ruzstd::decoding::FrameDecoder::new(), open: false })
+    } else {
+        Box::new(src)
+    };
+    let mut ar = tar::Archive::new(unpacked);
+    ar.set_preserve_permissions(true);
+    ar.set_preserve_ownerships(true);
+    // The directory of the entry before, when it was found inside the root and only a plain
+    // file went into it since: the next file of that directory needs no second look. Files
+    // come in runs of one directory, and the look walks every component of its path.
+    let mut known: Option<PathBuf> = None;
+    for entry in ar.entries().map_err(e)? {
+        let mut entry = entry.map_err(e)?;
+        // An absolute path (images built by ko write them: /ko-app/<binary>) is taken from the
+        // root, as Docker and containerd do; one that climbs out is left out.
+        let raw = entry.path().map_err(e)?.into_owned();
+        if raw.components().any(|c| !matches!(c, Component::Normal(_) | Component::CurDir | Component::RootDir)) {
+            continue;
+        }
+        let path: PathBuf = raw.components().filter(|c| matches!(c, Component::Normal(_))).collect();
+        if path.as_os_str().is_empty() {
+            continue;
+        }
+        // A layer may only delete inside the root, even through a symlink it planted earlier.
+        let dir = root.join(path.parent().unwrap_or(Path::new("")));
+        let inside = known.as_deref() == Some(dir.as_path()) || fs::canonicalize(&dir).map_or(false, |d| d.starts_with(root));
+        known = None;
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        if name == ".wh..wh..opq" {
+            if inside {
+                fs::read_dir(&dir).into_iter().flatten().flatten().for_each(|c| remove(&c.path()));
+            }
+            continue;
+        }
+        if let Some(target) = name.strip_prefix(".wh.") {
+            // `.wh..` and `.wh...` name `dir` itself or its parent: never a removal.
+            if inside && !matches!(target, "" | "." | "..") {
+                remove(&dir.join(target));
+            }
+            continue;
+        }
+        let dst = root.join(&path);
+        if let (true, Ok(md)) = (inside, fs::symlink_metadata(&dst)) {
+            if !(md.is_dir() && entry.header().entry_type().is_dir()) {
+                remove(&dst);
+            }
+        }
+        // A hard link: its target is a path in the image, even written absolute (/etc/a, as
+        // some layers have it); the tar crate would look for an absolute one on the node. Made
+        // here, inside the root only, as Docker and containerd make it.
+        if entry.header().entry_type() == tar::EntryType::Link {
+            let Some(name) = entry.link_name().map_err(e)? else { continue };
+            if name.components().any(|c| matches!(c, Component::ParentDir | Component::Prefix(_))) {
+                continue;
+            }
+            let src = root.join(name.components().filter(|c| matches!(c, Component::Normal(_))).collect::<PathBuf>());
+            let src_inside = src.parent().and_then(|d| fs::canonicalize(d).ok()).is_some_and(|d| d.starts_with(root));
+            // Its directory may not be there yet (no entry for it): the nearest one that is must be
+            // inside the root, so that making the rest follows no link out of it.
+            let dir = dst.parent().unwrap_or(root);
+            if !src_inside || !within(root, dir) {
+                continue;
+            }
+            fs::create_dir_all(dir).map_err(|x| format!("{}: {x}", path.display()))?;
+            let _ = fs::remove_file(&dst);
+            fs::hard_link(&src, &dst).map_err(|x| format!("{}: link to {}: {x}", path.display(), name.display()))?;
+            continue;
+        }
+        let plain = entry.header().entry_type().is_file();
+        // File capabilities (setcap: ingress-nginx's binaries bind port 80 as a user), carried
+        // as the PAX extension SCHILY.xattr.security.capability: set once the file is there.
+        let caps: Option<Vec<u8>> = entry.pax_extensions().ok().flatten().and_then(|mut exts| {
+            exts.find_map(|x| x.ok().filter(|x| x.key() == Ok("SCHILY.xattr.security.capability")).map(|x| x.value_bytes().to_vec()))
+        });
+        // The whole chain: tar's own message only says which file, its source says why.
+        entry.unpack_in(root).map_err(|x| {
+            let mut why = format!("{}: {x}", path.display());
+            let mut cause = std::error::Error::source(&x);
+            while let Some(c) = cause {
+                why.push_str(&format!(": {c}"));
+                cause = c.source();
+            }
+            why
+        })?;
+        if let (Some(v), true) = (caps, plain) {
+            set_file_caps(&dst, &v);
+        }
+        if inside && plain {
+            known = Some(dir);
+        }
+    }
+    // The rest of the blob (tar padding, trailing frames) counts in its digest.
+    let mut rest = ar.into_inner();
+    io::copy(&mut rest, &mut io::sink()).map_err(e)?;
+    drop(rest);
+    let got = format!("sha256:{}", util::hex(&hash.into_inner().finalize()));
+    if got != digest {
+        return Err(format!("layer digest mismatch: got {got}, expected {digest}"));
+    }
+    Ok(())
+}
+
+fn remove(p: &Path) {
+    let _ = match fs::symlink_metadata(p) {
+        Ok(md) if md.is_dir() => fs::remove_dir_all(p),
+        _ => fs::remove_file(p),
+    };
+}

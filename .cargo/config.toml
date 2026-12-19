@@ -1,0 +1,6 @@
+# ring compiles a little C; the host gcc is enough for the musl target.
+[env]
+CC_x86_64_unknown_linux_musl = "gcc"
+# mimalloc is C too; built with glibc's headers it must not call glibc's
+# fortified or C23 variants, which musl does not have.
+CFLAGS_x86_64_unknown_linux_musl = "-U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0 -std=gnu17"

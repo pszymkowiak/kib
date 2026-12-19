@@ -1,0 +1,54 @@
+# What is tested
+
+`cargo test --release` runs the unit tests: 215 `#[test]` functions in `src/`
+(kib 0.5.32; `grep -rc '#\[test\]' src` counts them).
+
+Against a running cluster:
+
+- `hack/conformance.sh`: the Kubernetes conformance suite, from the official
+  image `registry.k8s.io/conformance` (v1.37.3 by default), against the cluster of
+  `hack/cluster.sh`: every `[Conformance]` test, in parallel and then the serial
+  ones, none skipped, RBAC enforced. kib passed all 462 (433 parallel, 29 serial)
+  on every release of 2026-12-17, 0.5.28 to 0.5.31. `SUITE=extended` runs the
+  e2e tests beyond conformance.
+- `hack/helm-bench.sh`: ten widely used Helm charts (argo-cd, ingress-nginx,
+  kube-prometheus-stack, cert-manager, external-secrets, keda, kyverno,
+  cloudnative-pg, vault, headlamp), each installed with `--wait` and checked to
+  work, not only to run, twice (the second time with the images cached): 20 of 20.
+- `hack/smoke.sh`: pod features (init containers, shared emptyDir, ConfigMap,
+  Secret, downwardAPI and projected volumes and their updates, exec probes,
+  termination messages, restart policies).
+- `hack/join-kind.sh`: a kib node joined to a kind cluster running Calico and
+  kube-proxy, as it would join a kubeadm one.
+- `hack/compare.sh`: kib against k3s, k0s, MicroK8s, kubeadm and kind on Azure
+  VMs ([compare.md](compare.md)).
+
+The first end-to-end test, recorded with kib 0.1.0 on 2026-12-12:
+`hack/e2e.sh` starts kib on an empty state and drives it with kubectl,
+running real containers. It passes in full (42 checks) on an i7-8700
+(Debian 13, kernel 6.12, crun 1.8.1), inside a privileged container:
+
+- A 2-replica nginx Deployment with a readiness probe becomes ready;
+  8.3 s including the image pull.
+- A pod answers on its IP, the Service answers on its host port and spreads
+  requests over both pods.
+- `kubectl logs` and `--tail`.
+- Exit codes (`exit 7` ends as Failed with code 7, `exit 0` as Succeeded),
+  restarts of a crashing pod, env, a writable root filesystem.
+- DNS and outbound HTTP from a pod.
+- A pod failing its liveness probe is restarted.
+- A pod with a TERM handler: its handler runs once and its container is
+  gone 0.16 s after `kubectl delete`.
+- Scaling from 2 to 6 ready pods: 1.2 s.
+- A rolling update of 6 pods under load: 1.3 s, 0 failed requests out
+  of 296 sent through the Service.
+- kib killed with SIGKILL: pods keep serving; once restarted it takes back
+  the same containers (same PIDs), none restarted, the Service answers again.
+- Deleting everything leaves no container, veth, network namespace, mount
+  or listener.
+- HTTPS with a token; 401 without it or with a wrong one; refusal to
+  listen publicly without both; the state survives three restarts.
+
+On arm64 (Ubuntu 26.10 in a Lima VM, crun 1.21) every check passes but the
+three HTTPS ones made with curl: curl 8.20 with OpenSSL 4.0 rejects the
+test's self-signed certificate, which kubectl and `openssl s_client` accept.

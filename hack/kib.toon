@@ -1,0 +1,18 @@
+# kib configuration, in TOON (https://github.com/toon-format/spec).
+# Every key is a command-line flag without its dashes; nested objects join with '-'
+# (tls: cert: is --tls-cert). Flags given on the command line win over this file.
+listen: 127.0.0.1:18095
+dir: /tmp/kib-config-demo
+log-sync: fsync
+service-network: 10.96
+pod-network: 10.90
+log:
+  # error, warn, info, debug or trace; per-module levels below.
+  level: info
+  # auto (on a terminal, unless NO_COLOR), always or never.
+  color: always
+  # text or json.
+  format: text
+  time: true
+  modules[1]{module,level}:
+    store,debug
