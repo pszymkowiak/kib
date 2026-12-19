@@ -2804,43 +2804,59 @@ fn check(rt: &Runtime, sb: &Sandbox, name: &str, ip: &str, p: &Check, timeout: D
             } else {
                 Box::new(tcp)
             };
-            let mut head = [0u8; 12];
-            let extra: String = headers.iter().map(|(k, v)| format!("{k}: {v}\r\n")).collect();
-            let host = if headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("host")) { String::new() } else { format!("Host: {ip}:{port}\r\n") };
-            let request = format!("GET {path} HTTP/1.0\r\n{host}User-Agent: kube-probe/1.35\r\nAccept: */*\r\n{extra}\r\n");
-            if s.write_all(request.as_bytes()).is_err() || s.read_exact(&mut head).is_err() {
-                return false;
-            }
-            drain(&mut s, Instant::now() + timeout);
-            matches!(head[9], b'2' | b'3')
+            http_get(&mut s, path, &format!("{ip}:{port}"), headers, timeout)
         }
         Check::Exec(cmd) => exec(rt, sb, name, cmd, timeout).map_or(false, |(code, _)| code == 0),
         Check::Grpc { port, service } => format!("{ip}:{port}").parse::<SocketAddr>().map_or(false, |a| grpc_health(a, service, timeout)),
     }
 }
 
+/// A probe's GET and whether its status passes. In HTTP/1.1, the connection closed after it, as
+/// kubelet asks: Envoy answers 426 to HTTP/1.0, so a gateway probed that way never got ready.
+fn http_get(s: &mut (impl Read + Write), path: &str, host: &str, headers: &[(String, String)], timeout: Duration) -> bool {
+    let mut head = [0u8; 12];
+    let extra: String = headers.iter().map(|(k, v)| format!("{k}: {v}\r\n")).collect();
+    let host = if headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("host")) { String::new() } else { format!("Host: {host}\r\n") };
+    let request = format!("GET {path} HTTP/1.1\r\n{host}User-Agent: kube-probe/1.35\r\nAccept: */*\r\n{extra}Connection: close\r\n\r\n");
+    if s.write_all(request.as_bytes()).is_err() || s.read_exact(&mut head).is_err() {
+        return false;
+    }
+    // No body follows these; a server that keeps the connection all the same is not waited for.
+    if !matches!(&head[9..], b"204" | b"304") {
+        drain(s, Instant::now() + timeout);
+    }
+    matches!(head[9], b'2' | b'3')
+}
+
 /// Reads the rest of a probe's answer before the connection is closed, as kubelet reads the
 /// body: closing on unread data resets the connection, and some servers (Bun streaming a page)
-/// die of it. To its Content-Length, its end, 1 MiB or the deadline, whichever comes first; the
+/// die of it. To its Content-Length or last chunk, its end, 1 MiB or the deadline, whichever comes first; the
 /// status alone decides the probe.
 fn drain(s: &mut impl Read, deadline: Instant) {
     const MOST: usize = 1 << 20;
     let mut buf = [0u8; 8192];
     let (mut head, mut got, mut want): (Vec<u8>, usize, Option<usize>) = (Vec::new(), 0, None);
+    let (mut chunked, mut tail): (bool, Vec<u8>) = (false, Vec::new());
     while want.unwrap_or(MOST).min(MOST) > got && Instant::now() < deadline {
         let n = match s.read(&mut buf) {
             Ok(0) | Err(_) => return,
             Ok(n) => n,
         };
         got += n;
+        tail.extend_from_slice(&buf[..n]);
+        tail.drain(..tail.len().saturating_sub(7));
         if want.is_none() && head.len() < 16384 {
             head.extend_from_slice(&buf[..n]);
             if let Some(end) = head.windows(4).position(|w| w == b"\r\n\r\n") {
                 let text = String::from_utf8_lossy(&head[..end]).to_ascii_lowercase();
                 let len = text.lines().find_map(|l| l.strip_prefix("content-length:")).and_then(|v| v.trim().parse::<usize>().ok());
                 want = Some(len.map_or(MOST, |l| l.saturating_add(end + 4)));
+                chunked = text.lines().any(|l| l.strip_prefix("transfer-encoding:").is_some_and(|v| v.trim().ends_with("chunked")));
                 head = Vec::new();
             }
+        }
+        if chunked && tail == b"\r\n0\r\n\r\n" {
+            return;
         }
     }
 }
@@ -4978,6 +4994,45 @@ mod tests {
         }));
         sent.unwrap();
         assert!(took < Duration::from_secs(2), "{took:?}");
+    }
+
+    /// Envoy refuses HTTP/1.0 with 426: kourier's gateway (Knative) was killed by its liveness
+    /// probe for ever. And an answer in chunks, or without a body, on a connection the server
+    /// keeps open does not hold the probe until its timeout.
+    #[test]
+    fn an_http_probe_speaks_http_1_1() {
+        use std::net::TcpListener;
+        for (answer, pass) in [
+            ("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\n\r\n", true),
+            ("HTTP/1.1 204 No Content\r\n\r\n", true),
+            ("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok", true),
+            ("HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n", false),
+        ] {
+            let l = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = l.local_addr().unwrap().port();
+            let server = std::thread::spawn(move || {
+                let (mut c, _) = l.accept().unwrap();
+                let (mut asked, mut b) = (Vec::new(), [0u8; 1024]);
+                while !asked.ends_with(b"\r\n\r\n") {
+                    let n = c.read(&mut b).unwrap();
+                    asked.extend_from_slice(&b[..n]);
+                }
+                let asked = String::from_utf8(asked).unwrap();
+                let old = asked.lines().next().unwrap().ends_with("HTTP/1.0");
+                c.write_all(if old { "HTTP/1.1 426 Upgrade Required\r\ncontent-length: 0\r\n\r\n" } else { answer }.as_bytes()).unwrap();
+                let _ = c.read(&mut b); // kept open until the probe closes it
+                asked
+            });
+            let mut c = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            c.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let t = Instant::now();
+            assert_eq!(http_get(&mut c, "/ready", "10.0.0.7:8081", &[("Host".into(), "internalkourier".into())], Duration::from_secs(5)), pass, "{answer}");
+            assert!(t.elapsed() < Duration::from_secs(2), "{answer}: {:?}", t.elapsed());
+            drop(c);
+            let asked = server.join().unwrap();
+            assert!(asked.starts_with("GET /ready HTTP/1.1\r\n") && asked.contains("\r\nHost: internalkourier\r\n") && asked.matches("Host:").count() == 1, "{asked}");
+            assert!(asked.contains("\r\nConnection: close\r\n"), "{asked}");
+        }
     }
 
     #[test]
