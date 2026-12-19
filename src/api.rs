@@ -833,16 +833,16 @@ fn discovery(group: &str, version: &str) -> Value {
     let mut list = Vec::new();
     for r in obj::all().filter(|r| r.group == group && (r.version == version || group.is_empty())) {
         // ComponentStatuses only read (deprecated, as kube-apiserver still serves them).
-        let verbs = if r.name == "componentstatuses" { json!(["get", "list"]) } else { verbs.clone() };
+        let verbs = if r.store() == "componentstatuses" { json!(["get", "list"]) } else { verbs.clone() };
         let mut e = json!({"name": r.name, "singularName": r.kind.to_lowercase(), "namespaced": r.namespaced,
             "kind": r.kind, "verbs": verbs});
         if !r.short.is_empty() {
             e["shortNames"] = json!(r.short);
         }
-        if r.name == "pods" || r.name == "deployments" || r.name == "replicasets" {
+        if r.store() == "pods" || r.store() == "deployments" || r.store() == "replicasets" {
             e["categories"] = json!(["all"]);
         }
-        if r.name == "services" {
+        if r.store() == "services" {
             e["categories"] = json!(["all"]);
         }
         list.push(e);
@@ -853,13 +853,13 @@ fn discovery(group: &str, version: &str) -> Value {
             list.push(json!({"name": format!("{}/scale", r.name), "singularName": "", "namespaced": true, "group": "autoscaling",
                 "version": "v1", "kind": "Scale", "verbs": ["get", "patch", "update"]}));
         }
-        if r.name == "certificatesigningrequests" {
+        if r.store() == "certificatesigningrequests" {
             list.push(json!({"name": "certificatesigningrequests/approval", "singularName": "", "namespaced": false, "kind": "CertificateSigningRequest", "verbs": ["get", "patch", "update"]}));
         }
-        if r.name == "serviceaccounts" {
+        if r.store() == "serviceaccounts" {
             list.push(json!({"name": "serviceaccounts/token", "singularName": "", "namespaced": true, "group": "authentication.k8s.io", "version": "v1", "kind": "TokenRequest", "verbs": ["create"]}));
         }
-        if r.name == "pods" {
+        if r.store() == "pods" {
             list.push(json!({"name": "pods/log", "singularName": "", "namespaced": true, "kind": "Pod", "verbs": ["get"]}));
             list.push(json!({"name": "pods/binding", "singularName": "", "namespaced": true, "kind": "Binding", "verbs": ["create"]}));
             list.push(json!({"name": "pods/eviction", "singularName": "", "namespaced": true, "group": "policy", "version": "v1", "kind": "Eviction", "verbs": ["create"]}));
@@ -1063,10 +1063,10 @@ fn resource(s: &mut dyn Write, sv: &Server, raw: &TcpStream, r: &Req, group: &st
     if res.review {
         return review(s, sv, r, res, ns);
     }
-    if res.name == "componentstatuses" && r.method != "GET" {
+    if res.store() == "componentstatuses" && r.method != "GET" {
         return reply(s, Err(fail(405, "MethodNotAllowed", &format!("{} is not supported on componentstatuses", r.method))));
     }
-    if rest.get(2) == Some(&"proxy") && matches!(res.name, "pods" | "services" | "nodes") {
+    if rest.get(2) == Some(&"proxy") && matches!(res.store(), "pods" | "services" | "nodes") {
         if let Some(name) = rest.get(1) {
             // Whatever follows `proxy` in the path the client sent.
             let marker = format!("/{name}/proxy");
@@ -1103,7 +1103,7 @@ fn resource(s: &mut dyn Write, sv: &Server, raw: &TcpStream, r: &Req, group: &st
     if let (true, Some(n), "log") = (r.method == "GET", name, sub) {
         return log(s, sv, r, ns, n);
     }
-    if let ("POST", Some(n), "token", "serviceaccounts") = (r.method.as_str(), name, sub, res.name) {
+    if let ("POST", Some(n), "token", "serviceaccounts") = (r.method.as_str(), name, sub, res.store()) {
         return reply(s, token_request(st, r, ns, n));
     }
     let mut out = act(st, r, res, ns, name, sub, &prefix);
@@ -1266,11 +1266,11 @@ fn rbac_write_in(g: &crate::store::Inner, res: &Res, ns: &str, o: &Value) -> Res
         return Ok(());
     }
     let name = o["metadata"]["name"].as_str().unwrap_or("").to_string();
-    if res.name.ends_with("roles") {
+    if res.store().ends_with("roles") {
         for (i, r) in o["rules"].as_array().into_iter().flatten().enumerate() {
             let urls = r["nonResourceURLs"].as_array().is_some_and(|u| !u.is_empty());
             let resources = r["resources"].as_array().is_some_and(|u| !u.is_empty()) || r["apiGroups"].as_array().is_some_and(|u| !u.is_empty());
-            let why = if urls && res.name == "roles" {
+            let why = if urls && res.store() == "roles" {
                 "namespaced rules cannot apply to non-resource URLs"
             } else if urls && resources {
                 "rules cannot apply to both regular resources and non-resource URLs"
@@ -1285,7 +1285,7 @@ fn rbac_write_in(g: &crate::store::Inner, res: &Res, ns: &str, o: &Value) -> Res
         return Ok(());
     }
     let ok = |verb: &str, resource: &str, name: &str| crate::rbac::authorize(g, &user, &crate::rbac::Attrs { verb: verb.into(), group: res.group.into(), resource: resource.into(), name: name.into(), ns: ns.into(), ..Default::default() }).is_ok();
-    let rules = if res.name.ends_with("roles") {
+    let rules = if res.store().ends_with("roles") {
         if ok("escalate", res.name, &name) {
             return Ok(());
         }
@@ -1472,7 +1472,7 @@ fn review(s: &mut dyn Write, sv: &Server, r: &Req, res: &Res, ns: &str) -> std::
     }
     o["metadata"]["creationTimestamp"] = Value::Null;
     let admin = admin();
-    o["status"] = match res.name {
+    o["status"] = match res.store() {
         "tokenreviews" => {
             let token = o["spec"]["token"].as_str().unwrap_or("");
             let wanted: Vec<String> = o["spec"]["audiences"].as_array().into_iter().flatten().filter_map(|a| a.as_str().map(String::from)).collect();
@@ -1496,7 +1496,7 @@ fn review(s: &mut dyn Write, sv: &Server, r: &Req, res: &Res, ns: &str) -> std::
         "selfsubjectaccessreviews" => crate::rbac::access_review(&sv.st.lock(), &o["spec"], &who()),
         _ => {
             // A local review is about its own namespace.
-            if res.name == "localsubjectaccessreviews" {
+            if res.store() == "localsubjectaccessreviews" {
                 let spec_ns = o["spec"]["resourceAttributes"]["namespace"].as_str().unwrap_or("");
                 if !spec_ns.is_empty() && spec_ns != ns {
                     return reply(s, Err(fail(400, "BadRequest", &format!("spec.resourceAttributes.namespace must match metadata.namespace: \"{spec_ns}\" != \"{ns}\""))));
@@ -1554,7 +1554,7 @@ fn limit_range_admission(g: &Inner, res: &Res, ns: &str, o: &mut Value) -> Resul
             }
         }
     };
-    if res.name == "persistentvolumeclaims" {
+    if res.store() == "persistentvolumeclaims" {
         for item in items.iter().filter(|i| i["type"] == "PersistentVolumeClaim") {
             let req = &o["spec"]["resources"]["requests"];
             for (r, min) in item["min"].as_object().into_iter().flatten() {
@@ -1919,7 +1919,7 @@ fn proxy(s: &mut dyn Write, sv: &Server, r: &Req, res: &Res, ns: &str, name: &st
     };
     let target: Result<(String, u16), Fail> = (|| {
         let g = sv.st.lock();
-        match res.name {
+        match res.store() {
             "pods" => {
                 let pod = g.value(&key("pods", ns, name)).ok_or_else(|| not_found(res, name))?;
                 let ip = s_owned(&pod["status"]["podIP"]);
@@ -1967,7 +1967,7 @@ fn proxy(s: &mut dyn Write, sv: &Server, r: &Req, res: &Res, ns: &str, name: &st
     let path = if tail.is_empty() { "/".to_string() } else { tail.to_string() };
     let url = if r.raw_query.is_empty() { path } else { format!("{path}?{}", r.raw_query) };
     // A node's own server over TLS to its certificate, when its Node object names one.
-    let node_link = if res.name == "nodes" { sv.st.get(&key("nodes", "", name)).and_then(|o| node_tls(&o.value())) } else { None };
+    let node_link = if res.store() == "nodes" { sv.st.get(&key("nodes", "", name)).and_then(|o| node_tls(&o.value())) } else { None };
     let answer = (|| -> std::io::Result<(u16, String, Vec<u8>)> {
         let addr: std::net::SocketAddr = format!("{}:{p}", if ip.contains(':') { format!("[{ip}]") } else { ip.clone() }).parse().map_err(std::io::Error::other)?;
         let tcp = TcpStream::connect_timeout(&addr, Duration::from_secs(10))?;
@@ -2261,9 +2261,9 @@ pub fn delete(g: &mut Inner, res: &Res, k: &str, o: &DelOpts) -> Result<Value, F
     if o.dry {
         return Ok(cur);
     }
-    let finalizers = meta["finalizers"].as_array().map_or(false, |f| !f.is_empty()) && res.name != "namespaces";
+    let finalizers = meta["finalizers"].as_array().map_or(false, |f| !f.is_empty()) && res.store() != "namespaces";
     let terminating = !meta["deletionTimestamp"].is_null();
-    if res.name == "namespaces" {
+    if res.store() == "namespaces" {
         if !terminating {
             cur["metadata"]["deletionTimestamp"] = json!(util::now());
             cur["status"]["phase"] = json!("Terminating");
@@ -2271,7 +2271,7 @@ pub fn delete(g: &mut Inner, res: &Res, k: &str, o: &DelOpts) -> Result<Value, F
         }
         return Ok(cur);
     }
-    let graceful = res.name == "pods" && {
+    let graceful = res.store() == "pods" && {
         let node = s(&cur["spec"]["nodeName"]);
         let phase = s(&cur["status"]["phase"]);
         let grace = o.grace.unwrap_or_else(|| cur["spec"]["terminationGracePeriodSeconds"].as_i64().unwrap_or(30));
@@ -2283,7 +2283,7 @@ pub fn delete(g: &mut Inner, res: &Res, k: &str, o: &DelOpts) -> Result<Value, F
             cur["metadata"]["deletionTimestamp"] = json!(util::stamp(util::unix() + grace));
             cur["metadata"]["deletionGracePeriodSeconds"] = json!(grace);
             // A pod's graceful deletion is a change of its desired state: a new generation.
-            if res.name == "pods" {
+            if res.store() == "pods" {
                 cur["metadata"]["generation"] = json!(cur["metadata"]["generation"].as_i64().unwrap_or(1) + 1);
             }
             if o.orphan {
@@ -2571,7 +2571,7 @@ fn act_core(st: &Store, r: &Req, res: &Res, ns: &str, name: Option<&str>, sub: &
             let out = st.write(|g| delete(g, res, &k, &opts)).map_err(|e| fail(500, "InternalError", &e))??;
             Ok((200, out.to_string()))
         }
-        ("POST", "binding") if res.name == "pods" => {
+        ("POST", "binding") if res.store() == "pods" => {
             let b = body_of(r)?;
             let target = s_owned(&b["target"]["name"]);
             if target.is_empty() {
@@ -2581,14 +2581,14 @@ fn act_core(st: &Store, r: &Req, res: &Res, ns: &str, name: Option<&str>, sub: &
             debug!("pod {k} bound to node {target} by a binding");
             Ok((201, success(json!({"name": n, "kind": "pods"}))))
         }
-        ("POST", "eviction") if res.name == "pods" => {
+        ("POST", "eviction") if res.store() == "pods" => {
             let b = body_of(r)?;
             let opts = DelOpts { grace: b["deleteOptions"]["gracePeriodSeconds"].as_i64(), ..Default::default() };
             st.write(|g| evict(g, res, &k, ns, n, &opts)).map_err(|e| fail(500, "InternalError", &e))??;
             Ok((201, success(json!({"name": n, "kind": "pods"}))))
         }
-        ("PUT" | "PATCH", "" | "status" | "scale" | "ephemeralcontainers" | "resize" | "approval" | "finalize") if (sub != "scale" || res.scale) && (!matches!(sub, "ephemeralcontainers" | "resize") || res.name == "pods")
-            && (sub != "approval" || res.name == "certificatesigningrequests") && (sub != "finalize" || res.name == "namespaces") => {
+        ("PUT" | "PATCH", "" | "status" | "scale" | "ephemeralcontainers" | "resize" | "approval" | "finalize") if (sub != "scale" || res.scale) && (!matches!(sub, "ephemeralcontainers" | "resize") || res.store() == "pods")
+            && (sub != "approval" || res.store() == "certificatesigningrequests") && (sub != "finalize" || res.store() == "namespaces") => {
             if sub == "status" && !res.status {
                 return Err(not_found_path());
             }
@@ -2620,7 +2620,7 @@ fn act_core(st: &Store, r: &Req, res: &Res, ns: &str, name: Option<&str>, sub: &
                 }
             }
             // Services take addresses from what is stored: their updates go under the lock.
-            if sub != "scale" && res.name != "services" {
+            if sub != "scale" && res.store() != "services" {
                 for _ in 0..8 {
                     let Some(cur_o) = st.get(&k) else { break };
                     let cur = cur_o.value();
@@ -2683,7 +2683,7 @@ fn act_core(st: &Store, r: &Req, res: &Res, ns: &str, name: Option<&str>, sub: &
                 if sub.is_empty() {
                     rbac_write_in(g, res, ns, &new)?;
                 }
-                if res.name == "services" && sub.is_empty() && new["spec"]["type"] != "ExternalName" {
+                if res.store() == "services" && sub.is_empty() && new["spec"]["type"] != "ExternalName" {
                     new = allocated(g, res, new)?;
                 }
                 if new == cur {
@@ -2711,6 +2711,22 @@ fn change(res: &Res, cur: &Value, b: &Value, r: &Req, sub: &str, n: &str) -> Res
     Ok(new)
 }
 
+/// Applies a patch of the request's content type.
+fn patched(doc: &mut Value, b: &Value, r: &Req) -> Result<(), Fail> {
+    let ct = r.ctype.as_str();
+    if ct.contains("json-patch") {
+        obj::json_patch(doc, b).map_err(|e| fail(422, "Invalid", &e))?;
+    } else if ct.contains("strategic-merge-patch") || ct.contains("apply-patch") {
+        obj::merge(doc, b, true);
+    } else if ct.contains("merge-patch") {
+        obj::merge(doc, b, false);
+    } else {
+        crate::telemetry::unsupported("patch_type");
+        return Err(fail(415, "UnsupportedMediaType", &format!("the patch type {ct} is not supported")));
+    }
+    Ok(())
+}
+
 fn change_of(res: &Res, cur: &Value, b: &Value, r: &Req, sub: &str, n: &str) -> Result<Value, Fail> {
     if res.custom.is_none() {
         let unknown = if sub.is_empty() && b.is_object() { crate::proto::unknown_paths(b, &res.gv(), res.kind).unwrap_or_default() } else { Vec::new() };
@@ -2720,12 +2736,19 @@ fn change_of(res: &Res, cur: &Value, b: &Value, r: &Req, sub: &str, n: &str) -> 
     if sub == "scale" {
         let mut scale_obj = scale(cur);
         if patch {
-            obj::merge(&mut scale_obj, b, false);
+            patched(&mut scale_obj, b, r)?;
         } else {
             scale_obj = b.clone();
         }
         let mut new = cur.clone();
-        match scale_obj["spec"]["replicas"].as_i64() {
+        // Left out is 0, as the API server reads it: Go's clients do not write a zero (client-go's
+        // UpdateScale to 0). A body that is no Scale at all stays refused.
+        let of_scale = scale_obj["spec"].is_object() || scale_obj["metadata"]["name"].is_string();
+        let wanted = match &scale_obj["spec"]["replicas"] {
+            Value::Null if of_scale => Some(0),
+            v => v.as_i64(),
+        };
+        match wanted {
             Some(n) if n >= 0 => new["spec"]["replicas"] = json!(n),
             _ => return Err(fail(422, "Invalid", "spec.replicas must be a non-negative integer")),
         }
@@ -2735,17 +2758,7 @@ fn change_of(res: &Res, cur: &Value, b: &Value, r: &Req, sub: &str, n: &str) -> 
     let mut new;
     if patch {
         new = cur.clone();
-        let ct = r.ctype.as_str();
-        if ct.contains("json-patch") {
-            obj::json_patch(&mut new, b).map_err(|e| fail(422, "Invalid", &e))?;
-        } else if ct.contains("strategic-merge-patch") || ct.contains("apply-patch") {
-            obj::merge(&mut new, b, true);
-        } else if ct.contains("merge-patch") {
-            obj::merge(&mut new, b, false);
-        } else {
-            crate::telemetry::unsupported("patch_type");
-            return Err(fail(415, "UnsupportedMediaType", &format!("the patch type {ct} is not supported")));
-        }
+        patched(&mut new, b, r)?;
     } else {
         let rv = &b["metadata"]["resourceVersion"];
         if rv.is_string() && *rv != cur["metadata"]["resourceVersion"] {
@@ -2757,7 +2770,7 @@ fn change_of(res: &Res, cur: &Value, b: &Value, r: &Req, sub: &str, n: &str) -> 
         return Err(fail(422, "Invalid", "metadata must be an object"));
     }
     // A pod's ephemeralcontainers and resize subresources change only their part of the spec.
-    if res.name == "pods" && matches!(sub, "ephemeralcontainers" | "resize") {
+    if res.store() == "pods" && matches!(sub, "ephemeralcontainers" | "resize") {
         let mut out = cur.clone();
         if sub == "ephemeralcontainers" {
             let old: Vec<Value> = cur["spec"]["ephemeralContainers"].as_array().cloned().unwrap_or_default();
@@ -2835,7 +2848,7 @@ fn change_of(res: &Res, cur: &Value, b: &Value, r: &Req, sub: &str, n: &str) -> 
         return Ok(out);
     }
     if res.status {
-        if sub == "status" && res.name == "certificatesigningrequests" {
+        if sub == "status" && res.store() == "certificatesigningrequests" {
             // Approved and Denied are set through approval only: status keeps each as it was, in
             // place, and refuses adding or removing one (as the status strategy does).
             for t in ["Approved", "Denied"] {
@@ -2897,16 +2910,16 @@ fn change_of(res: &Res, cur: &Value, b: &Value, r: &Req, sub: &str, n: &str) -> 
             crate::schema::rules(&c.schema, &new, Some(cur)).map_err(|e| fail(422, "Invalid", &format!("{} \"{n}\" is invalid: {e}", res.kind)))?;
         }
     }
-    if matches!(res.name, "configmaps" | "secrets") && cur["immutable"] == true {
-        let fields: &[&str] = if res.name == "configmaps" { &["data", "binaryData", "immutable"] } else { &["data", "stringData", "immutable", "type"] };
+    if matches!(res.store(), "configmaps" | "secrets") && cur["immutable"] == true {
+        let fields: &[&str] = if res.store() == "configmaps" { &["data", "binaryData", "immutable"] } else { &["data", "stringData", "immutable", "type"] };
         if let Some(f) = fields.iter().find(|f| new[**f] != cur[**f]) {
             return Err(fail(422, "Invalid", &format!("{} \"{n}\" is invalid: {f}: Forbidden: field is immutable when `immutable` is set", res.kind)));
         }
     }
-    if res.name == "priorityclasses" && new["value"] != cur["value"] {
+    if res.store() == "priorityclasses" && new["value"] != cur["value"] {
         return Err(fail(422, "Invalid", &format!("PriorityClass.scheduling.k8s.io \"{n}\" is invalid: value: Forbidden: may not be changed in an update.")));
     }
-    if res.name == "services" && sub.is_empty() {
+    if res.store() == "services" && sub.is_empty() {
         if new["spec"]["type"] == "ExternalName" {
             // An ExternalName service has no address of its own.
             if let Some(spec) = new["spec"].as_object_mut() {
@@ -2925,7 +2938,7 @@ fn change_of(res: &Res, cur: &Value, b: &Value, r: &Req, sub: &str, n: &str) -> 
             }
         }
     }
-    if res.name == "pods" && sub.is_empty() {
+    if res.store() == "pods" && sub.is_empty() {
         // Only a few fields of a pod's spec change after it is made.
         let mut spec = cur["spec"].clone();
         for (i, c) in new["spec"]["containers"].as_array().into_iter().flatten().enumerate() {
@@ -2948,7 +2961,7 @@ fn change_of(res: &Res, cur: &Value, b: &Value, r: &Req, sub: &str, n: &str) -> 
 /// Whether storing `new` removes it: deleted, and nothing holds it any more.
 fn removes(res: &Res, new: &Value) -> bool {
     !new["metadata"]["deletionTimestamp"].is_null() && new["metadata"]["finalizers"].as_array().map_or(true, Vec::is_empty)
-        && res.name != "pods" && res.name != "namespaces"
+        && res.store() != "pods" && res.store() != "namespaces"
 }
 
 /// Stores a changed object; one being deleted goes once nothing holds it any more.
@@ -3056,16 +3069,16 @@ fn priority_admission(g: &Inner, o: &mut Value) -> Result<(), Fail> {
 
 /// The API server's own admission plugins: ServiceAccount, RuntimeClass and LimitRanger.
 fn builtin_admission(g: &Inner, res: &Res, ns: &str, o: &mut Value) -> Result<(), Fail> {
-    if res.name == "pods" {
+    if res.store() == "pods" {
         service_account_admission(g, ns, o)?;
         runtime_class_admission(g, o)?;
         priority_admission(g, o)?;
     }
-    if res.name == "pods" || res.name == "persistentvolumeclaims" {
+    if res.store() == "pods" || res.store() == "persistentvolumeclaims" {
         limit_range_admission(g, res, ns, o)?;
     }
     // StorageObjectInUseProtection: a claim stays while a pod uses it, a volume while it is bound.
-    if let Some(f) = match res.name { "persistentvolumeclaims" => Some(crate::ctl::PVC_PROTECTION), "persistentvolumes" => Some(crate::ctl::PV_PROTECTION), _ => None } {
+    if let Some(f) = match res.store() { "persistentvolumeclaims" => Some(crate::ctl::PVC_PROTECTION), "persistentvolumes" => Some(crate::ctl::PV_PROTECTION), _ => None } {
         if !o["metadata"]["finalizers"].as_array().is_some_and(|l| l.iter().any(|x| x == f)) {
             if !o["metadata"]["finalizers"].is_array() {
                 o["metadata"]["finalizers"] = json!([]);
@@ -3101,7 +3114,7 @@ fn create_shared(st: &Store, res: &Res, ns: &str, o: Value) -> Result<Result<O, 
     }
     // A request is of who sent it: the API server fills in the user, never the client. And it
     // starts unapproved: its status is the approvers' and the signer's, not the requester's.
-    if res.name == "certificatesigningrequests" {
+    if res.store() == "certificatesigningrequests" {
         o["status"] = json!({});
         let u = who();
         for k in ["username", "uid", "groups", "extra"] {
@@ -3118,7 +3131,7 @@ fn create_shared(st: &Store, res: &Res, ns: &str, o: Value) -> Result<Result<O, 
         return Ok(Err(e));
     }
     let quotas = res.namespaced && st.lock().list(&format!("resourcequotas/{ns}/")).next().is_some();
-    if matches!(res.name, "services" | "nodes") || quotas {
+    if matches!(res.store(), "services" | "nodes") || quotas {
         // These take addresses from what is stored, or count against a quota: under the lock.
         return st.write(|g| finish(g, res, &k, &ns, o));
     }
@@ -3167,8 +3180,8 @@ fn prepare(res: &Res, ns: &str, mut o: Value) -> Result<(String, String, Value),
         (None, Some(p)) => format!("{p}{}", util::suffix()),
         _ => return Err(fail(422, "Invalid", "metadata.name: Required value: name or generateName is required")),
     };
-    let label = matches!(res.name, "namespaces" | "services");
-    if res.name == "clustertrustbundles" {
+    let label = matches!(res.store(), "namespaces" | "services");
+    if res.store() == "clustertrustbundles" {
         // A bundle for a signer is named after it: the signer name, '/' as ':', then ':' and a
         // name of its own; one without a signer has no ':' at all.
         let signer = s(&o["spec"]["signerName"]);
@@ -3187,11 +3200,11 @@ fn prepare(res: &Res, ns: &str, mut o: Value) -> Result<(String, String, Value),
         if name.is_empty() || name == "." || name == ".." || name.contains('/') || name.contains('%') {
             return Err(fail(422, "Invalid", &format!("{} \"{name}\" is invalid: metadata.name: Invalid value: \"{name}\": may not contain '/' or '%', nor be '.' or '..'", res.kind)));
         }
-    } else if res.name == "ipaddresses" {
+    } else if res.store() == "ipaddresses" {
         if name.parse::<std::net::IpAddr>().map_or(true, |ip| ip.to_string() != name) {
             return Err(fail(422, "Invalid", &format!("IPAddress \"{name}\" is invalid: metadata.name: Invalid value: \"{name}\": must be a valid IP address in canonical form")));
         }
-    } else if !obj::valid_name(&name, label) && !matches!(res.name, "events" | "leases" | "nodes") {
+    } else if !obj::valid_name(&name, label) && !matches!(res.store(), "events" | "leases" | "nodes") {
         return Err(fail(422, "Invalid", &format!("{} \"{name}\" is invalid: metadata.name: Invalid value: a lowercase RFC 1123 {} must consist of lower case alphanumeric characters, '-' or '.'", res.kind, if label { "label" } else { "subdomain" })));
     }
     let ns = match (res.namespaced, ns, o["metadata"]["namespace"].as_str()) {
@@ -3222,7 +3235,7 @@ fn prepare(res: &Res, ns: &str, mut o: Value) -> Result<(String, String, Value),
     } else if let Some(m) = o["metadata"].as_object_mut() {
         m.remove("generation");
     }
-    if res.name == "jobs" {
+    if res.store() == "jobs" {
         obj::job_defaults(&mut o).map_err(|e| fail(422, "Invalid", &format!("Job \"{name}\" is invalid: {e}")))?;
     }
     Ok((k, ns, o))
@@ -3230,7 +3243,7 @@ fn prepare(res: &Res, ns: &str, mut o: Value) -> Result<(String, String, Value),
 
 /// The addresses a new service or node takes from what is stored.
 fn allocated(g: &Inner, res: &Res, mut o: Value) -> Result<Value, Fail> {
-    match res.name {
+    match res.store() {
         "services" if o["spec"]["type"] != "ExternalName" => {
             if o["spec"]["clusterIP"].as_str().map_or(true, |c| c.is_empty()) {
                 let ip = allocate(g, "clusterIP").ok_or_else(|| fail(500, "InternalError", "the service network is full"))?;
@@ -3281,7 +3294,7 @@ fn ready_of(o: &Value) -> bool {
 
 /// What `kubectl get` prints: the server renders the rows.
 fn table(res: &Res, items: &[Value], rv: u64) -> Value {
-    let cols: &[(&str, u8)] = match res.name {
+    let cols: &[(&str, u8)] = match res.store() {
         "pods" => &[("Name", 0), ("Ready", 0), ("Status", 0), ("Restarts", 0), ("Age", 0), ("IP", 1), ("Node", 1)],
         "deployments" => &[("Name", 0), ("Ready", 0), ("Up-to-date", 0), ("Available", 0), ("Age", 0), ("Containers", 1), ("Images", 1)],
         "replicasets" => &[("Name", 0), ("Desired", 0), ("Current", 0), ("Ready", 0), ("Age", 0)],
@@ -3299,7 +3312,7 @@ fn table(res: &Res, items: &[Value], rv: u64) -> Value {
         let age = util::age(s(&o["metadata"]["creationTimestamp"]));
         let (st, num) = (&o["status"], |v: &Value| v.as_u64().unwrap_or(0));
         let str_cells = |v: Vec<String>| v.into_iter().map(Value::String).collect::<Vec<_>>();
-        match res.name {
+        match res.store() {
             "pods" => {
                 let cs: &[Value] = st["containerStatuses"].as_array().map_or(&[], Vec::as_slice);
                 let total = o["spec"]["containers"].as_array().map_or(0, Vec::len);
@@ -4164,6 +4177,12 @@ mod tests {
         assert_eq!(change(res, &cur, &json!({"spec": {"replicas": 6}}), &merge, "scale", "d").unwrap(), with(&|v| v["spec"]["replicas"] = json!(6)));
         assert_eq!(change(res, &cur, &json!({"spec": {"replicas": -1}}), &put, "scale", "d").unwrap_err().0, 422);
         assert_eq!(change(res, &cur, &json!({}), &put, "scale", "d").unwrap_err().0, 422);
+        assert_eq!(change(res, &cur, &json!({"spec": {"replicas": "2"}}), &put, "scale", "d").unwrap_err().0, 422);
+        // Knative scales with a JSON patch.
+        let ops = json!([{"op": "replace", "path": "/spec/replicas", "value": 0}]);
+        assert_eq!(change(res, &cur, &ops, &req("PATCH", "application/json-patch+json"), "scale", "d").unwrap(), with(&|v| v["spec"]["replicas"] = json!(0)));
+        // Go writes a Scale to zero without its replicas.
+        assert_eq!(change(res, &cur, &json!({"metadata": {"name": "d"}, "spec": {}}), &put, "scale", "d").unwrap(), with(&|v| v["spec"]["replicas"] = json!(0)));
     }
 
     #[test]
@@ -4196,6 +4215,30 @@ mod tests {
         let table = serde_json::from_str::<Value>(&list(&st, &req(&[("limit", "4")], true), obj::res("configmaps"), "configmaps/default/").unwrap().1).unwrap();
         assert_eq!((table["rows"].as_array().unwrap().len(), untoken(s(&table["metadata"]["continue"])).map(|t| t.key)), (4, Some("configmaps/default/c3".to_string())));
         assert!(serde_json::from_str::<Value>(&list(&st, &req(&[], true), obj::res("configmaps"), "configmaps/default/").unwrap().1).unwrap()["metadata"].get("continue").is_none());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A custom resource with a built-in kind's plural (Knative's services, Volcano's jobs) gets
+    /// none of its defaults, addresses, checks or columns: Knative's got a clusterIP, and none of
+    /// its services ever became ready.
+    #[test]
+    fn a_custom_resource_is_not_the_built_in_one_of_its_name() {
+        let (st, dir) = store();
+        let crd = |group: &'static str, name: &'static str, kind: &'static str| -> &'static Res {
+            let custom = obj::Custom { store: format!("{name}.{group}"), schema: json!({"type": "object", "x-kubernetes-preserve-unknown-fields": true}),
+                storage: "v1".into(), conversion: Value::Null, versions: 1 };
+            Box::leak(Box::new(Res { group, version: "v1", name, kind, namespaced: true, short: &[], status: true, scale: false, review: false, custom: Some(Box::leak(Box::new(custom))) }))
+        };
+        st.write(|g| {
+            for (res, spec) in [(crd("serving.knative.dev", "services", "Service"), json!({"template": {"spec": {}}})), (crd("batch.volcano.sh", "jobs", "Job"), json!({"tasks": []}))] {
+                let o = create(g, res, "default", json!({"apiVersion": res.gv(), "kind": res.kind, "metadata": {"name": "hello"}, "spec": spec})).unwrap().value();
+                assert_eq!(o["spec"], spec, "{}", res.store());
+                let t = table(res, &[o], 1);
+                assert_eq!(t["columnDefinitions"].as_array().unwrap().len(), 2, "{t}");
+            }
+            let svc = create(g, obj::res("services"), "default", json!({"metadata": {"name": "hello"}, "spec": {"ports": [{"port": 80}]}})).unwrap().value();
+            assert!(svc["spec"]["clusterIP"].is_string());
+        }).unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
