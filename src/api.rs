@@ -2711,6 +2711,22 @@ fn change(res: &Res, cur: &Value, b: &Value, r: &Req, sub: &str, n: &str) -> Res
     Ok(new)
 }
 
+/// Applies a patch of the request's content type.
+fn patched(doc: &mut Value, b: &Value, r: &Req) -> Result<(), Fail> {
+    let ct = r.ctype.as_str();
+    if ct.contains("json-patch") {
+        obj::json_patch(doc, b).map_err(|e| fail(422, "Invalid", &e))?;
+    } else if ct.contains("strategic-merge-patch") || ct.contains("apply-patch") {
+        obj::merge(doc, b, true);
+    } else if ct.contains("merge-patch") {
+        obj::merge(doc, b, false);
+    } else {
+        crate::telemetry::unsupported("patch_type");
+        return Err(fail(415, "UnsupportedMediaType", &format!("the patch type {ct} is not supported")));
+    }
+    Ok(())
+}
+
 fn change_of(res: &Res, cur: &Value, b: &Value, r: &Req, sub: &str, n: &str) -> Result<Value, Fail> {
     if res.custom.is_none() {
         let unknown = if sub.is_empty() && b.is_object() { crate::proto::unknown_paths(b, &res.gv(), res.kind).unwrap_or_default() } else { Vec::new() };
@@ -2720,7 +2736,7 @@ fn change_of(res: &Res, cur: &Value, b: &Value, r: &Req, sub: &str, n: &str) -> 
     if sub == "scale" {
         let mut scale_obj = scale(cur);
         if patch {
-            obj::merge(&mut scale_obj, b, false);
+            patched(&mut scale_obj, b, r)?;
         } else {
             scale_obj = b.clone();
         }
@@ -2742,17 +2758,7 @@ fn change_of(res: &Res, cur: &Value, b: &Value, r: &Req, sub: &str, n: &str) -> 
     let mut new;
     if patch {
         new = cur.clone();
-        let ct = r.ctype.as_str();
-        if ct.contains("json-patch") {
-            obj::json_patch(&mut new, b).map_err(|e| fail(422, "Invalid", &e))?;
-        } else if ct.contains("strategic-merge-patch") || ct.contains("apply-patch") {
-            obj::merge(&mut new, b, true);
-        } else if ct.contains("merge-patch") {
-            obj::merge(&mut new, b, false);
-        } else {
-            crate::telemetry::unsupported("patch_type");
-            return Err(fail(415, "UnsupportedMediaType", &format!("the patch type {ct} is not supported")));
-        }
+        patched(&mut new, b, r)?;
     } else {
         let rv = &b["metadata"]["resourceVersion"];
         if rv.is_string() && *rv != cur["metadata"]["resourceVersion"] {
@@ -4172,6 +4178,9 @@ mod tests {
         assert_eq!(change(res, &cur, &json!({"spec": {"replicas": -1}}), &put, "scale", "d").unwrap_err().0, 422);
         assert_eq!(change(res, &cur, &json!({}), &put, "scale", "d").unwrap_err().0, 422);
         assert_eq!(change(res, &cur, &json!({"spec": {"replicas": "2"}}), &put, "scale", "d").unwrap_err().0, 422);
+        // Knative scales with a JSON patch.
+        let ops = json!([{"op": "replace", "path": "/spec/replicas", "value": 0}]);
+        assert_eq!(change(res, &cur, &ops, &req("PATCH", "application/json-patch+json"), "scale", "d").unwrap(), with(&|v| v["spec"]["replicas"] = json!(0)));
         // Go writes a Scale to zero without its replicas.
         assert_eq!(change(res, &cur, &json!({"metadata": {"name": "d"}, "spec": {}}), &put, "scale", "d").unwrap(), with(&|v| v["spec"]["replicas"] = json!(0)));
     }
