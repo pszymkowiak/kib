@@ -2808,10 +2808,40 @@ fn check(rt: &Runtime, sb: &Sandbox, name: &str, ip: &str, p: &Check, timeout: D
             let extra: String = headers.iter().map(|(k, v)| format!("{k}: {v}\r\n")).collect();
             let host = if headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("host")) { String::new() } else { format!("Host: {ip}:{port}\r\n") };
             let request = format!("GET {path} HTTP/1.0\r\n{host}User-Agent: kube-probe/1.35\r\nAccept: */*\r\n{extra}\r\n");
-            s.write_all(request.as_bytes()).is_ok() && s.read_exact(&mut head).is_ok() && matches!(head[9], b'2' | b'3')
+            if s.write_all(request.as_bytes()).is_err() || s.read_exact(&mut head).is_err() {
+                return false;
+            }
+            drain(&mut s, Instant::now() + timeout);
+            matches!(head[9], b'2' | b'3')
         }
         Check::Exec(cmd) => exec(rt, sb, name, cmd, timeout).map_or(false, |(code, _)| code == 0),
         Check::Grpc { port, service } => format!("{ip}:{port}").parse::<SocketAddr>().map_or(false, |a| grpc_health(a, service, timeout)),
+    }
+}
+
+/// Reads the rest of a probe's answer before the connection is closed, as kubelet reads the
+/// body: closing on unread data resets the connection, and some servers (Bun streaming a page)
+/// die of it. To its Content-Length, its end, 1 MiB or the deadline, whichever comes first; the
+/// status alone decides the probe.
+fn drain(s: &mut impl Read, deadline: Instant) {
+    const MOST: usize = 1 << 20;
+    let mut buf = [0u8; 8192];
+    let (mut head, mut got, mut want): (Vec<u8>, usize, Option<usize>) = (Vec::new(), 0, None);
+    while want.unwrap_or(MOST).min(MOST) > got && Instant::now() < deadline {
+        let n = match s.read(&mut buf) {
+            Ok(0) | Err(_) => return,
+            Ok(n) => n,
+        };
+        got += n;
+        if want.is_none() && head.len() < 16384 {
+            head.extend_from_slice(&buf[..n]);
+            if let Some(end) = head.windows(4).position(|w| w == b"\r\n\r\n") {
+                let text = String::from_utf8_lossy(&head[..end]).to_ascii_lowercase();
+                let len = text.lines().find_map(|l| l.strip_prefix("content-length:")).and_then(|v| v.trim().parse::<usize>().ok());
+                want = Some(len.map_or(MOST, |l| l.saturating_add(end + 4)));
+                head = Vec::new();
+            }
+        }
     }
 }
 
@@ -4904,6 +4934,50 @@ mod tests {
         let kept = [fs::read(dir.join("console.log.5")).unwrap(), fs::read(dir.join("console.log.6")).unwrap(), live].concat();
         assert!(written.ends_with(&kept));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A server streaming its page in two parts must not see the probe hang up between them
+    /// (it did: Bun's unhandled AbortError killed the process at each probe); one that keeps
+    /// the connection open after its Content-Length must not hold the probe.
+    #[test]
+    fn an_http_probe_reads_the_whole_answer() {
+        use std::net::TcpListener;
+        let ask = |answer: Box<dyn Fn(&mut TcpStream) -> std::io::Result<()> + Send>| {
+            let l = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = l.local_addr().unwrap().port();
+            let server = std::thread::spawn(move || {
+                let (mut c, _) = l.accept().unwrap();
+                let mut b = [0u8; 1024];
+                let _ = c.read(&mut b);
+                answer(&mut c)
+            });
+            let mut c = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            c.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            c.write_all(b"GET / HTTP/1.0\r\n\r\n").unwrap();
+            let mut head = [0u8; 12];
+            c.read_exact(&mut head).unwrap();
+            let t = Instant::now();
+            drain(&mut c, Instant::now() + Duration::from_secs(5));
+            drop(c);
+            (server.join().unwrap(), t.elapsed())
+        };
+        let page = vec![b'x'; 100_000];
+        let (sent, _) = ask(Box::new(move |c| {
+            c.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\r\n")?;
+            for _ in 0..3 {
+                std::thread::sleep(Duration::from_millis(50));
+                c.write_all(&page)?;
+            }
+            Ok(())
+        }));
+        sent.expect("the page was read to its end");
+        let (sent, took) = ask(Box::new(|c| {
+            c.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")?;
+            let mut b = [0u8; 1];
+            c.read(&mut b).map(|_| ())
+        }));
+        sent.unwrap();
+        assert!(took < Duration::from_secs(2), "{took:?}");
     }
 
     #[test]
