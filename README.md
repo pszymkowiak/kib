@@ -107,7 +107,7 @@ the releases since 0.5.35 were built without it and carry the x86-64 binary only
   controller-manager, scheduler) runs under kib. The node reports itself as kubelet
   `v1.35.0-kib.<version>`; kib refuses to start beside a running kubelet unless told
   `--take-over`.
-- **Proven on a real cluster.** Four of the five nodes of a homelab (Debian 13, kubeadm
+- **Proven on a real cluster.** All five nodes of a homelab (Debian 13, kubeadm
   1.35, Calico, Longhorn, CloudNativePG) run `kib node`, the control plane among them
   ([figures below](#in-place-of-kubelet-on-a-homelab)).
 
@@ -119,6 +119,21 @@ the releases since 0.5.35 were built without it and carry the x86-64 binary only
 ## Numbers
 
 Measured, never estimated; each table names what, where, when and with which kib.
+
+### Cold start: an HTTP request to a service scaled to zero
+
+No pod is running; a request comes in, a pod starts and answers it, as on Cloud Run. Knative
+Serving 1.24.2 with the same settings on kib 0.5.53 and on Kubernetes 1.37.0 (kind), one node
+each on the same machine, images already on the node. From the request to its answer, median
+of 15, measured on 2026-12-19
+([docs/benchmarks.md](docs/benchmarks.md#cold-start-with-knative)):
+
+| Cold HTTP request | Kubernetes | kib | |
+|---|---|---|---|
+| Small Go service | 629 ms | 114 ms | **−82 %** (5.5× faster) |
+| Node.js server | 639 ms | 129 ms | **−80 %** (5.0× faster) |
+
+Once the pod runs, both answer in 1 to 1.5 ms, Kubernetes 0.2 ms sooner.
 
 ### In place of kubelet on a homelab
 
@@ -253,7 +268,7 @@ is what fills the nodes, kib saves only the control plane's fee ($73 a month).
 
 ## Status and limits
 
-kib runs four of the five nodes of a homelab (the first since 2026-12-16), the control plane among
+kib runs all five nodes of a homelab (the first since 2026-12-16), the control plane among
 them, and it passes the full Kubernetes v1.37.3 conformance suite. It is young, its releases are frequent,
 and it has no stable version yet. What to know before relying on it:
 

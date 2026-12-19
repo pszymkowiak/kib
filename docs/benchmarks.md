@@ -1,4 +1,4 @@
-# Measurements: pod start, memory, and kib in place of kubelet
+# Measurements: pod start, cold start, memory, and kib in place of kubelet
 
 ## Start time and memory
 
@@ -17,10 +17,36 @@ The Firecracker version of kib, before this one, cost about 49 MB RSS per
 pod whatever it ran (the guest kernel's fixed cost), on an Azure VM with
 nested KVM.
 
+## Cold start with Knative
+
+An HTTP request to a service with no pod: Knative's activator holds it, the autoscaler scales
+the Deployment from 0 to 1, the pod (the application and Knative's queue-proxy) starts and the
+request is answered. Measured on 2026-12-19 with the code released as kib 0.5.53, which is the
+first version Knative works on.
+
+- **Clusters:** `kib cluster create --docker` (crun) and `kind` with Kubernetes 1.37.0
+  (containerd, runc), one node each, on one machine (Ryzen 9 7940HS, WSL2, Docker 29.10), with
+  nothing else deployed than Knative Serving 1.24.2 and Kourier 1.24.2.
+- **Services:** `ghcr.io/knative/helloworld-go`, and an HTTP server of one line on
+  `node:22-alpine`; images already on the node. `window` 6 s, `scale-to-zero-grace-period` 5 s,
+  so as to get back to zero sooner.
+- **Method:** 15 requests per service and cluster, the two clusters in turn, each sent 2 s after
+  the last pod was gone; timed by the client, on a new connection, to the end of the answer.
+  Warm: the fastest of the 5 requests that follow, median over the 15.
+
+| | Kubernetes (min to max) | kib (min to max) | |
+|---|---|---|---|
+| Go, cold | 629 ms (590 to 670) | 114 ms (101 to 189) | **−82 %** |
+| Node.js, cold | 639 ms (622 to 677) | 129 ms (109 to 139) | **−80 %** |
+| Go, warm | 1.07 ms | 1.29 ms | +21 % |
+| Node.js, warm | 1.21 ms | 1.42 ms | +17 % |
+
+Not measured: clusters under load, images to be pulled first, and Cloud Run itself.
+
 ## In place of kubelet on a real cluster
 
-Three of the five nodes of a homelab (Debian 13, kubeadm 1.35, Calico, Longhorn,
-CloudNativePG) run `kib node` in place of kubelet and containerd, the control
+When this was measured, three of the five nodes of a homelab (Debian 13, kubeadm 1.35, Calico,
+Longhorn, CloudNativePG) ran `kib node` in place of kubelet and containerd, the control
 plane among them: kib runs its etcd, kube-apiserver, controller-manager and
 scheduler as static pods. Measured on 2026-12-16 (recorded in the repository at kib 0.5.26),
 each node's agent against
