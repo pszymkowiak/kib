@@ -124,7 +124,11 @@ kubectl ──HTTP──▶ kib serve ──────────────
   list) are looked at first, as kubelet's ContainerRestartRules (KEP-5307).
 - **Restarts.** Containers keep running when kib stops. When it starts again
   it asks the runtime which still run, takes back those whose pods still
-  exist and removes the rest. Exit codes survive in the pod's directory.
+  exist and removes the rest. Exit codes survive in the pod's directory: a
+  container that ended meanwhile is reported with its own (137 when it left
+  none), then restarted or not as its policy says, as is a pod all of whose
+  containers ended. Sidecars are taken back the same way. After a reboot, a pod that has containers to run again
+  starts anew, its init containers first.
 - **Logs.** The container's stdout and stderr go straight to a file, which
   is the pod's log (`kubectl logs`).
 - **State.** Every change is appended to one file and synced to disk before
