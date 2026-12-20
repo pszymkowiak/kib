@@ -2093,7 +2093,10 @@ impl Runtime {
             if only_these && pod.is_none() {
                 continue;
             }
-            let alive = pod.map_or(false, |p| p["spec"]["containers"].as_array().into_iter().flatten().any(|c| self.running(&cid(&uid, s(&c["name"]))).is_some()));
+            // The containers that still run, the sidecars with them.
+            let pids: HashMap<String, u32> = pod.into_iter().flat_map(|p| p["spec"]["containers"].as_array().into_iter().flatten().cloned().chain(sidecars_of(p)))
+                .filter_map(|c| Some((s(&c["name"]).to_string(), self.running(&cid(&uid, s(&c["name"])))?))).collect();
+            let alive = pod.map_or(false, |p| p["spec"]["containers"].as_array().into_iter().flatten().any(|c| pids.contains_key(s(&c["name"]))));
             let back = pod.zip(octet).and_then(|(p, octet)| {
                 let p = Arc::new(p.clone());
                 let sb = restored(&p, octet, &dir);
@@ -2107,6 +2110,8 @@ impl Runtime {
                     let key = sb.key.clone();
                     self.keep_netns(&pod, &uid, sb.octet);
                     sb.initialized.store(true, SeqCst);
+                    // Known before the sandbox is: a pod deleted at once stops them with SIGTERM.
+                    *lock(&sb.pids) = pids;
                     boxes.insert(key.clone(), sb.clone());
                     lock(&self.pods).insert(key, pod.clone());
                     self.follow(pod, sb, true);
@@ -2231,20 +2236,24 @@ fn ended_unseen(st: &CState, cdir: &Path) -> bool {
 /// Whether a pod none of whose containers runs any more is taken back over, not started anew:
 /// all its containers ended for good, or some ended while kib was down and the sandbox is still
 /// there to run them again. It is when the root of one is still mounted, as kib unmounts it once
-/// it has seen the end and a reboot leaves none. Sidecars are started with their pod only: a pod
-/// that has some starts anew.
+/// it has seen the end and a reboot leaves none.
 fn ended_meanwhile(sb: &Sandbox, pod: &Value) -> bool {
-    let policy = policy_of(pod);
-    let (mut again, mut unseen) = (false, false);
-    for (st, c) in lock(&sb.main).iter().zip(pod["spec"]["containers"].as_array().into_iter().flatten()) {
+    let unseen = lock(&sb.main).iter().zip(pod["spec"]["containers"].as_array().into_iter().flatten()).any(|(st, c)| {
         let cdir = sb.dir.join("c").join(s(&c["name"]));
-        let code = st.state["terminated"]["exitCode"].as_i64().or_else(|| ended_unseen(st, &cdir).then(|| {
-            unseen |= mounts_under(&cdir);
-            exit_code(&cdir).unwrap_or(137)
-        }));
-        again |= code.is_none_or(|code| restarts_after(c, policy, code));
-    }
-    !again || unseen && !inits_of(pod).iter().any(|c| c["restartPolicy"] == "Always")
+        st.state["terminated"]["exitCode"].is_null() && ended_unseen(st, &cdir) && mounts_under(&cdir)
+    });
+    unseen || over_for_good(sb, pod)
+}
+
+/// Whether all the containers of a pod, none of which runs any more, ended for good: as last
+/// reported, or while kib was down.
+fn over_for_good(sb: &Sandbox, pod: &Value) -> bool {
+    let policy = policy_of(pod);
+    lock(&sb.main).iter().zip(pod["spec"]["containers"].as_array().into_iter().flatten()).all(|(st, c)| {
+        let cdir = sb.dir.join("c").join(s(&c["name"]));
+        st.state["terminated"]["exitCode"].as_i64().or_else(|| ended_unseen(st, &cdir).then(|| exit_code(&cdir).unwrap_or(137)))
+            .is_some_and(|code| !restarts_after(c, policy, code))
+    })
 }
 
 /// A pod's restartPolicy, Always when it says none.
@@ -2735,7 +2744,7 @@ fn terminate(rt: &Arc<Runtime>, sb: &Arc<Sandbox>, pod: Option<&Value>) {
         let pids: Vec<(String, u32)> = lock(&sb.pids).iter().map(|(k, v)| (k.clone(), *v)).collect();
         // The containers first, their preStop hooks included; the sidecars once they are gone
         // (a hook may go through a sidecar), as kubelet stops them.
-        let sidecars: Vec<String> = inits_of(&pod).iter().filter(|c| c["restartPolicy"] == "Always").map(|c| s(&c["name"]).to_string()).collect();
+        let sidecars: Vec<String> = sidecars_of(&pod).iter().map(|c| s(&c["name"]).to_string()).collect();
         let (mut side, main): (Vec<(String, u32)>, Vec<(String, u32)>) = pids.into_iter().partition(|(n, _)| sidecars.contains(n));
         // Sidecars one at a time, the last declared first.
         side.sort_by_key(|(n, _)| std::cmp::Reverse(sidecars.iter().position(|x| x == n)));
@@ -4107,7 +4116,9 @@ fn run_container(rt: &Runtime, pod: &Value, sb: &Sandbox, c: &Value, kind: Kind,
         }
     };
     lock(&sb.pids).insert(name.to_string(), pid);
-    if sb.stop.load(SeqCst) {
+    // Started while the pod was told to stop. One taken back over was known then: it is being stopped
+    // as it should be.
+    if adopted_pid.is_none() && sb.stop.load(SeqCst) {
         unsafe { libc::kill(pid as i32, libc::SIGKILL) };
     }
     let started_at = if adopted_pid.is_some() {
@@ -4425,6 +4436,12 @@ fn quick_volumes(pod: &Value) -> bool {
 fn run_pod(rt_arc: &Arc<Runtime>, pod: &Value, sb_arc: &Arc<Sandbox>, adopted: bool) {
     let (rt, sb): (&Runtime, &Sandbox) = (rt_arc, sb_arc);
     let mut sidecars: Vec<std::thread::JoinHandle<()>> = Vec::new();
+    let mut follow = |i: usize, c: &Value, back: Option<u32>| {
+        let (rt, sb, c) = (rt_arc.clone(), sb_arc.clone(), c.clone());
+        sidecars.push(std::thread::spawn(move || sidecar(&rt, &sb, &c, i, adopted, back)));
+    };
+    // The containers that were found running (adopt_from).
+    let back = if adopted { lock(&sb.pids).clone() } else { HashMap::new() };
     let dir = &sb.dir;
     let policy = policy_of(pod);
     let host = hostname(pod);
@@ -4562,8 +4579,7 @@ fn run_pod(rt_arc: &Arc<Runtime>, pod: &Value, sb_arc: &Arc<Sandbox>, adopted: b
         for (i, c) in inits.iter().enumerate() {
             if c["restartPolicy"] == "Always" {
                 // A sidecar: running from now on; the next one waits until it has started.
-                let (rt2, sb2, c2) = (rt_arc.clone(), sb_arc.clone(), c.clone());
-                sidecars.push(std::thread::spawn(move || sidecar(&rt2, &sb2, &c2, i)));
+                follow(i, c, None);
                 while !sb.stop.load(SeqCst) && !(lock(&sb.init)[i].started && lock(&sb.init)[i].state["running"].is_object()) {
                     std::thread::sleep(Duration::from_millis(50));
                 }
@@ -4622,6 +4638,16 @@ fn run_pod(rt_arc: &Arc<Runtime>, pod: &Value, sb_arc: &Arc<Sandbox>, adopted: b
             }
         }
         sb.initialized.store(true, SeqCst);
+    } else {
+        // The sidecars followed again too. Those of a pod whose containers are all over are only
+        // to stop: one that ended is not run again.
+        let alive = pod["spec"]["containers"].as_array().into_iter().flatten().any(|c| back.contains_key(s(&c["name"])));
+        if !alive && over_for_good(sb, pod) {
+            sb.sidecars_off.store(true, SeqCst);
+        }
+        for (i, c) in inits_of(pod).iter().enumerate().filter(|(_, c)| c["restartPolicy"] == "Always") {
+            follow(i, c, back.get(s(&c["name"])).copied());
+        }
     }
     // What the annotations asked before kib came back, or what the pod was made with (recorded).
     asks::handle(rt, sb);
@@ -4639,7 +4665,7 @@ fn run_pod(rt_arc: &Arc<Runtime>, pod: &Value, sb_arc: &Arc<Sandbox>, adopted: b
         let watch = scope.spawn(move || deadline(sb));
         let mut running = Vec::new();
         for (i, c) in containers.iter().enumerate() {
-            let adopted_pid = if adopted { rt.running(&cid(&sb.uid, s(&c["name"]))) } else { None };
+            let adopted_pid = back.get(s(&c["name"])).copied();
             running.push(scope.spawn(move || {
                 let mut adopted_pid = adopted_pid;
                 // On adoption, a container that is not running any more had already ended: before
@@ -4655,7 +4681,8 @@ fn run_pod(rt_arc: &Arc<Runtime>, pod: &Value, sb_arc: &Arc<Sandbox>, adopted: b
                     }
                 }
                 loop {
-                    if sb.stop.load(SeqCst) {
+                    // One that runs is waited for, even in a pod that is stopping already.
+                    if sb.stop.load(SeqCst) && adopted_pid.is_none() {
                         return;
                     }
                     // The pod as it is now: its annotations and labels feed the environment and subPathExpr.
@@ -4729,7 +4756,7 @@ fn run_pod(rt_arc: &Arc<Runtime>, pod: &Value, sb_arc: &Arc<Sandbox>, adopted: b
     // The containers done, the sidecars go: SIGTERM, then SIGKILL after the grace period.
     if !sidecars.is_empty() {
         sb.sidecars_off.store(true, SeqCst);
-        let names: Vec<String> = inits_of(pod).iter().filter(|c| c["restartPolicy"] == "Always").map(|c| s(&c["name"]).to_string()).collect();
+        let names: Vec<String> = sidecars_of(pod).iter().map(|c| s(&c["name"]).to_string()).collect();
         let pids = |sig: i32| {
             for (n, pid) in lock(&sb.pids).iter() {
                 if names.contains(n) {
@@ -4804,16 +4831,29 @@ fn inits_of(pod: &Value) -> Vec<Value> {
     pod["spec"]["initContainers"].as_array().cloned().unwrap_or_default()
 }
 
+/// A pod's sidecars: its init containers that keep running beside the others.
+fn sidecars_of(pod: &Value) -> Vec<Value> {
+    inits_of(pod).into_iter().filter(|c| c["restartPolicy"] == "Always").collect()
+}
+
 /// A sidecar's life: run, and run again when it ends (back-off as kubelet's), until the pod
-/// stops or its containers are done.
-fn sidecar(rt: &Runtime, sb: &Sandbox, c: &Value, i: usize) {
+/// stops or its containers are done. In a pod taken back over (`adopted`), the one that still
+/// runs is followed by its pid (`back`); one that ended while kib was down is told first.
+fn sidecar(rt: &Runtime, sb: &Sandbox, c: &Value, i: usize, adopted: bool, mut back: Option<u32>) {
     let off = || sb.stop.load(SeqCst) || sb.sidecars_off.load(SeqCst);
+    let mut unseen = None;
+    if adopted && back.is_none() {
+        let st = lock(&sb.init)[i].clone();
+        if ended_unseen(&st, &sb.dir.join("c").join(s(&c["name"]))) {
+            unseen = Some(ended_before(rt, sb, c, &st));
+        }
+    }
     loop {
-        if off() {
+        if off() && back.is_none() && unseen.is_none() {
             return;
         }
         let current = lock(&sb.pod).clone();
-        let exit = run_container(rt, &current, sb, c, Kind::Sidecar, i, None);
+        let exit = unseen.take().or_else(|| run_container(rt, &current, sb, c, Kind::Sidecar, i, back.take()));
         if off() {
             // Stopped with the pod: its last state is how it ended.
             if let Some(Exit { state, .. }) = exit {
@@ -5901,6 +5941,93 @@ mod tests {
         // The API's list, still saying Running, does not start it again.
         rt.sync("pods/ns/whole", Some(p));
         assert!(lock(&rt.finished).contains("whole") && lock(&rt.boxes).is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sidecars_are_followed_after_a_restart_of_kib() {
+        use std::os::unix::process::ExitStatusExt;
+        let dir = std::env::temp_dir().join(format!("kib-sidecars-{}", util::hex(&util::random(6))));
+        let mut rt = test_runtime(Api { base: crate::client::Url::parse("http://127.0.0.1:1").unwrap(), token: None, tls: None });
+        Arc::get_mut(&mut rt).unwrap().dir = dir.clone();
+        let running = json!({"running": {"startedAt": "2026-12-19T10:00:00Z"}});
+        let pod = |uid: &str, policy: &str| {
+            for c in ["side", "main"] {
+                fs::create_dir_all(dir.join("pods").join(uid).join("c").join(c).join("kib")).unwrap();
+            }
+            fs::create_dir_all(dir.join("pods").join(uid).join("kib")).unwrap();
+            let status = |name: &str| json!([{"name": name, "restartCount": 0, "ready": true, "started": true, "state": running, "lastState": {}}]);
+            Arc::new(json!({"metadata": {"name": uid, "namespace": "ns", "uid": uid},
+                "spec": {"restartPolicy": policy, "hostNetwork": true, "initContainers": [{"name": "side", "image": "i", "restartPolicy": "Always"}], "containers": [{"name": "main", "image": "i"}]},
+                "status": {"phase": "Running", "initContainerStatuses": status("side"), "containerStatuses": status("main")}}))
+        };
+        // The sandbox as adopt_from makes it, octet 0: no pod's.
+        let adopted = |p: &Arc<Value>, pids: &[(&str, u32)]| {
+            let sb = restored(p, 0, &dir.join("pods").join(s(&p["metadata"]["uid"])));
+            sb.initialized.store(true, SeqCst);
+            *lock(&sb.pids) = pids.iter().map(|(n, pid)| (n.to_string(), *pid)).collect();
+            sb
+        };
+        let exit = |uid: &str, c: &str, code: &str| fs::write(dir.join("pods").join(uid).join("c").join(c).join("kib/exit"), code).unwrap();
+        let until = |what: &str, f: &dyn Fn() -> bool| {
+            let begun = Instant::now();
+            while !f() {
+                assert!(begun.elapsed() < Duration::from_secs(20), "{what}");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        let sleep = || Command::new("sleep").arg("100").spawn().unwrap();
+
+        // Both run: the sidecar is there for exec, and gets SIGTERM once the container is done.
+        let p = pod("runs", "Never");
+        let (mut side, mut main) = (sleep(), sleep());
+        let sb = adopted(&p, &[("side", side.id()), ("main", main.id())]);
+        std::thread::scope(|scope| {
+            let life = scope.spawn(|| run_pod(&rt, &p, &sb, true));
+            until("followed", &|| !lock(&sb.init)[0].id.is_empty() && !lock(&sb.main)[0].id.is_empty());
+            assert_eq!(lock(&sb.pids).get("side"), Some(&side.id()));
+            assert!(side.try_wait().unwrap().is_none());
+            exit("runs", "side", "0");
+            exit("runs", "main", "0");
+            main.kill().unwrap();
+            life.join().unwrap();
+        });
+        // Reaped by kib itself or here: when here, its signal shows.
+        if let Ok(st) = side.wait() {
+            assert_eq!(st.signal(), Some(libc::SIGTERM));
+        }
+        let _ = main.wait();
+        let st = lock(&sb.init)[0].clone();
+        assert_eq!((st.state["terminated"]["exitCode"].as_i64(), st.restarts, st.ready), (Some(0), 0, false), "{}", st.state);
+        assert_eq!(lock(&sb.phase).as_str(), "Succeeded");
+
+        // The sidecar ended while kib was down, the container runs on: told, then to be run again.
+        let p = pod("ended", "Always");
+        exit("ended", "side", "7");
+        let mut main = sleep();
+        let sb = adopted(&p, &[("main", main.id())]);
+        std::thread::scope(|scope| {
+            let life = scope.spawn(|| run_pod(&rt, &p, &sb, true));
+            until("its end told", &|| lock(&sb.init)[0].restarts == 1);
+            assert_eq!(lock(&sb.init)[0].last["terminated"]["exitCode"], 7);
+            assert_eq!(lock(&sb.main)[0].restarts, 0);
+            assert!(main.try_wait().unwrap().is_none());
+            sb.stop.store(true, SeqCst);
+            main.kill().unwrap();
+            life.join().unwrap();
+        });
+        let _ = main.wait();
+
+        // All over while kib was down: the sidecar's exit code told, and it is not run again.
+        let p = pod("over", "Never");
+        exit("over", "side", "7");
+        exit("over", "main", "0");
+        let sb = adopted(&p, &[]);
+        assert!(ended_meanwhile(&sb, &p));
+        run_pod(&rt, &p, &sb, true);
+        let st = lock(&sb.init)[0].clone();
+        assert_eq!((st.state["terminated"]["exitCode"].as_i64(), st.restarts), (Some(7), 0), "{}", st.state);
+        assert_eq!(lock(&sb.phase).as_str(), "Succeeded");
         let _ = fs::remove_dir_all(&dir);
     }
 
