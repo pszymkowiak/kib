@@ -5523,6 +5523,63 @@ mod tests {
         assert_eq!(expand_vars("$(NOPE)-$$(FOO)-$", &vars), "$(NOPE)-$(FOO)-$");
     }
 
+    /// The cases of Kubernetes' third_party/forked/golang/expansion/expand_test.go.
+    #[test]
+    fn variables_expand_as_upstream() {
+        let vars = [("VAR_A", "A"), ("VAR_B", "B"), ("VAR_C", "C"), ("VAR_REF", "$(VAR_A)"), ("VAR_EMPTY", "")].map(|(k, v)| (k.to_string(), v.to_string()));
+        for (input, expected) in [
+            ("$(VAR_A)", "A"), // whole string
+            ("$(VAR_A)-$(VAR_A)", "A-A"), // repeat
+            ("$(VAR_A)-1", "A-1"), // beginning
+            ("___$(VAR_B)___", "___B___"), // middle
+            ("___$(VAR_C)", "___C"), // end
+            ("$(VAR_A)_$(VAR_B)_$(VAR_C)", "A_B_C"), // compound
+            ("$$(VAR_B)_$(VAR_A)", "$(VAR_B)_A"), // escape & expand
+            ("$$(VAR_A)_$$(VAR_B)", "$(VAR_A)_$(VAR_B)"), // compound escape
+            ("f000-$$VAR_A", "f000-$VAR_A"), // mixed in escapes
+            ("foo\\$(VAR_C)bar", "foo\\Cbar"), // backslash escape ignored
+            ("foo\\\\$(VAR_C)bar", "foo\\\\Cbar"), // backslash escape ignored
+            ("foo\\\\\\\\$(VAR_A)bar", "foo\\\\\\\\Abar"), // lots of backslashes
+            ("$(VAR_A$(VAR_B))", "$(VAR_A$(VAR_B))"), // nested var references
+            ("$(VAR_A$(VAR_B)", "$(VAR_A$(VAR_B)"), // nested var references second type
+            ("$(VAR_REF)", "$(VAR_A)"), // value is a reference
+            ("%%$(VAR_REF)--$(VAR_REF)%%", "%%$(VAR_A)--$(VAR_A)%%"), // value is a reference x 2
+            ("foo$(VAR_EMPTY)bar", "foobar"), // empty var
+            ("foo$(VAR_Awhoops!", "foo$(VAR_Awhoops!"), // unterminated expression
+            ("f00__(VAR_A)__", "f00__(VAR_A)__"), // expression without operator
+            ("$?_boo_$!", "$?_boo_$!"), // shell special vars pass through
+            ("$VAR_A", "$VAR_A"), // bare operators are ignored
+            ("$(VAR_DNE)", "$(VAR_DNE)"), // undefined vars are passed through
+            ("$$$$$$(BIG_MONEY)", "$$$(BIG_MONEY)"), // multiple (even) operators, var undefined
+            ("$$$$$$(VAR_A)", "$$$(VAR_A)"), // multiple (even) operators, var defined
+            ("$$$$$$$(GOOD_ODDS)", "$$$$(GOOD_ODDS)"), // multiple (odd) operators, var undefined
+            ("$$$$$$$(VAR_A)", "$$$A"), // multiple (odd) operators, var defined
+            ("$VAR_A)", "$VAR_A)"), // missing open expression
+            ("${VAR_A}", "${VAR_A}"), // shell syntax ignored
+            ("$(VAR_B)_______$(A", "B_______$(A"), // trailing incomplete expression not consumed
+            ("$(VAR_C)_______$(", "C_______$("), // trailing incomplete expression, no content, is not consumed
+            ("$(VAR_A)foobarzab$", "Afoobarzab$"), // operator at end of input string is preserved
+            ("foo-\\$(VAR_A", "foo-\\$(VAR_A"), // shell escaped incomplete expr
+            ("--$($($($($--", "--$($($($($--"), // lots of $( in middle
+            ("$($($($($--foo$(", "$($($($($--foo$("), // lots of $( in beginning
+            ("foo0--$($($($(", "foo0--$($($($("), // lots of $( at end
+            ("$(foo$$var)", "$(foo$$var)"), // escaped operators in variable names are not escaped
+            ("\n", "\n"), // newline not expanded
+            ("$£FOO", "$£FOO"), // dollar sign followed by non-ASCII UTF-8 character
+            ("prefix-$€-suffix", "prefix-$€-suffix"), // dollar sign followed by multi-byte UTF-8 character in middle
+            ("$中文", "$中文"), // dollar sign followed by Chinese character
+        ] {
+            assert_eq!(expand_vars(input, &vars), expected, "{input:?}");
+        }
+        // TestMapReference: each value expanded with those before it.
+        let mut env: Vec<(String, String)> = Vec::new();
+        for (k, v) in [("FOO", "bar"), ("ZOO", "$(FOO)-1"), ("BLU", "$(ZOO)-2")] {
+            let v = expand_vars(v, &env);
+            env.push((k.to_string(), v));
+        }
+        assert_eq!(env.iter().map(|(_, v)| v.as_str()).collect::<Vec<_>>(), ["bar", "bar-1", "bar-1-2"]);
+    }
+
     #[test]
     fn hosts_and_resolv() {
         let pod = json!({"metadata": {"name": "p", "namespace": "ns"}, "spec": {"hostAliases": [{"ip": "1.2.3.4", "hostnames": ["foo", "bar"]}],
