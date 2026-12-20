@@ -83,7 +83,8 @@ use std::sync::Arc;
 const USAGE: &str = "usage: kib server|node|serve|cluster|tui|apply|convert [options]
 
 kib pull IMAGE...     images into the node's store (--dir) ahead of time; --manifests DIR
-                      adds the images of the static pods there
+                      adds the images of the static pods there;
+                      --insecure-registries H,... as for kib node
 kib tui               a terminal view of a cluster (kib or any Kubernetes) and its actions
   --kubeconfig FILE   where to connect, read through kubectl (default: as kubectl does)
   --server URL        or connect here, with --token-file and --ca-file
@@ -363,6 +364,32 @@ fn parse_list(s: &str) -> Vec<(String, String)> {
 }
 
 #[cfg(target_os = "linux")]
+const CONTAINERD_CERTS_D: &str = "/etc/containerd/certs.d";
+
+/// The registries `kib node` and `kib pull` reach over plain HTTP: those of
+/// --insecure-registries, and those containerd's hosts.toml files (under `certs_d`) name so.
+#[cfg(target_os = "linux")]
+fn insecure_registries(a: &Args, certs_d: &std::path::Path) -> Vec<String> {
+    let mut hosts: Vec<String> = a.given("--insecure-registries").map(|l| l.split(',').map(|h| h.trim().to_ascii_lowercase()).filter(|h| !h.is_empty()).collect()).unwrap_or_default();
+    hosts.extend(oci::containerd_http_hosts(certs_d));
+    hosts
+}
+
+/// The images `kib pull`'s command line names: what is neither a flag nor a flag's value.
+#[cfg(target_os = "linux")]
+fn pull_images(mut args: impl Iterator<Item = String>) -> Vec<String> {
+    let mut images = Vec::new();
+    while let Some(x) = args.next() {
+        if matches!(x.as_str(), "--dir" | "--insecure-registries" | "--manifests" | "--config" | "--telemetry" | "--telemetry-key" | "--telemetry-endpoint") {
+            args.next();
+        } else if !x.starts_with("--") {
+            images.push(x);
+        }
+    }
+    images
+}
+
+#[cfg(target_os = "linux")]
 fn node_cfg(a: &Args, dir: PathBuf, server: &str) -> node::Cfg {
     // A kubeconfig (kubelet.conf, to join a kubeadm cluster): its server, CA and client
     // certificate; the CA kept beside the node, whose server takes its client certificates.
@@ -399,9 +426,7 @@ fn node_cfg(a: &Args, dir: PathBuf, server: &str) -> node::Cfg {
         }
         t
     }).collect()).unwrap_or_default();
-    let mut insecure: Vec<String> = a.given("--insecure-registries").map(|l| l.split(',').map(|h| h.trim().to_ascii_lowercase()).filter(|h| !h.is_empty()).collect()).unwrap_or_default();
-    insecure.extend(oci::containerd_http_hosts(std::path::Path::new("/etc/containerd/certs.d")));
-    oci::set_insecure(insecure);
+    oci::set_insecure(insecure_registries(a, std::path::Path::new(CONTAINERD_CERTS_D)));
     seccomp::set_default(a.has("--seccomp-default"));
     // CDI: where its specs are, and the runtime handlers run as crun plus CDI devices; none by
     // default (a pod of another handler than runc/crun is refused).
@@ -663,19 +688,8 @@ fn main() {
         "pull" => {
             // Images into the node's store ahead of time (a control plane's, before kib node takes
             // over from kubelet: its API is down while they would be fetched otherwise).
-            let mut images: Vec<String> = Vec::new();
-            let mut skip = false;
-            for (i, x) in a.0.iter().enumerate().skip(1) {
-                if skip {
-                    skip = false;
-                    continue;
-                }
-                if x.starts_with("--") {
-                    skip = matches!(x.as_str(), "--dir" | "--insecure-registries" | "--manifests") && a.0.get(i + 1).is_some();
-                    continue;
-                }
-                images.push(x.clone());
-            }
+            // Named on the command line only: `a` also holds the configuration file's flags.
+            let mut images = pull_images(std::env::args().skip(2));
             if let Some(m) = a.given("--manifests") {
                 for p in staticpods::read(std::path::Path::new(&m), "pull") {
                     for list in ["initContainers", "containers"] {
@@ -688,8 +702,9 @@ fn main() {
                 }
             }
             if images.is_empty() {
-                die("kib pull [--dir DIR] [--manifests DIR] IMAGE...: no image named".into());
+                die("kib pull [--dir DIR] [--manifests DIR] [--insecure-registries H,...] IMAGE...: no image named".into());
             }
+            oci::set_insecure(insecure_registries(&a, std::path::Path::new(CONTAINERD_CERTS_D)));
             let store = dir.join("images");
             let mut failed = 0;
             for image in &images {
@@ -794,6 +809,35 @@ mod tests {
         assert_eq!(heredoc(script, "unit_node"), include_str!("../packaging/systemd/kib-node.service"));
         assert_eq!(heredoc(script, "toon_server"), include_str!("../packaging/kib.toon"));
         assert_eq!(heredoc(script, "toon_node"), include_str!("../packaging/node.toon"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn insecure_registries_from_the_flag_and_containerd() {
+        let args = |l: &[&str]| super::Args(l.iter().map(|x| x.to_string()).collect());
+        let d = std::env::temp_dir().join(format!("kib-insecure-{}", std::process::id()));
+        std::fs::create_dir_all(d.join("c.example:5000")).unwrap();
+        std::fs::write(d.join("c.example:5000").join("hosts.toml"), "server = \"http://c.example:5000\"\n").unwrap();
+        let a = args(&["pull", "--insecure-registries", "A.example:30500, b.example:5000,", "a.example:30500/img:tag"]);
+        assert_eq!(super::insecure_registries(&a, &d), ["a.example:30500", "b.example:5000", "c.example:5000"]);
+        // Without the flag, containerd's alone; without either, none.
+        let a = args(&["pull", "a.example:30500/img:tag"]);
+        assert_eq!(super::insecure_registries(&a, &d), ["c.example:5000"]);
+        assert!(super::insecure_registries(&a, &d.join("none")).is_empty());
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn pull_takes_no_flag_value_for_an_image() {
+        let images = |l: &str| super::pull_images(l.split_whitespace().map(String::from));
+        for f in ["--dir d", "--insecure-registries a.example:5000", "--manifests d", "--config node.toon",
+            "--telemetry off", "--telemetry-key k", "--telemetry-endpoint http://127.0.0.1:1"] {
+            assert_eq!(images(&format!("{f} a.example/x:1 b.example/y:2")), ["a.example/x:1", "b.example/y:2"], "{f} first");
+            assert_eq!(images(&format!("a.example/x:1 {f} b.example/y:2")), ["a.example/x:1", "b.example/y:2"], "{f} between");
+            assert!(images(f).is_empty(), "{f} alone");
+        }
+        assert!(images("--telemetry").is_empty());
     }
 
     #[cfg(target_os = "linux")]
