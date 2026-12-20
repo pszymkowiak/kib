@@ -127,7 +127,7 @@ kubectl ──HTTP──▶ kib serve ──────────────
   exist and removes the rest. Exit codes survive in the pod's directory: a
   container that ended meanwhile is reported with its own (137 when it left
   none), then restarted or not as its policy says, as is a pod all of whose
-  containers ended. After a reboot, a pod that has containers to run again
+  containers ended. Sidecars are taken back the same way. After a reboot, a pod that has containers to run again
   starts anew, its init containers first.
 - **Logs.** The container's stdout and stderr go straight to a file, which
   is the pod's log (`kubectl logs`).
