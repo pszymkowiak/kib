@@ -853,16 +853,12 @@ impl Runtime {
                     // plugins give back the address and endpoint without touching a namespace.
                     let mut kept = kept;
                     kept["netns"] = json!("");
-                    let (cni, uid) = (cni.clone(), uid.to_string());
+                    let (cni, uid, record) = (cni.clone(), uid.to_string(), dir.join("kib/cni.json"));
+                    // Gone before the thread looks for the next one.
+                    let _ = fs::remove_file(&record);
                     std::thread::spawn(move || {
                         let who = crate::cni::PodRef { namespace: &ns, name: &name, uid: &uid };
-                        for i in 0..40 {
-                            match cni.del(&kept, &who, &ports) {
-                                Ok(()) => return debug!("pod {uid}: network given back"),
-                                Err(e) if i == 39 => warn!("pod {uid}: network teardown: {e}"),
-                                Err(_) => std::thread::sleep(Duration::from_secs(15)),
-                            }
-                        }
+                        give_back_later(&uid, &record, Duration::from_secs(15), || cni.del(&kept, &who, &ports));
                     });
                 } else {
                     let who = crate::cni::PodRef { namespace: &ns, name: &name, uid };
@@ -1019,7 +1015,8 @@ impl Runtime {
     fn volumes(&self, pod: &Value, dir: &Path, first: bool) -> Result<(), String> {
         let ns = s(&pod["metadata"]["namespace"]);
         let gid = pod["spec"]["securityContext"]["fsGroup"].as_u64().map(|g| g as u32);
-        for v in pod["spec"]["volumes"].as_array().into_iter().flatten() {
+        for spec in pod["spec"]["volumes"].as_array().into_iter().flatten() {
+            let v = &*crate::volumes::as_claim(pod, spec);
             let name = s(&v["name"]);
             let path = dir.join("vol").join(name);
             if v["image"].is_object() {
@@ -1061,6 +1058,9 @@ impl Runtime {
                 }
             } else if v["persistentVolumeClaim"].is_object() {
                 if first {
+                    if spec["ephemeral"].is_object() {
+                        crate::volumes::own_claim(&|p| self.get(p), pod, v)?;
+                    }
                     // The claim's PersistentVolume: kib's own storage, or the volume's own place on
                     // the node (a hostPath, a local disk, an NFS or CSI mount), linked from the pod's
                     // directory; never an empty directory standing in for data elsewhere.
@@ -1167,6 +1167,11 @@ impl Runtime {
                     }
                 }
                 files = Some(all);
+            } else if first && crate::volumes::inline_kind(v).is_some() {
+                let p = crate::volumes::inline(pod, v)?;
+                let _ = fs::remove_dir(&path);
+                let _ = fs::remove_file(&path);
+                std::os::unix::fs::symlink(&p, &path).map_err(|e| format!("volume {name}: {e}"))?;
             }
             if let Some(f) = files {
                 // A projected volume's files belong to the user every container runs as, if one.
@@ -2133,6 +2138,37 @@ impl Runtime {
         }
         info!("node: {taken} pods still running taken back over, {cleared} cleared away, {} known", pods.len());
         self.adopted.store(true, SeqCst);
+    }
+}
+
+/// One at a time for a pod: its network made, or an earlier one given back.
+fn net_turn(uid: &str) -> Arc<Mutex<()>> {
+    static TURNS: Mutex<Option<HashMap<String, Arc<Mutex<()>>>>> = Mutex::new(None);
+    let mut turns = lock(&TURNS);
+    let turns = turns.get_or_insert_with(HashMap::new);
+    turns.retain(|_, t| Arc::strong_count(t) > 1);
+    turns.entry(uid.to_string()).or_default().clone()
+}
+
+/// Gives back the network a pod had before kib (or the node) started again, as soon as the
+/// plugins can (they may need an API not there yet). Not once the pod has a new one (`record`
+/// is there): for the plugins it has the same name, and they would give back the address the
+/// pod uses now, its whole block with it: unreachable from the other nodes, or given twice.
+fn give_back_later(uid: &str, record: &Path, pause: Duration, mut del: impl FnMut() -> Result<(), String>) {
+    for i in 0..40 {
+        {
+            let turn = net_turn(uid);
+            let _turn = lock(&turn);
+            if record.exists() {
+                return debug!("pod {uid}: has its new network: the earlier one's teardown is left to its own");
+            }
+            match del() {
+                Ok(()) => return debug!("pod {uid}: network given back"),
+                Err(e) if i == 39 => return warn!("pod {uid}: network teardown: {e}"),
+                Err(_) => {}
+            }
+        }
+        std::thread::sleep(pause);
     }
 }
 
@@ -3139,6 +3175,7 @@ fn claim_dir(pod_dir: &Path, ns: &str, claim: &str) -> PathBuf {
 
 /// The node directory a pod's volume is.
 fn volume_source(dir: &Path, pod: &Value, v: &Value) -> PathBuf {
+    let v = &*crate::volumes::as_claim(pod, v);
     if v["hostPath"].is_object() {
         PathBuf::from(s(&v["hostPath"]["path"]))
     } else if v["persistentVolumeClaim"].is_object() {
@@ -4336,6 +4373,8 @@ fn run_pod(rt_arc: &Arc<Runtime>, pod: &Value, sb_arc: &Arc<Sandbox>, adopted: b
                             // sidecars, a process talking to itself).
                             ip_batch(Some(&ns), &["link set lo up".to_string()])?;
                             let who = crate::cni::PodRef { namespace: s(&pod["metadata"]["namespace"]), name: s(&pod["metadata"]["name"]), uid: &sb.uid };
+                            let turn = net_turn(&sb.uid);
+                            let _turn = lock(&turn);
                             let (ip, kept) = cni.add(&format!("kib-{}", sb.uid), &crate::cni::netns_path(&ns), &who, &cni_ports(pod))
                                 .map_err(|e| {
                                     crate::telemetry::error("CNIFailure");
@@ -5100,6 +5139,30 @@ mod tests {
     fn a_command_starts_in_the_containers_directory() {
         assert_eq!(exec_dir(&json!({"process": {"cwd": "/app"}})), "/app");
         assert_eq!(exec_dir(&Value::Null), "/");
+    }
+
+    #[test]
+    fn a_late_teardown_leaves_the_new_network() {
+        let d = std::env::temp_dir().join(format!("kib-late-{}", util::hex(&util::random(6))));
+        fs::create_dir_all(&d).unwrap();
+        let record = d.join("cni.json");
+        // The plugins answer again only once the pod has its new network: nothing given back.
+        let mut tries = 0;
+        give_back_later("u1", &record, Duration::ZERO, || {
+            tries += 1;
+            if tries == 3 {
+                fs::write(&record, "{}").unwrap();
+            }
+            assert!(tries <= 3, "given back after the new network was made");
+            Err("no API".into())
+        });
+        assert_eq!(tries, 3);
+        // No new one: given back, once.
+        let _ = fs::remove_file(&record);
+        let mut tries = 0;
+        give_back_later("u1", &record, Duration::ZERO, || { tries += 1; if tries < 5 { Err("no API".into()) } else { Ok(()) } });
+        assert_eq!(tries, 5);
+        let _ = fs::remove_dir_all(&d);
     }
 
     #[test]
