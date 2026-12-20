@@ -2637,6 +2637,15 @@ fn mounts_at_or_under(dir: &Path, mountinfo: &str) -> Vec<String> {
     m
 }
 
+/// The idmapped mounts among `mountinfo`'s that are at one of `paths`, once for each.
+fn idmapped_at(paths: &[&str], mountinfo: &str) -> Vec<String> {
+    mountinfo.lines().filter_map(|l| {
+        let mut f = l.split(' ').skip(4);
+        let at = f.next()?.replace("\\040", " ");
+        (paths.contains(&at.as_str()) && f.next()?.split(',').any(|o| o == "idmapped")).then_some(at)
+    }).collect()
+}
+
 /// Every mount left at or under `dir`, detached lazily; how many there were.
 fn detach_under(dir: &Path) -> usize {
     let left = mounts_at_or_under(dir, &fs::read_to_string("/proc/self/mountinfo").unwrap_or_default());
@@ -3382,8 +3391,15 @@ fn bundle(dir: &Path, pod: &Value, c: &Value, octet: u8) -> Value {
         b["linux"]["namespaces"].as_array_mut().map(|n| n.push(json!({"type": "user", "path": dir.join("kib/userns-ns").to_string_lossy()})));
         b["linux"]["uidMappings"] = crate::userns::mapping(base);
         b["linux"]["gidMappings"] = crate::userns::mapping(base);
-        for m in b["mounts"].as_array_mut().into_iter().flatten() {
-            if m["type"] == "bind" && crate::userns::idmappable(Path::new(s(&m["source"]))) {
+        for m in b["mounts"].as_array_mut().into_iter().flatten().filter(|m| m["type"] == "bind") {
+            // crun clones these mounts on the node, where they are shared: unless made private,
+            // what it then mounts inside one (/.kib/init in /.kib) is mounted on the node too,
+            // over its own source from the second start on. That source is then an idmapped
+            // mount, which the kernel refuses to idmap again (EPERM), for every pod of the node.
+            if let Some(o) = m["options"].as_array_mut().filter(|o| !o.iter().any(|o| o == "rshared" || o == "rslave")) {
+                o.push(json!("rprivate"));
+            }
+            if crate::userns::idmappable(Path::new(s(&m["source"]))) {
                 m["options"].as_array_mut().map(|o| o.push(json!("idmap")));
                 m["uidMappings"] = crate::userns::mapping(base);
                 m["gidMappings"] = crate::userns::mapping(base);
@@ -3848,6 +3864,17 @@ fn run_container(rt: &Runtime, pod: &Value, sb: &Sandbox, c: &Value, kind: Kind,
                     ensure_pidns(dir).map_err(std::io::Error::other)?;
                 }
                 let mut b = bundle(dir, pod, c, sb.octet);
+                // Up to 0.5.57 what was mounted inside a bind mount of a pod in a user namespace
+                // stayed mounted on the node: kib's init in the container's directory, a subPath
+                // over itself. Undone, or a pod that ran through the upgrade could not restart.
+                if pod_userns(dir, pod).is_some() {
+                    let init = cdir.join("kib/init");
+                    let at: Vec<&str> = b["mounts"].as_array().into_iter().flatten().map(|m| s(&m["source"])).filter(|p| Path::new(p).starts_with(dir))
+                        .chain(init.to_str()).collect();
+                    for m in idmapped_at(&at, &fs::read_to_string("/proc/self/mountinfo").unwrap_or_default()) {
+                        umount(Path::new(&m));
+                    }
+                }
                 // No runAsUser: the image's USER, set by the runtime too (before it drops the
                 // capabilities, which the init would need to change user itself: drop [ALL]).
                 if c["securityContext"]["runAsUser"].is_null() && pod["spec"]["securityContext"]["runAsUser"].is_null() {
@@ -5343,6 +5370,41 @@ mod tests {
         // hostUsers true, or not said: the node's.
         let b = bundle(&d, &json!({"metadata": {"uid": "u1"}, "spec": {"hostUsers": true}}), &c, 7);
         assert!(b["linux"]["uidMappings"].is_null());
+        assert!(!b["mounts"].to_string().contains("rprivate"));
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn only_idmapped_mounts_at_the_paths_are_undone() {
+        let info = "30 1 8:1 / /p/vol/v rw,relatime shared:1 - ext4 /dev/a rw\n\
+                    31 30 8:1 /p/vol/v/sub /p/vol/v/sub rw,relatime,idmapped shared:1 - ext4 /dev/a rw\n\
+                    32 31 8:1 /p/vol/v/sub /p/vol/v/sub rw,relatime,idmapped shared:1 - ext4 /dev/a rw\n\
+                    33 30 8:1 /p/vol/v/other /p/vol/v/other rw,relatime,idmapped shared:1 - ext4 /dev/a rw\n\
+                    34 1 8:1 /p/a /p/a\\040b rw,idmapped - ext4 /dev/a rw\n";
+        assert_eq!(idmapped_at(&["/p/vol/v", "/p/vol/v/sub", "/p/a b"], info), ["/p/vol/v/sub", "/p/vol/v/sub", "/p/a b"]);
+    }
+
+    /// Its bind mounts are clones of the node's shared ones: private, or what is mounted inside
+    /// one is mounted on the node as well, over its own source (a restart then failed, EPERM).
+    #[test]
+    fn mounts_of_a_pod_without_host_users_do_not_reach_the_node() {
+        let d = std::env::temp_dir().join(format!("kib-userns-private-{}", std::process::id()));
+        fs::create_dir_all(d.join("kib")).unwrap();
+        fs::write(d.join("kib/userns"), "196608\n").unwrap();
+        let pod = json!({"metadata": {"name": "web", "uid": "u1"}, "spec": {"hostUsers": false, "volumes": [{"name": "data", "emptyDir": {}}]}});
+        let c = json!({"name": "c1", "volumeMounts": [{"name": "data", "mountPath": "/data"}, {"name": "data", "mountPath": "/data/sub", "subPath": "sub"},
+            {"name": "data", "mountPath": "/in", "mountPropagation": "HostToContainer"}, {"name": "data", "mountPath": "/both", "mountPropagation": "Bidirectional"}]});
+        let b = bundle(&d, &pod, &c, 7);
+        let propagation = |dst: &str| -> Vec<String> {
+            let m = b["mounts"].as_array().unwrap().iter().find(|m| m["destination"] == dst).unwrap();
+            m["options"].as_array().unwrap().iter().map(|o| s(o).to_string()).filter(|o| ["rprivate", "rslave", "rshared"].contains(&o.as_str())).collect()
+        };
+        for dst in ["/.kib", "/.kib/init", "/etc/hosts", "/dev/termination-log", "/data", "/data/sub"] {
+            assert_eq!(propagation(dst), ["rprivate"], "{dst}");
+        }
+        // What the pod asked for is kept.
+        assert_eq!(propagation("/in"), ["rslave"]);
+        assert_eq!(propagation("/both"), ["rshared"]);
         let _ = fs::remove_dir_all(&d);
     }
 
