@@ -2689,7 +2689,7 @@ fn handler(v: &Value, c: &Value) -> Option<Check> {
 
 /// One gRPC health check over HTTP/2 without TLS (as kubelet's): SERVING passes.
 fn grpc_health(addr: SocketAddr, service: &str, timeout: Duration) -> bool {
-    let Ok(mut s) = TcpStream::connect_timeout(&addr, timeout) else { return false };
+    let Ok(mut s) = connect(&addr, timeout) else { return false };
     let _ = s.set_read_timeout(Some(timeout));
     let frame = |ty: u8, flags: u8, stream: u32, payload: &[u8]| -> Vec<u8> {
         let mut f = (payload.len() as u32).to_be_bytes()[1..].to_vec();
@@ -2779,17 +2779,32 @@ fn target(host: &str, ip: &str, port: u16) -> Option<SocketAddr> {
     all.iter().find(|a| a.is_ipv4()).or(all.first()).copied()
 }
 
+/// A probe's connection, within `timeout`: given up after 50 ms and tried anew, then after twice as
+/// long each time. A network plugin may still be opening a new pod's network (Calico does, after its
+/// ADD): the first packet is then lost, and the kernel sends it again only a second later.
+fn connect(addr: &SocketAddr, timeout: Duration) -> std::io::Result<TcpStream> {
+    let until = Instant::now() + timeout;
+    let mut step = Duration::from_millis(50);
+    loop {
+        let left = until.saturating_duration_since(Instant::now()).max(Duration::from_millis(1));
+        match TcpStream::connect_timeout(addr, step.min(left)) {
+            Err(e) if e.kind() == std::io::ErrorKind::TimedOut && step < left => step *= 2,
+            r => return r,
+        }
+    }
+}
+
 /// Runs a check once against the container named `name`; true when it passes.
 fn check(rt: &Runtime, sb: &Sandbox, name: &str, ip: &str, p: &Check, timeout: Duration) -> bool {
     match p {
         Check::Tcp(port, host) => {
             let Some(addr) = target(host, ip, *port) else { return false };
-            TcpStream::connect_timeout(&addr, timeout).is_ok()
+            connect(&addr, timeout).is_ok()
         }
         Check::Http { path, port, scheme, headers, host: named } => {
             let Some(addr) = target(named, ip, *port) else { return false };
             let ip = if named.is_empty() { ip } else { named.as_str() };
-            let Ok(tcp) = TcpStream::connect_timeout(&addr, timeout) else { return false };
+            let Ok(tcp) = connect(&addr, timeout) else { return false };
             let _ = tcp.set_read_timeout(Some(timeout));
             // HTTPS: the certificate is not checked, as kubelet's probes and hooks.
             let mut s: Box<dyn ReadWrite> = if scheme == "https" {
@@ -5032,6 +5047,35 @@ mod tests {
     /// A server streaming its page in two parts must not see the probe hang up between them
     /// (it did: Bun's unhandled AbortError killed the process at each probe); one that keeps
     /// the connection open after its Content-Length must not hold the probe.
+    #[test]
+    fn a_probe_connects_anew_when_its_first_packet_is_lost() {
+        use std::os::fd::AsRawFd;
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        // A queue of one, full: the kernel drops what asks to connect until one is accepted.
+        assert_eq!(unsafe { libc::listen(l.as_raw_fd(), 0) }, 0);
+        let addr = l.local_addr().unwrap();
+        let held: Vec<_> = (0..3).filter_map(|_| TcpStream::connect_timeout(&addr, Duration::from_millis(20)).ok()).collect();
+        let begun = Instant::now();
+        assert!(connect(&addr, Duration::from_millis(120)).is_err(), "still full");
+        assert!(begun.elapsed() >= Duration::from_millis(115) && begun.elapsed() < Duration::from_millis(600), "its own timeout: {:?}", begun.elapsed());
+        let begun = Instant::now();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                std::thread::sleep(Duration::from_millis(70));
+                for _ in 0..held.len() {
+                    let _ = l.accept();
+                }
+            });
+            assert!(connect(&addr, Duration::from_secs(3)).is_ok());
+        });
+        // Left to the kernel, the second packet goes after a second.
+        assert!(begun.elapsed() < Duration::from_millis(800), "{:?}", begun.elapsed());
+        // Nobody there: known at once.
+        drop(l);
+        let begun = Instant::now();
+        assert!(connect(&addr, Duration::from_secs(3)).is_err() && begun.elapsed() < Duration::from_millis(500));
+    }
+
     #[test]
     fn an_http_probe_reads_the_whole_answer() {
         use std::net::TcpListener;
