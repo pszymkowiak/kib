@@ -17,7 +17,7 @@ Against a running cluster:
   work, not only to run, twice (the second time with the images cached): 20 of 20.
 - `hack/smoke.sh`: pod features (init containers, shared emptyDir, ConfigMap,
   Secret, downwardAPI and projected volumes and their updates, exec probes,
-  termination messages, restart policies).
+  termination messages, restart policies, restarts with `hostUsers: false`).
 - `hack/join-kind.sh`: a kib node joined to a kind cluster running Calico and
   kube-proxy, as it would join a kubeadm one.
 - `hack/compare.sh`: kib against k3s, k0s, MicroK8s, kubeadm and kind on Azure

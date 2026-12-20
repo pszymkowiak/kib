@@ -54,7 +54,8 @@ kubectl ──HTTP──▶ kib serve ──────────────
   restarts of kib. The image is seen through an idmapped mount under the
   overlay (crun idmaps bind mounts, not a root), and volumes and kib's files
   on ext4, XFS, Btrfs, tmpfs or F2FS are idmapped bind mounts: on disk, files
-  keep the IDs the pod sees. A volume elsewhere (NFS, an overlay) is bound
+  keep the IDs the pod sees. The pod's bind mounts are private unless it asks for a
+  `mountPropagation`: what is mounted inside one does not reach the node. A volume elsewhere (NFS, an overlay) is bound
   as it is, its files owned by the node's IDs (`nobody` in the pod). With
   `hostNetwork`, `hostPID` or `hostIPC` (refused by the API, not by a static
   pod's manifest), or user namespaces off on the node
