@@ -741,6 +741,21 @@ impl Runtime {
         (state["status"] == "running").then(|| state["pid"].as_u64()).flatten().filter(|p| *p > 0).map(|p| p as u32)
     }
 
+    /// A running pod's network namespace named again when its name is gone (earlier versions
+    /// could take it away): its containers could not start again without it.
+    fn keep_netns(&self, pod: &Value, uid: &str, octet: u8) {
+        let name = format!("kib{octet}");
+        if pod["spec"]["hostNetwork"] == true || Path::new(&crate::cni::netns_path(&name)).exists() {
+            return;
+        }
+        let Some(pid) = pod["spec"]["containers"].as_array().into_iter().flatten().find_map(|c| self.running(&cid(uid, s(&c["name"])))) else { return };
+        if sh("ip", &format!("netns attach {name} {pid}")) {
+            info!("pod {uid}: its network namespace {name} was gone, named again");
+        } else {
+            warn!("pod {uid}: its network namespace {name} is gone: its containers cannot start again in it");
+        }
+    }
+
     /// What one container leaves on the node: the runtime's record, what is left in its
     /// cgroup, and its root mount.
     fn remove_container(&self, cdir: &Path, id: &str) {
@@ -866,6 +881,9 @@ impl Runtime {
                 sh("ip", &format!("link del kib{o}"));
             }
         }
+        // The octet is free for another pod: a done pod's directory (its logs) stays, and must
+        // not name it at the next start of kib.
+        let _ = fs::remove_file(dir.join("kib/octet"));
         // The pod's user namespace, its range of IDs free again (once the sandbox is done).
         crate::userns::release(&dir.join("kib/userns-ns"));
         let _ = fs::remove_file(dir.join("kib/userns"));
@@ -2047,13 +2065,13 @@ impl Runtime {
                 map.entry(key).or_insert_with(|| Arc::new(p.clone()));
             }
         }
+        let owners = octet_owners(&self.dir.join("pods"));
         for entry in fs::read_dir(self.dir.join("pods")).into_iter().flatten().flatten() {
             let dir = entry.path();
             let uid = entry.file_name().to_string_lossy().into_owned();
             // The sandbox's octet (its network namespace's name): kept beside the pod; pods from
             // before had it as the last octet of their kib address.
-            let octet = fs::read_to_string(dir.join("kib/octet")).ok().and_then(|o| o.trim().parse::<u8>().ok())
-                .or_else(|| fs::read_to_string(dir.join("kib/ip")).ok().and_then(|ip| ip.trim().rsplit('.').next()?.parse::<u8>().ok()));
+            let octet = octet_of(&dir).or_else(|| if self.cni.is_some() { None } else { fs::read_to_string(dir.join("kib/ip")).ok()?.trim().rsplit('.').next()?.parse::<u8>().ok() });
             if boxes.values().any(|b| b.uid == uid) {
                 continue;
             }
@@ -2072,6 +2090,7 @@ impl Runtime {
                         .and_then(|t| serde_json::from_str::<Value>(&t).ok())).flatten();
                     let status = kept.as_ref().unwrap_or(&pod["status"]);
                     let userns = fs::read_to_string(dir.join("kib/userns")).ok().and_then(|b| b.trim().parse::<u64>().ok());
+                    self.keep_netns(pod, &uid, octet);
                     let sb = new_box(&key, pod, octet, userns, dir, None);
                     // The counts and states it had, so they carry on.
                     for (list, field) in [(&sb.init, "initContainerStatuses"), (&sb.main, "containerStatuses")] {
@@ -2097,6 +2116,8 @@ impl Runtime {
                     taken += 1;
                 }
                 (pod, _, octet) => {
+                    // Not the namespace of the pod that has that octet now.
+                    let octet = octet.filter(|o| owners.get(o).is_none_or(|u| *u == uid));
                     self.teardown_with(&dir, &uid, octet, true);
                     cleared += 1;
                     if pod.is_none() {
@@ -2113,6 +2134,25 @@ impl Runtime {
         info!("node: {taken} pods still running taken back over, {cleared} cleared away, {} known", pods.len());
         self.adopted.store(true, SeqCst);
     }
+}
+
+/// The octet kept beside a pod (its network namespace's name).
+fn octet_of(dir: &Path) -> Option<u8> {
+    fs::read_to_string(dir.join("kib/octet")).ok()?.trim().parse().ok()
+}
+
+/// Which pod has each octet: the last one given it, since an octet goes to another pod only
+/// once the one before is done (whose directory may still name it).
+fn octet_owners(pods: &Path) -> HashMap<u8, String> {
+    let mut last: HashMap<u8, (std::time::SystemTime, String)> = HashMap::new();
+    for e in fs::read_dir(pods).into_iter().flatten().flatten() {
+        let dir = e.path();
+        let Some((o, t)) = octet_of(&dir).zip(fs::metadata(dir.join("kib/octet")).and_then(|m| m.modified()).ok()) else { continue };
+        if last.get(&o).is_none_or(|(seen, _)| *seen < t) {
+            last.insert(o, (t, e.file_name().to_string_lossy().into_owned()));
+        }
+    }
+    last.into_iter().map(|(o, (_, u))| (o, u)).collect()
 }
 
 fn new_box(key: &str, pod: &Arc<Value>, octet: u8, userns: Option<u64>, dir: PathBuf, own_ip: Option<String>) -> Arc<Sandbox> {
@@ -5060,6 +5100,21 @@ mod tests {
     fn a_command_starts_in_the_containers_directory() {
         assert_eq!(exec_dir(&json!({"process": {"cwd": "/app"}})), "/app");
         assert_eq!(exec_dir(&Value::Null), "/");
+    }
+
+    #[test]
+    fn an_octet_is_its_last_pods() {
+        let d = std::env::temp_dir().join(format!("kib-octets-{}", util::hex(&util::random(6))));
+        for (i, (uid, o)) in [("new", "74"), ("done", "74"), ("other", "9")].iter().enumerate() {
+            fs::create_dir_all(d.join(uid).join("kib")).unwrap();
+            fs::write(d.join(uid).join("kib/octet"), o).unwrap();
+            let t = std::time::SystemTime::now() - Duration::from_secs(100 * i as u64);
+            fs::File::options().write(true).open(d.join(uid).join("kib/octet")).unwrap().set_modified(t).unwrap();
+        }
+        fs::create_dir_all(d.join("none/kib")).unwrap();
+        let o = octet_owners(&d);
+        assert_eq!((o.len(), o[&74].as_str(), o[&9].as_str()), (2, "new", "other"));
+        let _ = fs::remove_dir_all(&d);
     }
 
     #[test]

@@ -353,6 +353,29 @@ fn root_cgroup_memory() -> Option<(u64, u64, u64)> {
     Some((max, current, file))
 }
 
+/// The kernel modules pods count on, loaded when they are not: after a reboot nothing else may
+/// have. kube-proxy stops without nf_conntrack's sysctls (kubelet's own iptables rules load it),
+/// and without kube-proxy no network plugin reaches the API.
+fn kernel_modules() {
+    let there = |m: &str| match m {
+        "nf_conntrack" => std::path::Path::new("/proc/sys/net/netfilter/nf_conntrack_max").exists(),
+        "br_netfilter" => std::path::Path::new("/proc/sys/net/bridge").exists(),
+        _ => std::fs::read_to_string("/proc/filesystems").is_ok_and(|f| f.lines().any(|l| l.split_whitespace().last() == Some(m))),
+    };
+    for m in ["overlay", "br_netfilter", "nf_conntrack"] {
+        if there(m) {
+            continue;
+        }
+        let out = std::process::Command::new("modprobe").arg(m).output();
+        if there(m) {
+            info!("node: kernel module {m} loaded");
+        } else {
+            let why = out.map_or_else(|e| e.to_string(), |o| String::from_utf8_lossy(&o.stderr).trim().to_string());
+            warn!("node: kernel module {m} is not loaded and cannot be ({why}): load it on the host");
+        }
+    }
+}
+
 /// The device plugins' resources of a node running them: name, devices, healthy devices.
 fn device_resources(cfg: &Cfg) -> Vec<(String, usize, usize)> {
     match crate::devices::get() {
@@ -368,8 +391,11 @@ fn device_status(cfg: Arc<Cfg>) {
     let mut c = cfg.api.conn();
     let path = format!("/api/v1/nodes/{}/status", cfg.name);
     let mut seen = 0;
+    // At once the first time: the resources whose plugin is not back yet are 0.
+    let mut wait = Duration::ZERO;
     loop {
-        seen = m.wait_change(seen, Duration::from_secs(60));
+        seen = m.wait_change(seen, wait);
+        wait = Duration::from_secs(60);
         let (mut capacity, mut allocatable) = (json!({}), json!({}));
         for (name, all, healthy) in device_resources(&cfg) {
             capacity[name.as_str()] = json!(all.to_string());
@@ -782,6 +808,7 @@ pub fn run(cfg: Cfg) -> Result<(), String> {
     let runtime_version = if cfg.simulate { "kib-sim://1".to_string() } else { rt::version(&cfg.runtime) };
     if !cfg.simulate {
         crate::userns::configure(cfg.userns_range.as_deref());
+        kernel_modules();
     }
     // Device plugins, before any pod is taken back or admitted: their allocations are read back,
     // kubelet.sock is made anew (the plugins register again).
