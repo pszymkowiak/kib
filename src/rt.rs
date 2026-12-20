@@ -144,6 +144,11 @@ struct Sandbox {
 }
 
 impl Sandbox {
+    /// What the runtime was given for a container.
+    fn config(&self, container: &str) -> Value {
+        fs::read(self.dir.join("c").join(container).join("config.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+    }
+
     fn ip(&self) -> String {
         lock(&self.ip).clone()
     }
@@ -1892,7 +1897,7 @@ impl Runner for Arc<Runtime> {
         }
         // The program only: its arguments may carry secrets.
         debug!("pod {key}: {container}: exec {}", cmd[0]);
-        Command::new(&self.runtime).arg("exec").arg(cid(&sb.uid, container)).args(cmd)
+        Command::new(&self.runtime).args(["exec", "--cwd"]).arg(exec_dir(&sb.config(container))).arg(cid(&sb.uid, container)).args(cmd)
             .stdin(if stdin { Stdio::piped() } else { Stdio::null() }).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().ok()
     }
 
@@ -1907,12 +1912,12 @@ impl Runner for Arc<Runtime> {
         let listener = std::os::unix::net::UnixListener::bind(&sock).map_err(|e| format!("console socket: {e}"))?;
         let got = (|| {
             // The container's environment, TERM added: crun's --env replaces the whole of it.
-            let cfg: Value = fs::read(sb.dir.join("c").join(container).join("config.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+            let cfg = sb.config(container);
             let mut env: Vec<String> = cfg["process"]["env"].as_array().into_iter().flatten().filter_map(|v| v.as_str().map(String::from)).collect();
             if !env.iter().any(|e| e.starts_with("TERM=")) {
                 env.push("TERM=xterm".into());
             }
-            let mut child = Command::new(&self.runtime).args(["exec", "--tty", "--console-socket"]).arg(&sock).args(env.iter().flat_map(|e| ["--env", e.as_str()])).arg(cid(&sb.uid, container)).args(cmd)
+            let mut child = Command::new(&self.runtime).args(["exec", "--tty", "--console-socket"]).arg(&sock).args(env.iter().flat_map(|e| ["--env", e.as_str()])).arg("--cwd").arg(exec_dir(&cfg)).arg(cid(&sb.uid, container)).args(cmd)
                 .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped()).spawn().map_err(|e| format!("{}: {e}", self.runtime))?;
             listener.set_nonblocking(true).map_err(|e| e.to_string())?;
             let deadline = Instant::now() + Duration::from_secs(10);
@@ -2879,9 +2884,15 @@ fn drain(s: &mut impl Read, deadline: Instant) {
 trait ReadWrite: Read + Write {}
 impl<T: Read + Write> ReadWrite for T {}
 
-/// Runs `cmd` inside a running container; its exit code and output.
-pub(crate) fn exec_in(runtime: &str, id: &str, cmd: &[String], timeout: Duration) -> Option<(i32, Vec<u8>)> {
-    let mut child = Command::new(runtime).arg("exec").arg(id).args(cmd).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().ok()?;
+/// The directory a command run in a container starts in: the container's own (crun's exec takes
+/// / when not told).
+fn exec_dir(config: &Value) -> String {
+    config["process"]["cwd"].as_str().unwrap_or("/").to_string()
+}
+
+/// Runs `cmd` inside a running container, from `dir`; its exit code and output.
+pub(crate) fn exec_in(runtime: &str, id: &str, dir: &str, cmd: &[String], timeout: Duration) -> Option<(i32, Vec<u8>)> {
+    let mut child = Command::new(runtime).args(["exec", "--cwd", dir]).arg(id).args(cmd).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().ok()?;
     let pid = child.id() as i32;
     lock(&WAITED).push(pid);
     let out = wait_for(&mut child, timeout);
@@ -2922,7 +2933,7 @@ fn wait_for(child: &mut std::process::Child, timeout: Duration) -> Option<(i32, 
 }
 
 fn exec(rt: &Runtime, sb: &Sandbox, name: &str, cmd: &[String], timeout: Duration) -> Option<(i32, Vec<u8>)> {
-    exec_in(&rt.runtime, &cid(&sb.uid, name), cmd, timeout)
+    exec_in(&rt.runtime, &cid(&sb.uid, name), &exec_dir(&sb.config(name)), cmd, timeout)
 }
 
 /// A postStart or preStop hook: exec, HTTP GET or sleep.
@@ -3808,12 +3819,10 @@ fn run_container(rt: &Runtime, pod: &Value, sb: &Sandbox, c: &Value, kind: Kind,
                 }
                 b["process"]["env"] = json!(full);
                 // The runtime enters the working directory, as root before it sets the user (as
-                // runc does): one the user may not enter itself still works. Only one the image
-                // has (the init makes a missing one, as before).
+                // runc does): one the user may not enter itself still works. It makes one
+                // the image lacks, after the volumes are mounted.
                 let wd = c["workingDir"].as_str().or(image_config["WorkingDir"].as_str()).filter(|d| d.starts_with('/')).unwrap_or("/");
-                if wd != "/" && lower.join(wd.trim_start_matches('/')).is_dir() {
-                    b["process"]["cwd"] = json!(wd);
-                }
+                b["process"]["cwd"] = json!(wd);
                 crate::cdi::apply(&devices, &mut b).map_err(std::io::Error::other)?;
                 fs::write(cdir.join("config.json"), b.to_string())?;
                 if let Some(from) = &restore {
@@ -5047,6 +5056,12 @@ mod tests {
     /// A server streaming its page in two parts must not see the probe hang up between them
     /// (it did: Bun's unhandled AbortError killed the process at each probe); one that keeps
     /// the connection open after its Content-Length must not hold the probe.
+    #[test]
+    fn a_command_starts_in_the_containers_directory() {
+        assert_eq!(exec_dir(&json!({"process": {"cwd": "/app"}})), "/app");
+        assert_eq!(exec_dir(&Value::Null), "/");
+    }
+
     #[test]
     fn a_probe_connects_anew_when_its_first_packet_is_lost() {
         use std::os::fd::AsRawFd;
