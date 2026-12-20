@@ -44,7 +44,8 @@
 - **Registries**: anonymous, or with the pod's `imagePullSecrets` (or its
   ServiceAccount's), Basic or token auth; plain HTTP for those named by
   `--insecure-registries` or by containerd's `/etc/containerd/certs.d/<host>/hosts.toml`
-  (`server = "http://..."`, as on a node taken over from kubelet). Layers in gzip, zstd
+  (`server = "http://..."`, as on a node taken over from kubelet), for `kib node` and
+  `kib pull` alike. Layers in gzip, zstd
   (zstd:chunked included) or plain tar. An image is pulled again only with
   `imagePullPolicy: Always`, and once on a node a private image serves any pod
   there (kubelet's default too, without KubeletEnsureSecretPulledImages).
