@@ -605,13 +605,17 @@ impl Manager {
     }
 
     /// Capacity and allocatable of each resource: its devices, and the healthy ones; a resource
-    /// whose plugin has been gone longer than the grace, 0.
+    /// whose plugin has been gone longer than the grace, 0. One known from before a restart
+    /// whose plugin is not back yet, 0 too (as kubelet): the node's status still has its old
+    /// count, and the scheduler would send pods that are refused, their ReplicaSet making
+    /// others without end.
     pub fn capacity(&self) -> Vec<(String, usize, usize)> {
         let st = lock(&self.state);
+        let before = st.cp.resources.iter().filter(|n| !st.resources.contains_key(*n)).map(|n| (n.clone(), 0, 0));
         st.resources.iter().map(|(name, r)| match r.stopped {
             Some(t) if t.elapsed() > GRACE => (name.clone(), 0, 0),
             _ => (name.clone(), r.devices.len(), r.devices.values().filter(|h| **h).count()),
-        }).collect()
+        }).chain(before).collect()
     }
 
     fn known(st: &State, resource: &str) -> bool {
@@ -1091,7 +1095,7 @@ mod tests {
         drop(m);
         let m = Manager::new(&sockets, &state).unwrap();
         assert_eq!(m.allocations("p1", "main")["example.com/fake"].ids, ["dev-1"]);
-        assert!(m.capacity().is_empty());
+        assert_eq!(m.capacity(), [("example.com/fake".to_string(), 0, 0)]);
         let e = m.admit(&pod("p7", &[("main", 1)], &[])).unwrap_err();
         assert!(e.contains("cannot allocate unregistered device example.com/fake"), "{e}");
         m.release("p7");
