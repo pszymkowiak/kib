@@ -1019,7 +1019,8 @@ impl Runtime {
     fn volumes(&self, pod: &Value, dir: &Path, first: bool) -> Result<(), String> {
         let ns = s(&pod["metadata"]["namespace"]);
         let gid = pod["spec"]["securityContext"]["fsGroup"].as_u64().map(|g| g as u32);
-        for v in pod["spec"]["volumes"].as_array().into_iter().flatten() {
+        for spec in pod["spec"]["volumes"].as_array().into_iter().flatten() {
+            let v = &*crate::volumes::as_claim(pod, spec);
             let name = s(&v["name"]);
             let path = dir.join("vol").join(name);
             if v["image"].is_object() {
@@ -1061,6 +1062,9 @@ impl Runtime {
                 }
             } else if v["persistentVolumeClaim"].is_object() {
                 if first {
+                    if spec["ephemeral"].is_object() {
+                        crate::volumes::own_claim(&|p| self.get(p), pod, v)?;
+                    }
                     // The claim's PersistentVolume: kib's own storage, or the volume's own place on
                     // the node (a hostPath, a local disk, an NFS or CSI mount), linked from the pod's
                     // directory; never an empty directory standing in for data elsewhere.
@@ -1167,6 +1171,11 @@ impl Runtime {
                     }
                 }
                 files = Some(all);
+            } else if first && crate::volumes::inline_kind(v).is_some() {
+                let p = crate::volumes::inline(pod, v)?;
+                let _ = fs::remove_dir(&path);
+                let _ = fs::remove_file(&path);
+                std::os::unix::fs::symlink(&p, &path).map_err(|e| format!("volume {name}: {e}"))?;
             }
             if let Some(f) = files {
                 // A projected volume's files belong to the user every container runs as, if one.
@@ -3139,6 +3148,7 @@ fn claim_dir(pod_dir: &Path, ns: &str, claim: &str) -> PathBuf {
 
 /// The node directory a pod's volume is.
 fn volume_source(dir: &Path, pod: &Value, v: &Value) -> PathBuf {
+    let v = &*crate::volumes::as_claim(pod, v);
     if v["hostPath"].is_object() {
         PathBuf::from(s(&v["hostPath"]["path"]))
     } else if v["persistentVolumeClaim"].is_object() {

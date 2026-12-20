@@ -117,6 +117,44 @@ pub fn claim(get: &dyn Fn(&str) -> Option<Value>, pod: &Value, v: &Value) -> Res
     Err(format!("persistentvolume \"{pv_name}\": {kind} volumes are not supported by kib"))
 }
 
+/// A pod's volume as the claim it stands for: an ephemeral one is the claim made for it,
+/// `<pod>-<volume>`; any other is as it is.
+pub fn as_claim<'a>(pod: &Value, v: &'a Value) -> std::borrow::Cow<'a, Value> {
+    if !v["ephemeral"].is_object() {
+        return std::borrow::Cow::Borrowed(v);
+    }
+    let claim = format!("{}-{}", s(&pod["metadata"]["name"]), s(&v["name"]));
+    std::borrow::Cow::Owned(json!({"name": v["name"], "persistentVolumeClaim": {"claimName": claim}}))
+}
+
+/// The claim of an ephemeral volume is this pod's own, not one that has its name by chance.
+pub fn own_claim(get: &dyn Fn(&str) -> Option<Value>, pod: &Value, claim: &Value) -> Result<(), String> {
+    let (ns, name) = (s(&pod["metadata"]["namespace"]), s(&claim["persistentVolumeClaim"]["claimName"]));
+    let pvc = get(&format!("/api/v1/namespaces/{ns}/persistentvolumeclaims/{}", crate::client::q(name)))
+        .ok_or_else(|| format!("persistentvolumeclaim \"{name}\" not found"))?;
+    let own = pvc["metadata"]["ownerReferences"].as_array().into_iter().flatten().any(|o| o["uid"] == pod["metadata"]["uid"] && o["controller"] == true);
+    if own { Ok(()) } else { Err(format!("PVC {ns}/{name} was not created for pod {ns}/{} (pod is not owner)", s(&pod["metadata"]["name"]))) }
+}
+
+/// The type of a volume written in the pod itself that is neither a claim nor one of those
+/// kib's node writes: NFS is mounted, any other is refused. None for a volume with no type (an
+/// empty directory, as the API has it).
+pub fn inline_kind(v: &Value) -> Option<&str> {
+    v.as_object()?.iter().find(|(k, t)| *k != "name" && !t.is_null()).map(|(k, _)| k.as_str())
+}
+
+/// A volume written in the pod itself, mounted: never an empty directory in its place, where
+/// what the pod writes would be lost without a word.
+pub fn inline(pod: &Value, v: &Value) -> Result<PathBuf, String> {
+    let name = s(&v["name"]);
+    if v["nfs"].is_object() {
+        return nfs(s(&pod["metadata"]["uid"]), name, v, false);
+    }
+    let kind = inline_kind(v).unwrap_or("unknown");
+    crate::telemetry::unsupported_volume(kind);
+    Err(format!("volume \"{name}\": {kind} volumes are not supported by kib"))
+}
+
 /// The provisioner of a claim's StorageClass: the one it names, else the default one; none for
 /// a claim asking for no class ("").
 fn class_provisioner(get: &dyn Fn(&str) -> Option<Value>, pvc: &Value) -> Option<String> {
@@ -693,6 +731,15 @@ mod tests {
         assert_eq!(claim(&get, &pod(), &vol("pending-static")), Err("persistentvolumeclaim \"pending-static\" is not bound".into()));
         assert_eq!(claim(&get, &pod(), &vol("missing")), Err("persistentvolumeclaim \"missing\" not found".into()));
         assert_eq!(claim(&get, &pod(), &vol("gone")), Err("persistentvolume \"nope\" not found".into()));
+        // Written in the pod itself: an ephemeral one is its own claim, an unknown type refused.
+        let e = json!({"name": "scratch", "ephemeral": {"volumeClaimTemplate": {}}});
+        let p = json!({"metadata": {"namespace": "ns", "name": "web", "uid": "u9"}});
+        let c = as_claim(&p, &e);
+        assert_eq!(c["persistentVolumeClaim"]["claimName"], "web-scratch");
+        let owned = |uid: &str| { let uid = uid.to_string(); move |path: &str| (path == "/api/v1/namespaces/ns/persistentvolumeclaims/web-scratch").then(|| json!({"metadata": {"ownerReferences": [{"uid": uid, "controller": true}]}})) };
+        assert!(own_claim(&owned("u9"), &p, &c).is_ok() && own_claim(&owned("u8"), &p, &c).is_err());
+        assert_eq!(inline(&p, &json!({"name": "x", "iscsi": {"targetPortal": "t"}})), Err("volume \"x\": iscsi volumes are not supported by kib".into()));
+        assert!(inline_kind(&json!({"name": "x"})).is_none() && inline_kind(&json!({"name": "x", "nfs": {}})) == Some("nfs"));
         assert_eq!(claim(&get, &pod(), &vol("iscsi")), Err("persistentvolume \"pv-i\": iscsi volumes are not supported by kib".into()));
         // A CSI volume waits for its driver.
         assert_eq!(claim(&get, &pod(), &vol("lh")), Err("driver name driver.longhorn.io not found in the list of registered CSI drivers".into()));
