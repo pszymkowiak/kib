@@ -4032,6 +4032,41 @@ fn probed(sb: &Sandbox, container: &str, kind: &'static str, ok: bool) {
     crate::metrics::probed(ns, pod, &sb.uid, container, kind, ok);
 }
 
+/// Between two regular looks of a startup or readiness probe that has not passed yet: 10 ms, then
+/// half as long again each time, up to a second, for the container's first minute. A server that
+/// listens 50 ms after its container started is ready then, not a whole period (10 s) later.
+/// These looks only count when they pass: the thresholds, events and metrics are the regular ones'.
+struct Eager {
+    next: Option<Duration>,
+    step: Duration,
+}
+
+impl Eager {
+    /// Not for a check run inside the container (exec costs a process each time), nor one that
+    /// must pass several times, nor a container taken back over.
+    fn new(p: Option<&Probe>, since: Duration) -> Eager {
+        let fits = since.is_zero() && p.is_some_and(|p| p.successes == 1 && !matches!(p.check, Check::Exec(..)));
+        Eager { next: fits.then_some(Duration::ZERO), step: Duration::from_millis(10) }
+    }
+
+    /// The regular look failed, or a quick one did: when the next quick one is.
+    fn missed(&mut self, now: Duration) {
+        if self.next.is_some() {
+            self.next = (now < Duration::from_secs(60)).then(|| now + self.step);
+            self.step = (self.step * 3 / 2).min(Duration::from_secs(1));
+        }
+    }
+
+    fn due(&self, now: Duration) -> bool {
+        self.next.is_some_and(|n| !n.is_zero() && now >= n)
+    }
+
+    /// How long the prober may sleep before the next quick look.
+    fn wait(&self, now: Duration) -> Option<Duration> {
+        self.next.filter(|n| !n.is_zero()).map(|n| n.saturating_sub(now).max(Duration::from_millis(1)))
+    }
+}
+
 /// The readiness, liveness and startup probes of a container, until it is over.
 #[allow(clippy::too_many_arguments)]
 fn probes(rt: &Runtime, sb: &Sandbox, c: &Value, idx: usize, sidecar: bool, ip: &str, pid: u32, over: &AtomicBool, since: Duration) {
@@ -4068,25 +4103,35 @@ fn probes(rt: &Runtime, sb: &Sandbox, c: &Value, idx: usize, sidecar: bool, ip: 
         event(&pod, Some((clist, name)), true, "Unhealthy", &format!("{probe} probe failed"));
     };
     let mut killed: Option<Instant> = None;
+    let (mut quick_s, mut quick_r) = (Eager::new(startup.as_ref(), since), Eager::new(readiness.as_ref(), since));
     while !over.load(SeqCst) && !sb.stop.load(SeqCst) {
-        let t = begun.elapsed().as_secs();
+        let now = begun.elapsed();
+        let t = now.as_secs();
         if let Some(when) = killed {
             if when.elapsed() > Duration::from_secs(sb.grace.load(SeqCst) as u64) {
                 unsafe { libc::kill(pid as i32, libc::SIGKILL) };
             }
         } else if !started {
             if let Some(p) = &startup {
-                if t >= next_s {
-                    next_s = t + p.period;
+                let regular = t >= next_s;
+                if regular || quick_s.due(now) {
                     let ok = check(rt, sb, name, ip, &p.check, p.timeout);
-                    probed(sb, name, "Startup", ok);
+                    if !ok {
+                        quick_s.missed(begun.elapsed());
+                    }
+                    if regular {
+                        next_s = t + p.period;
+                    }
+                    if regular || ok {
+                        probed(sb, name, "Startup", ok);
+                    }
                     if ok {
                         started = true;
                         set(&|st| st.started = true);
                         if readiness.is_none() {
                             set(&|st| st.ready = true);
                         }
-                    } else {
+                    } else if regular {
                         fail_s += 1;
                         if fail_s == 1 {
                             unhealthy("Startup");
@@ -4101,22 +4146,30 @@ fn probes(rt: &Runtime, sb: &Sandbox, c: &Value, idx: usize, sidecar: bool, ip: 
             }
         } else {
             if let Some(p) = &readiness {
-                if t >= next_r {
-                    next_r = t + p.period;
+                let regular = t >= next_r;
+                if regular || quick_r.due(now) {
                     let ok = check(rt, sb, name, ip, &p.check, p.timeout);
-                    probed(sb, name, "Readiness", ok);
+                    if ok {
+                        quick_r.next = None; // ready once: the regular looks from now on
+                    } else {
+                        quick_r.missed(begun.elapsed());
+                    }
+                    if regular || ok {
+                        next_r = t + p.period;
+                        probed(sb, name, "Readiness", ok);
+                    }
                     if ok {
                         ok_r += 1;
                         fail_r = 0;
-                    } else {
+                    } else if regular {
                         fail_r += 1;
                         ok_r = 0;
                         if fail_r == 1 {
                             unhealthy("Readiness");
                         }
                     }
-                    let now = if ok { (ok_r >= p.successes).then_some(true) } else { (fail_r >= p.failures || ready.is_none()).then_some(false) };
-                    if let Some(r) = now.filter(|r| ready != Some(*r)) {
+                    let turned = if ok { (ok_r >= p.successes).then_some(true) } else { (fail_r >= p.failures || ready.is_none()).then_some(false) };
+                    if let Some(r) = turned.filter(|r| ready != Some(*r)) {
                         info!("pod {}: {name}: {}", sb.key, if r { "ready" } else { "not ready" });
                         ready = Some(r);
                         set(&|st| st.ready = r);
@@ -4145,8 +4198,16 @@ fn probes(rt: &Runtime, sb: &Sandbox, c: &Value, idx: usize, sidecar: bool, ip: 
             }
         }
         // Until the next look, or the container's end (run_container wakes us).
-        std::thread::park_timeout(Duration::from_millis(100));
+        let quick = if started { &quick_r } else { &quick_s }.wait(begun.elapsed()).filter(|_| killed.is_none());
+        std::thread::park_timeout(quick.unwrap_or(Duration::MAX).min(Duration::from_millis(100)));
     }
+}
+
+/// Whether a pod's volumes are files kib writes itself (or none): soon made, and waiting on nothing
+/// but the API. Claims, NFS, CSI and image volumes may take long, and wait for the network.
+fn quick_volumes(pod: &Value) -> bool {
+    pod["spec"]["volumes"].as_array().into_iter().flatten()
+        .all(|v| ["emptyDir", "configMap", "secret", "projected", "downwardAPI"].iter().any(|k| v[*k].is_object()))
 }
 
 /// One pod's life: its sandbox, its init containers in order, then its containers side by side.
@@ -4160,6 +4221,8 @@ fn run_pod(rt_arc: &Arc<Runtime>, pod: &Value, sb_arc: &Arc<Sandbox>, adopted: b
     };
     let host = hostname(pod);
     if !adopted {
+        // Volumes made while the network plugins work (a Calico ADD is some 200 ms).
+        let mut early: Option<Result<(), String>> = None;
         report(rt, sb, pod);
         if Path::new(&format!("/run/netns/kib{}", sb.octet)).exists() {
             rt.teardown(dir, &sb.uid, Some(sb.octet)); // what an earlier pod on this address left
@@ -4194,33 +4257,47 @@ fn run_pod(rt_arc: &Arc<Runtime>, pod: &Value, sb_arc: &Arc<Sandbox>, adopted: b
                 }
                 e?;
             }
-            if pod["spec"]["hostNetwork"] != true {
-                match &rt.cni {
-                    None => network(sb.octet, &sb.ip(), &rt.net.gateway())?,
-                    Some(cni) => {
-                        // The cluster's network plugins make it, in a namespace kib names.
-                        let ns = format!("kib{}", sb.octet);
-                        if !Path::new(&crate::cni::netns_path(&ns)).exists() {
-                            ip_batch(None, &[format!("netns add {ns}")])?;
+            let net = || -> Result<(), String> {
+                if pod["spec"]["hostNetwork"] != true {
+                    match &rt.cni {
+                        None => network(sb.octet, &sb.ip(), &rt.net.gateway())?,
+                        Some(cni) => {
+                            // The cluster's network plugins make it, in a namespace kib names.
+                            let ns = format!("kib{}", sb.octet);
+                            if !Path::new(&crate::cni::netns_path(&ns)).exists() {
+                                ip_batch(None, &[format!("netns add {ns}")])?;
+                            }
+                            // The loopback up, as the container runtimes under kubelet bring it up: the
+                            // plugins make eth0 only, and 127.0.0.1 must answer in the pod (port-forward,
+                            // sidecars, a process talking to itself).
+                            ip_batch(Some(&ns), &["link set lo up".to_string()])?;
+                            let who = crate::cni::PodRef { namespace: s(&pod["metadata"]["namespace"]), name: s(&pod["metadata"]["name"]), uid: &sb.uid };
+                            let (ip, kept) = cni.add(&format!("kib-{}", sb.uid), &crate::cni::netns_path(&ns), &who, &cni_ports(pod))
+                                .map_err(|e| {
+                                    crate::telemetry::error("CNIFailure");
+                                    format!("Failed to create pod sandbox: plugin error: {e}")
+                                })?;
+                            // The pod named beside what ADD gave: the DEL needs it (Calico finds the
+                            // endpoint by it) and the pod may be gone from the API by then.
+                            let mut kept = kept;
+                            kept["pod"] = json!({"namespace": s(&pod["metadata"]["namespace"]), "name": s(&pod["metadata"]["name"])});
+                            fs::write(dir.join("kib/cni.json"), kept.to_string()).map_err(|e| e.to_string())?;
+                            *lock(&sb.ip) = ip;
                         }
-                        // The loopback up, as the container runtimes under kubelet bring it up: the
-                        // plugins make eth0 only, and 127.0.0.1 must answer in the pod (port-forward,
-                        // sidecars, a process talking to itself).
-                        ip_batch(Some(&ns), &["link set lo up".to_string()])?;
-                        let who = crate::cni::PodRef { namespace: s(&pod["metadata"]["namespace"]), name: s(&pod["metadata"]["name"]), uid: &sb.uid };
-                        let (ip, kept) = cni.add(&format!("kib-{}", sb.uid), &crate::cni::netns_path(&ns), &who, &cni_ports(pod))
-                            .map_err(|e| {
-                                crate::telemetry::error("CNIFailure");
-                                format!("Failed to create pod sandbox: plugin error: {e}")
-                            })?;
-                        // The pod named beside what ADD gave: the DEL needs it (Calico finds the
-                        // endpoint by it) and the pod may be gone from the API by then.
-                        let mut kept = kept;
-                        kept["pod"] = json!({"namespace": s(&pod["metadata"]["namespace"]), "name": s(&pod["metadata"]["name"])});
-                        fs::write(dir.join("kib/cni.json"), kept.to_string()).map_err(|e| e.to_string())?;
-                        *lock(&sb.ip) = ip;
                     }
                 }
+                Ok(())
+            };
+            if rt.cni.is_some() && quick_volumes(pod) {
+                std::thread::scope(|scope| {
+                    let current = lock(&sb.pod).clone();
+                    let volumes = scope.spawn(move || rt.volumes(&current, dir, true));
+                    let made = net();
+                    early = volumes.join().ok();
+                    made
+                })?;
+            } else {
+                net()?;
             }
             let ip = sb.ip();
             fs::write(dir.join("kib/ip"), &ip).map_err(|e| e.to_string())?;
@@ -4254,7 +4331,7 @@ fn run_pod(rt_arc: &Arc<Runtime>, pod: &Value, sb_arc: &Arc<Sandbox>, adopted: b
             // A copy: the volumes may wait on the API (tokens, certificates) and the pod's lock
             // must not be held meanwhile, for reconcile takes it under the boxes lock.
             let current = lock(&sb.pod).clone();
-            match rt.volumes(&current, dir, true) {
+            match early.take().unwrap_or_else(|| rt.volumes(&current, dir, true)) {
                 Ok(()) => break,
                 Err(e) => {
                     debug!("pod {}: volumes not ready: {e}", sb.key);
@@ -5377,6 +5454,60 @@ mod tests {
         // The log server finds its container's log by the same pod.
         assert_eq!(rt.log("ns", "p", "c", false), Some((PathBuf::from("/nonexistent/pods/u1/c/c/log/console.log"), false)));
         assert_eq!(rt.log("ns", "p", "other", false), None);
+    }
+
+    #[test]
+    fn a_server_soon_up_is_ready_soon() {
+        let rt = test_runtime(Api { base: crate::client::Url::parse("http://127.0.0.1:1").unwrap(), token: None, tls: None });
+        // A port nobody listens on yet, then a server there 200 ms after the container started.
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        for kind in ["readinessProbe", "startupProbe"] {
+            let mut c = json!({"name": "c", "image": "i"});
+            c[kind] = json!({"tcpSocket": {"port": port}, "periodSeconds": 10, "failureThreshold": 2}); // the quick looks' misses do not count
+            let pod = Arc::new(json!({"metadata": {"name": "p", "namespace": "ns", "uid": "u1"}, "spec": {"containers": [c.clone()]}}));
+            let sb = new_box("pods/ns/p", &pod, 7, None, PathBuf::from("/nonexistent"), Some("10.90.0.7".into()));
+            let over = AtomicBool::new(false);
+            let begun = Instant::now();
+            std::thread::scope(|scope| {
+                let c = &c;
+                let prober = scope.spawn(|| probes(&rt, &sb, c, 0, false, "127.0.0.1", 0x7fff_fff0, &over, Duration::ZERO));
+                std::thread::sleep(Duration::from_millis(200));
+                assert!(!lock(&sb.main)[0].ready);
+                let server = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
+                while !lock(&sb.main)[0].ready && begun.elapsed() < Duration::from_secs(9) {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                over.store(true, SeqCst);
+                prober.thread().unpark();
+                drop(server);
+            });
+            assert!(lock(&sb.main)[0].ready && begun.elapsed() < Duration::from_secs(2), "{kind}: {:?}", begun.elapsed());
+        }
+        // Quick looks: none for exec, for several successes, nor for a container taken back over.
+        let of = |v: Value, since| Eager::new(probe(&v, &json!({})).as_ref(), since).next.is_some();
+        let tcp = json!({"tcpSocket": {"port": 80}});
+        assert!(of(tcp.clone(), Duration::ZERO) && !of(tcp, Duration::from_secs(5)));
+        assert!(!of(json!({"exec": {"command": ["true"]}}), Duration::ZERO));
+        assert!(!of(json!({"tcpSocket": {"port": 80}, "successThreshold": 2}), Duration::ZERO));
+        // Never before a regular look has failed, further and further apart, over after a minute.
+        let mut e = Eager::new(probe(&json!({"tcpSocket": {"port": 80}}), &json!({})).as_ref(), Duration::ZERO);
+        assert!(!e.due(Duration::from_secs(5)) && e.wait(Duration::ZERO).is_none());
+        e.missed(Duration::from_millis(1));
+        assert!(e.due(Duration::from_millis(11)) && !e.due(Duration::from_millis(10)));
+        for _ in 0..30 {
+            e.missed(Duration::from_secs(2));
+        }
+        assert_eq!(e.next, Some(Duration::from_secs(3)));
+        e.missed(Duration::from_secs(60));
+        assert!(!e.due(Duration::from_secs(90)));
+    }
+
+    #[test]
+    fn volumes_beside_the_network_are_the_quick_ones() {
+        let with = |v: Value| quick_volumes(&json!({"spec": {"volumes": v}}));
+        assert!(quick_volumes(&json!({"spec": {}})) && with(json!([{"name": "a", "emptyDir": {}}, {"name": "b", "projected": {"sources": []}}])));
+        assert!(!with(json!([{"name": "a", "emptyDir": {}}, {"name": "b", "persistentVolumeClaim": {"claimName": "c"}}])));
+        assert!(!with(json!([{"name": "a", "image": {"reference": "i"}}])) && !with(json!([{"name": "a", "hostPath": {"path": "/"}}])));
     }
 
     #[test]

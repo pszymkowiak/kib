@@ -111,7 +111,11 @@ impl Ctl {
             }
             match live.len() {
                 0 => {
-                    to_create.push(node.clone());
+                    // The last one gone first, not only told to go: two pods of a DaemonSet never
+                    // share a node (nor its host ports, its sockets, its data directory).
+                    if !pods.iter().any(|(_, p)| p.deleting) {
+                        to_create.push(node.clone());
+                    }
                     unavailable += 1;
                 }
                 _ => {

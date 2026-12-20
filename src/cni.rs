@@ -122,6 +122,10 @@ impl Cni {
         };
         let mut prev: Option<Value> = None;
         for p in list["plugins"].as_array().into_iter().flatten() {
+            // portmap without a port to map gives back the result it was given: not run for that.
+            if p["type"] == "portmap" && ports.is_empty() && prev.is_some() {
+                continue;
+            }
             let r = self.exec(p, &list, "ADD", id, netns, pod, prev.as_ref(), ports)?;
             // A plugin that only adjusts (portmap, tuning, bandwidth) passes the result on.
             if r.is_object() && (r["ips"].is_array() || r["ip4"].is_object() || r["interfaces"].is_array()) {
@@ -208,6 +212,10 @@ mod tests {
         cni.del(&kept, &pod, &ports).unwrap();
         let del: Value = serde_json::from_str(&std::fs::read_to_string(d.join("calico.DEL.in")).unwrap()).unwrap();
         assert_eq!(del["prevResult"]["ips"][0]["address"], "10.244.6.7/32");
+        // No port to map: portmap is not run, the result is the network plugin's.
+        std::fs::remove_file(d.join("portmap.ADD.in")).unwrap();
+        assert_eq!(cni.add("kib-u3", &netns_path("kib9"), &pod, &[]).unwrap().0, "10.244.6.7");
+        assert!(!d.join("portmap.ADD.in").exists());
         // A failing plugin's own error, in its words.
         plugin(&d, "calico", r#"{"code":11,"msg":"no IPs left","details":"pool exhausted"}"#);
         std::fs::write(d.join("bin/calico"), "#!/bin/sh\ncat >/dev/null\necho '{\"code\":11,\"msg\":\"no IPs left\"}'\nexit 1\n").unwrap();
