@@ -75,7 +75,7 @@ kind: Pod
 metadata: {name: watcher}
 spec:
   containers:
-  - {name: c, image: busybox, command: [sh, -c, 'sleep 3600'], volumeMounts: [{name: cfg, mountPath: /cfg}]}
+  - {name: c, image: busybox, workingDir: /cfg, command: [sh, -c, 'sleep 3600'], volumeMounts: [{name: cfg, mountPath: /cfg}]}
   volumes: [{name: cfg, configMap: {name: cfg}}]
 EOF
 if wait_for multi '{.status.phase}' Succeeded 90; then ok "init + two containers run to Succeeded"; else ko "multi phase" "$(k get pod multi -o jsonpath='{.status.phase} {.status.containerStatuses[*].state}')"; fi
@@ -94,10 +94,10 @@ wait_for watcher '{.status.phase}' Running 60
 k patch configmap cfg -p '{"data":{"greeting":"bonjour"}}' > /dev/null
 seen=""
 for _ in $(seq 40); do
-  seen=$(kubectl -n $NS exec watcher -- cat /cfg/greeting 2> /dev/null || true)
+  seen=$(kubectl -n $NS exec watcher -- cat greeting 2> /dev/null || true)
   [ "$seen" = bonjour ] && break
   sleep 1
 done
-[ "$seen" = bonjour ] && ok "ConfigMap update reaches the volume" || ko "ConfigMap update" "saw '$seen' (needs exec)"
+[ "$seen" = bonjour ] && ok "ConfigMap update reaches the volume, read by exec from the working directory" || ko "ConfigMap update" "saw '$seen' (needs exec)"
 echo "$fails failed"
 exit $((fails > 0))
