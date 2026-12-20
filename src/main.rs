@@ -47,6 +47,8 @@ mod node;
 mod obj;
 #[cfg(target_os = "linux")]
 mod oci;
+#[cfg(target_os = "linux")]
+mod pid1;
 mod pki;
 mod proto;
 mod quota;
@@ -605,6 +607,11 @@ fn main() {
     #[cfg(target_os = "linux")]
     if std::env::args().nth(1).as_deref() == Some("stdin-hold") {
         rt::stdin_hold(std::env::args().nth(2).unwrap_or_default());
+    }
+    // The parent of a container's command that is PID 1 itself, while it runs (see pid1::hold).
+    #[cfg(target_os = "linux")]
+    if std::env::args().nth(1).as_deref() == Some("pid1-hold") {
+        pid1::hold(std::env::args().skip(2).collect());
     }
     // A device plugin for end-to-end checks of --device-plugins, in builds made for them.
     #[cfg(all(target_os = "linux", feature = "fake-device-plugin"))]
