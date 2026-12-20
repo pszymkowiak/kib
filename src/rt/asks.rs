@@ -176,15 +176,17 @@ fn signal(sb: &Sandbox, pod: &Value, only: Option<&str>, value: &str) {
     }
     for (c, pid) in pids {
         let list = if inits.contains(&c) { "initContainers" } else { "containers" };
+        // A command that is PID 1 itself has no init before it: it gets every signal as it is.
+        let pid1 = crate::pid1::stop_signal(&sb.dir.join("c").join(&c)).is_some();
         let spec: Value = fs::read(sb.dir.join("c").join(&c).join("kib/spec")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
-        let how = route(sig, crate::sig::stop_signal(&spec));
+        let how = route(sig, if pid1 { libc::SIGTERM } else { crate::sig::stop_signal(&spec) });
         let sent = match how {
             Route::Init | Route::Kill => unsafe { libc::kill(pid as i32, sig) == 0 },
             Route::All => {
                 let procs = crate::metrics::cgroup_of(pid)
                     .and_then(|cg| fs::read_to_string(Path::new("/sys/fs/cgroup").join(cg.trim_start_matches('/')).join("cgroup.procs")).ok())
                     .unwrap_or_default();
-                let others: Vec<i32> = procs.lines().filter_map(|l| l.trim().parse().ok()).filter(|p| *p != pid as i32).collect();
+                let others: Vec<i32> = procs.lines().filter_map(|l| l.trim().parse().ok()).filter(|p| pid1 || *p != pid as i32).collect();
                 others.iter().map(|p| unsafe { libc::kill(*p, sig) == 0 }).fold(!others.is_empty(), |a, b| a && b)
             }
         };
@@ -197,6 +199,7 @@ fn signal(sb: &Sandbox, pod: &Value, only: Option<&str>, value: &str) {
         let note = match how {
             Route::Init => String::new(),
             Route::Kill => ": the container is killed, then restarted as its restartPolicy says".into(),
+            Route::All if pid1 => ": to each of its processes".into(),
             Route::All => format!(": to each of its processes (kib's init does not pass {name} on)"),
         };
         event(pod, Some((list, &c)), false, "Signaled", &format!("Sent {name} to container {c}{note}"));

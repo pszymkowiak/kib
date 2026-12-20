@@ -20,6 +20,13 @@ container's start apply from its next start.
   not pass on (faults, `SIGRTMIN`, which musl keeps) reach every process of the
   container instead; so does `SIGTERM` when the container stops with another
   signal (the init turns SIGTERM into it).
+- `kib.io/command-pid1: "true"|"false"`: whether the command of the pod's
+  containers is PID 1 itself, as under kubelet, rather than the child of kib's
+  init; `kib.io/command-pid1-<container>` for that container only, first looked at.
+  Without them, only the commands known to insist on it are ([pid1.md](pid1.md)).
+  Read at a container's start; no effect with `shareProcessNamespace` or
+  `hostPID`; another value is an `InvalidAnnotation` event. `kib.io/signal`
+  reaches such a command with no init between.
 - `kib.io/memory-qos: "on"|"off"` (#40157, KEP-2570): memory QoS for the pod's
   containers whatever the node's `--memory-qos` (off by default, as kubelet's
   MemoryQoS gate). As kubelet sets it, on cgroup v2: `memory.min` is the

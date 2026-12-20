@@ -1,6 +1,7 @@
 //! kib as PID 1 inside a pod's container. It runs the container's command
 //! with the image's defaults, passes signals on, reaps orphans, and leaves
 //! the exit code in /.kib/exit for the kib outside, even one restarted since.
+//! A command that must be PID 1 itself it only sets up, then execs (crate::pid1).
 use serde_json::Value;
 use std::process::Command;
 use std::sync::atomic::{AtomicI32, Ordering::SeqCst};
@@ -22,7 +23,7 @@ fn strings(v: &Value) -> Vec<String> {
 
 /// The command and its arguments: the pod's, else the image's. As kubelet does, `$(NAME)` and `$$`
 /// are expanded in the pod's only: the image's are the runtime's to read, and stay as they are.
-fn argv(spec: &Value) -> Vec<String> {
+pub fn argv(spec: &Value) -> Vec<String> {
     let image = &spec["image"];
     let vars: Vec<(String, String)> = spec["env"].as_object().into_iter().flatten().map(|(k, v)| (k.clone(), v.as_str().unwrap_or("").to_string())).collect();
     let pods = |v: &Value| -> Vec<String> { strings(v).iter().map(|a| crate::rt::expand_vars(a, &vars)).collect() };
@@ -178,6 +179,9 @@ fn exit(code: i32) -> ! {
     std::process::exit(code)
 }
 
+/// The PATH a command has when neither its image nor its pod gives one.
+pub const PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+
 pub fn run() -> ! {
     let spec: Value = std::fs::read("/.kib/spec").ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or(Value::Null);
     let image = &spec["image"];
@@ -187,7 +191,7 @@ pub fn run() -> ! {
     let mut cmd = Command::new(argv.first().map_or("/bin/sh", String::as_str));
     cmd.args(argv.iter().skip(1)).env_clear();
     let host = std::fs::read_to_string("/etc/hostname").unwrap_or_default();
-    cmd.env("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin").env("HOSTNAME", host.trim());
+    cmd.env("PATH", PATH).env("HOSTNAME", host.trim());
     // On a terminal, TERM as the runtimes under kubelet set it; the image or the pod may set their own.
     if spec["tty"].as_bool() == Some(true) {
         cmd.env("TERM", "xterm");
@@ -256,6 +260,13 @@ pub fn run() -> ! {
             });
         }
     }
+    // The command in this process's place, PID 1: its parent on the node does the rest.
+    if spec["pid1"].as_bool() == Some(true) {
+        use std::os::unix::process::CommandExt;
+        let x = cmd.exec();
+        eprintln!("kib-init: cannot run {argv:?}: {x}");
+        std::process::exit(127);
+    }
     STOP_SIGNAL.store(crate::sig::stop_signal(&spec), SeqCst);
     // PID 1 of a namespace gets only the signals it handles: every one a program may be sent
     // (kib.io/signal, kubectl's users), passed on to the command. Not the checkpoint's own
@@ -280,9 +291,6 @@ pub fn run() -> ! {
         // The output, line by line, timed, to the log (this process's own output): the CRI format.
         cmd.stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
     }
-    // Each relay of the output says when it is through, and wakes us.
-    let main = std::thread::current();
-
     let spawned = cmd.spawn();
     // The terminal's other side only in the command: its end is the end of the output.
     drop(cmd);
@@ -295,36 +303,52 @@ pub fn run() -> ! {
             CHILD.store(child.id() as i32, SeqCst);
             let pipes: Vec<(Box<dyn std::io::Read + Send>, &str)> = match &terminal {
                 Some(master) => {
-                    on_terminal(master);
+                    on_terminal(master, sizes(std::path::Path::new("/.kib")));
                     vec![(Box::new(master.try_clone().expect("terminal")), "stdout")]
                 }
                 None => vec![(Box::new(child.stdout.take().expect("piped")), "stdout"), (Box::new(child.stderr.take().expect("piped")), "stderr")],
             };
-            let eager = terminal.is_some();
-            for (pipe, stream) in pipes {
-                let through = Through(main.clone());
-                RELAYS.fetch_add(1, SeqCst);
-                std::thread::spawn(move || {
-                    relay(pipe, stream, eager);
-                    drop(through);
-                });
-            }
-            loop {
-                let mut status = 0;
-                let pid = unsafe { libc::wait(&mut status) };
-                if pid == child.id() as i32 {
-                    break if libc::WIFEXITED(status) { libc::WEXITSTATUS(status) } else { 128 + libc::WTERMSIG(status) };
-                }
-                if pid < 0 && std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
-                    break 255;
-                }
-            }
+            relays(pipes, terminal.is_some());
+            wait_for(child.id() as i32)
         }
         Err(x) => {
             eprintln!("kib-init: cannot run {argv:?}: {x}");
             127
         }
     };
+    drain();
+    exit(code)
+}
+
+/// The command's output on its way to the log, a thread for each stream (to a terminal's as it
+/// comes: `eager`). Each says when it is through, and wakes the thread that called this.
+pub fn relays(pipes: Vec<(Box<dyn std::io::Read + Send>, &'static str)>, eager: bool) {
+    for (pipe, stream) in pipes {
+        let through = Through(std::thread::current());
+        RELAYS.fetch_add(1, SeqCst);
+        std::thread::spawn(move || {
+            relay(pipe, stream, eager);
+            drop(through);
+        });
+    }
+}
+
+/// Reaps every child until `main` ends: its exit code, or 128 and the signal that ended it.
+pub fn wait_for(main: i32) -> i32 {
+    loop {
+        let mut status = 0;
+        let pid = unsafe { libc::wait(&mut status) };
+        if pid == main {
+            return if libc::WIFEXITED(status) { libc::WEXITSTATUS(status) } else { 128 + libc::WTERMSIG(status) };
+        }
+        if pid < 0 && std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
+            return 255;
+        }
+    }
+}
+
+/// Waits for the relays to be through.
+pub fn drain() {
     // What the command wrote last is in the log before the exit is known (a moment at most:
     // what it left running may hold its output open).
     let until = std::time::Instant::now() + std::time::Duration::from_millis(300);
@@ -335,7 +359,6 @@ pub fn run() -> ! {
         }
         std::thread::park_timeout(left);
     }
-    exit(code)
 }
 
 /// The signal kib sends to have the init let go of the node's files for a checkpoint, and
@@ -496,10 +519,23 @@ fn terminal(cmd: &mut Command) -> std::io::Result<std::fs::File> {
     Ok(master)
 }
 
+/// The FIFO of a terminal's sizes, made anew in the container's /.kib (`dir`): read and write,
+/// for no end when the node closes its side.
+pub fn sizes(dir: &std::path::Path) -> Option<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let path = dir.join("resize");
+    let _ = std::fs::remove_file(&path);
+    let c = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).ok()?;
+    if unsafe { libc::mkfifo(c.as_ptr(), 0o600) } != 0 {
+        return None;
+    }
+    std::fs::OpenOptions::new().read(true).write(true).custom_flags(libc::O_NOFOLLOW).open(&path).ok()
+}
+
 /// What goes to the command's terminal: this process's stdin (the FIFO of `stdin: true`, whose
 /// end is an end of input, ^D, as a terminal has it) and the sizes the node writes in
-/// `/.kib/resize` (`columns rows` a line), a FIFO made here.
-fn on_terminal(master: &std::fs::File) {
+/// `/.kib/resize` (`columns rows` a line).
+pub fn on_terminal(master: &std::fs::File, sizes: Option<std::fs::File>) {
     use std::io::{BufRead, Read, Write};
     use std::os::fd::AsRawFd;
     let mut to = master.try_clone().expect("terminal");
@@ -523,13 +559,7 @@ fn on_terminal(master: &std::fs::File) {
         }
     });
     let fd = master.as_raw_fd();
-    let _ = std::fs::remove_file("/.kib/resize");
-    let path = c"/.kib/resize";
-    if unsafe { libc::mkfifo(path.as_ptr(), 0o600) } != 0 {
-        return;
-    }
-    // Read and write: no end when the node closes its side.
-    let Ok(sizes) = std::fs::OpenOptions::new().read(true).write(true).open("/.kib/resize") else { return };
+    let Some(sizes) = sizes else { return };
     let master = master.try_clone().expect("terminal");
     std::thread::spawn(move || {
         let _keep = master;

@@ -17,7 +17,8 @@ kubectl ──HTTP──▶ kib serve ──────────────
   runc through CRI and containerd; kib writes the same bundle (`config.json`
   and a root filesystem) and calls the OCI runtime itself. There is no
   daemon or shim per pod: once `crun run -d` returns, nothing but the
-  container stays resident. Only crun is tested; `--runtime` names its
+  container stays resident (but for the containers whose command must be
+  PID 1, below). Only crun is tested; `--runtime` names its
   binary (kib passes crun's `--log=file:` syntax, which runc does not take).
 - **One binary, two roles.** As PID 1 inside a container, `kib` is the init:
   it applies the image's entrypoint, env, user and working directory, turns
@@ -27,6 +28,11 @@ kubectl ──HTTP──▶ kib serve ──────────────
   code to a file. Anywhere else it is the server. A copy of the binary, named
   by its sha256 under `<dir>/bin`, is bind-mounted read-only into every
   container, so the installed binary can be upgraded while they run.
+- **Commands that must be PID 1** (s6-overlay, so every linuxserver.io image;
+  systemd, runit-init...) are: the init sets them up and execs them, and their
+  parent is a `kib pid1-hold` on the node, one per such container, which
+  writes their log and their exit code across restarts of kib. Which
+  containers, how, and what was weighed: [pid1.md](pid1.md).
 - **Privileged containers** get what containerd gives them: the node's
   devices (`/dev/kvm`, `/dev/fuse`, disks), every capability, and `/sys`
   writable, and no seccomp profile.
@@ -103,7 +109,8 @@ kubectl ──HTTP──▶ kib serve ──────────────
   the `host` the probe names (Calico's `localhost`, where a host-network pod
   listens only); `exec` runs the command in the container through the runtime.
 - **Stopping a pod.** kib sends SIGTERM to the container's init, which
-  passes on the container's stop signal: `lifecycle.stopSignal` (ContainerStopSignals,
+  passes on the container's stop signal (a command that is PID 1 gets that
+  signal from kib itself): `lifecycle.stopSignal` (ContainerStopSignals,
   KEP-4960: the API takes it only with `spec.os.name`, Linux's signal names or
   for Windows SIGKILL and SIGTERM), else the image's `STOPSIGNAL`, else SIGTERM,
   as containerd does; the status reports it (`containerStatuses[].stopSignal`).

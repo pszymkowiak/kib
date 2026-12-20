@@ -24,6 +24,10 @@ it was); restarted, it is restored again. Not CRI-O's images made of an
 archive: CRIU restores as root what its images say, so only the node's own
 archives are taken.
 
+A command that is PID 1 itself ([pid1.md](pid1.md)) is checkpointed and restored
+as such, whatever the restoring pod's annotations say: its output is pipes that
+the restored one gets anew, and no init is in the dump.
+
 Limits: only containers started by kib 0.5.26 or later (their init lets go of
 the node's log file while CRIU dumps, and takes the new one after a restore;
 older ones get a 500 until they restart); a restore checked with the same kib
