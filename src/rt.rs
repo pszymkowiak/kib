@@ -174,7 +174,7 @@ pub struct Runtime {
     pull_failures: Mutex<HashMap<String, u32>>,
     /// One build at a time per image, so two pods never build the same image twice, while
     /// different images download side by side.
-    pull: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    pull: Mutex<HashMap<String, Arc<Build>>>,
     /// The order downloads take: the node's critical pods' first (its network, its proxy, its
     /// control plane), the others a few at a time once none of those is downloading.
     pull_gate: PullGate,
@@ -484,7 +484,7 @@ impl Runtime {
                     }
                     for b in boxes.iter().filter(|b| !b.stop.load(SeqCst) && !b.done.load(SeqCst)) {
                         let pod = lock(&b.pod).clone();
-                        if let Err(e) = r.volumes(&pod, &b.dir, false) {
+                        if let Err(e) = r.volumes(&pod, &b.dir, false, &|| b.stop.load(SeqCst)) {
                             warn!("pod {}: volumes: {e}", b.key);
                         }
                     }
@@ -1005,6 +1005,13 @@ impl Runtime {
         oci::creds(&secrets)
     }
 
+    /// A pod wants an image: until this is dropped, no pull of it is given up.
+    fn want(&self, image: &str) -> Want<'_> {
+        let build = lock(&self.pull).entry(image.to_string()).or_default().clone();
+        lock(&build.s).wanted += 1;
+        Want { rt: self, build }
+    }
+
     /// A ConfigMap's or a Secret's data, as bytes per key.
     fn source(&self, kind: &str, ns: &str, name: &str) -> Option<BTreeMap<String, Vec<u8>>> {
         let o = self.get(&format!("/api/v1/namespaces/{ns}/{kind}/{}", crate::client::q(name)))?;
@@ -1021,7 +1028,8 @@ impl Runtime {
 
     /// Makes or refreshes the pod's volumes under `dir/vol`. On the first call a
     /// missing ConfigMap or Secret that is not optional is an error, as for kubelet.
-    fn volumes(&self, pod: &Value, dir: &Path, first: bool) -> Result<(), String> {
+    /// `gone`: the pod stops, an image volume is waited for no more.
+    fn volumes(&self, pod: &Value, dir: &Path, first: bool, gone: &dyn Fn() -> bool) -> Result<(), String> {
         let ns = s(&pod["metadata"]["namespace"]);
         let gid = pod["spec"]["securityContext"]["fsGroup"].as_u64().map(|g| g as u32);
         for spec in pod["spec"]["volumes"].as_array().into_iter().flatten() {
@@ -1035,11 +1043,7 @@ impl Runtime {
                     let reference = s(&v["image"]["reference"]);
                     let always = v["image"]["pullPolicy"] == "Always"
                         || (v["image"]["pullPolicy"].is_null() && (reference.ends_with(":latest") || !reference.rsplit('/').next().unwrap_or("").contains(':')));
-                    let root = {
-                        let one = lock(&self.pull).entry(reference.to_string()).or_default().clone();
-                        let _one = lock(&one);
-                        oci::pull(reference, &self.dir.join("images"), always, &self.pull_creds(pod)).map_err(|e| format!("image volume {name}: {e}"))?
-                    };
+                    let root = self.want(reference).pull(reference, always, pod, gone).map_err(|e| format!("image volume {name}: {e}"))?;
                     let _ = fs::create_dir_all(dir.join("vol"));
                     let _ = fs::remove_dir(&path);
                     let _ = fs::remove_file(&path);
@@ -1344,21 +1348,25 @@ struct PullTurn<'a> {
 }
 
 impl PullGate {
-    fn enter(&self, critical: bool, what: &str) -> PullTurn<'_> {
+    /// None: the pod was `gone` before its turn came.
+    fn enter(&self, critical: bool, what: &str, gone: &dyn Fn() -> bool) -> Option<PullTurn<'_>> {
         let mut n = lock(&self.n);
         if !critical {
             let begun = Instant::now();
             let mut said = false;
             while (n.0 > 0 || n.1 >= OTHER_PULLS) && begun.elapsed() < CRITICAL_FIRST {
+                if gone() {
+                    return None;
+                }
                 if !said {
                     debug!("{what}: waits its turn to download ({} critical, {} others downloading)", n.0, n.1);
                     said = true;
                 }
-                n = self.turn.wait_timeout(n, Duration::from_secs(1)).unwrap_or_else(|e| e.into_inner()).0;
+                n = self.turn.wait_timeout(n, GONE_LOOK).unwrap_or_else(|e| e.into_inner()).0;
             }
         }
         if critical { n.0 += 1 } else { n.1 += 1 }
-        PullTurn { gate: self, critical }
+        Some(PullTurn { gate: self, critical })
     }
 }
 
@@ -1367,6 +1375,90 @@ impl Drop for PullTurn<'_> {
         let mut n = lock(&self.gate.n);
         if self.critical { n.0 -= 1 } else { n.1 -= 1 }
         self.gate.turn.notify_all();
+    }
+}
+
+/// How often a pod that waits for an image looks whether it stops.
+const GONE_LOOK: Duration = Duration::from_millis(50);
+/// What a wait for an image ends with when its pod stops: never shown as a pull that failed.
+const GONE: &str = "the pod is stopping";
+
+/// An image's build in the node's cache (a pull, a checkpoint unpacked). It goes on in a thread
+/// of its own, so that a pod that stops leaves at once, and for as long as a pod wants it.
+#[derive(Default)]
+struct Build {
+    s: Mutex<BuildState>,
+    ended: Condvar,
+}
+
+#[derive(Default)]
+struct BuildState {
+    /// The pods that want it: those waiting for their turn to download, too.
+    wanted: usize,
+    going: bool,
+}
+
+struct Want<'a> {
+    rt: &'a Runtime,
+    build: Arc<Build>,
+}
+
+impl Drop for Want<'_> {
+    fn drop(&mut self) {
+        lock(&self.build.s).wanted -= 1;
+    }
+}
+
+/// Held by a build's thread: dropped, however it ended, the next one may start.
+struct Going(Arc<Build>);
+
+impl Drop for Going {
+    fn drop(&mut self) {
+        lock(&self.0.s).going = false;
+        self.0.ended.notify_all();
+    }
+}
+
+impl Want<'_> {
+    /// The image's root directory, pulled with the pod's own credentials.
+    fn pull(&self, image: &str, always: bool, pod: &Value, gone: &dyn Fn() -> bool) -> Result<PathBuf, String> {
+        let (image, cache, creds) = (image.to_string(), self.rt.dir.join("images"), self.rt.pull_creds(pod));
+        self.build(gone, move |off| oci::pull(&image, &cache, always, &creds, off))
+    }
+
+    /// Runs `work` once no other build of the image goes on (it then finds what that one made).
+    /// It is told when nobody wants it any more. GONE as soon as the pod is.
+    fn build(&self, gone: &dyn Fn() -> bool, work: impl FnOnce(&dyn Fn() -> bool) -> Result<PathBuf, String> + Send + 'static) -> Result<PathBuf, String> {
+        {
+            let mut s = lock(&self.build.s);
+            while s.going && !gone() {
+                s = self.build.ended.wait_timeout(s, GONE_LOOK).unwrap_or_else(|e| e.into_inner()).0;
+            }
+            if gone() {
+                return Err(GONE.into());
+            }
+            s.going = true;
+        }
+        let going = Going(self.build.clone());
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            // Given up once, it stays so: a pod that comes meanwhile waits for its end, then starts anew.
+            let over = std::cell::Cell::new(false);
+            let got = work(&|| {
+                over.set(over.get() || lock(&going.0.s).wanted == 0);
+                over.get()
+            });
+            drop(going);
+            let _ = tx.send(got);
+        });
+        loop {
+            match rx.recv_timeout(GONE_LOOK) {
+                Ok(got) => return got,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) if gone() => return Err(GONE.into()),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return Err("the pull ended without a result".into()),
+            }
+        }
     }
 }
 
@@ -3831,14 +3923,19 @@ fn run_container(rt: &Runtime, pod: &Value, sb: &Sandbox, c: &Value, kind: Kind,
                 event(pod, Some((list_of(kind), name)), false, "Pulling", &format!("Pulling image \"{image}\""));
             }
             let begun = Instant::now();
+            let gone = || sb.stop.load(SeqCst);
             let pulled = {
-                let _turn = (!quick).then(|| rt.pull_gate.enter(critical(pod), &format!("pod {}: {name}: {image}", sb.key)));
-                let one = lock(&rt.pull).entry(image.to_string()).or_default().clone();
-                let _one = lock(&one);
-                if local {
-                    crate::checkpoint::unpack(Path::new(image), &rt.dir.join("checkpoints"))
+                // Wanted from now on: the pull another pod began goes on though that pod stops
+                // while this one waits its turn.
+                let want = rt.want(image);
+                let turn = (!quick).then(|| rt.pull_gate.enter(critical(pod), &format!("pod {}: {name}: {image}", sb.key), &gone));
+                if matches!(turn, Some(None)) {
+                    Err(GONE.into())
+                } else if local {
+                    let (archive, cache) = (PathBuf::from(image), rt.dir.join("checkpoints"));
+                    want.build(&gone, move |_| crate::checkpoint::unpack(&archive, &cache))
                 } else {
-                    oci::pull(image, &rt.dir.join("images"), always, &rt.pull_creds(pod))
+                    want.pull(image, always, pod, &gone)
                 }
             };
             // A checkpoint: restored over the image it was taken from, which is pulled as any
@@ -3849,11 +3946,14 @@ fn run_container(rt: &Runtime, pod: &Value, sb: &Sandbox, c: &Value, kind: Kind,
                     let base = crate::checkpoint::base_image(&got)?;
                     crate::telemetry::count("checkpoint_restores");
                     info!("pod {}: {name}: {image} is a checkpoint of {base}: restored", sb.key);
-                    let one = lock(&rt.pull).entry(base.clone()).or_default().clone();
-                    let _one = lock(&one);
-                    oci::pull(&base, &rt.dir.join("images"), false, &rt.pull_creds(pod)).map(|b| (b, Some(got)))
+                    rt.want(&base).pull(&base, false, pod, &gone).map(|b| (b, Some(got)))
                 }
             });
+            // Stopping: not a pull that failed, whatever the wait for it ended with.
+            if gone() {
+                debug!("pod {}: {name}: stopping, {image} not waited for any more", sb.key);
+                return None;
+            }
             let (lower, restore) = match pulled {
                 Ok(got) => {
                     lock(&rt.pull_failures).remove(&format!("{}/{name}", sb.uid));
@@ -3891,9 +3991,6 @@ fn run_container(rt: &Runtime, pod: &Value, sb: &Sandbox, c: &Value, kind: Kind,
             };
             event(pod, Some((list_of(kind), name)), false, "Pulled", &said);
             let image_id = fs::read_to_string(lower.with_extension("digest")).ok().map(|d| format!("{image}@{}", d.trim())).unwrap_or_default();
-            if sb.stop.load(SeqCst) {
-                return None;
-            }
             rt.remove_container(&cdir, &id); // what an earlier run left
             let env = match rt.environment(pod, c, &ip) {
                 Ok(e) => e,
@@ -4581,7 +4678,7 @@ fn run_pod(rt_arc: &Arc<Runtime>, pod: &Value, sb_arc: &Arc<Sandbox>, adopted: b
             if rt.cni.is_some() && quick_volumes(pod) {
                 std::thread::scope(|scope| {
                     let current = lock(&sb.pod).clone();
-                    let volumes = scope.spawn(move || rt.volumes(&current, dir, true));
+                    let volumes = scope.spawn(move || rt.volumes(&current, dir, true, &|| sb.stop.load(SeqCst)));
                     let made = net();
                     early = volumes.join().ok();
                     made
@@ -4621,7 +4718,7 @@ fn run_pod(rt_arc: &Arc<Runtime>, pod: &Value, sb_arc: &Arc<Sandbox>, adopted: b
             // A copy: the volumes may wait on the API (tokens, certificates) and the pod's lock
             // must not be held meanwhile, for reconcile takes it under the boxes lock.
             let current = lock(&sb.pod).clone();
-            match early.take().unwrap_or_else(|| rt.volumes(&current, dir, true)) {
+            match early.take().unwrap_or_else(|| rt.volumes(&current, dir, true, &|| sb.stop.load(SeqCst))) {
                 Ok(()) => break,
                 Err(e) => {
                     debug!("pod {}: volumes not ready: {e}", sb.key);
@@ -5141,31 +5238,31 @@ mod tests {
         use std::sync::Arc;
         use std::time::{Duration, Instant};
         let gate = Arc::new(super::PullGate::default());
-        let first = gate.enter(true, "calico");
+        let first = gate.enter(true, "calico", &|| false);
         let g = gate.clone();
         let other = std::thread::spawn(move || {
             let begun = Instant::now();
-            let _t = g.enter(false, "gitlab");
+            let _t = g.enter(false, "gitlab", &|| false);
             begun.elapsed()
         });
         std::thread::sleep(Duration::from_millis(300));
         drop(first);
         assert!(other.join().unwrap() >= Duration::from_millis(250), "the other pull waited for the critical one");
         // Others a few at a time: the fifth waits for one of four to end.
-        let four: Vec<_> = (0..super::OTHER_PULLS).map(|_| gate.enter(false, "x")).collect();
+        let four: Vec<_> = (0..super::OTHER_PULLS).map(|_| gate.enter(false, "x", &|| false)).collect();
         let g = gate.clone();
         let fifth = std::thread::spawn(move || {
             let begun = Instant::now();
-            let _t = g.enter(false, "y");
+            let _t = g.enter(false, "y", &|| false);
             begun.elapsed()
         });
         std::thread::sleep(Duration::from_millis(300));
         drop(four);
         assert!(fifth.join().unwrap() >= Duration::from_millis(250));
         // A critical one never waits.
-        let _many: Vec<_> = (0..super::OTHER_PULLS).map(|_| gate.enter(false, "x")).collect();
+        let _many: Vec<_> = (0..super::OTHER_PULLS).map(|_| gate.enter(false, "x", &|| false)).collect();
         let begun = Instant::now();
-        let _c = gate.enter(true, "kube-proxy");
+        let _c = gate.enter(true, "kube-proxy", &|| false);
         assert!(begun.elapsed() < Duration::from_millis(100));
     }
 
@@ -5873,7 +5970,11 @@ mod tests {
 
     /// A runtime that touches nothing of the host: for what needs one without running pods.
     fn test_runtime(api: Api) -> Arc<Runtime> {
-        Arc::new(Runtime { dir: PathBuf::from("/nonexistent"), runtime: "false".into(), net: Net::new("10.90.3.0/24", "10.90.0.0/16").unwrap(), host_ip: "192.0.2.1".into(),
+        test_runtime_in(PathBuf::from("/nonexistent"), api)
+    }
+
+    fn test_runtime_in(dir: PathBuf, api: Api) -> Arc<Runtime> {
+        Arc::new(Runtime { dir, runtime: "false".into(), net: Net::new("10.90.3.0/24", "10.90.0.0/16").unwrap(), host_ip: "192.0.2.1".into(),
             up: Arc::new(Updates::new()), api, boxes: Mutex::new(HashMap::new()), pods: Mutex::new(HashMap::new()), adopted: AtomicBool::new(false), finished: Default::default(), sandbox_failures: Mutex::new(HashMap::new()), pull_failures: Mutex::new(HashMap::new()), pull: Mutex::new(HashMap::new()), pull_gate: PullGate::default(), hostports: Mutex::new(String::from("-")), idle: Mutex::new(Vec::new()), cni: None })
     }
 
@@ -6215,6 +6316,199 @@ mod tests {
         deadline(&sb);
         assert!(sb.stop.load(SeqCst));
         assert_eq!(lock(&sb.failure).clone().unwrap().0, "DeadlineExceeded");
+    }
+    /// A registry on the loopback with one image, app:v1, of one layer (the file `data`), sent in a
+    /// hundred pieces with `pause` ms before each.
+    struct SlowRegistry {
+        port: u16,
+        pause: Arc<std::sync::atomic::AtomicU64>,
+        /// How many times the layer was asked for.
+        asked: Arc<std::sync::atomic::AtomicUsize>,
+        data: Vec<u8>,
+    }
+
+    impl SlowRegistry {
+        fn start(pause: u64) -> SlowRegistry {
+            use sha2::{Digest, Sha256};
+            use std::io::{BufRead, BufReader};
+            let data = util::random(1 << 20);
+            let mut h = tar::Header::new_gnu();
+            h.set_size(data.len() as u64);
+            h.set_mode(0o644);
+            h.set_uid(unsafe { libc::getuid() } as u64);
+            h.set_gid(unsafe { libc::getgid() } as u64);
+            let mut b = tar::Builder::new(Vec::new());
+            b.append_data(&mut h, "data", &data[..]).unwrap();
+            let layer = b.into_inner().unwrap();
+            let sha = |b: &[u8]| format!("sha256:{}", util::hex(&Sha256::digest(b)));
+            let config = br#"{"config": {}}"#.to_vec();
+            let manifest = json!({"config": {"digest": sha(&config)},
+                "layers": [{"digest": sha(&layer), "mediaType": "application/vnd.oci.image.layer.v1.tar", "size": layer.len()}]}).to_string().into_bytes();
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let r = SlowRegistry { port: l.local_addr().unwrap().port(), pause: Arc::new(pause.into()), asked: Default::default(), data };
+            let (pause, asked) = (r.pause.clone(), r.asked.clone());
+            let files = Arc::new([("manifests/v1".to_string(), manifest), (format!("blobs/{}", sha(&config)), config), (format!("blobs/{}", sha(&layer)), layer)]);
+            std::thread::spawn(move || {
+                for mut c in l.incoming().flatten() {
+                    let (pause, asked, files) = (pause.clone(), asked.clone(), files.clone());
+                    std::thread::spawn(move || {
+                        let mut rd = BufReader::new(c.try_clone().unwrap());
+                        let mut first = String::new();
+                        let _ = rd.read_line(&mut first);
+                        let mut h = String::new();
+                        while rd.read_line(&mut h).unwrap_or(0) > 0 && !h.trim().is_empty() {
+                            h.clear();
+                        }
+                        let path = first.split_whitespace().nth(1).unwrap_or("").trim_start_matches("/v2/app/");
+                        let Some(i) = files.iter().position(|(p, _)| p == path) else { return };
+                        let body = &files[i].1;
+                        let _ = write!(c, "HTTP/1.1 200 OK\r\nDocker-Content-Digest: {}\r\nContent-Length: {}\r\n\r\n", sha(body), body.len());
+                        let slow = i == 2;
+                        if slow {
+                            asked.fetch_add(1, SeqCst);
+                        }
+                        for piece in body.chunks(body.len().div_ceil(100)) {
+                            if slow {
+                                std::thread::sleep(Duration::from_millis(pause.load(SeqCst)));
+                            }
+                            if c.write_all(piece).is_err() {
+                                return;
+                            }
+                        }
+                    });
+                }
+            });
+            r
+        }
+
+        fn image(&self) -> String {
+            format!("127.0.0.1:{}/app:v1", self.port)
+        }
+    }
+
+    /// A runtime in a directory of its own, for pulls, and the image's path in it without its extension.
+    fn pulling_runtime(registry: &SlowRegistry) -> (Arc<Runtime>, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("kib-pull-{}", util::hex(&util::random(6))));
+        let image = dir.join("images").join(oci::safe_name(&registry.image()));
+        (test_runtime_in(dir, Api { base: crate::client::Url::parse("http://127.0.0.1:1").unwrap(), token: None, tls: None }), image)
+    }
+
+    fn with(image: &Path, extension: &str) -> PathBuf {
+        PathBuf::from(format!("{}.{extension}", image.display()))
+    }
+
+    /// A pod of one container of the image. It goes no further than its pull: its environment
+    /// needs a ConfigMap that is not there (CreateContainerConfigError).
+    fn pulling_pod(rt: &Runtime, name: &str, image: &str) -> Arc<Sandbox> {
+        let pod = Arc::new(json!({"metadata": {"name": name, "namespace": "ns", "uid": name}, "spec": {"enableServiceLinks": false,
+            "containers": [{"name": "c", "image": image, "env": [{"name": "X", "valueFrom": {"configMapKeyRef": {"name": "none", "key": "x"}}}]}]}}));
+        new_box(&format!("pods/ns/{name}"), &pod, 7, None, rt.dir.join("pods").join(name), Some("10.90.0.7".into()))
+    }
+
+    fn start_container(rt: &Arc<Runtime>, sb: &Arc<Sandbox>) -> std::thread::JoinHandle<()> {
+        let (rt, sb) = (rt.clone(), sb.clone());
+        std::thread::spawn(move || {
+            let pod = lock(&sb.pod).clone();
+            assert!(run_container(&rt, &pod, &sb, &pod["spec"]["containers"][0], Kind::Main, 0, None).is_none());
+        })
+    }
+
+    fn within(limit: Duration, done: impl Fn() -> bool) -> bool {
+        let begun = Instant::now();
+        while !done() && begun.elapsed() < limit {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        done()
+    }
+
+    /// Far less than the slow pulls below take, far more than a pod needs to see that it stops.
+    const AT_ONCE: Duration = Duration::from_secs(1);
+    const LONG: Duration = Duration::from_secs(20);
+
+    #[test]
+    fn a_pod_deleted_during_its_pull_goes_at_once() {
+        let registry = SlowRegistry::start(50);
+        let (rt, image) = pulling_runtime(&registry);
+        let a = pulling_pod(&rt, "a", &registry.image());
+        let run = start_container(&rt, &a);
+        assert!(within(LONG, || with(&image, "tmp").join("data").exists()), "the layer comes in");
+        terminate(&rt, &a, None);
+        assert!(within(AT_ONCE, || run.is_finished()), "the pod waits for the end of its pull");
+        run.join().unwrap();
+        // Not a pull that failed, and its turn is given back.
+        assert!(!lock(&a.main)[0].state.to_string().contains("Pull"), "{}", lock(&a.main)[0].state);
+        assert!(lock(&rt.pull_failures).is_empty());
+        assert_eq!(*lock(&rt.pull_gate.n), (0, 0));
+        // Nobody else wants it: given up, with nothing left that looks like the image.
+        assert!(within(AT_ONCE, || !with(&image, "tmp").exists()), "the pull goes on for nobody");
+        assert!(!with(&image, "root").exists() && !with(&image, "json").exists() && !with(&image, "digest").exists());
+        // The next pod pulls it whole.
+        registry.pause.store(0, SeqCst);
+        let b = pulling_pod(&rt, "b", &registry.image());
+        start_container(&rt, &b).join().unwrap();
+        assert_eq!(lock(&b.main)[0].state["waiting"]["reason"], "CreateContainerConfigError");
+        assert!(fs::read(with(&image, "root").join("data")).unwrap() == registry.data);
+        assert_eq!(registry.asked.load(SeqCst), 2);
+        let _ = fs::remove_dir_all(&rt.dir);
+    }
+
+    #[test]
+    fn a_pull_goes_on_for_the_pods_that_still_wait_for_it() {
+        let registry = SlowRegistry::start(50);
+        let (rt, image) = pulling_runtime(&registry);
+        let [a, b, c] = ["a", "b", "c"].map(|n| pulling_pod(&rt, n, &registry.image()));
+        let pulls = start_container(&rt, &a);
+        assert!(within(LONG, || with(&image, "tmp").join("data").exists()));
+        let (waits, leaves) = (start_container(&rt, &b), start_container(&rt, &c));
+        assert!(within(LONG, || lock(&rt.pull_gate.n).1 == 3));
+        // One that waits for another's pull is deleted, then the one that began it.
+        terminate(&rt, &c, None);
+        assert!(within(AT_ONCE, || leaves.is_finished()), "a pod waits for another's pull though it stops");
+        terminate(&rt, &a, None);
+        assert!(within(AT_ONCE, || pulls.is_finished()), "the pod waits for the end of its pull");
+        assert!(!waits.is_finished() && !with(&image, "root").exists());
+        // The third has the image, of the one download.
+        registry.pause.store(0, SeqCst);
+        waits.join().unwrap();
+        assert_eq!(lock(&b.main)[0].state["waiting"]["reason"], "CreateContainerConfigError");
+        assert!(fs::read(with(&image, "root").join("data")).unwrap() == registry.data);
+        assert_eq!(registry.asked.load(SeqCst), 1);
+        assert_eq!(*lock(&rt.pull_gate.n), (0, 0));
+        assert!(lock(&rt.pull_failures).is_empty());
+        let _ = fs::remove_dir_all(&rt.dir);
+    }
+
+    #[test]
+    fn a_pod_deleted_while_it_waits_its_turn_to_pull_goes_at_once() {
+        let registry = SlowRegistry::start(0);
+        let (rt, _) = pulling_runtime(&registry);
+        lock(&rt.pull_gate.n).1 = OTHER_PULLS;
+        let a = pulling_pod(&rt, "a", &registry.image());
+        let run = start_container(&rt, &a);
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(!run.is_finished());
+        terminate(&rt, &a, None);
+        assert!(within(AT_ONCE, || run.is_finished()), "the pod waits its turn though it stops");
+        assert_eq!(*lock(&rt.pull_gate.n), (0, OTHER_PULLS));
+        assert_eq!(registry.asked.load(SeqCst), 0);
+        assert!(!lock(&a.main)[0].state.to_string().contains("Pull"));
+        let _ = fs::remove_dir_all(&rt.dir);
+    }
+
+    #[test]
+    fn a_pod_deleted_during_the_pull_of_an_image_volume_goes_at_once() {
+        let registry = SlowRegistry::start(50);
+        let (rt, image) = pulling_runtime(&registry);
+        let pod = Arc::new(json!({"metadata": {"name": "v", "namespace": "ns", "uid": "v"}, "spec": {"volumes": [{"name": "files", "image": {"reference": registry.image()}}]}}));
+        let sb = new_box("pods/ns/v", &pod, 7, None, rt.dir.join("pods/v"), Some("10.90.0.7".into()));
+        let (rt2, sb2) = (rt.clone(), sb.clone());
+        let run = std::thread::spawn(move || rt2.volumes(&pod, &sb2.dir, true, &|| sb2.stop.load(SeqCst)));
+        assert!(within(LONG, || with(&image, "tmp").join("data").exists()));
+        terminate(&rt, &sb, None);
+        assert!(within(AT_ONCE, || run.is_finished()), "the pod waits for the end of its volume's pull");
+        assert!(run.join().unwrap().is_err());
+        assert!(within(AT_ONCE, || !with(&image, "tmp").exists()) && !with(&image, "root").exists());
+        let _ = fs::remove_dir_all(&rt.dir);
     }
 
 }
