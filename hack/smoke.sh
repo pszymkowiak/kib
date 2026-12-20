@@ -2,7 +2,7 @@
 # Pod features on a running cluster (KUBECONFIG): init containers, several
 # containers sharing an emptyDir, ConfigMap/Secret/downwardAPI/projected
 # volumes and their updates, env from ConfigMaps and Secrets, exec probes,
-# termination messages, restart policies. Prints one line per check.
+# termination messages, restart policies, user namespaces. Prints one line per check.
 set -u
 NS=smoke-$$
 fails=0
@@ -77,6 +77,18 @@ spec:
   containers:
   - {name: c, image: busybox, workingDir: /cfg, command: [sh, -c, 'sleep 3600'], volumeMounts: [{name: cfg, mountPath: /cfg}]}
   volumes: [{name: cfg, configMap: {name: cfg}}]
+---
+apiVersion: v1
+kind: Pod
+metadata: {name: userns}
+spec:
+  hostUsers: false
+  containers:
+  - name: c
+    image: busybox
+    command: [sh, -c, 'exit 4']
+    volumeMounts: [{name: work, mountPath: /work}, {name: work, mountPath: /work/sub, subPath: sub}]
+  volumes: [{name: work, emptyDir: {}}]
 EOF
 if wait_for multi '{.status.phase}' Succeeded 90; then ok "init + two containers run to Succeeded"; else ko "multi phase" "$(k get pod multi -o jsonpath='{.status.phase} {.status.containerStatuses[*].state}')"; fi
 out=$(k logs multi -c reader 2>&1)
@@ -90,6 +102,8 @@ msg=$(k get pod multi -o jsonpath='{.status.containerStatuses[?(@.name=="writer"
 [ "$(k get pod multi -o jsonpath='{.status.initContainerStatuses[0].state.terminated.exitCode}')" = 0 ] && ok "init container status" || ko "init status"
 if wait_for probed '{.status.containerStatuses[0].ready}' true 60; then ok "exec readiness probe"; else ko "exec readiness" "$(k get pod probed -o jsonpath='{.status.containerStatuses[0]}')"; fi
 if wait_for crash '{.status.containerStatuses[0].lastState.terminated.exitCode}' 3 60; then ok "OnFailure restarts, lastState kept"; else ko "OnFailure restart" "$(k get pod crash -o jsonpath='{.status.containerStatuses[0]}')"; fi
+# Three restarts: mounts that leak to the node broke the second or the third.
+if wait_for userns '{.status.containerStatuses[0].restartCount}' 3 60; then ok "hostUsers: false restarts"; else ko "hostUsers: false restarts" "$(k get pod userns -o jsonpath='{.status.containerStatuses[0]}')"; fi
 wait_for watcher '{.status.phase}' Running 60
 k patch configmap cfg -p '{"data":{"greeting":"bonjour"}}' > /dev/null
 seen=""
