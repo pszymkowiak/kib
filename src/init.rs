@@ -20,35 +20,22 @@ fn strings(v: &Value) -> Vec<String> {
     v.as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default()
 }
 
-/// Replaces `$(NAME)` with its value; `$$(NAME)` stays literal, as in Kubernetes.
-fn expand(s: &str, vars: &[(String, String)]) -> String {
-    let mut out = String::new();
-    let mut rest = s;
-    while let Some(i) = rest.find("$(") {
-        if rest[..i].ends_with('$') {
-            out.push_str(&rest[..i - 1]);
-            out.push_str("$(");
-            rest = &rest[i + 2..];
-            continue;
-        }
-        out.push_str(&rest[..i]);
-        match rest[i + 2..].find(')') {
-            Some(j) => {
-                let name = &rest[i + 2..i + 2 + j];
-                match vars.iter().find(|(k, _)| k == name) {
-                    Some((_, v)) => out.push_str(v),
-                    None => out.push_str(&rest[i..i + 3 + j]),
-                }
-                rest = &rest[i + 3 + j..];
-            }
-            None => {
-                out.push_str(&rest[i..]);
-                rest = "";
-            }
-        }
-    }
-    out.push_str(rest);
-    out
+/// The command and its arguments: the pod's, else the image's. As kubelet does, `$(NAME)` and `$$`
+/// are expanded in the pod's only: the image's are the runtime's to read, and stay as they are.
+fn argv(spec: &Value) -> Vec<String> {
+    let image = &spec["image"];
+    let vars: Vec<(String, String)> = spec["env"].as_object().into_iter().flatten().map(|(k, v)| (k.clone(), v.as_str().unwrap_or("").to_string())).collect();
+    let pods = |v: &Value| -> Vec<String> { strings(v).iter().map(|a| crate::rt::expand_vars(a, &vars)).collect() };
+    let own_command = spec["command"].is_array();
+    let mut argv = if own_command { pods(&spec["command"]) } else { strings(&image["Entrypoint"]) };
+    argv.extend(if spec["args"].is_array() {
+        pods(&spec["args"])
+    } else if own_command {
+        Vec::new()
+    } else {
+        strings(&image["Cmd"])
+    });
+    argv
 }
 
 #[cfg(test)]
@@ -70,9 +57,16 @@ mod tests {
         assert!(!super::same_groups(&mine), "one more group is not already there");
     }
     #[test]
-    fn variables_expand_in_arguments() {
-        let v = vec![("A".to_string(), "1".to_string())];
-        assert_eq!(super::expand("x$(A)y $(B) $$(A)", &v), "x1y $(B) $(A)");
+    fn variables_expand_in_the_pods_command_only() {
+        use serde_json::json;
+        let image = json!({"Entrypoint": ["sh", "-c"], "Cmd": ["echo $$ $(A) $$(A)"]});
+        let env = json!({"A": "1"});
+        // The image's stay as they are, with the pod's arguments after its entrypoint or not.
+        assert_eq!(super::argv(&json!({"image": image, "env": env})), ["sh", "-c", "echo $$ $(A) $$(A)"]);
+        assert_eq!(super::argv(&json!({"image": {"Entrypoint": ["$$"]}, "env": env, "args": ["x$(A)y $(B) $$(A)"]})), ["$$", "x1y $(B) $(A)"]);
+        // The pod's command leaves out the image's arguments; `$$` is `$`, so the shell's PID is `$$$$`.
+        assert_eq!(super::argv(&json!({"image": image, "env": env, "command": ["sh", "-c", "echo $$ $$$$ $(A)"]})), ["sh", "-c", "echo $ $$ 1"]);
+        assert_eq!(super::argv(&json!({"image": image, "env": env, "command": ["echo"], "args": ["$$$(A)"]})), ["echo", "$1"]);
     }
 
     /// Hands out the data in reads of the given sizes, over and over.
@@ -189,12 +183,7 @@ pub fn run() -> ! {
     let image = &spec["image"];
     let text = |v: &Value| v.as_str().unwrap_or("").to_string();
 
-    let own_command = spec["command"].is_array();
-    let mut argv = strings(if own_command { &spec["command"] } else { &image["Entrypoint"] });
-    argv.extend(strings(if spec["args"].is_array() { &spec["args"] } else if own_command { &Value::Null } else { &image["Cmd"] }));
-    // `$(NAME)` in the pod's command and arguments takes the value of its env.
-    let vars: Vec<(String, String)> = spec["env"].as_object().into_iter().flatten().map(|(k, v)| (k.clone(), text(v))).collect();
-    let argv: Vec<String> = argv.into_iter().map(|a| expand(&a, &vars)).collect();
+    let argv = argv(&spec);
     let mut cmd = Command::new(argv.first().map_or("/bin/sh", String::as_str));
     cmd.args(argv.iter().skip(1)).env_clear();
     let host = std::fs::read_to_string("/etc/hostname").unwrap_or_default();
