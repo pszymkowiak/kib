@@ -375,6 +375,20 @@ fn insecure_registries(a: &Args, certs_d: &std::path::Path) -> Vec<String> {
     hosts
 }
 
+/// The images `kib pull`'s command line names: what is neither a flag nor a flag's value.
+#[cfg(target_os = "linux")]
+fn pull_images(mut args: impl Iterator<Item = String>) -> Vec<String> {
+    let mut images = Vec::new();
+    while let Some(x) = args.next() {
+        if matches!(x.as_str(), "--dir" | "--insecure-registries" | "--manifests" | "--config" | "--telemetry" | "--telemetry-key" | "--telemetry-endpoint") {
+            args.next();
+        } else if !x.starts_with("--") {
+            images.push(x);
+        }
+    }
+    images
+}
+
 #[cfg(target_os = "linux")]
 fn node_cfg(a: &Args, dir: PathBuf, server: &str) -> node::Cfg {
     // A kubeconfig (kubelet.conf, to join a kubeadm cluster): its server, CA and client
@@ -674,19 +688,8 @@ fn main() {
         "pull" => {
             // Images into the node's store ahead of time (a control plane's, before kib node takes
             // over from kubelet: its API is down while they would be fetched otherwise).
-            let mut images: Vec<String> = Vec::new();
-            let mut skip = false;
-            for (i, x) in a.0.iter().enumerate().skip(1) {
-                if skip {
-                    skip = false;
-                    continue;
-                }
-                if x.starts_with("--") {
-                    skip = matches!(x.as_str(), "--dir" | "--insecure-registries" | "--manifests") && a.0.get(i + 1).is_some();
-                    continue;
-                }
-                images.push(x.clone());
-            }
+            // Named on the command line only: `a` also holds the configuration file's flags.
+            let mut images = pull_images(std::env::args().skip(2));
             if let Some(m) = a.given("--manifests") {
                 for p in staticpods::read(std::path::Path::new(&m), "pull") {
                     for list in ["initContainers", "containers"] {
@@ -822,6 +825,19 @@ mod tests {
         assert_eq!(super::insecure_registries(&a, &d), ["c.example:5000"]);
         assert!(super::insecure_registries(&a, &d.join("none")).is_empty());
         std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn pull_takes_no_flag_value_for_an_image() {
+        let images = |l: &str| super::pull_images(l.split_whitespace().map(String::from));
+        for f in ["--dir d", "--insecure-registries a.example:5000", "--manifests d", "--config node.toon",
+            "--telemetry off", "--telemetry-key k", "--telemetry-endpoint http://127.0.0.1:1"] {
+            assert_eq!(images(&format!("{f} a.example/x:1 b.example/y:2")), ["a.example/x:1", "b.example/y:2"], "{f} first");
+            assert_eq!(images(&format!("a.example/x:1 {f} b.example/y:2")), ["a.example/x:1", "b.example/y:2"], "{f} between");
+            assert!(images(f).is_empty(), "{f} alone");
+        }
+        assert!(images("--telemetry").is_empty());
     }
 
     #[cfg(target_os = "linux")]
