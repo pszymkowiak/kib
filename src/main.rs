@@ -716,7 +716,7 @@ fn main() {
             let mut failed = 0;
             for image in &images {
                 let t = std::time::Instant::now();
-                match oci::pull(image, &store, false, &[]) {
+                match oci::pull(image, &store, false, &[], &|| false) {
                     Ok(_) => println!("{image}: pulled in {:.1} s", t.elapsed().as_secs_f64()),
                     Err(e) => {
                         eprintln!("{image}: {e}");
