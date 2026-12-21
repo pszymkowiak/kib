@@ -437,7 +437,9 @@ fn touch(out: &Path) {
     }
 }
 
-pub fn pull(image: &str, cache: &Path, always: bool, creds: &[Cred]) -> R<PathBuf> {
+/// `off`: nobody wants the image any more, and from its first yes on it stays so. The pull ends
+/// at the layer's next read, and what it had unpacked is removed.
+pub fn pull(image: &str, cache: &Path, always: bool, creds: &[Cred], off: &dyn Fn() -> bool) -> R<PathBuf> {
     let safe = safe_name(image);
     let out = cache.join(format!("{safe}.root"));
     if out.exists() && (!always || image.contains("@sha256:")) {
@@ -494,7 +496,15 @@ pub fn pull(image: &str, cache: &Path, always: bool, creds: &[Cred]) -> R<PathBu
             return Err(format!("layer type {media} is not supported, only tar, gzip and zstd"));
         }
         let t = std::time::Instant::now();
-        layer(reg.get(&format!("blobs/{digest}"), "*/*")?.1, digest, &root)?;
+        let got = if off() { Err(GIVEN_UP.into()) } else { reg.get(&format!("blobs/{digest}"), "*/*") };
+        if let Err(x) = got.and_then(|(_, blob)| layer(Wanted { inner: blob, off }, digest, &root)) {
+            if off() {
+                let _ = fs::remove_dir_all(&root);
+                info!("image {image}: {GIVEN_UP}, after {:.1} s", begun.elapsed().as_secs_f64());
+                return Err(GIVEN_UP.into());
+            }
+            return Err(x);
+        }
         debug!("image {image}: layer {digest} ({} bytes, {media}) unpacked in {:.1} s", l["size"].as_u64().unwrap_or(0), t.elapsed().as_secs_f64());
     }
     // The image's defaults (entrypoint, env, user) go beside it, for the container's init.
@@ -598,6 +608,23 @@ fn within(root: &Path, dir: &Path) -> bool {
             Some(p) if p.starts_with(root) || p == root => d = p,
             _ => return false,
         }
+    }
+}
+
+const GIVEN_UP: &str = "pull given up, no pod waits for it any more";
+
+/// A blob that is read for as long as somebody wants it.
+struct Wanted<'a, T> {
+    inner: T,
+    off: &'a dyn Fn() -> bool,
+}
+
+impl<T: Read> Read for Wanted<'_, T> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if (self.off)() {
+            return Err(io::Error::other(GIVEN_UP));
+        }
+        self.inner.read(buf)
     }
 }
 
