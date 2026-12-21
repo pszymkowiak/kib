@@ -18,6 +18,12 @@ Against a running cluster:
 - `hack/smoke.sh`: pod features (init containers, shared emptyDir, ConfigMap,
   Secret, downwardAPI and projected volumes and their updates, exec probes,
   termination messages, restart policies, restarts with `hostUsers: false`).
+- `hack/chaos-e2e.sh`: failures at bad moments in a cluster of three nodes of its own: kib
+  killed while pods start, stop and pull their image, the control plane killed in a scale, a
+  node killed outright and started again, a node cut from the others' network. After each,
+  every pod wanted is ready, addresses are unique, the service answers 20 of 20, a lost node's
+  pods are out of the service, and no node keeps a container or network namespace of a pod it
+  no longer has. About four minutes.
 - `hack/pid1-e2e.sh`: an s6-overlay image (linuxserver/openssh-server) in a cluster
   of its own, in a user namespace too, and what a command that is PID 1 keeps:
   exit codes, log, terminal, signals, kib killed and back ([pid1.md](pid1.md)).
