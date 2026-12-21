@@ -49,6 +49,20 @@
   (zstd:chunked included) or plain tar. An image is pulled again only with
   `imagePullPolicy: Always`, and once on a node a private image serves any pod
   there (kubelet's default too, without KubeletEnsureSecretPulledImages).
+- **PID 1 of a container is kib's init**, its command the init's child, not
+  PID 1 as under kubelet, but for the commands known to insist on it: any in an
+  image with s6-overlay, and programs named `init`, `systemd`, `runit-init`,
+  `openrc-init`, `s6-linux-init` or `s6-svscan`. Another one that checks that it
+  is PID 1 fails until its pod has the annotation `kib.io/command-pid1: "true"`
+  ([annotations.md](annotations.md)). For those that are PID 1, as under
+  kubelet: the orphans are theirs to reap, and a signal they have no handler
+  for, SIGTERM included, does nothing (the container is killed at the end of its
+  grace period). Each has a process of kib's on the node (0.7 MB): were it
+  killed, the container would go on, its output lost (a write to it fails) and
+  its exit code reported as 137. A kib older than this mode that takes such a
+  container back over (a rollback) sends it SIGTERM whatever its stop signal,
+  and may report 137 for its exit code. Why not for every container:
+  [pid1.md](pid1.md).
 - **Devices**: device plugins and CDI only with `--device-plugins` and
   `--runtime-handler` (above). No topology manager (NUMA alignment of devices),
   no DRA (ResourceClaims), no CDI intelRdt or netDevices; `cdi.k8s.io/`
