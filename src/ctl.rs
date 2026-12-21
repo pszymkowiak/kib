@@ -180,8 +180,6 @@ struct Node {
     max_mem: u64,
     /// The last sign of life: the lease's renewal or the Ready condition's heartbeat.
     seen: i64,
-    unreachable_since: Option<i64>,
-    evicted: bool,
     /// The host ports its pods hold: (protocol, port, hostIP).
     host_ports: Vec<(Box<str>, u16, Box<str>)>,
     /// Extended resources: what it has and what its pods use, in thousandths.
@@ -1901,9 +1899,6 @@ impl Ctl {
         }
         let n = self.nodes.get_mut(&name).expect("known");
         n.seen = n.seen.max(util::epoch(s(&cond["lastHeartbeatTime"])));
-        if n.ready {
-            n.evicted = false;
-        }
         // A node new to the controllers: also every node each time they start (debug, then).
         if fresh {
             debug!("node {name} known, {}", if n.ready { "Ready" } else { "not Ready" });
@@ -3264,10 +3259,10 @@ impl Ctl {
         }
     }
 
-    /// Nodes that stopped renewing their lease turn Unknown and get tainted; their pods go after five minutes.
-    /// The taint manager: on a node with NoExecute taints (other than the not-ready and
-    /// unreachable ones the node lifecycle handles), a pod that does not tolerate one goes at
-    /// once, one that tolerates it for tolerationSeconds once they are past.
+    /// The taint manager: on a node with NoExecute taints (the unreachable one of a lost node
+    /// among them), a pod that does not tolerate one goes at once, one that tolerates it for
+    /// tolerationSeconds once they are past, one that tolerates it without them stays (the pods
+    /// of a DaemonSet). Every pod has 300 s for a lost node unless it says otherwise.
     fn taint_evictions(&mut self) {
         static SEEN: std::sync::Mutex<Option<HashMap<String, i64>>> = std::sync::Mutex::new(None);
         let now = util::unix();
@@ -3276,8 +3271,7 @@ impl Ctl {
         let mut live = HashSet::new();
         let mut evict: Vec<String> = Vec::new();
         for (name, n) in &self.nodes {
-            let taints: Vec<&Value> = n.taints.iter().filter(|t| t["effect"] == "NoExecute"
-                && !matches!(s(&t["key"]), "node.kubernetes.io/not-ready" | "node.kubernetes.io/unreachable")).collect();
+            let taints: Vec<&Value> = n.taints.iter().filter(|t| t["effect"] == "NoExecute").collect();
             if taints.is_empty() {
                 continue;
             }
@@ -3371,8 +3365,21 @@ impl Ctl {
                 });
                 if let Some(n) = self.nodes.get_mut(&name) {
                     n.ready = false;
-                    n.unreachable_since = Some(now);
                 }
+                // Its pods are not ready either, as the node lifecycle controller marks them:
+                // the services stop sending them anything. Their kib, back, says what they are.
+                let on: Vec<Arc<str>> = self.pods.iter().filter(|(_, p)| p.node.as_deref() == Some(name.as_str()) && p.active()).map(|(k, _)| k.clone()).collect();
+                if !on.is_empty() {
+                    info!("node {name}: its {} pods marked not ready", on.len());
+                }
+                st.write_async(|g| {
+                    for k in &on {
+                        let Some(mut v) = g.value(k) else { continue };
+                        if mark_not_ready(&mut v["status"]) {
+                            g.put(k, v);
+                        }
+                    }
+                });
             } else if n.ready && n.taints.iter().any(|t| t["key"] == "node.kubernetes.io/unreachable") {
                 info!("node {name} reachable again: the unreachable taint removed");
                 st.write_async(|g| {
@@ -3382,26 +3389,23 @@ impl Ctl {
                     }
                     g.put(&nk, v);
                 });
-                if let Some(n) = self.nodes.get_mut(&name) {
-                    n.unreachable_since = None;
-                }
-            }
-            let n = &self.nodes[&name];
-            if let (Some(since), false) = (n.unreachable_since, n.evicted) {
-                if now - since > 300 {
-                    let doomed: Vec<Arc<str>> = self.pods.iter().filter(|(_, p)| p.node.as_deref() == Some(&name) && p.active()).map(|(k, _)| k.clone()).collect();
-                    info!("node {name} unreachable for 5 minutes: evicting {} pods", doomed.len());
-                    crate::telemetry::evicted("node_unreachable", doomed.len());
-                    for k in doomed {
-                        self.remove(&k, &DelOpts::default());
-                    }
-                    if let Some(n) = self.nodes.get_mut(&name) {
-                        n.evicted = true;
-                    }
-                }
             }
         }
     }
+}
+
+/// A pod's Ready condition turned False (its node lost), its time of change now; whether it was
+/// True before. The other conditions are its node's to say.
+fn mark_not_ready(status: &mut Value) -> bool {
+    let mut changed = false;
+    for c in obj::items_mut(status, "conditions") {
+        if c["type"] == "Ready" && c["status"] != "False" {
+            c["status"] = json!("False");
+            c["lastTransitionTime"] = json!(util::now());
+            changed = true;
+        }
+    }
+    changed
 }
 
 #[cfg(test)]
@@ -3814,7 +3818,7 @@ mod tests {
         let node = |labels: &[(&str, &str)], taints: Value, pods: u64| Node {
             ready: true, unschedulable: false, labels: labels.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
             taints: taints.as_array().cloned().unwrap_or_default(), pods, cpu: 0, mem: 0, max_pods: 10, max_cpu: u64::MAX, max_mem: u64::MAX,
-            seen: 0, unreachable_since: None, evicted: false, host_ports: Vec::new(), ext_cap: HashMap::new(), ext_used: HashMap::new(),
+            seen: 0, host_ports: Vec::new(), ext_cap: HashMap::new(), ext_used: HashMap::new(),
         };
         let fake = json!([{"key": "kwok.x-k8s.io/node", "value": "fake", "effect": "NoSchedule"}]);
         let nodes = [node(&[("type", "kwok")], fake.clone(), 0), node(&[("type", "kwok")], json!([]), 0), node(&[("type", "real")], json!([]), 0),
