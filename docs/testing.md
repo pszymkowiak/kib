@@ -18,6 +18,9 @@ Against a running cluster:
 - `hack/smoke.sh`: pod features (init containers, shared emptyDir, ConfigMap,
   Secret, downwardAPI and projected volumes and their updates, exec probes,
   termination messages, restart policies, restarts with `hostUsers: false`).
+- `hack/pid1-e2e.sh`: an s6-overlay image (linuxserver/openssh-server) in a cluster
+  of its own, in a user namespace too, and what a command that is PID 1 keeps:
+  exit codes, log, terminal, signals, kib killed and back ([pid1.md](pid1.md)).
 - `hack/join-kind.sh`: a kib node joined to a kind cluster running Calico and
   kube-proxy, as it would join a kubeadm one.
 - `hack/compare.sh`: kib against k3s, k0s, MicroK8s, kubeadm and kind on Azure

@@ -64,10 +64,15 @@ pub fn checkpoint(t: &Target, dir: &Path) -> Result<PathBuf, (u16, String)> {
     let out = (|| {
         let images = work.join("checkpoint");
         fs::create_dir_all(&images).map_err(fail)?;
-        let parked = park(t).map_err(|e| {
-            warn!("checkpoint {what}: {e}");
-            (500, format!("checkpointing of {what} failed: {e}"))
-        })?;
+        // A command that is PID 1 has no init holding the log: its output is pipes to its holder,
+        // which the runtime has CRIU leave out of the dump (and give anew at a restore).
+        let parked = match crate::pid1::marked(&t.cdir.join("config.json")) {
+            true => None,
+            false => Some(park(t).map_err(|e| {
+                warn!("checkpoint {what}: {e}");
+                (500, format!("checkpointing of {what} failed: {e}"))
+            })?),
+        };
         let checkpointed = crate::util::now();
         // --leave-running: kubelet's checkpoint is a copy, the container goes on;
         // --tcp-established: as CRI-O asks, a pod's open connections are dumped too.

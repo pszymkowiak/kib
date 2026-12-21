@@ -44,7 +44,7 @@ agent took **45 to 67 MiB for 65 to 77 pods** on two worker nodes of the same cl
 kib is all of it in one binary (one process with `kib serve`): API server, store (no etcd), scheduler, controllers, node
 agent, service proxy and cluster DNS. Pods are containers run by
 [crun](https://github.com/containers/crun), with kib itself as their init: no containerd, no
-shim, no pause container. And it is still Kubernetes: kib passes every conformance test of
+shim (but for images that must be PID 1 themselves: [docs/pid1.md](docs/pid1.md)), no pause container. And it is still Kubernetes: kib passes every conformance test of
 Kubernetes v1.37.3, your kubectl and Helm charts work unchanged (ten popular ones checked,
 [below](#works-with-your-kubernetes)), and what you learn on it is Kubernetes.
 

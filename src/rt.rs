@@ -772,6 +772,7 @@ impl Runtime {
         if killed > 0 {
             warn!("container {id}: {killed} processes left in its cgroup after the runtime's delete, killed");
         }
+        crate::pid1::clear(cdir);
         close_stdin(cdir);
         umount(&cdir.join("rootfs"));
         umount(&cdir.join("lower"));
@@ -1673,6 +1674,41 @@ pub fn recv_fd(sock: &std::os::unix::net::UnixStream) -> std::io::Result<fs::Fil
     Ok(unsafe { fs::File::from_raw_fd(fd) })
 }
 
+/// The terminal the runtime `child` makes in a container: its master side, sent to `listener`
+/// (`--console-socket`).
+pub fn console(listener: &std::os::unix::net::UnixListener, child: &mut std::process::Child) -> Result<fs::File, String> {
+    listener.set_nonblocking(true).map_err(|e| e.to_string())?;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut ended = false;
+    loop {
+        match listener.accept() {
+            Ok((s, _)) => {
+                let _ = s.set_nonblocking(false);
+                return recv_fd(&s).map_err(|e| format!("console socket: {e}"));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+            Err(e) => return Err(format!("console socket: {e}")),
+        }
+        if ended {
+            let mut why = String::new();
+            let _ = child.stderr.take().map(|mut e| e.read_to_string(&mut why));
+            return Err(why.lines().last().unwrap_or("the runtime gave no terminal").to_string());
+        }
+        // Ended: looked at once more, for what it sent just before.
+        ended = matches!(child.try_wait(), Ok(Some(_)));
+        if Instant::now() > deadline {
+            let _ = child.kill();
+            return Err("the runtime gave no terminal in 10s".into());
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// A socket's path for `--console-socket`: short, as a socket's must be.
+fn console_socket() -> PathBuf {
+    std::env::temp_dir().join(format!("kib-tty-{}.sock", util::hex(&util::random(6))))
+}
+
 /// `kib stdin-hold FILE`: holds its stdin, the write end of a container's stdin FIFO, until it
 /// is killed; forked away from kib, whose restarts it outlives, and its PID written in FILE.
 pub fn stdin_hold(file: String) -> ! {
@@ -1750,7 +1786,7 @@ fn image_user(root: &Path, user: &str) -> Option<(u32, u32)> {
 /// A file written by the node where a container can write too (`/.kib`): made anew, never
 /// through a link the container put there (what was at the path is unlinked first, and the
 /// file is created exclusively, not following links).
-fn write_fresh(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+pub fn write_fresh(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write as _;
     use std::os::unix::fs::OpenOptionsExt;
     match fs::remove_file(path) {
@@ -1939,7 +1975,7 @@ impl Runner for Arc<Runtime> {
             return Err(not_here());
         }
         // The runtime makes the terminal in the container and sends its master side over a socket.
-        let sock = std::env::temp_dir().join(format!("kib-tty-{}.sock", util::hex(&util::random(6))));
+        let sock = console_socket();
         let listener = std::os::unix::net::UnixListener::bind(&sock).map_err(|e| format!("console socket: {e}"))?;
         let got = (|| {
             // The container's environment, TERM added: crun's --env replaces the whole of it.
@@ -1950,28 +1986,7 @@ impl Runner for Arc<Runtime> {
             }
             let mut child = Command::new(&self.runtime).args(["exec", "--tty", "--console-socket"]).arg(&sock).args(env.iter().flat_map(|e| ["--env", e.as_str()])).arg("--cwd").arg(exec_dir(&cfg)).arg(cid(&sb.uid, container)).args(cmd)
                 .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped()).spawn().map_err(|e| format!("{}: {e}", self.runtime))?;
-            listener.set_nonblocking(true).map_err(|e| e.to_string())?;
-            let deadline = Instant::now() + Duration::from_secs(10);
-            loop {
-                match listener.accept() {
-                    Ok((s, _)) => {
-                        let _ = s.set_nonblocking(false);
-                        return recv_fd(&s).map(|m| (child, m)).map_err(|e| format!("console socket: {e}"));
-                    }
-                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
-                    Err(e) => return Err(format!("console socket: {e}")),
-                }
-                if let Ok(Some(_)) = child.try_wait() {
-                    let mut why = String::new();
-                    let _ = child.stderr.take().map(|mut e| e.read_to_string(&mut why));
-                    return Err(why.lines().last().unwrap_or("the runtime gave no terminal").to_string());
-                }
-                if Instant::now() > deadline {
-                    let _ = child.kill();
-                    return Err("the runtime gave no terminal in 10s".into());
-                }
-                std::thread::sleep(Duration::from_millis(5));
-            }
+            console(&listener, &mut child).map(|m| (child, m))
         })();
         let _ = fs::remove_file(&sock);
         got
@@ -2395,7 +2410,7 @@ fn resize(rt: &Runtime, sb: &Sandbox) {
             l[i].applied = want.clone();
             drop(l);
             if let Some(pid) = lock(&sb.pids).get(s(&c["name"])) {
-                unsafe { libc::kill(*pid as i32, libc::SIGTERM) };
+                ask_stop(sb, s(&c["name"]), *pid);
             }
         } else {
             let file = sb.dir.join("c").join(s(&c["name"])).join("kib").join("resize.json");
@@ -2773,8 +2788,8 @@ fn terminate(rt: &Arc<Runtime>, sb: &Arc<Sandbox>, pod: Option<&Value>) {
                         killing(sb, pod, if phase == 1 { "initContainers" } else { "containers" }, name, &stop_reason(pod, name));
                         // The container's init passes it on as its stop signal (lifecycle.stopSignal,
                         // the image's STOPSIGNAL, or SIGTERM).
-                        debug!("pod {}: {name}: SIGTERM to pid {pid}", sb.key);
-                        unsafe { libc::kill(*pid as i32, libc::SIGTERM) };
+                        debug!("pod {}: {name}: asked to stop (pid {pid})", sb.key);
+                        ask_stop(sb, name, *pid);
                     });
                 }
             });
@@ -3537,16 +3552,39 @@ fn host_devices(dir: &Path) -> Vec<Value> {
 
 /// Blocks until `pid` is gone, and reaps it when it is our child. Works for one that is not.
 fn wait_gone(pid: u32) {
+    wait_gone_within(pid, None);
+}
+
+/// `wait_gone` for at most `within`: whether it is gone.
+pub fn wait_gone_within(pid: u32, within: Option<Duration>) -> bool {
     let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid as libc::pid_t, 0) } as i32;
     if fd < 0 {
-        return; // already gone
+        return true; // already gone
     }
+    let deadline = within.map(|w| Instant::now() + w);
     let mut p = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
-    while unsafe { libc::poll(&mut p, 1, -1) } < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {}
+    let gone = loop {
+        let left = deadline.map_or(-1, |d| d.saturating_duration_since(Instant::now()).as_millis() as i32);
+        match unsafe { libc::poll(&mut p, 1, left) } {
+            0 => break false,
+            n if n < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) => {}
+            _ => break true,
+        }
+    };
     unsafe {
-        libc::waitpid(pid as libc::pid_t, std::ptr::null_mut(), libc::WNOHANG);
+        if gone {
+            libc::waitpid(pid as libc::pid_t, std::ptr::null_mut(), libc::WNOHANG);
+        }
         libc::close(fd);
     }
+    gone
+}
+
+/// Asks a container to stop: SIGTERM to its init, which passes its stop signal on, or that
+/// signal itself to a command that is PID 1.
+fn ask_stop(sb: &Sandbox, name: &str, pid: u32) {
+    let sig = crate::pid1::stop_signal(&sb.dir.join("c").join(name)).unwrap_or(libc::SIGTERM);
+    unsafe { libc::kill(pid as i32, sig) };
 }
 
 /// Sends the pod's status as the agent knows it.
@@ -3910,9 +3948,18 @@ fn run_container(rt: &Runtime, pod: &Value, sb: &Sandbox, c: &Value, kind: Kind,
             let sc = |k: &str| c["securityContext"][k].as_u64().or(pod["spec"]["securityContext"][k].as_u64());
             let groups: Vec<u64> = pod["spec"]["securityContext"]["supplementalGroups"].as_array().into_iter().flatten().filter_map(Value::as_u64)
                 .chain(pod["spec"]["securityContext"]["fsGroup"].as_u64()).collect();
-            let spec = json!({"ip": ip, "command": c["command"], "args": c["args"], "env": env, "image": image_config, "workingDir": c["workingDir"],
+            let mut spec = json!({"ip": ip, "command": c["command"], "args": c["args"], "env": env, "image": image_config, "workingDir": c["workingDir"],
                 "uid": sc("runAsUser"), "gid": sc("runAsGroup"), "groups": groups, "tty": c["tty"].as_bool() == Some(true),
                 "stopSignal": c["lifecycle"]["stopSignal"]});
+            // Whether the command is PID 1, not kib's init; restored, as it was checkpointed.
+            let tty = c["tty"].as_bool() == Some(true);
+            let (wanted, wrong) = crate::pid1::wanted(pod, name, &spec, &lower);
+            if let Some(e) = wrong {
+                warn!("pod {}: {name}: {e}", sb.key);
+                event(pod, Some((list_of(kind), name)), true, "InvalidAnnotation", &e);
+            }
+            let pid1 = restore.as_ref().map_or(wanted, |from| crate::pid1::marked(&from.join("spec.dump")));
+            spec["pid1"] = json!(pid1);
             let files = (|| -> std::io::Result<()> {
                 // A fresh writable layer for every run.
                 let _ = fs::remove_dir_all(cdir.join("upper"));
@@ -4001,6 +4048,9 @@ fn run_container(rt: &Runtime, pod: &Value, sb: &Sandbox, c: &Value, kind: Kind,
                 let wd = c["workingDir"].as_str().or(image_config["WorkingDir"].as_str()).filter(|d| d.starts_with('/')).unwrap_or("/");
                 b["process"]["cwd"] = json!(wd);
                 crate::cdi::apply(&devices, &mut b).map_err(std::io::Error::other)?;
+                if pid1 {
+                    crate::pid1::mark(&mut b, tty);
+                }
                 fs::write(cdir.join("config.json"), b.to_string())?;
                 if let Some(from) = &restore {
                     crate::checkpoint::apply_diff(from, &cdir.join("upper"))?;
@@ -4060,7 +4110,14 @@ fn run_container(rt: &Runtime, pod: &Value, sb: &Sandbox, c: &Value, kind: Kind,
                 },
                 false => Stdio::null(),
             };
-            let mut run = Command::new(&rt.runtime);
+            let console = (pid1 && tty).then(console_socket);
+            let mut run = match pid1 {
+                false => Command::new(&rt.runtime),
+                true => {
+                    let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("/proc/self/exe"));
+                    crate::pid1::held(&exe, &cdir, crate::sig::stop_signal(&spec), console.as_deref(), &rt.runtime)
+                }
+            };
             run.arg(format!("--log=file:{}", cdir.join("runtime.log").display()));
             match &restore {
                 None => drop(run.args(["run", "-d"])),
@@ -4069,13 +4126,17 @@ fn run_container(rt: &Runtime, pod: &Value, sb: &Sandbox, c: &Value, kind: Kind,
                     run.args(["restore", "-d", "--tcp-established", "--image-path"]).arg(from.join("checkpoint")).arg("--work-path").arg(cdir.join("restore"));
                 }
             }
+            if let Some(socket) = &console {
+                run.arg("--console-socket").arg(socket);
+            }
             let started = run.arg("--pid-file").arg(cdir.join("pid")).arg("--bundle").arg(&cdir).arg(&id).stdin(stdin).stdout(out).stderr(err).status();
             let pid = fs::read_to_string(cdir.join("pid")).ok().and_then(|p| p.trim().parse::<u32>().ok());
             match (started, pid) {
                 (Ok(st), Some(pid)) if st.success() => {
-                    info!("pod {}: {name}: {} (pid {pid})", sb.key, if restore.is_some() { "restored from its checkpoint" } else { "started" });
+                    info!("pod {}: {name}: {} (pid {pid}{})", sb.key, if restore.is_some() { "restored from its checkpoint" } else { "started" },
+                        if pid1 { ", its command as PID 1" } else { "" });
                     // Its init was checkpointed holding no log: given this one.
-                    if restore.is_some() {
+                    if restore.is_some() && !pid1 {
                         if let Err(e) = crate::checkpoint::unpark(&cdir, pid, &logdir(&cdir).join("console.log")) {
                             warn!("pod {}: {name}: the restored init did not take its log: {e}", sb.key);
                         }
@@ -4195,7 +4256,9 @@ fn ended_before(rt: &Runtime, sb: &Sandbox, c: &Value, st: &CState) -> Exit {
 fn ended(rt: &Runtime, sb: &Sandbox, c: &Value, started_at: &str, finished_at: &str) -> Exit {
     let name = s(&c["name"]);
     let cdir = sb.dir.join("c").join(name);
-    // The init writes the exit code; a container killed outright leaves none.
+    // The init writes the exit code (or the holder of a command that is PID 1, which is waited
+    // for); a container killed outright leaves none.
+    crate::pid1::finish(&cdir);
     let code = exit_code(&cdir).unwrap_or(137);
     let mut message = read_capped(&cdir.join("termination-log"), 4096).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
     // Stopped by kib itself: why, unless the container said something of its own.
@@ -4316,7 +4379,7 @@ fn probes(rt: &Runtime, sb: &Sandbox, c: &Value, idx: usize, sidecar: bool, ip: 
     let kill = |probe: &str| {
         let pod = lock(&sb.pod).clone();
         killing(sb, &pod, clist, name, &format!("Container {name} failed {probe} probe, will be restarted"));
-        unsafe { libc::kill(pid as i32, libc::SIGTERM) };
+        ask_stop(sb, name, pid);
     };
     // kubelet's Unhealthy event, here once per run of failures (kubelet sends one per failure,
     // which its recorder folds into a count; kib's events are not folded).
@@ -4757,19 +4820,21 @@ fn run_pod(rt_arc: &Arc<Runtime>, pod: &Value, sb_arc: &Arc<Sandbox>, adopted: b
     if !sidecars.is_empty() {
         sb.sidecars_off.store(true, SeqCst);
         let names: Vec<String> = sidecars_of(pod).iter().map(|c| s(&c["name"]).to_string()).collect();
-        let pids = |sig: i32| {
+        let pids = |stop: &dyn Fn(&str, u32)| {
             for (n, pid) in lock(&sb.pids).iter() {
                 if names.contains(n) {
-                    unsafe { libc::kill(*pid as i32, sig) };
+                    stop(n, *pid);
                 }
             }
         };
-        pids(libc::SIGTERM);
+        pids(&|n, pid| ask_stop(sb, n, pid));
         let until = Instant::now() + Duration::from_secs(sb.grace.load(SeqCst) as u64);
         while sidecars.iter().any(|h| !h.is_finished()) && Instant::now() < until {
             std::thread::sleep(Duration::from_millis(50));
         }
-        pids(libc::SIGKILL);
+        pids(&|_, pid| {
+            unsafe { libc::kill(pid as i32, libc::SIGKILL) };
+        });
         for h in sidecars {
             let _ = h.join();
         }
@@ -4811,7 +4876,7 @@ fn deadline(sb: &Sandbox) {
                 let pids: Vec<(String, u32)> = lock(&sb.pids).iter().map(|(n, p)| (n.clone(), *p)).collect();
                 for (name, pid) in pids {
                     killing(sb, &pod, list_named(&pod, &name), &name, &format!("Stopping container {name}: the pod was active on the node longer than its activeDeadlineSeconds"));
-                    unsafe { libc::kill(pid as i32, libc::SIGTERM) };
+                    ask_stop(sb, &name, pid);
                 }
                 while !lock(&sb.pids).is_empty() && Instant::now() < until {
                     std::thread::sleep(Duration::from_millis(50));
