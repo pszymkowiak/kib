@@ -116,6 +116,9 @@ for pass in cold warm; do
     else
       secs=$(python3 -c "import time; print(round(time.time()-$t0,1))")
       res="fail install: $(grep -m1 -i error /tmp/helm-bench-$$.log | cut -c1-150)"
+      # The whole of it beside OUT: helm's log, and the namespace's events (a failed hook's pod is
+      # deleted with it, its events stay: where its time went, pull included).
+      { cat /tmp/helm-bench-$$.log; echo "--- events in $ns"; kubectl -n "$ns" get events --sort-by=.lastTimestamp 2>&1; } > "$OUT.$pass-$c.fail.log"
     fi
     printf '%s\t%s\t%s\t%s\n' "$pass" "$c" "$secs" "$res" | tee -a "$OUT"
     # prometheus-operator 0.96 puts a status-cleanup finalizer on its Prometheus and Alertmanager,
