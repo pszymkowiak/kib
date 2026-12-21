@@ -502,6 +502,42 @@ mod tests {
     }
 
     #[test]
+    fn a_lost_nodes_pods_go_as_their_tolerations_say() {
+        let (st, dir) = bench_store();
+        let mut c = Ctl::new(st.clone());
+        c.resync();
+        // Unreachable for 10 s.
+        let since = util::stamp(util::unix() - 10);
+        node(&st, "lost", false, json!([{"key": "node.kubernetes.io/unreachable", "effect": "NoExecute", "timeAdded": since}]));
+        let tol = |secs: Value| json!({"spec": {"tolerations": [{"key": "node.kubernetes.io/unreachable", "operator": "Exists", "effect": "NoExecute", "tolerationSeconds": secs}]}});
+        pod(&st, "quick", "lost", tol(json!(5)));
+        pod(&st, "usual", "lost", json!({}));
+        // A DaemonSet's: tolerated without a time.
+        pod(&st, "daemon", "lost", json!({"spec": {"tolerations": [{"key": "node.kubernetes.io/unreachable", "operator": "Exists", "effect": "NoExecute"}]}}));
+        pump(&mut c);
+        c.taint_evictions();
+        pump(&mut c);
+        let g = st.lock();
+        // Evicted: gone, or going (its node, lost, cannot confirm it stopped).
+        let evicted = |n: &str| g.value(&key("pods", "default", n)).map_or(true, |v| !v["metadata"]["deletionTimestamp"].is_null());
+        // 5 s are past; the default 300 s are not; the daemon's never are.
+        assert_eq!((evicted("quick"), evicted("usual"), evicted("daemon")), (true, false, false));
+        drop(g);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_pod_of_a_lost_node_is_not_ready() {
+        let mut status = json!({"conditions": [{"type": "Initialized", "status": "True"}, {"type": "Ready", "status": "True", "lastTransitionTime": "2026-12-01T00:00:00Z"}]});
+        assert!(crate::ctl::mark_not_ready(&mut status));
+        assert_eq!(status["conditions"][1]["status"], "False");
+        assert_ne!(status["conditions"][1]["lastTransitionTime"], "2026-12-01T00:00:00Z");
+        assert_eq!(status["conditions"][0]["status"], "True");
+        // Not ready already: nothing to write.
+        assert!(!crate::ctl::mark_not_ready(&mut status));
+    }
+
+    #[test]
     fn an_orphan_is_marked_failed_and_a_node_back_in_time_keeps_its_pods() {
         let (st, dir) = bench_store();
         let mut c = Ctl::new(st.clone());

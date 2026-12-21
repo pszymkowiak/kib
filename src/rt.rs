@@ -18,7 +18,7 @@ use std::net::{SocketAddr, TcpStream};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::SeqCst};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering::SeqCst};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -134,6 +134,9 @@ struct Sandbox {
     /// Held while a status is made and handed on: two reports never cross, so an older
     /// state (Running) never lands after a newer one (Failed).
     reporting: Mutex<()>,
+    /// The Ready condition last reported: 0 none yet, 1 False, 2 True. The API saying another
+    /// (the controllers marked the pod not ready while its node was lost) has it reported again.
+    reported_ready: AtomicU8,
     /// The pod's address: kib's own network's for its octet, or what the CNI plugins gave
     /// (kept in the pod's directory, kib/ip, for a restarted node to adopt it).
     ip: Mutex<String>,
@@ -546,6 +549,20 @@ impl Runtime {
                         let now = lock(&sb.pod).clone(); // the latest, should more have come
                         report(&rt, &sb, &now);
                     });
+                }
+                // The API's Ready is not the one last reported (the controllers marked the pod not
+                // ready while its node was lost, and it is back): reported again, as kubelet's
+                // status manager puts back what differs from what it holds.
+                let api_ready = p["status"]["conditions"].as_array().into_iter().flatten().find(|c| c["type"] == "Ready").map(|c| c["status"] == "True");
+                let ours = sb.reported_ready.load(SeqCst);
+                if let (Some(r), false) = (api_ready, ours == 0 || sb.done.load(SeqCst)) {
+                    if r != (ours == 2) {
+                        let (rt, sb) = (self.clone(), sb.clone());
+                        std::thread::spawn(move || {
+                            let now = lock(&sb.pod).clone();
+                            report(&rt, &sb, &now);
+                        });
+                    }
                 }
                 // Ephemeral containers added since: each started once, in the pod as it runs,
                 // by a thread of its own (no sandbox lock is taken while `boxes` is held).
@@ -2382,7 +2399,7 @@ fn new_box(key: &str, pod: &Arc<Value>, octet: u8, userns: Option<u64>, dir: Pat
     let start = pod["status"]["startTime"].as_str().map_or_else(util::now, String::from);
     Arc::new(Sandbox { key: key.to_string(), uid, octet, userns, dir, grace: AtomicU32::new(grace), stop: AtomicBool::new(false), done: AtomicBool::new(false),
         pids: Mutex::new(HashMap::new()), init: Mutex::new(fresh("initContainers")), main: Mutex::new(fresh("containers")), eph_names: Mutex::new(Vec::new()), eph: Mutex::new(Vec::new()), phase: Mutex::new("Pending".into()),
-        initialized: AtomicBool::new(false), started_at: Mutex::new(start), pod: Mutex::new(pod.clone()), failure: Mutex::new(None), reporting: Mutex::new(()), sidecars_off: AtomicBool::new(false),
+        initialized: AtomicBool::new(false), started_at: Mutex::new(start), pod: Mutex::new(pod.clone()), failure: Mutex::new(None), reporting: Mutex::new(()), reported_ready: AtomicU8::new(0), sidecars_off: AtomicBool::new(false),
         kill_reasons: Mutex::new(HashMap::new()), ip: Mutex::new(ip), begun: Instant::now(), mains_started: Default::default() })
 }
 
@@ -3793,6 +3810,7 @@ fn report(rt: &Runtime, sb: &Sandbox, pod: &Value) {
     if is_static(pod) {
         keep_status(&sb.dir, &status);
     }
+    sb.reported_ready.store(if status["conditions"][2]["status"] == "True" { 2 } else { 1 }, SeqCst);
     rt.up.status(&sb.key, status);
 }
 
