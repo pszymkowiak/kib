@@ -2203,10 +2203,11 @@ impl DelOpts {
 
 /// Whether a node is ready: read from its conditions alone, not from the node parsed whole
 /// (its images, its capacity...) under the store's lock for every pod deleted.
-fn node_ready(g: &Inner, node: &str) -> bool {
-    g.get(&key("nodes", "", node)).map_or(false, |n| {
-        obj::at(&n.raw, "status.conditions").as_array().into_iter().flatten().any(|c| c["type"] == "Ready" && c["status"] == "True")
-    })
+/// Whether the node is there to stop a pod and say so: a lost one (not ready) is, once back, as
+/// kubelet's is; a pod deleted on it stays terminating till then, or till its node is deleted or
+/// declared out of service (the pod garbage collector), never run twice for a moment.
+fn node_known(g: &Inner, node: &str) -> bool {
+    g.get(&key("nodes", "", node)).is_some()
 }
 
 /// The eviction API: a pod's deletion the PodDisruptionBudgets that cover it allow (else 429),
@@ -2275,7 +2276,7 @@ pub fn delete(g: &mut Inner, res: &Res, k: &str, o: &DelOpts) -> Result<Value, F
         let node = s(&cur["spec"]["nodeName"]);
         let phase = s(&cur["status"]["phase"]);
         let grace = o.grace.unwrap_or_else(|| cur["spec"]["terminationGracePeriodSeconds"].as_i64().unwrap_or(30));
-        !node.is_empty() && !matches!(phase, "Succeeded" | "Failed") && grace > 0 && node_ready(g, node)
+        !node.is_empty() && !matches!(phase, "Succeeded" | "Failed") && grace > 0 && node_known(g, node)
     };
     if finalizers || graceful {
         if !terminating {
@@ -3869,13 +3870,17 @@ mod tests {
             last["metadata"]["resourceVersion"] = json!((g.rv + 1).to_string());
             assert_eq!(delete(g, obj::res("pods"), "pods/default/p", &DelOpts { grace: Some(0), ..Default::default() }).unwrap(), last);
             assert!(!g.contains("pods/default/p"));
-            // On a node that is not ready, or is not there, a pod goes at once.
+            // On a node that is not ready (lost: it may still run the pod), the pod waits for its
+            // node to say it stopped, as on a ready one; on a node that is not there, it goes at once.
             create(g, obj::res("nodes"), "", json!({"metadata": {"name": "n3"}, "status": {"conditions": [{"type": "Ready", "status": "False"}, {"type": "Other", "status": "True"}]}})).unwrap();
-            for node in ["n3", "n4"] {
-                create(g, obj::res("pods"), "", json!({"metadata": {"name": "q"}, "spec": {"containers": [{"name": "c", "image": "busybox"}]}})).unwrap();
-                bind(g, "pods/default/q", node).unwrap();
-                delete(g, obj::res("pods"), "pods/default/q", &DelOpts::default()).unwrap();
-                assert!(!g.contains("pods/default/q"));
+            for (node, stays) in [("n3", true), ("n4", false)] {
+                let name = format!("q-{node}");
+                create(g, obj::res("pods"), "", json!({"metadata": {"name": name}, "spec": {"containers": [{"name": "c", "image": "busybox"}]}})).unwrap();
+                let k = format!("pods/default/{name}");
+                bind(g, &k, node).unwrap();
+                let o = delete(g, obj::res("pods"), &k, &DelOpts::default()).unwrap();
+                assert_eq!(g.contains(&k), stays, "{node}");
+                assert_eq!(o["metadata"]["deletionTimestamp"].is_string(), stays, "{node}");
             }
             assert_eq!(g.value("nodes//n1").unwrap()["spec"]["podCIDR"], "10.90.0.0/24");
         }).unwrap();

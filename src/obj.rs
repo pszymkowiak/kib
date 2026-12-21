@@ -321,71 +321,6 @@ pub fn field<'a>(o: &'a Value, path: &str) -> &'a Value {
     path.split('.').fold(o, |o, part| &o[part])
 }
 
-/// The value at a dotted path of the JSON text `raw`: what `field` finds there in the text
-/// parsed whole (null when there is nothing, or the text is not JSON), the rest of the text
-/// skipped over, not built. For the one field wanted of a large object.
-pub fn at(raw: &str, path: &str) -> Value {
-    let mut de = serde_json::Deserializer::from_str(raw);
-    match serde::de::DeserializeSeed::deserialize(At(path), &mut de) {
-        Ok(v) if de.end().is_ok() => v,
-        _ => Value::Null,
-    }
-}
-
-/// The value a path starts from: only an object's field leads on, to the rest of the path.
-struct At<'p>(&'p str);
-
-impl<'de> serde::de::DeserializeSeed<'de> for At<'_> {
-    type Value = Value;
-    fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<Value, D::Error> {
-        d.deserialize_any(self)
-    }
-}
-
-impl<'de> serde::de::Visitor<'de> for At<'_> {
-    type Value = Value;
-    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        f.write_str("JSON")
-    }
-    fn visit_bool<E>(self, _: bool) -> Result<Value, E> {
-        Ok(Value::Null)
-    }
-    fn visit_i64<E>(self, _: i64) -> Result<Value, E> {
-        Ok(Value::Null)
-    }
-    fn visit_u64<E>(self, _: u64) -> Result<Value, E> {
-        Ok(Value::Null)
-    }
-    fn visit_f64<E>(self, _: f64) -> Result<Value, E> {
-        Ok(Value::Null)
-    }
-    fn visit_str<E>(self, _: &str) -> Result<Value, E> {
-        Ok(Value::Null)
-    }
-    fn visit_unit<E>(self) -> Result<Value, E> {
-        Ok(Value::Null)
-    }
-    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Value, A::Error> {
-        while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
-        Ok(Value::Null)
-    }
-    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Value, A::Error> {
-        let (first, rest) = self.0.split_once('.').map_or((self.0, None), |(f, r)| (f, Some(r)));
-        let mut found = Value::Null;
-        while let Some(key) = map.next_key_seed(Text)? {
-            // A field given twice counts as given last.
-            if key != first {
-                map.next_value::<serde::de::IgnoredAny>()?;
-            } else if let Some(rest) = rest {
-                found = map.next_value_seed(At(rest))?;
-            } else {
-                found = map.next_value()?;
-            }
-        }
-        Ok(found)
-    }
-}
-
 /// What a JSON text has at a path, as far as a field selector looks at it.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Leaf<'a> {
@@ -1476,7 +1411,6 @@ mod tests {
             // All at once, one at a time, and in pairs, where one path may be the start of the other.
             let all = pluck(text, paths.iter().copied());
             for (i, p) in paths.iter().enumerate() {
-                assert_eq!(&at(text, p), field(&whole, p), "{p} of {text}");
                 let want = Leaf::of(field(&whole, p));
                 assert_eq!(all[i], want, "{p} of {text}");
                 assert_eq!(pluck(text, [*p].into_iter()), vec![want.clone()], "{p} alone of {text}");
