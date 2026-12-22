@@ -2224,6 +2224,12 @@ impl DelOpts {
         DelOpts { grace, orphan, uid: b["preconditions"]["uid"].as_str().map(String::from), rv: b["preconditions"]["resourceVersion"].as_str().map(String::from),
             dry: r.q("dryRun").is_some() || b["dryRun"].as_array().map_or(false, |a| !a.is_empty()) }
     }
+
+    /// Whether the object is the one the preconditions name.
+    fn hold(&self, res: &Res, name: &str, o: &Value) -> Result<(), Fail> {
+        let is = |want: &Option<String>, field: &str| want.as_ref().is_none_or(|w| o["metadata"][field] == w.as_str());
+        if is(&self.uid, "uid") && is(&self.rv, "resourceVersion") { Ok(()) } else { Err(fail(409, "Conflict", &format!("Precondition failed for {} \"{name}\"", res.name))) }
+    }
 }
 
 /// Whether a node is ready: read from its conditions alone, not from the node parsed whole
@@ -2239,6 +2245,7 @@ fn node_known(g: &Inner, node: &str) -> bool {
 /// recorded in them, and a DisruptionTarget condition on the pod first.
 fn evict(g: &mut Inner, res: &Res, k: &str, ns: &str, name: &str, o: &DelOpts) -> Result<Value, Fail> {
     let pod = g.value(k).ok_or_else(|| not_found(res, name))?;
+    o.hold(res, name, &pod)?;
     let terminal = matches!(s(&pod["status"]["phase"]), "Succeeded" | "Failed");
     let labels = |l: &str| pod["metadata"]["labels"][l].as_str().map(String::from);
     let pdbs: Vec<(String, Value)> = g.list(&format!("poddisruptionbudgets/{ns}/")).map(|(k, o)| (k.to_string(), o.value()))
@@ -2257,9 +2264,15 @@ fn evict(g: &mut Inner, res: &Res, k: &str, ns: &str, name: &str, o: &DelOpts) -
                 s(&pdb["metadata"]["name"]), pdb["status"]["desiredHealthy"], pdb["status"]["currentHealthy"])}]});
             return Err(e);
         }
-        pdb["status"]["disruptionsAllowed"] = json!(allowed - 1);
-        pdb["status"]["disruptedPods"][name] = json!(util::now());
-        g.put(&pk, pdb);
+        if !o.dry {
+            pdb["status"]["disruptionsAllowed"] = json!(allowed - 1);
+            pdb["status"]["disruptedPods"][name] = json!(util::now());
+            g.put(&pk, pdb);
+        }
+    }
+    // Asked only whether it could be: nothing is written of it.
+    if o.dry {
+        return Ok(pod);
     }
     let mut pod = pod;
     if !pod["status"]["conditions"].is_array() {
@@ -2270,10 +2283,9 @@ fn evict(g: &mut Inner, res: &Res, k: &str, ns: &str, name: &str, o: &DelOpts) -
         g.put(k, pod);
     }
     debug!("pod {ns}/{name} evicted");
-    if !o.dry {
-        crate::telemetry::evicted("api", 1);
-    }
-    delete(g, res, k, o)
+    crate::telemetry::evicted("api", 1);
+    // Its preconditions held above: the condition just written made it another version.
+    delete(g, res, k, &DelOpts { grace: o.grace, ..Default::default() })
 }
 
 /// Deletes one object, or starts its graceful deletion. Returns the object as it now is.
@@ -2281,9 +2293,7 @@ pub fn delete(g: &mut Inner, res: &Res, k: &str, o: &DelOpts) -> Result<Value, F
     let (_, name) = obj::split_key(k);
     let mut cur = g.value(k).ok_or_else(|| not_found(res, name))?;
     let meta = &cur["metadata"];
-    if o.uid.as_ref().map_or(false, |u| meta["uid"] != u.as_str()) || o.rv.as_ref().map_or(false, |v| meta["resourceVersion"] != v.as_str()) {
-        return Err(fail(409, "Conflict", &format!("Precondition failed for {} \"{name}\"", res.name)));
-    }
+    o.hold(res, name, &cur)?;
     if o.dry {
         return Ok(cur);
     }
@@ -2609,7 +2619,9 @@ fn act_core(st: &Store, r: &Req, res: &Res, ns: &str, name: Option<&str>, sub: &
         }
         ("POST", "eviction") if res.store() == "pods" => {
             let b = body_of(r)?;
-            let opts = DelOpts { grace: b["deleteOptions"]["gracePeriodSeconds"].as_i64(), ..Default::default() };
+            let (d, pre) = (&b["deleteOptions"], &b["deleteOptions"]["preconditions"]);
+            let opts = DelOpts { grace: d["gracePeriodSeconds"].as_i64(), orphan: false, uid: pre["uid"].as_str().map(String::from), rv: pre["resourceVersion"].as_str().map(String::from),
+                dry: r.q("dryRun").is_some() || d["dryRun"].as_array().is_some_and(|a| !a.is_empty()) };
             st.write(|g| evict(g, res, &k, ns, n, &opts)).map_err(|e| fail(500, "InternalError", &e))??;
             Ok((201, success(json!({"name": n, "kind": "pods"}))))
         }
@@ -4129,6 +4141,31 @@ mod tests {
         // One that is there is hers to patch.
         st.write(|g| create(g, obj::res("secrets"), "default", json!({"metadata": {"name": "a"}})).unwrap()).unwrap();
         assert_eq!(of("secrets", "Secret").0, 200);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn an_eviction_tried_or_refused_changes_nothing() {
+        let (ask, st, dir) = jane(json!([{"apiGroups": [""], "resources": ["pods/eviction"], "verbs": ["create"]}]));
+        let uid = st.write(|g| {
+            let pod = create(g, obj::res("pods"), "default", json!({"metadata": {"name": "p", "labels": {"app": "a"}}, "spec": {"containers": [{"name": "c", "image": "busybox"}]}})).unwrap().value();
+            let mut pdb = create(g, obj::res("poddisruptionbudgets"), "default", json!({"metadata": {"name": "b"}, "spec": {"minAvailable": 0, "selector": {"matchLabels": {"app": "a"}}}})).unwrap().value();
+            pdb["status"] = json!({"disruptionsAllowed": 1, "observedGeneration": pdb["metadata"]["generation"]});
+            g.put("poddisruptionbudgets/default/b", pdb);
+            s_owned(&pod["metadata"]["uid"])
+        }).unwrap();
+        let evict = |query: &str, options: Value| ask("POST", &format!("/api/v1/namespaces/default/pods/p/eviction{query}"), JSON,
+            &json!({"apiVersion": "policy/v1", "kind": "Eviction", "metadata": {"name": "p"}, "deleteOptions": options})).0;
+        let now = || (st.get("pods/default/p").map(|o| o.raw.to_string()), st.get("poddisruptionbudgets/default/b").map(|o| o.raw.to_string()));
+        let before = now();
+        assert_eq!(evict("?dryRun=All", json!({})), 201);
+        assert_eq!(evict("", json!({"dryRun": ["All"]})), 201);
+        assert_eq!(evict("", json!({"preconditions": {"uid": "another"}})), 409);
+        assert_eq!(evict("", json!({"preconditions": {"resourceVersion": "1"}})), 409);
+        assert_eq!(now(), before);
+        assert_eq!(evict("", json!({"preconditions": {"uid": uid, "resourceVersion": st.get("pods/default/p").unwrap().value()["metadata"]["resourceVersion"]}})), 201);
+        assert_eq!(st.get("poddisruptionbudgets/default/b").unwrap().value()["status"]["disruptionsAllowed"], 0);
+        assert!(st.get("pods/default/p").is_none_or(|p| p.value()["metadata"]["deletionTimestamp"].is_string()));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
