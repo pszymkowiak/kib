@@ -2468,6 +2468,10 @@ fn converted(st: &Store, r: &Req, res: &Res, ns: &str, name: Option<&str>, sub: 
             unknown_fields(unknown).map_err(|e| fail(400, "BadRequest", &e))?;
             crate::schema::rules(&c.schema, &b, None).map_err(|e| fail(422, "Invalid", &format!("{} is invalid: {e}", res.kind)))?;
             let b = to_store(b)?;
+            if r.q("dryRun").is_some() {
+                *r.parsed.borrow_mut() = Some(b);
+                return act_core(st, r, stored, ns, name, sub, prefix).and_then(|(code, body)| Ok((code, out_text(&body)?)));
+            }
             let made = create_shared(st, stored, ns, b).map_err(|e| fail(500, "InternalError", &e))??;
             Ok((201, out_text(&made.raw)?))
         }
@@ -2486,7 +2490,14 @@ fn converted(st: &Store, r: &Req, res: &Res, ns: &str, name: Option<&str>, sub: 
             };
             let cur_req = to_req(cur.clone())?;
             let new_req = change(res, &cur_req, &b, r, sub, n)?;
-            let new = to_store(new_req)?;
+            let mut new = to_store(new_req)?;
+            if new != cur {
+                crate::admission::run(st, stored, sub, "UPDATE", ns, n, Some(&mut new), Some(&cur))
+                    .map_err(|(code, msg)| fail(code, crate::admission::reason_of(code), &msg))?;
+            }
+            if r.q("dryRun").is_some() {
+                return Ok((200, out_text(&new.to_string())?));
+            }
             let out = st.write(|g| -> Result<String, Fail> {
                 let now = g.value(&k).ok_or_else(|| not_found(res, n))?;
                 if now["metadata"]["resourceVersion"] != cur["metadata"]["resourceVersion"] {
@@ -2525,25 +2536,39 @@ fn view(st: &Store, r: &Req, res: &Res, ns: &str, name: Option<&str>, sub: &str,
     match (r.method.as_str(), name) {
         ("POST", None) => {
             let b = from(body_of(r)?);
+            if r.q("dryRun").is_some() {
+                *r2.parsed.borrow_mut() = Some(b);
+                return to_view(act_core(st, &r2, core, ns, name, sub, prefix));
+            }
             let made = create_shared(st, core, ns, b).map_err(|e| fail(500, "InternalError", &e))??;
             Ok((201, obj::view_text(to, &made.raw)))
         }
         ("PUT" | "PATCH", Some(n)) => {
             let b = body_of(r)?;
             let k = key(core.store(), ns, n);
-            let out = st.write(|g| -> Result<String, Fail> {
-                let cur = g.value(&k).ok_or_else(|| not_found(res, n))?;
-                let cur_view = to(cur.clone());
-                let new_view = change(res, &cur_view, &b, r, sub, n)?;
-                let mut new = from(new_view);
+            for _ in 0..8 {
+                let cur_o = st.get(&k).ok_or_else(|| not_found(res, n))?;
+                let cur = cur_o.value();
+                let mut new = from(change(res, &to(cur.clone()), &b, r, sub, n)?);
                 new["kind"] = json!(core.kind);
                 new["apiVersion"] = json!(core.gv());
-                if new == cur {
-                    return Ok(g.get(&k).map(|o| o.raw.to_string()).unwrap_or_default());
+                if new != cur {
+                    crate::admission::run(st, core, sub, "UPDATE", ns, n, Some(&mut new), Some(&cur))
+                        .map_err(|(code, msg)| fail(code, crate::admission::reason_of(code), &msg))?;
                 }
-                Ok(save(g, core, &k, new).raw.to_string())
-            }).map_err(|e| fail(500, "InternalError", &e))??;
-            Ok((200, obj::view_text(to, &out)))
+                if new == cur || r.q("dryRun").is_some() {
+                    return Ok((200, obj::view_text(to, &new.to_string())));
+                }
+                let stored = st.write(|g| match g.get(&k) {
+                    Some(now) if Arc::ptr_eq(now, &cur_o) => Some(save(g, core, &k, new).raw.to_string()),
+                    _ => None,
+                }).map_err(|e| fail(500, "InternalError", &e))?;
+                if let Some(out) = stored {
+                    return Ok((200, obj::view_text(to, &out)));
+                }
+                // Changed while we worked: again, from the new version.
+            }
+            Err(fail(409, "Conflict", &format!("Operation cannot be fulfilled on {} \"{n}\": the object has been modified; please apply your changes to the latest version and try again", res.name)))
         }
         _ => to_view(act_core(st, &r2, core, ns, name, sub, prefix)),
     }
@@ -4166,6 +4191,46 @@ mod tests {
         assert_eq!(evict("", json!({"preconditions": {"uid": uid, "resourceVersion": st.get("pods/default/p").unwrap().value()["metadata"]["resourceVersion"]}})), 201);
         assert_eq!(st.get("poddisruptionbudgets/default/b").unwrap().value()["status"]["disruptionsAllowed"], 0);
         assert!(st.get("pods/default/p").is_none_or(|p| p.value()["metadata"]["deletionTimestamp"].is_string()));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A kind asked in another version than its stored one goes through what the stored one does:
+    /// a dry run writes nothing, and policies see its updates.
+    #[test]
+    fn another_version_of_a_kind_is_admitted_and_tried_as_the_stored_one() {
+        let (st, dir) = store();
+        let ver = |version: &'static str| -> &'static Res {
+            let custom = obj::Custom { store: "gadgets.t.example.com".into(), schema: json!({"type": "object", "x-kubernetes-preserve-unknown-fields": true}), storage: "v1".into(), conversion: Value::Null, versions: 2 };
+            Box::leak(Box::new(Res { group: "t.example.com", version, name: "gadgets", kind: "Gadget", namespaced: true, short: &[], status: true, scale: false, review: false, custom: Some(Box::leak(Box::new(custom))) }))
+        };
+        st.write(|g| {
+            create(g, obj::res("validatingadmissionpolicies"), "", json!({"metadata": {"name": "small"}, "spec": {"failurePolicy": "Fail",
+                "matchConstraints": {"resourceRules": [{"apiGroups": ["*"], "apiVersions": ["*"], "operations": ["UPDATE"], "resources": ["gadgets", "horizontalpodautoscalers"]}]},
+                "validations": [{"expression": "object.spec.maxReplicas < 10"}]}})).unwrap();
+            create(g, obj::res("validatingadmissionpolicybindings"), "", json!({"metadata": {"name": "small"}, "spec": {"policyName": "small", "validationActions": ["Deny"]}})).unwrap();
+        }).unwrap();
+        let ask = |res: &Res, method: &str, name: Option<&str>, dry: bool, body: Value| {
+            let q = if dry { HashMap::from([("dryRun".to_string(), "All".to_string())]) } else { HashMap::new() };
+            let r = Req { method: method.into(), path: String::new(), q, ctype: if method == "PATCH" { MERGE.into() } else { JSON.into() }, table: false, proto: false, aggregated: None,
+                header_if_none_match: None, raw_query: String::new(), body: body.to_string().into_bytes(), parsed: std::cell::RefCell::new(None) };
+            act(&st, &r, res, "default", name, "", "").map(|(_, b)| serde_json::from_str::<Value>(&b).unwrap()).map_err(|e| e.0)
+        };
+        let hpa = obj::all().find(|r| r.group == "autoscaling" && r.version == "v1" && r.name == "horizontalpodautoscalers").unwrap();
+        for (res, k) in [(ver("v1beta1"), "gadgets.t.example.com/default/o"), (hpa, "horizontalpodautoscalers/default/o")] {
+            let o = json!({"apiVersion": res.gv(), "kind": res.kind, "metadata": {"name": "o"}, "spec": {"maxReplicas": 3, "scaleTargetRef": {"kind": "Deployment", "name": "d", "apiVersion": "apps/v1"}}});
+            let to = |n: u32| json!({"spec": {"maxReplicas": n}});
+            let max = || st.get(k).map(|o| o.value()["spec"]["maxReplicas"].clone());
+            assert_eq!(ask(res, "POST", None, true, o.clone()).unwrap()["apiVersion"], res.gv(), "{k}");
+            assert_eq!(max(), None, "{k}");
+            ask(res, "POST", None, false, o).unwrap();
+            assert_eq!(ask(res, "PATCH", Some("o"), true, to(5)).unwrap()["spec"]["maxReplicas"], 5, "{k}");
+            assert_eq!(max(), Some(json!(3)), "{k}");
+            assert_eq!(ask(res, "PATCH", Some("o"), false, to(5)).unwrap()["apiVersion"], res.gv(), "{k}");
+            assert_eq!(ask(res, "PATCH", Some("o"), false, to(50)).unwrap_err(), 422, "{k}");
+            // Tried, it is refused as it would be.
+            assert_eq!(ask(res, "PATCH", Some("o"), true, to(50)).unwrap_err(), 422, "{k}");
+            assert_eq!(max(), Some(json!(5)), "{k}");
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
