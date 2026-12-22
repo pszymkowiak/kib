@@ -10,7 +10,7 @@ A tag `vX.Y.Z` runs `.github/workflows/release.yml`, as Terraform and kubectl pu
 | `.rpm` (RHEL, Fedora, Rocky, Alma, openSUSE) | signed YUM repository on GitHub Pages | `dnf install kib` |
 | `.apk` (Alpine), Arch package | GitHub release | `apk add --allow-untrusted kib-*.apk`, `pacman -U kib-*.pkg.tar.zst` |
 | Node image, amd64 and arm64 | `ghcr.io/<owner>/kib-node` | `docker run --privileged …` (see `hack/cluster.sh`) |
-| Homebrew formula (Linux, macOS) | `<owner>/homebrew-tap` tap, shared with other projects | `brew install <owner>/tap/kib` |
+| Homebrew formula (Linux, macOS) | the [homebrew-tap](https://github.com/pszymkowiak/homebrew-tap) repository | `brew install pszymkowiak/tap/kib` |
 
 Or with the script, which needs no package repository and starts the services:
 `curl -fsSL https://raw.githubusercontent.com/pszymkowiak/kib/main/install.sh | sudo sh` (see
@@ -36,11 +36,11 @@ DNF 5 (Fedora 41 and later), whose `config-manager` takes a subcommand:
     sudo dnf config-manager addrepo --from-repofile=https://<owner>.github.io/kib/rpm/kib.repo
     sudo dnf install kib
 
-The APT and YUM repositories are served since 0.5.65. The Homebrew tap exists once the workflow has
-run with its secret below.
+The APT and YUM repositories are served since 0.5.65. The Homebrew formula is not made here: the tap
+looks for kib's latest release every hour, verifies its signature, and updates itself.
 
 Secrets the workflow needs (each step is skipped without its secret): `GPG_PRIVATE_KEY` and
-`GPG_PASSPHRASE` to sign the repositories, `HOMEBREW_TAP_TOKEN` to push the formula.
+`GPG_PASSPHRASE` to sign the repositories.
 
 macOS: the node (`kib node`, `kib serve`, `kib pull`) uses Linux namespaces, cgroups,
 mounts and crun, so those modules build only for Linux (`#[cfg(target_os = "linux")]`

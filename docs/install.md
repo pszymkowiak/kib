@@ -136,5 +136,8 @@ the others, and stay after `wsl --unregister`. Uninstall kib first, with `KIB_PU
 ## Packages
 
 The same units and configuration come as `.deb`, `.rpm`, `.apk` and Arch packages, in signed
-APT and YUM repositories, and as a Homebrew formula: see [packaging](../packaging/README.md).
+APT and YUM repositories: see [packaging](../packaging/README.md).
 They install the binary in `/usr/bin` and start nothing.
+
+With Homebrew, on macOS and Linux: `brew install pszymkowiak/tap/kib`. It installs the binary alone,
+without units nor configuration.

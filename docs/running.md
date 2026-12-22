@@ -31,8 +31,7 @@ kubectl --server https://host:6443 --certificate-authority cert.pem --token "$(c
 On macOS, kib builds (`cargo build --release`) with the client tools (`kib tui`,
 `kib apply`, `kib convert`, `kib cluster` with docker or podman) and the control plane
 (`kib server`, for Linux nodes to join); `kib node`, `kib serve` and `kib pull` need
-Linux and say so. The Homebrew tap (`brew install pszymkowiak/tap/kib`) is not
-published yet.
+Linux and say so. Or `brew install pszymkowiak/tap/kib`, on macOS and Linux.
 
 kib sends an anonymous usage report once a day, and one event the first time a cluster reaches a milestone (first pod running, first Deployment, ...), with no names, images, addresses or contents; [TELEMETRY.md](../TELEMETRY.md) lists every field and how to turn it off (`telemetry: off`).
 

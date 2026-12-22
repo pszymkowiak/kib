@@ -106,8 +106,9 @@ sudo dnf install kib
 sudo systemctl enable --now kib-server kib-node
 ```
 
-The [release](https://github.com/pszymkowiak/kib/releases) also has `.apk` and Arch packages, and
-kib for macOS: its client commands and the control plane, as the node needs Linux
+On macOS, `brew install pszymkowiak/tap/kib` (Linux too): the client commands, clusters in docker or
+podman, and the control plane, as the node needs Linux. The
+[release](https://github.com/pszymkowiak/kib/releases) also has `.apk` and Arch packages
 ([packaging/README.md](packaging/README.md)).
 
 ## Works with your Kubernetes
@@ -309,8 +310,9 @@ and it has no stable version yet. What to know before relying on it:
 - One control plane by default; three or five with `--raft-peers`.
 - Services go through a proxy in userspace on each node, not kube-proxy's kernel rules; no
   NetworkPolicy enforcement of kib's own; no block-mode volumes yet.
-- Nodes are Linux only (cgroup v2, overlayfs, crun). On macOS the client tools, `kib cluster`
-  (nodes in containers) and the control plane build, but none of it has run on a Mac yet.
+- Nodes are Linux only (cgroup v2, overlayfs, crun). On macOS the client
+  tools and the control plane run, tried on macOS 15 by the CI; `kib cluster` (nodes in
+  containers) has not been tried on a Mac yet.
 
 Every limit, in detail: [docs/limits.md](docs/limits.md). What is tested, and how:
 [docs/testing.md](docs/testing.md).
