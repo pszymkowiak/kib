@@ -5,6 +5,7 @@ use crate::util;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 
+#[derive(Clone, Copy)]
 pub struct Res {
     pub group: &'static str,
     pub version: &'static str,
@@ -136,10 +137,16 @@ impl Res {
 }
 
 /// The custom resources, one per served version of each CRD; rebuilt when CRDs change. Old
-/// tables are leaked rather than freed: requests may still hold them, and CRDs change rarely.
+/// tables are leaked rather than freed, as requests may still hold them: small ones, whose
+/// entries (the schemas) are made once for each definition (ctl/crd.rs), and only when they differ.
 static CUSTOM: std::sync::RwLock<&'static [Res]> = std::sync::RwLock::new(&[]);
 
 pub fn set_custom(list: Vec<Res>) {
+    let same = |a: &Res, b: &Res| matches!((a.custom, b.custom), (Some(a), Some(b)) if std::ptr::eq(a, b));
+    let now = custom();
+    if now.len() == list.len() && now.iter().zip(&list).all(|(a, b)| same(a, b)) {
+        return;
+    }
     let leaked: &'static [Res] = Box::leak(list.into_boxed_slice());
     *CUSTOM.write().unwrap_or_else(|e| e.into_inner()) = leaked;
 }

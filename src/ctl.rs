@@ -199,6 +199,8 @@ pub struct Ctl {
     next_node: usize,
     /// A node changed in a way that may let unschedulable pods fit.
     retry_unschedulable: bool,
+    /// The CRDs whose kinds, status or cleanup were last seen to.
+    crds: crd::Seen,
     /// Pods and ReplicaSets/ReplicationControllers by namespace, for adoption.
     pods_by_ns: HashMap<String, HashSet<Arc<str>>>,
     /// The pods no controller owns, by namespace: the only ones a controller may adopt.
@@ -961,7 +963,7 @@ fn namespace_conditions(discovery: &[String], failures: &[String], remaining: &s
 
 impl Ctl {
     fn new(st: Arc<Store>) -> Ctl {
-        Ctl { st, next_node: 0, retry_unschedulable: false, pods_by_ns: HashMap::new(), loose: HashMap::new(), nominated: HashSet::new(), quotas_by_ns: HashMap::new(), pdbs_by_ns: HashMap::new(), recheck: HashSet::new(), rs_by_ns: HashMap::new(), cursor: 0, pods: HashMap::new(), deps: HashMap::new(), owners_of: HashMap::new(), rs_by_uid: HashMap::new(), nodes: HashMap::new(),
+        Ctl { st, next_node: 0, retry_unschedulable: false, crds: crd::Seen::default(), pods_by_ns: HashMap::new(), loose: HashMap::new(), nominated: HashSet::new(), quotas_by_ns: HashMap::new(), pdbs_by_ns: HashMap::new(), recheck: HashSet::new(), rs_by_ns: HashMap::new(), cursor: 0, pods: HashMap::new(), deps: HashMap::new(), owners_of: HashMap::new(), rs_by_uid: HashMap::new(), nodes: HashMap::new(),
             services: HashMap::new(), slice_names: HashMap::new(), own_slices: HashMap::new(), pending: VecDeque::new(), queued: HashSet::new(), unschedulable: HashSet::new(), dirty_rs: HashSet::new(),
             dirty_deploy: HashSet::new(), dirty_svc: HashSet::new(), dirty_ns: HashSet::new(), dirty_ns_later: HashSet::new(), retry_ss: HashSet::new(),
             cfg_users: HashMap::new(), cfg_index: HashMap::new(), dirty_cfg: HashSet::new(), gc: heal::Gc::default(), vols: heal::Storage::default(), groups: HashMap::new(), job_backoff: HashMap::new() }
@@ -1485,10 +1487,15 @@ impl Ctl {
         let usages: Vec<String> = v["spec"]["usages"].as_array().into_iter().flatten().filter_map(|u| u.as_str().map(String::from)).collect();
         // The kubelet signers sign nodes only: CN system:node:<name>, the one group system:nodes.
         let kubelet = matches!(signer, "kubernetes.io/kube-apiserver-client-kubelet" | "kubernetes.io/kubelet-serving");
-        let subject_ok = crate::pki::parse_csr(&der).map(|(subject, _)| crate::pki::names(&subject)).is_some_and(|(cn, orgs)| {
-            !kubelet || (cn.starts_with("system:node:") && cn.len() > "system:node:".len() && orgs == ["system:nodes"])
-        });
-        let signed = if subject_ok { crate::pki::sign(&der, seconds, &usages) } else { Err(format!("{signer} signs only subjects CN=system:node:<name>, O=system:nodes")) };
+        let (cn, orgs) = crate::pki::requested(&v["spec"]).unwrap_or_default();
+        let node = cn.starts_with("system:node:") && cn.len() > "system:node:".len() && orgs == ["system:nodes"];
+        let signed = if let Some(why) = crate::pki::never_signed(signer, &cn, &orgs) {
+            Err(why)
+        } else if kubelet && !node {
+            Err(format!("{signer} signs only subjects CN=system:node:<name>, O=system:nodes"))
+        } else {
+            crate::pki::sign(&der, seconds, &usages)
+        };
         let csr = s(&v["metadata"]["name"]);
         match &signed {
             Ok(_) => info!("certificatesigningrequest {csr}: signed by {signer} for {seconds}s, usages {usages:?}"),

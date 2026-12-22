@@ -10,6 +10,9 @@ use serde_json::{Map, Number, Value};
 
 const INDENT: usize = 2;
 
+/// How deep lines may be indented (each level a frame of the recursive reader).
+const MAX_DEPTH: usize = 100;
+
 struct Line {
     no: usize,
     depth: usize,
@@ -34,6 +37,9 @@ pub fn parse(doc: &str) -> Result<Value, String> {
         }
         if indent.len() % INDENT != 0 {
             return Err(format!("line {}: indentation of {} spaces is not a multiple of {INDENT}", i + 1, indent.len()));
+        }
+        if indent.len() / INDENT > MAX_DEPTH {
+            return Err(format!("line {}: exceeded max depth of {MAX_DEPTH}", i + 1));
         }
         lines.push(Line { no: i + 1, depth: indent.len() / INDENT, text: text.to_string() });
     }
@@ -474,6 +480,15 @@ fn quoted(s: &str) -> String {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// A text nesting without end is refused where it passes the bound: read, it would take the
+    /// API server's stack, and the server with it.
+    #[test]
+    fn nesting_is_bounded() {
+        let deep = |n: usize| (0..n).map(|i| format!("{}a:\n", "  ".repeat(i))).collect::<String>();
+        assert!(parse(&deep(90)).is_ok());
+        assert_eq!(parse(&deep(500)).unwrap_err(), "line 102: exceeded max depth of 100");
+    }
 
     #[test]
     fn a_configuration() {

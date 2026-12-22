@@ -272,31 +272,14 @@ pub fn serve_when_asked(api: crate::client::Api, node: String, args: Vec<String>
 }
 
 /// What every server of a replicated control plane keeps from its copy of the store, leader
-/// or not: the kinds the CRDs define (a follower serves their objects too). Followed every
-/// 300 ms by what the CRDs are (keys and versions), set again when that changes.
+/// or not: the kinds the CRDs define (a follower serves their objects too). Looked at every
+/// 300 ms, set again when a CRD changed.
 pub fn follow_registries(st: Arc<Store>) {
     std::thread::Builder::new().name("registries".into()).spawn(move || {
-        let mut seen = String::new();
+        let mut seen = crate::ctl::crd::Seen::default();
         loop {
             std::thread::sleep(Duration::from_millis(300));
-            let (now, crds) = {
-                let g = st.lock();
-                let mut sig = String::new();
-                let mut crds = Vec::new();
-                for (k, o) in g.list("customresourcedefinitions/") {
-                    sig.push_str(k);
-                    sig.push_str(&o.raw.len().to_string());
-                    sig.push(';');
-                    crds.push(o.value());
-                }
-                (sig, crds)
-            };
-            if now == seen {
-                continue;
-            }
-            seen = now;
-            let live: Vec<serde_json::Value> = crds.into_iter().filter(|c| c["metadata"]["deletionTimestamp"].is_null()).collect();
-            crate::obj::set_custom(crate::ctl::crd::table(&live));
+            seen.refresh(&st);
         }
     }).expect("registries thread");
 }

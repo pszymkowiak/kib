@@ -212,6 +212,14 @@ fn validating_policies(st: &Store, res: &Res, sub: &str, op: &str, ns: &str, nam
     Ok(())
 }
 
+/// Whether a webhook, or any admission policy, may have something to say of such a request.
+pub fn concerns(st: &Store, res: &Res, sub: &str, op: &str) -> bool {
+    let g = st.lock();
+    ["mutatingadmissionpolicybindings/", "validatingadmissionpolicybindings/"].iter().any(|p| g.list(p).next().is_some())
+        || ["mutatingwebhookconfigurations/", "validatingwebhookconfigurations/"].iter()
+            .any(|p| g.list(p).any(|(_, o)| o.value()["webhooks"].as_array().into_iter().flatten().any(|h| rule_matches(h, res, sub, op))))
+}
+
 /// Mutating webhooks, then validating ones, after the mutating policies.
 #[allow(clippy::too_many_arguments)]
 fn hooks(st: &Store, res: &Res, sub: &str, op: &str, ns: &str, name: &str, object: Option<&mut Value>, old: Option<&Value>) -> Result<(), Refusal> {

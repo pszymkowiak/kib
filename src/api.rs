@@ -147,6 +147,9 @@ impl Write for Sniff<'_> {
     }
 }
 
+/// The most a request's line and headers may take together.
+const MAX_HEAD: usize = 1 << 20;
+
 /// One header or request line read into `line` (the same text for every line of a connection),
 /// bounded so a client cannot make us buffer without end.
 fn line(rd: &mut impl BufRead, line: &mut String) -> std::io::Result<()> {
@@ -192,8 +195,15 @@ fn conn(raw: TcpStream, sv: &Server) -> std::io::Result<()> {
         let (mut upgrade, mut ws_key, mut ws_proto) = (String::new(), String::new(), String::new());
         // Impersonation: the user, groups, uid and extras the request acts as.
         let (mut as_user, mut as_groups, mut as_uid, mut as_extra) = (None::<String>, Vec::<String>::new(), String::new(), Vec::<(String, String)>::new());
+        let mut head = h.len();
         loop {
             line(&mut rd, &mut h)?;
+            // All of it before anyone is authenticated: bounded, as Go's server bounds it.
+            head += h.len();
+            if head > MAX_HEAD {
+                send(rd.get_mut(), 431, "application/json", fail(431, "RequestHeaderFieldsTooLarge", "the request's headers are over 1 MiB").1.to_string().as_bytes())?;
+                return Ok(());
+            }
             if h.trim_end().is_empty() {
                 break;
             }
@@ -1249,15 +1259,13 @@ impl Write for Both<'_> {
 /// RBAC's checks of a role or binding about to be written, by any verb (create, update, patch,
 /// apply): rules well formed (resources or URLs, not both; no URLs in a Role), and no escalation:
 /// rules its author does not hold (without `escalate`), or a binding to a role whose rules the
-/// author does not hold or that does not exist (without `bind`), are refused.
-fn rbac_write(res: &Res, ns: &str, o: &Value) -> Result<(), Fail> {
+/// author does not hold or that does not exist (without `bind`), are refused. A ClusterRole that
+/// aggregates others (or did) takes whatever rules they have, or will: only who may do all writes it.
+fn rbac_write(st: &Store, res: &Res, ns: &str, o: &Value) -> Result<(), Fail> {
     if res.group != "rbac.authorization.k8s.io" {
         return Ok(());
     }
-    match SERVED.get() {
-        Some(st) => rbac_write_in(&st.lock(), res, ns, o),
-        None => Ok(()),
-    }
+    rbac_write_in(&st.lock(), res, ns, o)
 }
 
 /// `rbac_write` with the store's lock already held.
@@ -1289,6 +1297,13 @@ fn rbac_write_in(g: &crate::store::Inner, res: &Res, ns: &str, o: &Value) -> Res
         if ok("escalate", res.name, &name) {
             return Ok(());
         }
+        let aggregates = |v: &Value| v["aggregationRule"]["clusterRoleSelectors"].as_array().is_some_and(|l| !l.is_empty());
+        if res.store() == "clusterroles" && (aggregates(o) || g.value(&obj::key("clusterroles", "", &name)).is_some_and(|v| aggregates(&v))) {
+            let all = json!([{"apiGroups": ["*"], "resources": ["*"], "verbs": ["*"]}, {"nonResourceURLs": ["*"], "verbs": ["*"]}]);
+            if crate::rbac::covers(g, &user, ns, &all).is_err() {
+                return Err(fail(403, "Forbidden", &format!("{}.{} \"{name}\" is forbidden: must have cluster-admin privileges to use the aggregationRule", res.name, res.group)));
+            }
+        }
         o["rules"].clone()
     } else {
         let (kind, role) = (o["roleRef"]["kind"].as_str().unwrap_or(""), o["roleRef"]["name"].as_str().unwrap_or(""));
@@ -1306,6 +1321,13 @@ fn rbac_write_in(g: &crate::store::Inner, res: &Res, ns: &str, o: &Value) -> Res
     let groups: Vec<&str> = user["groups"].as_array().into_iter().flatten().filter_map(|g| g.as_str()).collect();
     Err(fail(403, "Forbidden", &format!("{}.{} \"{name}\" is forbidden: user \"{}\" (groups={:?}) is attempting to grant RBAC permissions not currently held:\n{missing}",
         res.name, res.group, user["username"].as_str().unwrap_or(""), groups)))
+}
+
+/// An apply that would create asks for the right to: its request was only allowed to patch.
+fn may_create(g: &Inner, res: &Res, ns: &str, n: &str) -> Result<(), Fail> {
+    let user = who();
+    let a = crate::rbac::Attrs { verb: "create".into(), group: res.group.into(), resource: res.name.into(), name: n.into(), ns: ns.into(), ..Default::default() };
+    crate::rbac::authorize(g, &user, &a).map(drop).map_err(|()| fail(403, "Forbidden", &crate::rbac::forbidden(&user, &a)))
 }
 
 /// Whether what a service account token is bound to still exists, as it was: its account (by
@@ -2067,6 +2089,9 @@ fn body_of(r: &Req) -> Result<Value, Fail> {
             let f = crate::formats::Format::of_media(&r.ctype);
             let text = std::str::from_utf8(&r.body).map_err(|e| fail(400, "BadRequest", &format!("the body is not UTF-8: {e}")))?;
             let v = crate::formats::parse(text, f).map_err(|e| fail(400, "BadRequest", &format!("error converting {} to JSON: {e}", f.media())))?;
+            if obj::depth(&v) > obj::MAX_DEPTH {
+                return Err(fail(400, "BadRequest", &format!("the body nests deeper than {} levels", obj::MAX_DEPTH)));
+            }
             if !v.is_object() {
                 return Err(fail(400, "BadRequest", "the body must be an object"));
             }
@@ -2199,6 +2224,12 @@ impl DelOpts {
         DelOpts { grace, orphan, uid: b["preconditions"]["uid"].as_str().map(String::from), rv: b["preconditions"]["resourceVersion"].as_str().map(String::from),
             dry: r.q("dryRun").is_some() || b["dryRun"].as_array().map_or(false, |a| !a.is_empty()) }
     }
+
+    /// Whether the object is the one the preconditions name.
+    fn hold(&self, res: &Res, name: &str, o: &Value) -> Result<(), Fail> {
+        let is = |want: &Option<String>, field: &str| want.as_ref().is_none_or(|w| o["metadata"][field] == w.as_str());
+        if is(&self.uid, "uid") && is(&self.rv, "resourceVersion") { Ok(()) } else { Err(fail(409, "Conflict", &format!("Precondition failed for {} \"{name}\"", res.name))) }
+    }
 }
 
 /// Whether a node is ready: read from its conditions alone, not from the node parsed whole
@@ -2214,6 +2245,7 @@ fn node_known(g: &Inner, node: &str) -> bool {
 /// recorded in them, and a DisruptionTarget condition on the pod first.
 fn evict(g: &mut Inner, res: &Res, k: &str, ns: &str, name: &str, o: &DelOpts) -> Result<Value, Fail> {
     let pod = g.value(k).ok_or_else(|| not_found(res, name))?;
+    o.hold(res, name, &pod)?;
     let terminal = matches!(s(&pod["status"]["phase"]), "Succeeded" | "Failed");
     let labels = |l: &str| pod["metadata"]["labels"][l].as_str().map(String::from);
     let pdbs: Vec<(String, Value)> = g.list(&format!("poddisruptionbudgets/{ns}/")).map(|(k, o)| (k.to_string(), o.value()))
@@ -2232,9 +2264,15 @@ fn evict(g: &mut Inner, res: &Res, k: &str, ns: &str, name: &str, o: &DelOpts) -
                 s(&pdb["metadata"]["name"]), pdb["status"]["desiredHealthy"], pdb["status"]["currentHealthy"])}]});
             return Err(e);
         }
-        pdb["status"]["disruptionsAllowed"] = json!(allowed - 1);
-        pdb["status"]["disruptedPods"][name] = json!(util::now());
-        g.put(&pk, pdb);
+        if !o.dry {
+            pdb["status"]["disruptionsAllowed"] = json!(allowed - 1);
+            pdb["status"]["disruptedPods"][name] = json!(util::now());
+            g.put(&pk, pdb);
+        }
+    }
+    // Asked only whether it could be: nothing is written of it.
+    if o.dry {
+        return Ok(pod);
     }
     let mut pod = pod;
     if !pod["status"]["conditions"].is_array() {
@@ -2245,10 +2283,9 @@ fn evict(g: &mut Inner, res: &Res, k: &str, ns: &str, name: &str, o: &DelOpts) -
         g.put(k, pod);
     }
     debug!("pod {ns}/{name} evicted");
-    if !o.dry {
-        crate::telemetry::evicted("api", 1);
-    }
-    delete(g, res, k, o)
+    crate::telemetry::evicted("api", 1);
+    // Its preconditions held above: the condition just written made it another version.
+    delete(g, res, k, &DelOpts { grace: o.grace, ..Default::default() })
 }
 
 /// Deletes one object, or starts its graceful deletion. Returns the object as it now is.
@@ -2256,9 +2293,7 @@ pub fn delete(g: &mut Inner, res: &Res, k: &str, o: &DelOpts) -> Result<Value, F
     let (_, name) = obj::split_key(k);
     let mut cur = g.value(k).ok_or_else(|| not_found(res, name))?;
     let meta = &cur["metadata"];
-    if o.uid.as_ref().map_or(false, |u| meta["uid"] != u.as_str()) || o.rv.as_ref().map_or(false, |v| meta["resourceVersion"] != v.as_str()) {
-        return Err(fail(409, "Conflict", &format!("Precondition failed for {} \"{name}\"", res.name)));
-    }
+    o.hold(res, name, &cur)?;
     if o.dry {
         return Ok(cur);
     }
@@ -2433,6 +2468,10 @@ fn converted(st: &Store, r: &Req, res: &Res, ns: &str, name: Option<&str>, sub: 
             unknown_fields(unknown).map_err(|e| fail(400, "BadRequest", &e))?;
             crate::schema::rules(&c.schema, &b, None).map_err(|e| fail(422, "Invalid", &format!("{} is invalid: {e}", res.kind)))?;
             let b = to_store(b)?;
+            if r.q("dryRun").is_some() {
+                *r.parsed.borrow_mut() = Some(b);
+                return act_core(st, r, stored, ns, name, sub, prefix).and_then(|(code, body)| Ok((code, out_text(&body)?)));
+            }
             let made = create_shared(st, stored, ns, b).map_err(|e| fail(500, "InternalError", &e))??;
             Ok((201, out_text(&made.raw)?))
         }
@@ -2451,7 +2490,14 @@ fn converted(st: &Store, r: &Req, res: &Res, ns: &str, name: Option<&str>, sub: 
             };
             let cur_req = to_req(cur.clone())?;
             let new_req = change(res, &cur_req, &b, r, sub, n)?;
-            let new = to_store(new_req)?;
+            let mut new = to_store(new_req)?;
+            if new != cur {
+                crate::admission::run(st, stored, sub, "UPDATE", ns, n, Some(&mut new), Some(&cur))
+                    .map_err(|(code, msg)| fail(code, crate::admission::reason_of(code), &msg))?;
+            }
+            if r.q("dryRun").is_some() {
+                return Ok((200, out_text(&new.to_string())?));
+            }
             let out = st.write(|g| -> Result<String, Fail> {
                 let now = g.value(&k).ok_or_else(|| not_found(res, n))?;
                 if now["metadata"]["resourceVersion"] != cur["metadata"]["resourceVersion"] {
@@ -2490,25 +2536,39 @@ fn view(st: &Store, r: &Req, res: &Res, ns: &str, name: Option<&str>, sub: &str,
     match (r.method.as_str(), name) {
         ("POST", None) => {
             let b = from(body_of(r)?);
+            if r.q("dryRun").is_some() {
+                *r2.parsed.borrow_mut() = Some(b);
+                return to_view(act_core(st, &r2, core, ns, name, sub, prefix));
+            }
             let made = create_shared(st, core, ns, b).map_err(|e| fail(500, "InternalError", &e))??;
             Ok((201, obj::view_text(to, &made.raw)))
         }
         ("PUT" | "PATCH", Some(n)) => {
             let b = body_of(r)?;
             let k = key(core.store(), ns, n);
-            let out = st.write(|g| -> Result<String, Fail> {
-                let cur = g.value(&k).ok_or_else(|| not_found(res, n))?;
-                let cur_view = to(cur.clone());
-                let new_view = change(res, &cur_view, &b, r, sub, n)?;
-                let mut new = from(new_view);
+            for _ in 0..8 {
+                let cur_o = st.get(&k).ok_or_else(|| not_found(res, n))?;
+                let cur = cur_o.value();
+                let mut new = from(change(res, &to(cur.clone()), &b, r, sub, n)?);
                 new["kind"] = json!(core.kind);
                 new["apiVersion"] = json!(core.gv());
-                if new == cur {
-                    return Ok(g.get(&k).map(|o| o.raw.to_string()).unwrap_or_default());
+                if new != cur {
+                    crate::admission::run(st, core, sub, "UPDATE", ns, n, Some(&mut new), Some(&cur))
+                        .map_err(|(code, msg)| fail(code, crate::admission::reason_of(code), &msg))?;
                 }
-                Ok(save(g, core, &k, new).raw.to_string())
-            }).map_err(|e| fail(500, "InternalError", &e))??;
-            Ok((200, obj::view_text(to, &out)))
+                if new == cur || r.q("dryRun").is_some() {
+                    return Ok((200, obj::view_text(to, &new.to_string())));
+                }
+                let stored = st.write(|g| match g.get(&k) {
+                    Some(now) if Arc::ptr_eq(now, &cur_o) => Some(save(g, core, &k, new).raw.to_string()),
+                    _ => None,
+                }).map_err(|e| fail(500, "InternalError", &e))?;
+                if let Some(out) = stored {
+                    return Ok((200, obj::view_text(to, &out)));
+                }
+                // Changed while we worked: again, from the new version.
+            }
+            Err(fail(409, "Conflict", &format!("Operation cannot be fulfilled on {} \"{n}\": the object has been modified; please apply your changes to the latest version and try again", res.name)))
         }
         _ => to_view(act_core(st, &r2, core, ns, name, sub, prefix)),
     }
@@ -2584,7 +2644,9 @@ fn act_core(st: &Store, r: &Req, res: &Res, ns: &str, name: Option<&str>, sub: &
         }
         ("POST", "eviction") if res.store() == "pods" => {
             let b = body_of(r)?;
-            let opts = DelOpts { grace: b["deleteOptions"]["gracePeriodSeconds"].as_i64(), ..Default::default() };
+            let (d, pre) = (&b["deleteOptions"], &b["deleteOptions"]["preconditions"]);
+            let opts = DelOpts { grace: d["gracePeriodSeconds"].as_i64(), orphan: false, uid: pre["uid"].as_str().map(String::from), rv: pre["resourceVersion"].as_str().map(String::from),
+                dry: r.q("dryRun").is_some() || d["dryRun"].as_array().is_some_and(|a| !a.is_empty()) };
             st.write(|g| evict(g, res, &k, ns, n, &opts)).map_err(|e| fail(500, "InternalError", &e))??;
             Ok((201, success(json!({"name": n, "kind": "pods"}))))
         }
@@ -2603,7 +2665,11 @@ fn act_core(st: &Store, r: &Req, res: &Res, ns: &str, name: Option<&str>, sub: &
             // A node's status update, the commonest write of all: the patch is merged into
             // the stored status in place, and nothing else of the object is copied or compared.
             let status_only = b.as_object().map_or(false, |m| m.keys().all(|k| matches!(k.as_str(), "status" | "apiVersion" | "kind")));
-            if sub == "status" && r.ctype.contains("merge-patch") && !r.ctype.contains("strategic") && b["status"].is_object() && status_only {
+            // Not those with rules of their own (who approves a certificate, a custom resource's
+            // schema), nor those admission has something to say of.
+            let plain = res.custom.is_none() && res.store() != "certificatesigningrequests";
+            if sub == "status" && r.ctype.contains("merge-patch") && !r.ctype.contains("strategic") && b["status"].is_object() && status_only && plain
+                && !crate::admission::concerns(st, res, sub, "UPDATE") {
                 for _ in 0..8 {
                     let Some(cur_o) = st.get(&k) else { break };
                     let mut cur = cur_o.value();
@@ -2633,7 +2699,7 @@ fn act_core(st: &Store, r: &Req, res: &Res, ns: &str, name: Option<&str>, sub: &
                         break;
                     }
                     if sub.is_empty() {
-                        rbac_write(res, ns, &new)?;
+                        rbac_write(st, res, ns, &new)?;
                     }
                     crate::admission::run(st, res, sub, "UPDATE", ns, n, Some(&mut new), Some(&cur))
                         .map_err(|(code, msg)| fail(code, crate::admission::reason_of(code), &msg))?;
@@ -2650,6 +2716,7 @@ fn act_core(st: &Store, r: &Req, res: &Res, ns: &str, name: Option<&str>, sub: &
             }
             // An apply that creates goes the way of every create (admission included).
             if apply && sub.is_empty() && st.get(&k).is_none() {
+                may_create(&st.lock(), res, ns, n)?;
                 let mut made = b.clone();
                 made["metadata"]["name"] = json!(n);
                 if res.namespaced && made["metadata"]["namespace"].is_null() {
@@ -2673,6 +2740,7 @@ fn act_core(st: &Store, r: &Req, res: &Res, ns: &str, name: Option<&str>, sub: &
             let out = st.write(|g| -> Result<String, Fail> {
                 let Some(cur) = g.value(&k) else {
                     if apply && sub.is_empty() {
+                        may_create(g, res, ns, n)?;
                         let mut b = b.clone();
                         b["metadata"]["name"] = json!(n);
                         rbac_write_in(g, res, ns, &b)?;
@@ -2927,8 +2995,8 @@ fn change_of(res: &Res, cur: &Value, b: &Value, r: &Req, sub: &str, n: &str) -> 
                 spec.remove("clusterIP");
                 spec.remove("clusterIPs");
             }
-        } else if new["spec"]["clusterIP"].as_str().map_or(true, str::is_empty) && cur["spec"]["clusterIP"].as_str().map_or(false, |c| !c.is_empty() && c != "None") {
-            // The address stays when an update leaves it out.
+        } else if new["spec"]["clusterIP"].as_str().map_or(true, str::is_empty) && cur["spec"]["clusterIP"].as_str().map_or(false, |c| !c.is_empty()) {
+            // The address stays (or that it wants none) when an update leaves it out.
             new["spec"]["clusterIP"] = cur["spec"]["clusterIP"].clone();
             new["spec"]["clusterIPs"] = cur["spec"]["clusterIPs"].clone();
         }
@@ -3078,6 +3146,13 @@ fn builtin_admission(g: &Inner, res: &Res, ns: &str, o: &mut Value) -> Result<()
     if res.store() == "pods" || res.store() == "persistentvolumeclaims" {
         limit_range_admission(g, res, ns, o)?;
     }
+    // CertificateSubjectRestriction: no request for a certificate that may do all.
+    if res.store() == "certificatesigningrequests" {
+        let signer = s(&o["spec"]["signerName"]);
+        if let Some(why) = crate::pki::requested(&o["spec"]).and_then(|(cn, orgs)| crate::pki::never_signed(signer, &cn, &orgs)) {
+            return Err(fail(403, "Forbidden", &format!("certificatesigningrequests.certificates.k8s.io \"{}\" is forbidden: {why}", s(&o["metadata"]["name"]))));
+        }
+    }
     // StorageObjectInUseProtection: a claim stays while a pod uses it, a volume while it is bound.
     if let Some(f) = match res.store() { "persistentvolumeclaims" => Some(crate::ctl::PVC_PROTECTION), "persistentvolumes" => Some(crate::ctl::PV_PROTECTION), _ => None } {
         if !o["metadata"]["finalizers"].as_array().is_some_and(|l| l.iter().any(|x| x == f)) {
@@ -3128,7 +3203,7 @@ fn create_shared(st: &Store, res: &Res, ns: &str, o: Value) -> Result<Result<O, 
     if let Err((code, msg)) = crate::admission::run(st, res, "", "CREATE", &ns, &name, Some(&mut o), None) {
         return Ok(Err(fail(code, crate::admission::reason_of(code), &msg)));
     }
-    if let Err(e) = rbac_write(res, &ns, &o) {
+    if let Err(e) = rbac_write(st, res, &ns, &o) {
         return Ok(Err(e));
     }
     let quotas = res.namespaced && st.lock().list(&format!("resourcequotas/{ns}/")).next().is_some();
@@ -3242,10 +3317,54 @@ fn prepare(res: &Res, ns: &str, mut o: Value) -> Result<(String, String, Value),
     Ok((k, ns, o))
 }
 
+/// The address and node ports a service names itself, where they are not those it has already:
+/// of the ranges services take theirs from, and no other service's. The nodes send whatever goes
+/// to a service's address to its pods, so another's, or one outside, would take its traffic.
+fn own_addresses(g: &Inner, o: &Value) -> Result<(), Fail> {
+    let (spec, name) = (&o["spec"], s(&o["metadata"]["name"]));
+    let k = key("services", s(&o["metadata"]["namespace"]), name);
+    let cur = g.value(&k).map(|v| v["spec"].clone()).filter(|c| c["type"] != "ExternalName").unwrap_or_default();
+    let invalid = |why: String| Err(fail(422, "Invalid", &format!("Service \"{name}\" is invalid: {why}")));
+    let ip = s(&spec["clusterIP"]);
+    if !ip.is_empty() && !s(&cur["clusterIP"]).is_empty() && spec["clusterIP"] != cur["clusterIP"] {
+        return invalid(format!("spec.clusterIPs[0]: Invalid value: [\"{ip}\"]: may not change once set"));
+    }
+    if !ip.is_empty() && ip != "None" && spec["clusterIP"] != cur["clusterIP"] {
+        let base = &net().services;
+        let bad = |why: String| invalid(format!("spec.clusterIPs: Invalid value: [\"{ip}\"]: failed to allocate IP {ip}: {why}"));
+        // As it is written: 10.96.0.012 and the like are no address.
+        let within = ip.parse::<std::net::Ipv4Addr>().is_ok_and(|a| a.to_string() == ip) && ip.strip_prefix(base.as_str()).is_some_and(|r| r.starts_with('.') && r != ".0.0" && r != ".255.255");
+        if !within {
+            return bad(format!("the provided IP ({ip}) is not in the valid range. The range of valid IPs is {base}.0.0/16"));
+        }
+        if g.list("services/").any(|(other, o)| **other != *k && matches!(obj::pluck(&o.raw, ["spec.clusterIP"].into_iter()).pop(), Some(obj::Leaf::Str(x)) if x == ip)) {
+            return bad("provided IP is already allocated".into());
+        }
+    }
+    if matches!(s(&spec["type"]), "NodePort" | "LoadBalancer") {
+        let ports = |spec: &Value| -> Vec<u64> { spec["ports"].as_array().into_iter().flatten().filter_map(|p| p["nodePort"].as_u64()).collect() };
+        let had = ports(&cur);
+        let new: Vec<(usize, u64)> = spec["ports"].as_array().into_iter().flatten().enumerate().filter_map(|(i, p)| Some((i, p["nodePort"].as_u64()?))).filter(|(_, p)| !had.contains(p)).collect();
+        if !new.is_empty() {
+            let taken: Vec<u64> = g.list("services/").filter(|(other, _)| ***other != *k).flat_map(|(_, o)| ports(&o.value()["spec"])).collect();
+            for (i, p) in new {
+                if !(30000..=32767).contains(&p) {
+                    return invalid(format!("spec.ports[{i}].nodePort: Invalid value: {p}: provided port is not in the valid range. The range of valid ports is 30000-32767"));
+                }
+                if taken.contains(&p) {
+                    return invalid(format!("spec.ports[{i}].nodePort: Invalid value: {p}: provided port is already allocated"));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// The addresses a new service or node takes from what is stored.
 fn allocated(g: &Inner, res: &Res, mut o: Value) -> Result<Value, Fail> {
     match res.store() {
         "services" if o["spec"]["type"] != "ExternalName" => {
+            own_addresses(g, &o)?;
             if o["spec"]["clusterIP"].as_str().map_or(true, |c| c.is_empty()) {
                 let ip = allocate(g, "clusterIP").ok_or_else(|| fail(500, "InternalError", "the service network is full"))?;
                 o["spec"]["clusterIP"] = ip.clone();
@@ -3678,18 +3797,23 @@ fn read_chunked(rd: &mut impl std::io::BufRead, max: usize) -> std::io::Result<O
     let mut body = Vec::new();
     let mut size_line = String::new();
     loop {
-        size_line.clear();
-        if rd.read_line(&mut size_line)? == 0 {
+        line(rd, &mut size_line)?;
+        if size_line.is_empty() {
             return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "the chunked body ends early"));
         }
         let hex = size_line.trim().split(';').next().unwrap_or("").trim();
         let n = usize::from_str_radix(hex, 16).map_err(|_| std::io::Error::other(format!("a bad chunk size {hex:?}")))?;
         if n == 0 {
-            // The trailer: header lines up to an empty one.
+            // The trailer: header lines up to an empty one, no more of them than of headers.
+            let mut trailer = 0;
             loop {
-                size_line.clear();
-                if rd.read_line(&mut size_line)? == 0 || size_line.trim_end().is_empty() {
+                line(rd, &mut size_line)?;
+                if size_line.trim_end().is_empty() {
                     return Ok(Some(body));
+                }
+                trailer += size_line.len();
+                if trailer > MAX_HEAD {
+                    return Err(std::io::Error::other("the trailer of a chunked body is over 1 MiB"));
                 }
             }
         }
@@ -3716,6 +3840,12 @@ mod tests {
         let mut big = std::io::BufReader::new(&b"10\r\n0123456789abcdef\r\n0\r\n\r\n"[..]);
         assert!(super::read_chunked(&mut big, 8).unwrap().is_none());
         assert!(super::read_chunked(&mut std::io::BufReader::new(&b"zz\r\n"[..]), 8).is_err());
+        // A size line, or a trailer, that never ends is given up, not kept.
+        for (byte, most) in [(b'f', 64 << 10), (b'0', 2 << 20)] {
+            let mut endless = std::io::BufReader::new(std::io::Read::take(std::io::repeat(byte), 1 << 30));
+            assert!(super::read_chunked(&mut endless, 8).is_err());
+            assert!(endless.get_ref().limit() > (1 << 30) - most, "read on past the bound");
+        }
     }
 
     #[test]
@@ -3904,6 +4034,231 @@ mod tests {
                 return (head, all[end + 4..].to_vec());
             }
         }
+    }
+
+    /// A server with the bootstrap policy, whose user jane holds `rules` everywhere; what it answers
+    /// her (method, path, content type, body), and the store.
+    fn jane(rules: Value) -> (impl Fn(&str, &str, &str, &Value) -> (u16, Value), Arc<Store>, std::path::PathBuf) {
+        let (st, dir) = store();
+        st.write(|g| {
+            crate::rbac::bootstrap(g);
+            crate::rbac::aggregate(g);
+            create(g, obj::res("clusterroles"), "", json!({"metadata": {"name": "janes"}, "rules": rules})).unwrap();
+            create(g, obj::res("clusterrolebindings"), "", json!({"metadata": {"name": "janes"}, "roleRef": {"apiGroup": "rbac.authorization.k8s.io", "kind": "ClusterRole", "name": "janes"},
+                "subjects": [{"kind": "User", "name": "jane"}]})).unwrap();
+        }).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let served = st.clone();
+        std::thread::spawn(move || serve(Server { st: served, tls: None, token: Some("secret".into()) }, listener));
+        let ask = move |method: &str, path: &str, ctype: &str, body: &Value| {
+            let body = if body.is_null() { String::new() } else { body.to_string() };
+            let (head, out) = http(addr, &format!("{method} {path} HTTP/1.1\r\nAuthorization: Bearer secret\r\nImpersonate-User: jane\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()));
+            (head[9..12].parse().unwrap(), serde_json::from_slice(&out).unwrap_or(Value::Null))
+        };
+        (ask, st, dir)
+    }
+
+    const JSON: &str = "application/json";
+    const MERGE: &str = "application/merge-patch+json";
+    const APPLY_YAML: &str = "application/apply-patch+yaml";
+
+    #[test]
+    fn a_role_that_aggregates_is_written_by_who_may_do_all() {
+        let (ask, st, dir) = jane(json!([{"apiGroups": ["rbac.authorization.k8s.io"], "resources": ["clusterroles"], "verbs": ["create", "update", "patch", "get"]}]));
+        let roles = "/apis/rbac.authorization.k8s.io/v1/clusterroles";
+        let every = json!({"clusterRoleSelectors": [{"matchLabels": {"kubernetes.io/bootstrapping": "rbac-defaults"}}]});
+        let role = |name: &str, more: Value| {
+            let mut r = json!({"apiVersion": "rbac.authorization.k8s.io/v1", "kind": "ClusterRole", "metadata": {"name": name}, "rules": []});
+            r.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+            r
+        };
+        // Her own role given every bootstrap role's rules, cluster-admin's with them, whichever the verb.
+        for (what, (code, said)) in [("create", ask("POST", roles, JSON, &role("new", json!({"aggregationRule": every})))),
+            ("patch", ask("PATCH", &format!("{roles}/janes"), MERGE, &json!({"aggregationRule": every}))),
+            ("apply", ask("PATCH", &format!("{roles}/applied?fieldManager=t"), APPLY_YAML, &role("applied", json!({"aggregationRule": every})))),
+            // One that aggregates is not taken over either, its rule gone or not.
+            ("update", ask("PATCH", &format!("{roles}/view"), MERGE, &json!({"aggregationRule": null, "rules": []})))] {
+            assert_eq!(code, 403, "{what}: {said}");
+            assert!(s(&said["message"]).contains("must have cluster-admin privileges to use the aggregationRule"), "{what}: {said}");
+        }
+        assert!(st.get("clusterroles//new").is_none() && st.get("clusterroles//applied").is_none());
+        // A role that aggregates nothing is hers to make, with rules she holds.
+        assert_eq!(ask("POST", roles, JSON, &role("plain", json!({"rules": [{"apiGroups": ["rbac.authorization.k8s.io"], "resources": ["clusterroles"], "verbs": ["get"]}]}))).0, 201);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_certificate_is_not_approved_through_its_status_nor_asked_for_an_admin() {
+        let (ask, st, dir) = jane(json!([{"apiGroups": ["certificates.k8s.io"], "resources": ["certificatesigningrequests", "certificatesigningrequests/status"], "verbs": ["create", "get", "patch"]}]));
+        let csrs = "/apis/certificates.k8s.io/v1/certificatesigningrequests";
+        let csr = |name: &str, cn: &str, orgs: &[&str], signer: &str| json!({"apiVersion": "certificates.k8s.io/v1", "kind": "CertificateSigningRequest", "metadata": {"name": name},
+            "spec": {"request": crate::pki::tests::request(cn, orgs), "signerName": signer, "usages": ["client auth"]}});
+        let client = "kubernetes.io/kube-apiserver-client";
+        assert_eq!(ask("POST", csrs, JSON, &csr("jane", "jane", &["devs"], client)).0, 201);
+        let approved = json!({"status": {"conditions": [{"type": "Approved", "status": "True", "reason": "Me", "message": "me"}]}});
+        for ctype in [MERGE, "application/strategic-merge-patch+json"] {
+            let (code, said) = ask("PATCH", &format!("{csrs}/jane/status"), ctype, &approved);
+            assert_eq!(code, 422, "{ctype}: {said}");
+        }
+        assert!(st.get("certificatesigningrequests//jane").unwrap().value()["status"]["conditions"].is_null());
+        // The rest of the status is written there as before.
+        assert_eq!(ask("PATCH", &format!("{csrs}/jane/status"), MERGE, &json!({"status": {"conditions": [{"type": "Failed", "status": "True"}]}})).0, 200);
+        // Nor a certificate of system:masters, or of one of the control plane's servers.
+        for (name, cn, orgs, signer) in [("a", "jane", &["devs", "system:masters"][..], client), ("b", "kib-raft-1", &[], client), ("c", "jane", &["system:masters"], "kubernetes.io/legacy-unknown")] {
+            let (code, said) = ask("POST", csrs, JSON, &csr(name, cn, orgs, signer));
+            assert_eq!(code, 403, "{cn} {orgs:?}: {said}");
+        }
+        // Another signer's CA is its own affair.
+        assert_eq!(ask("POST", csrs, JSON, &csr("d", "x", &["system:masters"], "example.com/ca")).0, 201);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_service_takes_no_address_or_port_of_another() {
+        let (ask, st, dir) = jane(json!([{"apiGroups": [""], "resources": ["services"], "verbs": ["create", "get", "patch", "update"]}]));
+        let all = "/api/v1/namespaces/default/services";
+        let svc = |name: &str, spec: Value| {
+            let mut o = json!({"apiVersion": "v1", "kind": "Service", "metadata": {"name": name}, "spec": {"ports": [{"port": 80}]}});
+            o["spec"].as_object_mut().unwrap().extend(spec.as_object().unwrap().clone());
+            o
+        };
+        assert_eq!(ask("POST", all, JSON, &svc("dns", json!({"clusterIP": "10.96.0.10"}))).0, 201);
+        assert_eq!(ask("POST", all, JSON, &svc("np", json!({"type": "NodePort", "ports": [{"port": 80, "nodePort": 30080}]}))).0, 201);
+        let refused = |(code, said): (u16, Value), why: &str| assert!(code == 422 && s(&said["message"]).contains(why), "{why}: {code} {said}");
+        refused(ask("POST", all, JSON, &svc("x", json!({"clusterIP": "10.96.0.10"}))), "provided IP is already allocated");
+        // A pod's, a node's, one of the Internet, and what only looks like one of the range.
+        for ip in ["10.90.0.5", "192.0.2.1", "10.96.0.0", "10.96.255.255", "10.96.0.010", "10.96.1", "10.96.0.12;x", "::1"] {
+            refused(ask("POST", all, JSON, &svc("x", json!({"clusterIP": ip}))), "is not in the valid range");
+        }
+        refused(ask("POST", all, JSON, &svc("x", json!({"type": "NodePort", "ports": [{"port": 80, "nodePort": 30080}]}))), "provided port is already allocated");
+        refused(ask("POST", all, JSON, &svc("x", json!({"type": "LoadBalancer", "ports": [{"port": 80, "nodePort": 22}]}))), "The range of valid ports is 30000-32767");
+        assert!(st.get("services/default/x").is_none());
+        // Nor later: an address is kept as given, headless ones without, and out of ExternalName it is checked anew.
+        let own = |name: &str| st.get(&format!("services/default/{name}")).unwrap().value()["spec"].clone();
+        assert_eq!(ask("POST", all, JSON, &svc("mine", json!({}))).0, 201);
+        assert_eq!(ask("POST", all, JSON, &svc("headless", json!({"clusterIP": "None"}))).0, 201);
+        assert_eq!(ask("POST", all, JSON, &svc("name", json!({"type": "ExternalName", "externalName": "example.com"}))).0, 201);
+        let ip = own("mine")["clusterIP"].clone();
+        for name in ["mine", "headless"] {
+            refused(ask("PATCH", &format!("{all}/{name}"), MERGE, &json!({"spec": {"clusterIP": "10.96.7.7", "clusterIPs": ["10.96.7.7"]}})), "may not change once set");
+        }
+        refused(ask("PATCH", &format!("{all}/name"), MERGE, &json!({"spec": {"type": "ClusterIP", "clusterIP": "10.96.0.10"}})), "already allocated");
+        refused(ask("PATCH", &format!("{all}/mine"), MERGE, &json!({"spec": {"type": "NodePort", "ports": [{"port": 80, "nodePort": 30080}]}})), "already allocated");
+        // What changes nothing of them goes through, as does leaving the address out.
+        assert_eq!(ask("PATCH", &format!("{all}/np"), MERGE, &json!({"spec": {"ports": [{"port": 81, "nodePort": 30080}]}})).0, 200);
+        assert_eq!(ask("PUT", &format!("{all}/mine"), JSON, &svc("mine", json!({"ports": [{"port": 81}]}))).0, 200);
+        assert_eq!(ask("PUT", &format!("{all}/headless"), JSON, &svc("headless", json!({"ports": [{"port": 81}]}))).0, 200);
+        assert_eq!((own("mine")["clusterIP"].clone(), own("headless")["clusterIP"].clone()), (ip, json!("None")));
+        assert_eq!(ask("PATCH", &format!("{all}/name"), MERGE, &json!({"spec": {"type": "ClusterIP", "externalName": null, "clusterIP": "10.96.0.200"}})).0, 200);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn an_apply_that_creates_asks_for_the_right_to() {
+        let (ask, st, dir) = jane(json!([{"apiGroups": [""], "resources": ["configmaps", "secrets"], "verbs": ["patch", "get"]}, {"apiGroups": [""], "resources": ["configmaps"], "verbs": ["create"]}]));
+        let of = |res: &str, kind: &str| ask("PATCH", &format!("/api/v1/namespaces/default/{res}/a?fieldManager=t"), APPLY_YAML, &json!({"apiVersion": "v1", "kind": kind, "metadata": {"name": "a"}, "data": {"k": "dg=="}}));
+        let (code, said) = of("secrets", "Secret");
+        assert_eq!(code, 403, "{said}");
+        assert_eq!(said["message"], "secrets \"a\" is forbidden: User \"jane\" cannot create resource \"secrets\" in API group \"\" in the namespace \"default\"");
+        assert!(st.get("secrets/default/a").is_none());
+        assert_eq!(of("configmaps", "ConfigMap").0, 201);
+        // One that is there is hers to patch.
+        st.write(|g| create(g, obj::res("secrets"), "default", json!({"metadata": {"name": "a"}})).unwrap()).unwrap();
+        assert_eq!(of("secrets", "Secret").0, 200);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn an_eviction_tried_or_refused_changes_nothing() {
+        let (ask, st, dir) = jane(json!([{"apiGroups": [""], "resources": ["pods/eviction"], "verbs": ["create"]}]));
+        let uid = st.write(|g| {
+            let pod = create(g, obj::res("pods"), "default", json!({"metadata": {"name": "p", "labels": {"app": "a"}}, "spec": {"containers": [{"name": "c", "image": "busybox"}]}})).unwrap().value();
+            let mut pdb = create(g, obj::res("poddisruptionbudgets"), "default", json!({"metadata": {"name": "b"}, "spec": {"minAvailable": 0, "selector": {"matchLabels": {"app": "a"}}}})).unwrap().value();
+            pdb["status"] = json!({"disruptionsAllowed": 1, "observedGeneration": pdb["metadata"]["generation"]});
+            g.put("poddisruptionbudgets/default/b", pdb);
+            s_owned(&pod["metadata"]["uid"])
+        }).unwrap();
+        let evict = |query: &str, options: Value| ask("POST", &format!("/api/v1/namespaces/default/pods/p/eviction{query}"), JSON,
+            &json!({"apiVersion": "policy/v1", "kind": "Eviction", "metadata": {"name": "p"}, "deleteOptions": options})).0;
+        let now = || (st.get("pods/default/p").map(|o| o.raw.to_string()), st.get("poddisruptionbudgets/default/b").map(|o| o.raw.to_string()));
+        let before = now();
+        assert_eq!(evict("?dryRun=All", json!({})), 201);
+        assert_eq!(evict("", json!({"dryRun": ["All"]})), 201);
+        assert_eq!(evict("", json!({"preconditions": {"uid": "another"}})), 409);
+        assert_eq!(evict("", json!({"preconditions": {"resourceVersion": "1"}})), 409);
+        assert_eq!(now(), before);
+        assert_eq!(evict("", json!({"preconditions": {"uid": uid, "resourceVersion": st.get("pods/default/p").unwrap().value()["metadata"]["resourceVersion"]}})), 201);
+        assert_eq!(st.get("poddisruptionbudgets/default/b").unwrap().value()["status"]["disruptionsAllowed"], 0);
+        assert!(st.get("pods/default/p").is_none_or(|p| p.value()["metadata"]["deletionTimestamp"].is_string()));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A kind asked in another version than its stored one goes through what the stored one does:
+    /// a dry run writes nothing, and policies see its updates.
+    #[test]
+    fn another_version_of_a_kind_is_admitted_and_tried_as_the_stored_one() {
+        let (st, dir) = store();
+        let ver = |version: &'static str| -> &'static Res {
+            let custom = obj::Custom { store: "gadgets.t.example.com".into(), schema: json!({"type": "object", "x-kubernetes-preserve-unknown-fields": true}), storage: "v1".into(), conversion: Value::Null, versions: 2 };
+            Box::leak(Box::new(Res { group: "t.example.com", version, name: "gadgets", kind: "Gadget", namespaced: true, short: &[], status: true, scale: false, review: false, custom: Some(Box::leak(Box::new(custom))) }))
+        };
+        st.write(|g| {
+            create(g, obj::res("validatingadmissionpolicies"), "", json!({"metadata": {"name": "small"}, "spec": {"failurePolicy": "Fail",
+                "matchConstraints": {"resourceRules": [{"apiGroups": ["*"], "apiVersions": ["*"], "operations": ["UPDATE"], "resources": ["gadgets", "horizontalpodautoscalers"]}]},
+                "validations": [{"expression": "object.spec.maxReplicas < 10"}]}})).unwrap();
+            create(g, obj::res("validatingadmissionpolicybindings"), "", json!({"metadata": {"name": "small"}, "spec": {"policyName": "small", "validationActions": ["Deny"]}})).unwrap();
+        }).unwrap();
+        let ask = |res: &Res, method: &str, name: Option<&str>, dry: bool, body: Value| {
+            let q = if dry { HashMap::from([("dryRun".to_string(), "All".to_string())]) } else { HashMap::new() };
+            let r = Req { method: method.into(), path: String::new(), q, ctype: if method == "PATCH" { MERGE.into() } else { JSON.into() }, table: false, proto: false, aggregated: None,
+                header_if_none_match: None, raw_query: String::new(), body: body.to_string().into_bytes(), parsed: std::cell::RefCell::new(None) };
+            act(&st, &r, res, "default", name, "", "").map(|(_, b)| serde_json::from_str::<Value>(&b).unwrap()).map_err(|e| e.0)
+        };
+        let hpa = obj::all().find(|r| r.group == "autoscaling" && r.version == "v1" && r.name == "horizontalpodautoscalers").unwrap();
+        for (res, k) in [(ver("v1beta1"), "gadgets.t.example.com/default/o"), (hpa, "horizontalpodautoscalers/default/o")] {
+            let o = json!({"apiVersion": res.gv(), "kind": res.kind, "metadata": {"name": "o"}, "spec": {"maxReplicas": 3, "scaleTargetRef": {"kind": "Deployment", "name": "d", "apiVersion": "apps/v1"}}});
+            let to = |n: u32| json!({"spec": {"maxReplicas": n}});
+            let max = || st.get(k).map(|o| o.value()["spec"]["maxReplicas"].clone());
+            assert_eq!(ask(res, "POST", None, true, o.clone()).unwrap()["apiVersion"], res.gv(), "{k}");
+            assert_eq!(max(), None, "{k}");
+            ask(res, "POST", None, false, o).unwrap();
+            assert_eq!(ask(res, "PATCH", Some("o"), true, to(5)).unwrap()["spec"]["maxReplicas"], 5, "{k}");
+            assert_eq!(max(), Some(json!(3)), "{k}");
+            assert_eq!(ask(res, "PATCH", Some("o"), false, to(5)).unwrap()["apiVersion"], res.gv(), "{k}");
+            assert_eq!(ask(res, "PATCH", Some("o"), false, to(50)).unwrap_err(), 422, "{k}");
+            // Tried, it is refused as it would be.
+            assert_eq!(ask(res, "PATCH", Some("o"), true, to(50)).unwrap_err(), 422, "{k}");
+            assert_eq!(max(), Some(json!(5)), "{k}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// What anyone can send is bounded before it is read whole: a request's headers, and how deep
+    /// a body nests (the thread that reads it has a small stack, and its overflow ends the server).
+    #[test]
+    fn headers_and_nesting_are_bounded() {
+        let (st, dir) = store();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || serve(Server { st, tls: None, token: None }, listener));
+        // Groups without end, to the byte that passes the bound.
+        let start = "GET /version HTTP/1.1\r\n";
+        let group = format!("Impersonate-Group: {}\r\n", "g".repeat(8000));
+        let head = format!("{start}{}", group.repeat(MAX_HEAD / group.len() + 1));
+        let (answer, body) = http(addr, &head);
+        assert!(answer.starts_with("HTTP/1.1 431 "), "{answer}");
+        assert!(String::from_utf8_lossy(&body).contains("over 1 MiB"));
+        // The most Kubernetes clients send is far below.
+        assert!(http(addr, &format!("{start}{}\r\n", group.repeat(20))).0.starts_with("HTTP/1.1 200 "));
+        let toon: String = (0..500).map(|i| format!("{}a:\n", "  ".repeat(i))).collect();
+        for (ctype, body) in [("application/toml", format!("spec.{}a = 1", "a.".repeat(5000))), ("application/toon", toon)] {
+            let (answer, said) = http(addr, &format!("POST /apis/authorization.k8s.io/v1/selfsubjectaccessreviews HTTP/1.1\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\n\r\n{body}", body.len()));
+            assert!(answer.starts_with("HTTP/1.1 400 "), "{ctype}: {answer}");
+            assert!(String::from_utf8_lossy(&said).contains("max depth"), "{ctype}");
+        }
+        assert!(http(addr, "GET /version HTTP/1.1\r\n\r\n").0.starts_with("HTTP/1.1 200 "), "the server goes on");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// Objects sent in YAML, TOML and TOON become what JSON would have made; answers come in
