@@ -1,0 +1,7 @@
+[kib]
+name=kib
+baseurl=https://pszymkowiak.github.io/kib/rpm
+enabled=1
+gpgcheck=0
+repo_gpgcheck=1
+gpgkey=https://pszymkowiak.github.io/kib/kib.gpg

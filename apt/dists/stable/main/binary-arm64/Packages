@@ -1,0 +1,16 @@
+Package: kib
+Version: 0.5.65
+Architecture: arm64
+Maintainer: kib maintainers <noreply@github.com>
+Installed-Size: 7032
+Recommends: crun, iproute2, iptables
+Filename: pool/kib_0.5.65_arm64.deb
+Size: 3757252
+MD5sum: c6eb1719b3cfcbdd69c36cd479d89769
+SHA1: e3692e789fc841d1b94a0abb5326da924b07f6a7
+SHA256: 226730514492e804b0b0aae52b8c1815a2ef236ffa7c57294e7d3a667a625bc3
+Section: admin
+Priority: optional
+Homepage: https://github.com/pszymkowiak/kib
+Description: A small, fast, Kubernetes-compatible control plane and node agent in one static binary.
+
