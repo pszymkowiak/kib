@@ -547,8 +547,9 @@ To [PostHog](https://posthog.com)'s US cloud (`https://us.i.posthog.com`),
 into kib's project there. The event asks PostHog to keep no person profile, to
 do no GeoIP lookup and to keep no IP address (`$ip: null`).
 
-Until the project's key is in kib's source, builds send nothing (`kib
-telemetry show` says so). For testing, `telemetry-endpoint` (a URL, http or
+The project's key is not in kib's source: the release workflow gives it to the
+build (`KIB_TELEMETRY_KEY`). A build without it, from source for instance,
+sends nothing (`kib telemetry show` says so). For testing, `telemetry-endpoint` (a URL, http or
 https) and `telemetry-key` in the configuration send reports elsewhere, e.g.
 to a local sink: see `hack/telemetry-e2e.sh`.
 

@@ -38,6 +38,9 @@ jobs:
         if: matrix.build == 'zigbuild'
         run: pip install ziglang && cargo install --locked cargo-zigbuild
       - run: cargo ${{ matrix.build }} --release --locked --target ${{ matrix.target }}
+        env:
+          # PostHog project key, compiled in (src/telemetry.rs); without it the build sends nothing.
+          KIB_TELEMETRY_KEY: ${{ secrets.KIB_TELEMETRY_KEY }}
       - name: Archive and checksum
         run: |
           v=${GITHUB_REF_NAME#v}
@@ -64,6 +67,8 @@ jobs:
         with:
           targets: ${{ matrix.target }}
       - run: cargo build --release --locked --target ${{ matrix.target }}
+        env:
+          KIB_TELEMETRY_KEY: ${{ secrets.KIB_TELEMETRY_KEY }}
       - name: Sign ad hoc, archive and checksum
         run: |
           v=${GITHUB_REF_NAME#v}
