@@ -39,6 +39,8 @@ mod formats;
 mod forward;
 mod grpc;
 mod ha;
+#[cfg(target_os = "linux")]
+mod heap;
 mod hpa;
 #[cfg(target_os = "linux")]
 mod init;
@@ -576,8 +578,8 @@ fn telemetry_command(a: &Args, tel: &telemetry::Settings) {
 }
 
 fn main() {
-    // mimalloc 2.x's mi_option_e: arena_eager_commit is 4, purge_delay 15. Commit arenas as they
-    // fill, not all at once (that alone keeps the footprint near musl's); give freed memory back
+    // mimalloc's mi_option_e, 2.x's and 3.x's: arena_eager_commit is 4, purge_delay 15. Commit
+    // arenas past the first (heap.rs) as they fill, not all at once; give freed memory back
     // after KIB_PURGE_MS (default 100 ms: sooner costs page faults, later costs memory).
     extern "C" {
         fn mi_option_set(option: i32, value: std::ffi::c_long);
