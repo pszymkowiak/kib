@@ -3311,29 +3311,52 @@ fn exec_in(runtime: &str, id: &str, config: &Value, cmd: &[String], timeout: Dur
     out
 }
 
+/// The most of a command's output that is kept: the rest is read, and dropped.
+const OUTPUT_KEPT: usize = 64 << 10;
+
+/// Reads what a pipe that does not block has now, `out` kept to OUTPUT_KEPT; false at its end.
+/// Not for ever, if it is filled as fast as it is read.
+fn drain_now(pipe: &mut impl Read, out: &mut Vec<u8>) -> bool {
+    let mut buf = [0u8; 8192];
+    for _ in 0..64 {
+        match pipe.read(&mut buf) {
+            Ok(0) => return false,
+            Ok(n) => out.extend_from_slice(&buf[..n.min(OUTPUT_KEPT.saturating_sub(out.len()))]),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return e.kind() == std::io::ErrorKind::WouldBlock,
+        }
+    }
+    true
+}
+
 /// The child's exit code and output, or None once `timeout` is over (the child is then
-/// killed). Its end wakes the wait through a pidfd; a kernel without them is asked every 10 ms.
+/// killed). Its output is read as it comes, or a long one would block it; and it is over when
+/// the child is, though something it left running (a hook's `... &`) still has the pipes. Its
+/// end wakes the wait through a pidfd; a kernel without them is asked every 10 ms.
 fn wait_for(child: &mut std::process::Child, timeout: Duration) -> Option<(i32, Vec<u8>)> {
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
     let deadline = Instant::now() + timeout;
     let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, child.id() as libc::pid_t, 0) } as i32;
     let pidfd = (fd >= 0).then(|| unsafe { OwnedFd::from_raw_fd(fd) });
+    let mut pipes: Vec<(fs::File, Vec<u8>, bool)> = [child.stdout.take().map(OwnedFd::from), child.stderr.take().map(OwnedFd::from)].into_iter().flatten()
+        .map(|fd| {
+            unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFL, libc::fcntl(fd.as_raw_fd(), libc::F_GETFL) | libc::O_NONBLOCK) };
+            (fs::File::from(fd), Vec::new(), true)
+        }).collect();
     loop {
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                let mut out = Vec::new();
-                child.stdout.take().map(|mut o| o.read_to_end(&mut out));
-                child.stderr.take().map(|mut e| e.read_to_end(&mut out));
-                return Some((status.code().unwrap_or(137), out));
+        // Asked before the last read: what it wrote before its end is there then.
+        let over = child.try_wait();
+        for (pipe, out, open) in pipes.iter_mut().filter(|p| p.2) {
+            *open = drain_now(pipe, out);
+        }
+        match over {
+            Ok(Some(status)) => return Some((status.code().unwrap_or(137), pipes.into_iter().flat_map(|(_, out, _)| out).collect())),
+            Ok(None) if Instant::now() < deadline => {
+                let left = deadline.saturating_duration_since(Instant::now()).as_millis().clamp(1, if pidfd.is_some() { 60_000 } else { 10 }) as i32;
+                let mut on: Vec<libc::pollfd> = pidfd.iter().map(|f| f.as_raw_fd()).chain(pipes.iter().filter(|p| p.2).map(|p| p.0.as_raw_fd()))
+                    .map(|fd| libc::pollfd { fd, events: libc::POLLIN, revents: 0 }).collect();
+                unsafe { libc::poll(on.as_mut_ptr(), on.len() as libc::nfds_t, left) };
             }
-            Ok(None) if Instant::now() < deadline => match &pidfd {
-                Some(fd) => {
-                    let left = deadline.saturating_duration_since(Instant::now()).as_millis().clamp(1, 60_000) as i32;
-                    let mut p = libc::pollfd { fd: fd.as_raw_fd(), events: libc::POLLIN, revents: 0 };
-                    unsafe { libc::poll(&mut p, 1, left) };
-                }
-                None => std::thread::sleep(Duration::from_millis(10)),
-            },
             _ => {
                 let _ = child.kill();
                 let _ = child.wait();
@@ -6210,6 +6233,18 @@ mod tests {
         let (done, took) = run("sleep 30", Duration::from_millis(300));
         assert_eq!(done, None);
         assert!(took >= Duration::from_millis(300) && took < Duration::from_secs(10), "{took:?}");
+        // Something it leaves behind holds its output, or fills it: over all the same.
+        for left in ["sleep 3", "timeout 3 yes"] {
+            let (done, took) = run(&format!("echo out; {left} & exit 4"), Duration::from_secs(20));
+            let (code, out) = done.unwrap();
+            assert!(code == 4 && out.starts_with(b"out\n"), "{left}: {code}");
+            assert!(took < Duration::from_secs(2), "{left}: {took:?}");
+        }
+        // More than a pipe holds: it ends, and the start of it is kept; or it is killed in time.
+        let (done, _) = run("head -c 1000000 /dev/zero; echo end >&2", Duration::from_secs(20));
+        assert_eq!(done.map(|(code, out)| (code, out.len())), Some((0, OUTPUT_KEPT + 4)));
+        let (done, took) = run("exec yes", Duration::from_millis(300));
+        assert!(done.is_none() && took < Duration::from_secs(5), "{took:?}");
     }
 
     /// A runtime that touches nothing of the host: for what needs one without running pods.
