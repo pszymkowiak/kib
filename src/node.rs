@@ -290,16 +290,23 @@ impl Cfg {
             token: self.token.clone(), ca: self.ca.clone(), pod_cidr: None, cluster_cidr: self.cluster_cidr.clone(), cni: self.cni.clone(), cluster_dns: self.cluster_dns.clone(), workers: self.workers, proxy: false, nodes: 1, static_pods: None, userns_range: self.userns_range.clone(), device_plugins: false }
     }
 
-    fn status(&self, runtime_version: &str) -> Value {
+    /// The Node's status as it is now; `before`: its conditions as the API has them, whose last
+    /// transition stays while they do.
+    fn status(&self, runtime_version: &str, before: &Value) -> Value {
+        // A simulated node's conditions never change: since this process began.
+        static BEGAN: std::sync::OnceLock<String> = std::sync::OnceLock::new();
         let now = util::now();
+        let first = if self.simulate { BEGAN.get_or_init(util::now) } else { &now };
         let (cpu, mem) = if self.simulate {
             ("1000".to_string(), "4Ti".to_string())
         } else {
             let n = std::thread::available_parallelism().map_or(1, |n| n.get());
             (n.to_string(), format!("{}Ki", meminfo() / 1024))
         };
-        let cond = |t: &str, st: &str, reason: &str, msg: &str| json!({"type": t, "status": st, "reason": reason, "message": msg,
-            "lastHeartbeatTime": now, "lastTransitionTime": now});
+        let cond = |t: &str, st: &str, reason: &str, msg: &str| {
+            let since = before.as_array().into_iter().flatten().find(|c| c["type"] == t && c["status"] == st).and_then(|c| c["lastTransitionTime"].as_str());
+            json!({"type": t, "status": st, "reason": reason, "message": msg, "lastHeartbeatTime": now, "lastTransitionTime": since.unwrap_or(first)})
+        };
         // The disk kib's directory is on, as kubelet reports its root filesystem's.
         let disk = if self.simulate { None } else { crate::oci::fs_bytes(&self.dir) };
         let storage = disk.map_or_else(|| "100Gi".to_string(), |b| format!("{}Ki", b / 1024));
@@ -438,6 +445,14 @@ fn disk_pressure(cond: &dyn Fn(&str, &str, &str, &str) -> Value, dir: &std::path
     }
 }
 
+/// Sends the Node's status; its conditions then, as the API has them. A strategic merge, as
+/// kubelet's: the conditions others keep on the Node (NetworkUnavailable, a network plugin's)
+/// stay beside these.
+fn post_status(cfg: &Cfg, c: &mut Conn, runtime_version: &str, before: &Value) -> Result<Value, client::Failure> {
+    let mut node = c.strategic_patch(&format!("/api/v1/nodes/{}/status", cfg.name), &json!({"status": cfg.status(runtime_version, before)}))?;
+    Ok(node["status"]["conditions"].take())
+}
+
 /// Registers the Node, or takes over an existing one; returns its pod network.
 fn register(cfg: &Cfg, c: &mut Conn, runtime_version: &str) -> Result<Option<String>, client::Failure> {
     let path = format!("/api/v1/nodes/{}", cfg.name);
@@ -453,10 +468,11 @@ fn register(cfg: &Cfg, c: &mut Conn, runtime_version: &str) -> Result<Option<Str
         (false, Some((_, sha))) => json!({SERVING_ANNOTATION: sha, "volumes.kubernetes.io/controller-managed-attach-detach": "true"}),
         _ => json!({}),
     };
-    match c.json("GET", &path, None) {
-        Ok(_) => {
+    let before = match c.json("GET", &path, None) {
+        Ok(node) => {
             debug!("node {}: the Node exists, taken over", cfg.name);
             c.merge_patch(&path, &json!({"metadata": {"labels": labels, "annotations": annotations}}))?;
+            node["status"]["conditions"].clone()
         }
         Err(e) if e.code == 404 => {
             let mut node = json!({"apiVersion": "v1", "kind": "Node", "metadata": {"name": cfg.name, "labels": labels, "annotations": annotations}, "spec": {}});
@@ -472,10 +488,11 @@ fn register(cfg: &Cfg, c: &mut Conn, runtime_version: &str) -> Result<Option<Str
                 Err(e) if e.code == 409 => debug!("node {}: the Node made meanwhile by another", cfg.name),
                 Err(e) => return Err(e),
             }
+            Value::Null
         }
         Err(e) => return Err(e),
-    }
-    c.merge_patch(&format!("{path}/status"), &json!({"status": cfg.status(runtime_version)}))?;
+    };
+    post_status(cfg, c, runtime_version, &before)?;
     if cfg.simulate {
         return Ok(None);
     }
@@ -502,6 +519,8 @@ fn heartbeat(cfg: Arc<Cfg>, runtime_version: String) {
     let mut n = 0u64;
     // Since when the lease, or the status, has failed: told once it works again.
     let (mut lease_failing, mut status_failing): (Option<Instant>, Option<Instant>) = (None, None);
+    // The Node's conditions, as the API last had them.
+    let mut conditions = Value::Null;
     loop {
         let body = json!({"apiVersion": "coordination.k8s.io/v1", "kind": "Lease", "metadata": {"name": cfg.name, "namespace": "kube-node-lease"},
             "spec": {"holderIdentity": cfg.name, "leaseDurationSeconds": 40, "renewTime": util::now_micro()}});
@@ -538,8 +557,10 @@ fn heartbeat(cfg: Arc<Cfg>, runtime_version: String) {
             _ => {}
         }
         if n % 6 == 0 {
-            let path = format!("/api/v1/nodes/{}", cfg.name);
-            let ok = match c.merge_patch(&format!("{path}/status"), &json!({"status": cfg.status(&runtime_version)})) {
+            if conditions.is_null() {
+                conditions = c.json("GET", &format!("/api/v1/nodes/{}", cfg.name), None).map(|mut n| n["status"]["conditions"].take()).unwrap_or_default();
+            }
+            let ok = match post_status(&cfg, &mut c, &runtime_version, &conditions) {
                 Err(e) if e.code == 404 => {
                     // Someone deleted the Node: register again.
                     match register(&cfg, &mut c, &runtime_version) {
@@ -557,7 +578,8 @@ fn heartbeat(cfg: Arc<Cfg>, runtime_version: String) {
                     warn!("node: status: {e}");
                     false
                 }
-                Ok(_) => {
+                Ok(now) => {
+                    conditions = now;
                     trace!("node {}: status posted", cfg.name);
                     true
                 }
@@ -734,7 +756,7 @@ fn run_many(cfg: Arc<Cfg>) -> Result<(), String> {
                     }
                     if round % 6 == 0 && round > 0 {
                         let one = Cfg { name: (*name).clone(), ..cfg.shallow() };
-                        if let Err(e) = c.merge_patch_quiet(&format!("/api/v1/nodes/{name}/status"), &json!({"status": one.status(&version)})) {
+                        if let Err(e) = c.merge_patch_quiet(&format!("/api/v1/nodes/{name}/status"), &json!({"status": one.status(&version, &Value::Null)})) {
                             debug!("node {name}: status: {e}");
                         }
                     }
@@ -1645,12 +1667,40 @@ mod tests {
         (api, asked)
     }
 
+    fn a_node(name: &str, api: Api) -> Cfg {
+        Cfg { api, name: name.into(), dir: std::env::temp_dir(), runtime: "crun".into(), simulate: true, max_pods: 110, labels: Vec::new(), taints: Vec::new(),
+            address: "127.0.0.1".into(), port: 0, token: None, ca: Some("ca.crt".into()), pod_cidr: None, cluster_cidr: String::new(), cni: None, cluster_dns: None, workers: 1, proxy: false,
+            nodes: 1, static_pods: None, userns_range: None, device_plugins: false }
+    }
+
+    #[test]
+    fn a_condition_keeps_the_time_it_changed() {
+        let nowhere = Api { base: client::Url::parse("http://127.0.0.1:1").unwrap(), token: None, tls: None };
+        let cfg = Cfg { simulate: false, ..a_node("conditions-1", nowhere) };
+        let of = |st: &Value, t: &str| st["conditions"].as_array().unwrap().iter().find(|c| c["type"] == t).unwrap().clone();
+        let long_ago = "2026-01-01T00:00:00Z";
+        let before = json!([{"type": "Ready", "status": "True", "lastTransitionTime": long_ago}, {"type": "PIDPressure", "status": "True", "lastTransitionTime": long_ago},
+            {"type": "NetworkUnavailable", "status": "False", "lastTransitionTime": long_ago}]);
+        let st = cfg.status("crun://1", &before);
+        // Still Ready: since then, and seen now. The pressure is over: since now.
+        assert_eq!(of(&st, "Ready")["lastTransitionTime"], long_ago);
+        assert!(s(&of(&st, "Ready")["lastHeartbeatTime"]) > long_ago);
+        assert_eq!(of(&st, "PIDPressure")["lastTransitionTime"], of(&st, "PIDPressure")["lastHeartbeatTime"]);
+        // Another's condition is not this one's to send: the patch, a strategic merge, keeps it.
+        assert!(!st["conditions"].to_string().contains("NetworkUnavailable"));
+        let mut node = json!({"status": {"conditions": before}});
+        obj::merge(&mut node, &json!({"status": st}), true);
+        assert_eq!(of(&node["status"], "NetworkUnavailable")["lastTransitionTime"], long_ago);
+        assert_eq!(node["status"]["conditions"].as_array().unwrap().len(), 5);
+        // None known: since now.
+        let st = cfg.status("crun://1", &Value::Null);
+        assert_eq!(of(&st, "Ready")["lastTransitionTime"], of(&st, "Ready")["lastHeartbeatTime"]);
+    }
+
     #[test]
     fn a_client_certificate_is_allowed_what_its_user_is() {
         let (api, asked) = authorizer("kube-apiserver-kubelet-client");
-        let cfg = Cfg { api, name: "certs-1".into(), dir: std::env::temp_dir(), runtime: "crun".into(), simulate: true, max_pods: 110, labels: Vec::new(), taints: Vec::new(),
-            address: "127.0.0.1".into(), port: 0, token: None, ca: Some("ca.crt".into()), pod_cidr: None, cluster_cidr: String::new(), cni: None, cluster_dns: None, workers: 1, proxy: false,
-            nodes: 1, static_pods: None, userns_range: None, device_plugins: false };
+        let cfg = a_node("certs-1", api);
         let sim = Sim { up: Arc::new(Updates::new()), address: "127.0.0.1".into(), next: Mutex::new(0), base: 0 };
         let get = |path: &str, peer: Option<(&str, &[&str])>| -> String {
             let (mut mine, theirs) = local_pair().unwrap();

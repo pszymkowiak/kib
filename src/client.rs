@@ -597,7 +597,16 @@ impl Conn {
     }
 
     pub fn merge_patch(&mut self, path: &str, body: &Value) -> Result<Value, Failure> {
-        let (_, out) = self.call("PATCH", path, "application/merge-patch+json", body.to_string().as_bytes())?;
+        self.patch(path, "application/merge-patch+json", body)
+    }
+
+    /// A patch whose lists of named things (conditions by their type) are merged, not replaced.
+    pub fn strategic_patch(&mut self, path: &str, body: &Value) -> Result<Value, Failure> {
+        self.patch(path, "application/strategic-merge-patch+json", body)
+    }
+
+    fn patch(&mut self, path: &str, kind: &str, body: &Value) -> Result<Value, Failure> {
+        let (_, out) = self.call("PATCH", path, kind, body.to_string().as_bytes())?;
         serde_json::from_slice(&out).map_err(|e| Failure { code: 0, message: format!("{path}: {e}") })
     }
 }
