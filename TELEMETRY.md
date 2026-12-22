@@ -137,8 +137,7 @@ of the pods looked at, rounded to 10; `1` means some, under 5%.
 | `usage.formats_read`, `formats_written` | json / yaml / toml / toon, by kib apply and convert | which formats matter |
 | `usage.checkpoints`, `checkpoint_restores` | counts | whether checkpointing is used |
 
-Auto-update outcomes (attempted, succeeded, rolled back, refused) are to be
-counted once kib has an updater; this version has none.
+The outcomes of self-updates ([docs/update.md](docs/update.md)) are not counted.
 
 ### Lifecycle
 
