@@ -296,8 +296,9 @@ is what fills the nodes, kib saves only the control plane's fee ($73 a month).
   [docs/update.md](docs/update.md).
 - **Telemetry**, anonymous, on by default; **`kib telemetry off` stops it**. A usage report once a
   day, and one event the first time a cluster reaches a milestone (first pod running, first
-  Deployment, ...); no names, images, addresses or contents. Every field is in
-  [TELEMETRY.md](TELEMETRY.md).
+  Deployment, ...): versions, kinds of hardware, sizes in ranges, counts, well-known public
+  projects and images. Nothing you named, no private image, no address, no content. Every
+  field is in [TELEMETRY.md](TELEMETRY.md).
 
 ## Status and limits
 

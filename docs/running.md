@@ -34,7 +34,7 @@ On macOS, kib builds (`cargo build --release`) with the client tools (`kib tui`,
 Linux and say so. The Homebrew tap (`brew install pszymkowiak/tap/kib`) is not
 published yet.
 
-kib sends an anonymous usage report once a day, with no names, images, addresses or contents.
+kib sends an anonymous usage report once a day: nothing you named, no private image, no address, no content.
 `kib telemetry off` stops it; [TELEMETRY.md](../TELEMETRY.md) lists every field.
 
 kib updates itself once a day (on by default; `auto-update: off` in its configuration turns it

@@ -113,7 +113,7 @@ else
 import json, sys
 b = json.load(open(sys.argv[1])); p = b["properties"]
 assert b["event"] == "kib_install" and b["api_key"] == "phc_e2e" and b["distinct_id"] == sys.argv[2].strip(), b
-assert p["$process_person_profile"] is False and p["$geoip_disable"] is True and "$ip" in p and p["$ip"] is None
+assert p["$process_person_profile"] is False and p["$geoip_disable"] is True and p["$ip"] == "0.0.0.0"
 assert p["role"] == "serve" and p["os"] == "linux" and p["kib_version"]
 c, u, e = p["cluster"], p["usage"], p["environment"]
 assert c["pods"] == "1-10" and c["pods_with_user_namespaces"] == "1-10" and c["pods_with_seccomp"] == "1-10", c
@@ -141,6 +141,19 @@ assert u["requests_per_minute"] != "0" and "watches_open" in u, u
 assert e["cgroup"] in ("v1", "v2", "none") and e["install_method"] in ("deb", "rpm", "apk", "brew", "install_sh", "binary", "container"), e
 assert e["launcher"] in ("cluster_create", "systemd", "container", "shell") and e["filesystem"] != "", e
 assert p["lifecycle"]["days_since_install"] == 0, p["lifecycle"]
+h = p["hardware"]
+assert h["machine"] and h["disk"] and h["cpu_level"] and "-" in p["cpu_threads"] + "-" and "cpus" not in p, h
+assert "1-10" in c["node_architectures"].values() and c["cpu_threads"] and c["memory"], c
+# The machine's own addresses, disks and interfaces are not in it.
+import glob, os, re
+body = json.dumps(b)
+macs = [open(f).read().strip() for f in glob.glob("/sys/class/net/*/address")]
+own = [m for m in macs if m and m != "00:00:00:00:00:00"] + os.popen("ip -o addr 2>/dev/null | awk '{sub(\"/.*\",\"\",$4); print $4}'").read().split()
+for f in ["/etc/machine-id", "/sys/class/dmi/id/product_name", "/sys/class/dmi/id/board_name"] + glob.glob("/sys/block/*/device/model"):
+    try: own.append(open(f).read().strip())
+    except OSError: pass
+found = [x for x in own if len(x) > 4 and x in body]
+assert not found and not re.search(r"\b(?!0\.0\.0\.0)\d{1,3}(\.\d{1,3}){3}\b", body), found
 PY
   leaked=$(for s in secret-db acme registry.corp.example team/app app:1.2 s3cr3t-token czNjcjN0 payments bob@acme.com billing invoices \
       acme-deployer 127.0.0.1 "$D" "$(hostname)"; do grep -qF -- "$s" "$D/body.json" && echo "$s"; done)
@@ -153,13 +166,13 @@ import json, sys
 ms = [json.loads(l.split(' ', 1)[1]) for l in open(sys.argv[1]) if 'kib_milestone' in l]
 names = sorted(m["properties"]["milestone"] for m in ms)
 assert {"first_pod_running", "first_deployment", "first_helm_release", "first_crd"} <= set(names) and len(names) == len(set(names)), names
-assert all(m["properties"]["$ip"] is None and set(m["properties"]) == {"milestone", "kib_version", "role", "days_since_install", "$process_person_profile", "$geoip_disable", "$ip"} for m in ms), ms
+assert all(m["properties"]["$ip"] == "0.0.0.0" and set(m["properties"]) == {"milestone", "kib_version", "role", "days_since_install", "$process_person_profile", "$geoip_disable", "$ip"} for m in ms), ms
 PY
 "$KIB" telemetry show --dir "$D/kib" --telemetry-key phc_e2e | grep -q '^telemetry: on' && ok "kib telemetry show" || ko "kib telemetry show"
 DO_NOT_TRACK=1 "$KIB" telemetry show --dir "$D/kib" | grep -q '^telemetry: off (DO_NOT_TRACK' && ok "DO_NOT_TRACK turns it off" || ko "DO_NOT_TRACK turns it off"
 # `kib telemetry off` without a configuration, as on a laptop: kept for this user, and a kib
 # already running stops, here before its first report (10 s after its start).
-export HOME="$D/home" XDG_STATE_HOME= XDG_DATA_HOME=; mkdir -p "$HOME"; unset DO_NOT_TRACK KIB_TELEMETRY SUDO_USER
+export HOME="$D/home" XDG_STATE_HOME='' XDG_DATA_HOME=''; mkdir -p "$HOME"; unset DO_NOT_TRACK KIB_TELEMETRY SUDO_USER
 if [ -e /etc/kib/kib.toon ] || [ -e /etc/kib/node.toon ]; then
   echo "skip kib telemetry off (kib is installed here: it would change its configuration)"
 else

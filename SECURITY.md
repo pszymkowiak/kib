@@ -21,4 +21,4 @@ Only the latest release gets security fixes. kib updates itself daily to signed 
 
 - Releases are signed (Ed25519); kib's self-update refuses an unsigned or altered one.
 - The API refuses to listen beyond loopback without TLS and a token.
-- The usage report never carries names, addresses, images or contents ([TELEMETRY.md](TELEMETRY.md)).
+- The usage report never carries anything you named, private images, addresses or contents ([TELEMETRY.md](TELEMETRY.md)).
