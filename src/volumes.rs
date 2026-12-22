@@ -290,21 +290,13 @@ fn csi_volume(get: &Get, pod: &Value, pv: &str, spec: &Value, read_only: bool) -
     }
     let caps = csi::node_get_capabilities(&sock).map_err(|e| format!("{driver}: {e}"))?;
     let mode = spec["accessModes"][0].as_str().unwrap_or("ReadWriteOnce");
-    let access_mode = csi::AccessMode::from_k8s(mode, caps.contains(&csi::NodeCap::SingleNodeMultiWriter));
     let gid = pod["spec"]["securityContext"]["fsGroup"].as_u64();
     let mount_group = caps.contains(&csi::NodeCap::VolumeMountGroup) && gid.is_some();
-    let capability = csi::VolumeCapability {
-        access_type: csi::AccessType::Mount {
-            fs_type: s(&c["fsType"]).to_string(),
-            mount_flags: spec["mountOptions"].as_array().into_iter().flatten().filter_map(|o| o.as_str().map(String::from)).collect(),
-            volume_mount_group: if mount_group { gid.map(|g| g.to_string()).unwrap_or_default() } else { String::new() },
-        },
-        access_mode,
-    };
+    let capability = capability(pod, spec, &caps);
     let mut context = strings(&c["volumeAttributes"]);
     let staging = csi::staging_path(driver, handle);
     let staged = caps.contains(&csi::NodeCap::StageUnstageVolume);
-    debug!("csi {driver}: volume {handle} {access_mode:?}, fsType {:?}, capabilities {caps:?}", s(&c["fsType"]));
+    debug!("csi {driver}: volume {handle} {:?}, fsType {:?}, capabilities {caps:?}", capability.access_mode, s(&c["fsType"]));
     if staged {
         fs::create_dir_all(&staging).map_err(|e| format!("{}: {e}", staging.display()))?;
         let r = csi::StageRequest { volume_id: handle.into(), publish_context: publish_context.clone(), staging_target_path: staging.to_string_lossy().into_owned(),
@@ -344,6 +336,73 @@ fn csi_volume(get: &Get, pod: &Value, pv: &str, spec: &Value, read_only: bool) -
         set_group(&target, g as u32, only_root);
     }
     Ok(target)
+}
+
+/// How a pod uses a CSI volume, as its driver is told.
+fn capability(pod: &Value, spec: &Value, caps: &BTreeSet<csi::NodeCap>) -> csi::VolumeCapability {
+    let group = pod["spec"]["securityContext"]["fsGroup"].as_u64().filter(|_| caps.contains(&csi::NodeCap::VolumeMountGroup));
+    csi::VolumeCapability {
+        access_type: csi::AccessType::Mount {
+            fs_type: s(&spec["csi"]["fsType"]).to_string(),
+            mount_flags: spec["mountOptions"].as_array().into_iter().flatten().filter_map(|o| o.as_str().map(String::from)).collect(),
+            volume_mount_group: group.map(|g| g.to_string()).unwrap_or_default(),
+        },
+        access_mode: csi::AccessMode::from_k8s(spec["accessModes"][0].as_str().unwrap_or("ReadWriteOnce"), caps.contains(&csi::NodeCap::SingleNodeMultiWriter)),
+    }
+}
+
+/// The conditions of a claim that is being resized; the last one before the node's part is
+/// FileSystemResizePending, the external resizer's word that its filesystem is to be grown.
+const RESIZING: [&str; 4] = ["Resizing", "FileSystemResizePending", "ControllerResizeError", "NodeResizeError"];
+
+/// Whether a claim waits for its node to grow its filesystem, its volume grown already.
+fn grows_here(pvc: &Value) -> bool {
+    pvc["status"]["conditions"].as_array().into_iter().flatten().any(|c| c["type"] == "FileSystemResizePending" && c["status"] == "True")
+        || matches!(s(&pvc["status"]["allocatedResourceStatuses"]["storage"]), "NodeResizePending" | "NodeResizeInProgress")
+}
+
+/// What a claim's status becomes once its filesystem has the volume's size, as kubelet marks it.
+fn grown(pvc: &Value, size: &Value) -> Value {
+    let left: Vec<&Value> = pvc["status"]["conditions"].as_array().into_iter().flatten().filter(|c| !RESIZING.contains(&s(&c["type"]))).collect();
+    json!({"metadata": {"resourceVersion": pvc["metadata"]["resourceVersion"]},
+        "status": {"capacity": {"storage": size}, "conditions": left, "allocatedResourceStatuses": {"storage": null}}})
+}
+
+/// The node's part of a claim made larger, for pod volume `v`, mounted here: once the volume
+/// has its new size, its filesystem is grown by the driver, in use as it is, and the claim says
+/// so. What was done, when something was. `patch` writes the claim's status.
+pub fn grow(get: &Get, patch: &dyn Fn(&str, &Value) -> Result<(), String>, pod: &Value, v: &Value) -> Result<Option<String>, String> {
+    let (ns, name) = (s(&pod["metadata"]["namespace"]), s(&v["persistentVolumeClaim"]["claimName"]));
+    let path = format!("/api/v1/namespaces/{ns}/persistentvolumeclaims/{}", crate::client::q(name));
+    let Some(pvc) = get(&path)?.filter(grows_here) else { return Ok(None) };
+    let pv_name = s(&pvc["spec"]["volumeName"]);
+    let Some(pv) = get(&format!("/api/v1/persistentvolumes/{}", crate::client::q(pv_name)))? else { return Ok(None) };
+    let (spec, size) = (&pv["spec"], &pv["spec"]["capacity"]["storage"]);
+    let (driver, handle) = (s(&spec["csi"]["driver"]), s(&spec["csi"]["volumeHandle"]));
+    let uid = s(&pod["metadata"]["uid"]);
+    // Mounted read-only here, it is another pod's to grow, as for kubelet.
+    if !spec["csi"].is_object() || v["persistentVolumeClaim"]["readOnly"] == true || spec["csi"]["readOnly"] == true || !record_path(uid, pv_name).exists() {
+        return Ok(None);
+    }
+    let bytes = |v: &Value| crate::obj::quantity(v).unwrap_or(0.0) as i64;
+    if bytes(size) > bytes(&pvc["status"]["capacity"]["storage"]) {
+        let sock = lock(&DRIVERS).get(driver).cloned().ok_or_else(|| format!("driver name {driver} not found in the list of registered CSI drivers"))?;
+        let caps = csi::node_get_capabilities(&sock).map_err(|e| format!("{driver}: {e}"))?;
+        if !caps.contains(&csi::NodeCap::ExpandVolume) {
+            debug!("csi {driver}: volume {handle} is to be grown here, which its driver does not do");
+            return Ok(None);
+        }
+        let staging = if caps.contains(&csi::NodeCap::StageUnstageVolume) { csi::staging_path(driver, handle).to_string_lossy().into_owned() } else { String::new() };
+        let r = csi::ExpandRequest { volume_id: handle.into(), volume_path: csi::target_path(uid, pv_name).to_string_lossy().into_owned(), required_bytes: bytes(size), limit_bytes: 0,
+            staging_target_path: staging, volume_capability: Some(capability(pod, spec, &caps)), secrets: secret(get, &spec["csi"]["nodeExpandSecretRef"])? };
+        csi::node_expand_volume(&sock, &r).map_err(|e| {
+            crate::telemetry::error("CSIFailure");
+            format!("MountVolume.NodeExpandVolume failed for volume \"{pv_name}\": {e}")
+        })?;
+        info!("csi {driver}: volume {handle} grown to {}", s(size));
+    }
+    patch(&format!("{path}/status"), &grown(&pvc, size)).map_err(|e| format!("claim {ns}/{name}: grown to {}, not marked so: {e}", s(size)))?;
+    Ok(Some(format!("MountVolume.NodeExpandVolume succeeded for volume \"{pv_name}\"")))
 }
 
 /// A volume's files given group `gid`, read and write by the group, directories setgid
@@ -702,6 +761,29 @@ mod tests {
 
     fn vol(claim: &str) -> Value {
         json!({"name": "data", "persistentVolumeClaim": {"claimName": claim}})
+    }
+
+    #[test]
+    fn a_claim_is_grown_once_its_volume_is() {
+        let pvc = |st: Value| json!({"metadata": {"resourceVersion": "7"}, "spec": {"volumeName": "pv-1"}, "status": st});
+        let pending = json!({"type": "FileSystemResizePending", "status": "True"});
+        let other = json!({"type": "ModifyingVolume", "status": "True"});
+        assert!(grows_here(&pvc(json!({"conditions": [pending]}))));
+        assert!(grows_here(&pvc(json!({"allocatedResourceStatuses": {"storage": "NodeResizePending"}}))));
+        // Nothing asked, or the controller's part not over (Resizing), or refused for good.
+        assert!(!grows_here(&pvc(json!({"capacity": {"storage": "1Gi"}}))));
+        assert!(!grows_here(&pvc(json!({"conditions": [{"type": "Resizing", "status": "True"}], "allocatedResourceStatuses": {"storage": "ControllerResizeInProgress"}}))));
+        assert!(!grows_here(&pvc(json!({"allocatedResourceStatuses": {"storage": "NodeResizeInfeasible"}}))));
+        // Marked done: its size, the conditions of the resize gone and the others kept.
+        assert_eq!(grown(&pvc(json!({"conditions": [pending, other]})), &json!("2Gi")), json!({"metadata": {"resourceVersion": "7"},
+            "status": {"capacity": {"storage": "2Gi"}, "conditions": [other], "allocatedResourceStatuses": {"storage": null}}}));
+        // A volume that is not mounted here (no record of it), or read-only, is left alone.
+        let path = "/api/v1/namespaces/db/persistentvolumeclaims/data";
+        let get = api(vec![(path, pvc(json!({"conditions": [pending], "capacity": {"storage": "1Gi"}}))),
+            ("/api/v1/persistentvolumes/pv-1", json!({"spec": {"capacity": {"storage": "2Gi"}, "csi": {"driver": "d", "volumeHandle": "h"}}}))]);
+        let never = |_: &str, _: &Value| -> Result<(), String> { panic!("nothing was grown") };
+        assert_eq!(grow(&get, &never, &pod(), &vol("data")), Ok(None));
+        assert_eq!(grow(&get, &never, &pod(), &vol("none")), Ok(None));
     }
 
     #[test]

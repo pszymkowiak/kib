@@ -420,6 +420,7 @@ impl Runtime {
             let mut n = 0u64;
             // The last error of each pod's volumes given back late: a warning when it changes.
             let mut said: HashMap<String, String> = HashMap::new();
+            let mut growing: Option<(Instant, std::thread::JoinHandle<()>)> = None;
             loop {
                 // Anything a missed event left behind; every 10 s, volumes brought up to date.
                 std::thread::sleep(Duration::from_secs(1));
@@ -502,6 +503,17 @@ impl Runtime {
                         if let Err(e) = r.volumes(&pod, &b.dir, false, &|| b.stop.load(SeqCst)) {
                             warn!("pod {}: volumes: {e}", b.key);
                         }
+                    }
+                    // Claims made larger, once a minute: in a thread of its own, one at a time, as
+                    // a driver may take its time.
+                    if growing.as_ref().is_none_or(|(begun, t)| begun.elapsed() >= Duration::from_secs(60) && t.is_finished()) {
+                        let (r, boxes) = (r.clone(), boxes.clone());
+                        growing = Some((Instant::now(), std::thread::spawn(move || {
+                            for b in boxes.iter().filter(|b| !b.stop.load(SeqCst) && !b.done.load(SeqCst)) {
+                                let pod = lock(&b.pod).clone();
+                                r.grow_claims(&pod);
+                            }
+                        })));
                     }
                 }
             }
@@ -1065,6 +1077,25 @@ impl Runtime {
             out.insert(k.clone(), util::unb64(s(v)).unwrap_or_default());
         }
         Ok(Some(out))
+    }
+
+    /// The node's part of the pod's claims made larger (crate::volumes::grow).
+    fn grow_claims(&self, pod: &Value) {
+        let patch = |path: &str, body: &Value| self.api.conn().merge_patch_quiet(path, body).map_err(|e| e.to_string());
+        for spec in pod["spec"]["volumes"].as_array().into_iter().flatten() {
+            let v = &*crate::volumes::as_claim(pod, spec);
+            if !v["persistentVolumeClaim"].is_object() {
+                continue;
+            }
+            match crate::volumes::grow(&|p| self.look(p), &patch, pod, v) {
+                Ok(None) => {}
+                Ok(Some(done)) => event(pod, None, false, "FileSystemResizeSuccessful", &done),
+                Err(e) => {
+                    warn!("pod {}/{}: volume {}: {e}", s(&pod["metadata"]["namespace"]), s(&pod["metadata"]["name"]), s(&v["name"]));
+                    event(pod, None, true, "VolumeResizeFailed", &e);
+                }
+            }
+        }
     }
 
     /// The files of a volume's ConfigMap or Secret, `src` its source: none when it is optional
