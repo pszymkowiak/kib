@@ -311,11 +311,21 @@ fn stop_reason(pod: &Value, name: &str) -> String {
     }
 }
 
+/// The MAC address the bridge is given, once for all: left to itself it has the lowest of its
+/// ports', another one as pods come and go, and what the other pods send their gateway is lost
+/// for seconds, until they ask for its address again. A bridge with pods on it keeps the one
+/// they know (`now`, all zeros without a port).
+fn bridge_mac(now: Option<&str>) -> &str {
+    now.map(str::trim).filter(|m| m.bytes().any(|b| !matches!(b, b'0' | b':'))).unwrap_or("06:00:0a:5a:00:01")
+}
+
 /// kib's own pod network on this node: the bridge (the pods' gateway), forwarding, room for
 /// many neighbours, and the masquerade of what leaves the cluster.
 fn own_network(net: &Net) {
     let gw = net.gateway();
+    let now = fs::read_to_string(format!("/sys/class/net/{BRIDGE}/address")).ok();
     sh("ip", &format!("link add {BRIDGE} type bridge"));
+        sh("ip", &format!("link set {BRIDGE} address {}", bridge_mac(now.as_deref())));
         sh("ip", &format!("addr add {gw}/24 dev {BRIDGE}"));
         if !sh("ip", &format!("link set {BRIDGE} up")) {
             error!("cannot bring up the bridge {BRIDGE}: pods will have no network (kib needs root and the `ip` command)");
@@ -5681,6 +5691,13 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn the_bridge_keeps_its_mac() {
+        assert_eq!(bridge_mac(None), "06:00:0a:5a:00:01");
+        assert_eq!(bridge_mac(Some("00:00:00:00:00:00\n")), "06:00:0a:5a:00:01");
+        assert_eq!(bridge_mac(Some("32:fb:05:fb:96:79\n")), "32:fb:05:fb:96:79");
+    }
 
     #[test]
     fn logs_are_where_kubelet_has_them() {
