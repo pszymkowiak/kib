@@ -4,9 +4,9 @@
 //!
 //! Literals (int, uint, double, string, bytes as strings, bool, null), lists and maps; member
 //! and index access; `! - * / % + - < <= > >= == != in && || ?:`; has(), size(), int(),
-//! string(), double(), type(); string methods (startsWith, endsWith, contains, matches as a
-//! substring or anchored literal, lowerAscii, upperAscii, trim, split, join); the macros all,
-//! exists, exists_one, map and filter.
+//! string(), double(), type(); string methods (startsWith, endsWith, contains, matches,
+//! lowerAscii, upperAscii, trim, split, join); the macros all, exists, exists_one, map and
+//! filter.
 use serde_json::{Map, Value};
 use std::collections::HashMap;
 
@@ -614,11 +614,15 @@ fn call(target: Option<&Expr>, f: &str, args: &[Expr], vars: &Vars) -> Result<Va
             Value::String(list.iter().map(|v| v.as_str().map(String::from).unwrap_or_else(|| v.to_string())).collect::<Vec<_>>().join(sep))
         }
         "matches" => {
-            // A regular expression's common shapes: anchors and a literal; else a substring test.
-            let (text, re) = (s0(recv.as_ref())?, s0(a.first())?);
-            let (start, end) = (re.starts_with('^'), re.ends_with('$'));
-            let lit = re.trim_start_matches('^').trim_end_matches('$');
-            Value::Bool(match (start, end) { (true, true) => text == lit, (true, false) => text.starts_with(lit), (false, true) => text.ends_with(lit), _ => text.contains(lit) })
+            // RE2's syntax, found anywhere unless anchored. A pattern that is none, or uses what
+            // this engine has not (\\p{..} classes), is an error: a policy fails closed, by default.
+            // Called as a function too: matches(text, pattern).
+            let (text, re) = match &recv {
+                Some(_) => (s0(recv.as_ref())?, s0(a.first())?),
+                None => (s0(a.first())?, s0(a.get(1))?),
+            };
+            let re = regex_lite::Regex::new(&re).map_err(|e| format!("error parsing regexp {re:?}: {e}"))?;
+            Value::Bool(re.is_match(&text))
         }
         _ => return Err(format!("undeclared reference to '{f}'")),
     })
@@ -801,6 +805,25 @@ mod tests {
 
     fn run(src: &str, vars: &Vars) -> Value {
         eval(&compile(src).unwrap(), vars).unwrap()
+    }
+
+    #[test]
+    fn matches_is_a_regular_expression() {
+        let vars = Vars::default();
+        for (src, want) in [
+            // What a substring or an anchored literal took for something else.
+            ("'registry.example.com/app:1.2'.matches('^registry[.]example[.]com/')", true), ("'registryXexample.com/app'.matches('^registry\\\\.example\\\\.com/')", false),
+            ("'web-1'.matches('^[a-z]+-[0-9]+$')", true), ("'web-one'.matches('^[a-z]+-[0-9]+$')", false),
+            ("'b'.matches('^(a|b)$')", true), ("'^a|b$'.matches('^(a|b)$')", false), ("'dev'.matches('dev|test')", true), ("'prod'.matches('dev|test')", false),
+            // Found anywhere, unless anchored; a pattern that is a plain text still is one.
+            ("'xaby'.matches('ab')", true), ("'xaby'.matches('^ab')", false), ("'anything'.matches('')", true), ("matches('v12', '^v[0-9]+$')", true),
+            ("'app:latest'.matches(':latest$')", true), ("'App'.matches('(?i)^app$')", true),
+        ] {
+            assert_eq!(run(src, &vars), Value::Bool(want), "{src}");
+        }
+        for src in ["'a'.matches('(')", "'a'.matches('[')", "'a'.matches('(?=a)')"] {
+            assert!(eval(&compile(src).unwrap(), &vars).unwrap_err().contains("error parsing regexp"), "{src}");
+        }
     }
 
     #[test]
