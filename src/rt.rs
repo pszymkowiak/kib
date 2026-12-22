@@ -2085,7 +2085,7 @@ impl Runner for Arc<Runtime> {
         }
         // The program only: its arguments may carry secrets.
         debug!("pod {key}: {container}: exec {}", cmd[0]);
-        Command::new(&self.runtime).args(["exec", "--cwd"]).arg(exec_dir(&sb.config(container))).arg(cid(&sb.uid, container)).args(cmd)
+        exec_command(&self.runtime, &sb.config(container), &cid(&sb.uid, container), cmd, None).map_err(|e| warn!("pod {key}: {container}: exec: {e}")).ok()?
             .stdin(if stdin { Stdio::piped() } else { Stdio::null() }).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().ok()
     }
 
@@ -2099,13 +2099,7 @@ impl Runner for Arc<Runtime> {
         let sock = console_socket();
         let listener = std::os::unix::net::UnixListener::bind(&sock).map_err(|e| format!("console socket: {e}"))?;
         let got = (|| {
-            // The container's environment, TERM added: crun's --env replaces the whole of it.
-            let cfg = sb.config(container);
-            let mut env: Vec<String> = cfg["process"]["env"].as_array().into_iter().flatten().filter_map(|v| v.as_str().map(String::from)).collect();
-            if !env.iter().any(|e| e.starts_with("TERM=")) {
-                env.push("TERM=xterm".into());
-            }
-            let mut child = Command::new(&self.runtime).args(["exec", "--tty", "--console-socket"]).arg(&sock).args(env.iter().flat_map(|e| ["--env", e.as_str()])).arg("--cwd").arg(exec_dir(&cfg)).arg(cid(&sb.uid, container)).args(cmd)
+            let mut child = exec_command(&self.runtime, &sb.config(container), &cid(&sb.uid, container), cmd, Some(&sock)).map_err(|e| format!("exec: {e}"))?
                 .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped()).spawn().map_err(|e| format!("{}: {e}", self.runtime))?;
             console(&listener, &mut child).map(|m| (child, m))
         })();
@@ -3178,15 +3172,60 @@ fn drain(s: &mut impl Read, deadline: Instant) {
 trait ReadWrite: Read + Write {}
 impl<T: Read + Write> ReadWrite for T {}
 
-/// The directory a command run in a container starts in: the container's own (crun's exec takes
-/// / when not told).
-fn exec_dir(config: &Value) -> String {
-    config["process"]["cwd"].as_str().unwrap_or("/").to_string()
+/// The OCI process of a command run later in a container of this `config`: its own process's
+/// user, environment and directory. As a user, not the capabilities kib's init was given to
+/// last through its start: the command has those its file gives, as the container's has. On a
+/// terminal (`tty`), TERM added.
+fn exec_process(config: &Value, cmd: &[String], tty: bool) -> Value {
+    let mut p = config["process"].clone();
+    p["args"] = json!(cmd);
+    p["terminal"] = json!(tty);
+    if p["cwd"].is_null() {
+        p["cwd"] = json!("/");
+    }
+    if let Some(caps) = p["capabilities"].as_object_mut() {
+        caps.remove("inheritable");
+        caps.remove("ambient");
+    }
+    if let Some(env) = p["env"].as_array_mut().filter(|env| tty && !env.iter().any(|e| s(e).starts_with("TERM="))) {
+        env.push(json!("TERM=xterm"));
+    }
+    p
 }
 
-/// Runs `cmd` inside a running container, from `dir`; its exit code and output.
-pub(crate) fn exec_in(runtime: &str, id: &str, dir: &str, cmd: &[String], timeout: Duration) -> Option<(i32, Vec<u8>)> {
-    let mut child = Command::new(runtime).args(["exec", "--cwd", dir]).arg(id).args(cmd).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().ok()?;
+/// The runtime's exec of `cmd` in the running container `id`, on a terminal sent to the socket
+/// `console` when there is one. The process is given in a file of its own, in memory, that only
+/// the runtime's process has: the environment may hold secrets.
+fn exec_command(runtime: &str, config: &Value, id: &str, cmd: &[String], console: Option<&Path>) -> std::io::Result<Command> {
+    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::os::unix::process::CommandExt;
+    if !config["process"].is_object() {
+        return Err(std::io::Error::other("the container's configuration cannot be read"));
+    }
+    let fd = unsafe { libc::memfd_create(c"kib-exec".as_ptr(), libc::MFD_CLOEXEC) };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let mut file = unsafe { fs::File::from_raw_fd(fd) };
+    file.write_all(exec_process(config, cmd, console.is_some()).to_string().as_bytes())?;
+    let mut run = Command::new(runtime);
+    run.arg("exec");
+    if let Some(socket) = console {
+        run.arg("--console-socket").arg(socket);
+    }
+    run.arg("--process").arg(format!("/proc/self/fd/{fd}")).arg(id);
+    unsafe {
+        run.pre_exec(move || match libc::fcntl(file.as_raw_fd(), libc::F_SETFD, 0) {
+            0 => Ok(()),
+            _ => Err(std::io::Error::last_os_error()),
+        });
+    }
+    Ok(run)
+}
+
+/// Runs `cmd` inside a running container of this `config`; its exit code and output.
+fn exec_in(runtime: &str, id: &str, config: &Value, cmd: &[String], timeout: Duration) -> Option<(i32, Vec<u8>)> {
+    let mut child = exec_command(runtime, config, id, cmd, None).ok()?.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().ok()?;
     let pid = child.id() as i32;
     lock(&WAITED).push(pid);
     let out = wait_for(&mut child, timeout);
@@ -3227,7 +3266,7 @@ fn wait_for(child: &mut std::process::Child, timeout: Duration) -> Option<(i32, 
 }
 
 fn exec(rt: &Runtime, sb: &Sandbox, name: &str, cmd: &[String], timeout: Duration) -> Option<(i32, Vec<u8>)> {
-    exec_in(&rt.runtime, &cid(&sb.uid, name), &exec_dir(&sb.config(name)), cmd, timeout)
+    exec_in(&rt.runtime, &cid(&sb.uid, name), &sb.config(name), cmd, timeout)
 }
 
 /// A postStart or preStop hook: exec, HTTP GET or sleep.
@@ -4139,8 +4178,9 @@ fn run_container(rt: &Runtime, pod: &Value, sb: &Sandbox, c: &Value, kind: Kind,
                 }
                 // A container run as a user: the capabilities it was given survive kib's init in
                 // between (its exec, as a user, would drop them; and with no_new_privs a binary's
-                // own capabilities cannot raise them back): inheritable and ambient too. Under
-                // runc, that the workload gets them, as runc execs it directly.
+                // own capabilities could not raise them back): inheritable and ambient too. The
+                // init's alone: it takes them out of both before the command (crate::init), and
+                // so does what is run in the container later (exec_process).
                 if b["process"]["user"]["uid"].as_u64().unwrap_or(0) != 0 {
                     let caps = b["process"]["capabilities"]["bounding"].clone();
                     b["process"]["capabilities"]["inheritable"] = caps.clone();
@@ -5491,8 +5531,19 @@ mod tests {
     /// the connection open after its Content-Length must not hold the probe.
     #[test]
     fn a_command_starts_in_the_containers_directory() {
-        assert_eq!(exec_dir(&json!({"process": {"cwd": "/app"}})), "/app");
-        assert_eq!(exec_dir(&Value::Null), "/");
+        let caps = json!({"bounding": ["CAP_CHOWN"], "effective": ["CAP_CHOWN"], "permitted": ["CAP_CHOWN"], "inheritable": ["CAP_CHOWN"], "ambient": ["CAP_CHOWN"]});
+        let config = json!({"process": {"cwd": "/app", "args": ["/.kib/init"], "user": {"uid": 1000}, "env": ["A=1"], "capabilities": caps, "noNewPrivileges": true}});
+        let p = exec_process(&config, &["ls".into(), "-l".into()], false);
+        assert_eq!((&p["cwd"], &p["args"], &p["user"]["uid"], &p["env"], &p["terminal"]), (&json!("/app"), &json!(["ls", "-l"]), &json!(1000), &json!(["A=1"]), &json!(false)));
+        assert_eq!(p["noNewPrivileges"], true);
+        // As the container's own command: not what its init holds for itself.
+        assert_eq!(p["capabilities"], json!({"bounding": ["CAP_CHOWN"], "effective": ["CAP_CHOWN"], "permitted": ["CAP_CHOWN"]}));
+        // On a terminal, TERM unless the container has its own.
+        assert_eq!(exec_process(&config, &["sh".into()], true)["env"], json!(["A=1", "TERM=xterm"]));
+        assert_eq!(exec_process(&json!({"process": {"env": ["TERM=vt100"]}}), &["sh".into()], true)["env"], json!(["TERM=vt100"]));
+        assert_eq!(exec_process(&json!({"process": {}}), &["sh".into()], false)["cwd"], "/");
+        // Nothing known of the container: not run as root for want of a user.
+        assert!(exec_command("crun", &Value::Null, "id", &["sh".into()], None).is_err());
     }
 
     #[test]
