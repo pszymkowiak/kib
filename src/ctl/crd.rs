@@ -3,47 +3,90 @@
 //! takes its objects with it first (the customresourcecleanup finalizer).
 use super::Ctl;
 use crate::obj::{self, s, Custom, Res};
+use crate::store::{Store, O};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
 
 pub const FINALIZER: &str = "customresourcecleanup.apiextensions.k8s.io";
 
-/// The table of custom kinds from the CRDs given: one entry per served version.
-pub fn table(crds: &[Value]) -> Vec<Res> {
+/// The CRDs as they were last read, by their keys, and the kinds of each (none once it is going).
+#[derive(Default)]
+pub struct Seen(BTreeMap<Arc<str>, (O, &'static [Res])>);
+
+impl Seen {
+    /// The CRDs that changed since the last time, parsed: only those are, out of the store's lock.
+    /// The table of custom kinds is set again from all of them.
+    pub fn refresh(&mut self, st: &Store) -> Vec<Value> {
+        let now: Vec<(Arc<str>, O)> = st.lock().list("customresourcedefinitions/").map(|(k, o)| (k.clone(), o.clone())).collect();
+        let changed = self.update(now);
+        obj::set_custom(self.0.values().flat_map(|(_, kinds)| kinds.iter().copied()).collect());
+        changed
+    }
+
+    fn update(&mut self, now: Vec<(Arc<str>, O)>) -> Vec<Value> {
+        let mut changed = Vec::new();
+        let mut before = std::mem::take(&mut self.0);
+        for (k, o) in now {
+            let kinds = match before.remove(&k) {
+                Some((was, kinds)) if Arc::ptr_eq(&was, &o) => kinds,
+                _ => {
+                    let crd = o.value();
+                    let kinds = if crd["metadata"]["deletionTimestamp"].is_null() { kinds_of(&crd["spec"]) } else { &[] };
+                    changed.push(crd);
+                    kinds
+                }
+            };
+            self.0.insert(k, (o, kinds));
+        }
+        changed
+    }
+}
+
+/// The kinds a CRD's spec defines, one per served version. They are never freed (a request may
+/// hold them for as long as it likes), so they are made once for a spec, whatever else changes:
+/// the CRD's status or labels, the other CRDs, or the CRD removed and installed again.
+fn kinds_of(spec: &Value) -> &'static [Res] {
+    static MADE: Mutex<BTreeMap<[u8; 32], &'static [Res]>> = Mutex::new(BTreeMap::new());
+    let id: [u8; 32] = Sha256::digest(spec.to_string()).into();
+    MADE.lock().unwrap_or_else(|e| e.into_inner()).entry(id).or_insert_with(|| Box::leak(table(spec).into_boxed_slice()))
+}
+
+/// One entry per served version.
+fn table(spec: &Value) -> Vec<Res> {
     let mut out = Vec::new();
-    for crd in crds {
-        let spec = &crd["spec"];
-        let group = s(&spec["group"]);
-        let plural = s(&spec["names"]["plural"]);
-        let kind = s(&spec["names"]["kind"]);
-        if group.is_empty() || plural.is_empty() || kind.is_empty() {
-            continue;
-        }
-        let leak = |x: &str| -> &'static str { Box::leak(x.to_string().into_boxed_str()) };
-        let short: Vec<&'static str> = spec["names"]["shortNames"].as_array().into_iter().flatten().map(|n| leak(s(n))).collect();
-        let short: &'static [&'static str] = Box::leak(short.into_boxed_slice());
-        let storage = spec["versions"].as_array().into_iter().flatten().find(|v| v["storage"] == true).map(|v| s(&v["name"]).to_string()).unwrap_or_default();
-        for v in spec["versions"].as_array().into_iter().flatten().filter(|v| v["served"] == true) {
-            let sub = &v["subresources"];
-            let custom: &'static Custom = Box::leak(Box::new(Custom {
-                store: format!("{plural}.{group}"),
-                schema: v["schema"]["openAPIV3Schema"].clone(),
-                storage: storage.clone(),
-                conversion: spec["conversion"].clone(),
-                versions: spec["versions"].as_array().map_or(0, Vec::len),
-            }));
-            out.push(Res {
-                group: leak(group),
-                version: leak(s(&v["name"])),
-                name: leak(plural),
-                kind: leak(kind),
-                namespaced: spec["scope"] != "Cluster",
-                short,
-                status: sub["status"].is_object(),
-                scale: sub["scale"].is_object(),
-                review: false,
-                custom: Some(custom),
-            });
-        }
+    let group = s(&spec["group"]);
+    let plural = s(&spec["names"]["plural"]);
+    let kind = s(&spec["names"]["kind"]);
+    if group.is_empty() || plural.is_empty() || kind.is_empty() {
+        return out;
+    }
+    let leak = |x: &str| -> &'static str { Box::leak(x.to_string().into_boxed_str()) };
+    let short: Vec<&'static str> = spec["names"]["shortNames"].as_array().into_iter().flatten().map(|n| leak(s(n))).collect();
+    let short: &'static [&'static str] = Box::leak(short.into_boxed_slice());
+    let storage = spec["versions"].as_array().into_iter().flatten().find(|v| v["storage"] == true).map(|v| s(&v["name"]).to_string()).unwrap_or_default();
+    for v in spec["versions"].as_array().into_iter().flatten().filter(|v| v["served"] == true) {
+        let sub = &v["subresources"];
+        let custom: &'static Custom = Box::leak(Box::new(Custom {
+            store: format!("{plural}.{group}"),
+            schema: v["schema"]["openAPIV3Schema"].clone(),
+            storage: storage.clone(),
+            conversion: spec["conversion"].clone(),
+            versions: spec["versions"].as_array().map_or(0, Vec::len),
+        }));
+        out.push(Res {
+            group: leak(group),
+            version: leak(s(&v["name"])),
+            name: leak(plural),
+            kind: leak(kind),
+            namespaced: spec["scope"] != "Cluster",
+            short,
+            status: sub["status"].is_object(),
+            scale: sub["scale"].is_object(),
+            review: false,
+            custom: Some(custom),
+        });
     }
     out
 }
@@ -103,10 +146,7 @@ pub fn admit(o: &mut Value) -> Result<(), String> {
 impl Ctl {
     /// A CRD changed: the custom kinds again, its status, or its cleanup when it is going.
     pub(super) fn crds_changed(&mut self) {
-        let crds: Vec<Value> = self.st.lock().list("customresourcedefinitions/").map(|(_, o)| o.value()).collect();
-        let live: Vec<Value> = crds.iter().filter(|c| c["metadata"]["deletionTimestamp"].is_null()).cloned().collect();
-        obj::set_custom(table(&live));
-        for crd in &crds {
+        for crd in &self.crds.refresh(&self.st) {
             let k = obj::key("customresourcedefinitions", "", s(&crd["metadata"]["name"]));
             if !crd["metadata"]["deletionTimestamp"].is_null() {
                 self.crd_cleanup(&k, crd);
@@ -160,5 +200,53 @@ impl Ctl {
                 }
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A CRD's kinds are made once for its spec: what they were before is never freed, and with
+    /// some operators' schemas each round over all of them was tens of megabytes.
+    #[test]
+    fn a_definition_seen_again_costs_nothing() {
+        let d = std::env::temp_dir().join(format!("kib-crd-{}", crate::util::hex(&crate::util::random(6))));
+        let st = Store::open(&d, None).unwrap();
+        let crd = |name: &str, more: &str| json!({"metadata": {"name": format!("{name}.t.example.com"), "labels": {"l": more}}, "spec": {"group": "t.example.com", "scope": "Namespaced",
+            "names": {"plural": name, "kind": "T"}, "versions": [{"name": "v1", "served": true, "storage": true, "schema": {"openAPIV3Schema": {"type": "object"}}}, {"name": "v2", "served": false}]}});
+        let put = |o: Value| st.write(|g| drop(g.put(&obj::key("customresourcedefinitions", "", s(&o["metadata"]["name"])), o))).unwrap();
+        let mut seen = Seen::default();
+        let mut look = || {
+            let now = st.lock().list("customresourcedefinitions/").map(|(k, o)| (k.clone(), o.clone())).collect();
+            let changed: Vec<String> = seen.update(now).iter().map(|c| s(&c["spec"]["names"]["plural"]).to_string()).collect();
+            let kinds: Vec<(&str, &str, *const Custom)> = seen.0.values().flat_map(|(_, k)| k.iter()).map(|r| (r.name, r.version, r.custom.unwrap() as *const Custom)).collect();
+            (changed, kinds)
+        };
+        put(crd("as", "1"));
+        put(crd("bs", "1"));
+        let (changed, first) = look();
+        assert_eq!(changed, ["as", "bs"]);
+        assert_eq!(first.iter().map(|k| (k.0, k.1)).collect::<Vec<_>>(), [("as", "v1"), ("bs", "v1")]);
+        assert_eq!(look(), (vec![], first.clone()));
+        // Its labels or its status: read again, the same kinds.
+        put(crd("as", "2"));
+        assert_eq!(look(), (vec!["as".to_string()], first.clone()));
+        // Its spec, of the same length even: its kinds alone are new.
+        let mut other = crd("as", "2");
+        other["spec"]["versions"][0]["name"] = json!("v3");
+        put(other);
+        let (changed, now) = look();
+        assert_eq!((changed, now[0].1, now[1]), (vec!["as".to_string()], "v3", first[1]));
+        // Going, it is served no more; installed again, it is what it was.
+        let mut going = crd("bs", "1");
+        going["metadata"]["deletionTimestamp"] = json!("2026-12-22T00:00:00Z");
+        put(going);
+        assert_eq!(look().1.len(), 1);
+        st.write(|g| g.del("customresourcedefinitions//bs.t.example.com")).unwrap();
+        assert_eq!(look().0.len(), 0);
+        put(crd("bs", "1"));
+        assert_eq!(look().1[1], first[1]);
+        std::fs::remove_dir_all(&d).unwrap();
     }
 }
