@@ -453,6 +453,18 @@ fn post_status(cfg: &Cfg, c: &mut Conn, runtime_version: &str, before: &Value) -
     Ok(node["status"]["conditions"].take())
 }
 
+/// The node's name: the one given, else the machine's; in lower case, as kubelet makes it. The
+/// name of a Node is a DNS one: a machine called ALEX (Windows' names are in capitals, and WSL
+/// takes them) would have its Node, and no CSINode.
+pub fn name_of(given: Option<&str>, hostname: &str) -> Result<String, String> {
+    let from = given.unwrap_or(hostname).trim();
+    let name = from.to_lowercase();
+    if !crate::obj::valid_name(&name, false) {
+        return Err(format!("the node's name \"{from}\" is not a valid one (lower case letters, digits, '-' and '.', a letter or a digit at both ends): give one with --name"));
+    }
+    Ok(name)
+}
+
 /// Registers the Node, or takes over an existing one; returns its pod network.
 fn register(cfg: &Cfg, c: &mut Conn, runtime_version: &str) -> Result<Option<String>, client::Failure> {
     let path = format!("/api/v1/nodes/{}", cfg.name);
@@ -1613,6 +1625,16 @@ fn serve_log(mut s: TcpStream, cfg: &Cfg, runner: &dyn Runner, peer: Option<(Str
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_node_is_named_in_lower_case() {
+        assert_eq!(name_of(None, "Alex\n").as_deref(), Ok("alex"));
+        assert_eq!(name_of(None, "DESKTOP-4F2K9QX").as_deref(), Ok("desktop-4f2k9qx"));
+        assert_eq!(name_of(Some("Node-1.Home.lan"), "Alex").as_deref(), Ok("node-1.home.lan"));
+        for bad in ["my_pc", "", "-a", "a b"] {
+            assert!(name_of(Some(bad), "alex").unwrap_err().contains("--name"), "{bad}");
+        }
+    }
 
     #[test]
     fn memory_available_leaves_out_the_page_cache() {

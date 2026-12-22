@@ -522,7 +522,7 @@ node_config() {
   [ -z "$ca" ] || set -- "$@" -e 's|^# ca-file:|ca-file:|'
   toon_node | sed "$@" | EXTRA=$extra after_dir | config "$ETC/node.toon"
   name=${KIB_NODE_NAME:-}
-  [ -n "$name" ] || name="$(hostname 2> /dev/null || cat /proc/sys/kernel/hostname) (the hostname)"
+  [ -n "$name" ] || name="$({ hostname 2> /dev/null || cat /proc/sys/kernel/hostname; } | tr '[:upper:]' '[:lower:]') (the hostname)"
   addr=${KIB_NODE_ADDRESS:-}
   [ -n "$addr" ] || addr="this host's address toward the server"
   note "node name: $name; address: $addr"
@@ -657,6 +657,35 @@ summary() {
 
 # --- uninstall -------------------------------------------------------------------------
 
+# The firewall rules kib-node made, and no other: its nat chains and what leads to them, the
+# masquerade of its pods' network (the bridge's, so before the bridge goes) and of the node's
+# loopback, and the rule that keeps others from the loopback once route_localnet is on.
+drop_rules() {
+  if ! has iptables || ! has iptables-save; then return 0; fi
+  net=
+  if has ip; then net=$(ip -4 -o addr show dev kib0 2> /dev/null | awk '{ sub(/\.[0-9]+\/24$/, ".0/24", $4); print $4; exit }'); fi
+  iptables-save -t nat 2> /dev/null | awk -v net="$net" '
+    /^-A [A-Z]+ .*-j KIB-(SERVICES|DNS|HOSTPORTS)$/ ||
+    $0 == "-A POSTROUTING -s 127.0.0.0/8 ! -d 127.0.0.0/8 -j MASQUERADE" ||
+    (net != "" && $1 == "-A" && $2 == "POSTROUTING" && $3 == "-s" && $4 == net && $5 == "!" && $6 == "-d" && $8 == "-j" && $9 == "MASQUERADE" && NF == 9) {
+      sub(/^-A/, "-D"); print }' | while read -r rule; do
+    # shellcheck disable=SC2086 # a rule is words
+    run iptables -t nat $rule || true
+  done
+  for c in KIB-SERVICES KIB-DNS KIB-HOSTPORTS; do
+    iptables -t nat -S "$c" > /dev/null 2>&1 || continue
+    run iptables -t nat -F "$c" || true
+    run iptables -t nat -X "$c" || true
+  done
+  if iptables -t filter -C INPUT ! -i lo -d 127.0.0.0/8 ! -s 127.0.0.0/8 -m conntrack ! --ctstate RELATED,ESTABLISHED,DNAT -j DROP 2> /dev/null; then
+    # kube-proxy wants route_localnet too, and has its own such rule.
+    if ! iptables-save -t nat 2> /dev/null | grep -q '^:KUBE-'; then
+      run sh -c 'echo 0 > /proc/sys/net/ipv4/conf/all/route_localnet' || true
+    fi
+    run iptables -t filter -D INPUT ! -i lo -d 127.0.0.0/8 ! -s 127.0.0.0/8 -m conntrack ! --ctstate RELATED,ESTABLISHED,DNAT -j DROP || true
+  fi
+}
+
 uninstall() {
   say "Uninstall kib"
   if [ "$SYSTEMD" = 1 ]; then
@@ -692,6 +721,7 @@ uninstall() {
         run rm -rf "$STATE"
       fi
     fi
+    drop_rules
     # The pods' network namespaces (kib<N>, their veths with them) and the bridge.
     if has ip; then
       for ns in $(ip netns list 2> /dev/null | awk '$1 ~ /^kib[0-9]+$/ { print $1 }'); do
@@ -701,7 +731,6 @@ uninstall() {
         run ip link delete "$l" || true
       done
     fi
-    note "the iptables nat chains KIB-SERVICES, KIB-DNS and KIB-HOSTPORTS stay until reboot"
   else
     if [ -n "$pods" ]; then
       warn "$(echo "$pods" | wc -l | tr -d ' ') pod containers of kib still run (crun list); KIB_PURGE=1 stops them"

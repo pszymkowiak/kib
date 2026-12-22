@@ -51,7 +51,7 @@ Kubernetes v1.37.3, your kubectl and Helm charts work unchanged (ten popular one
 
 ## Quick start
 
-Linux, with cgroup v2 and overlayfs. One line installs kib as a service, control plane and
+Linux, with cgroup v2 and overlayfs (on Windows, in WSL 2: [docs/install.md](docs/install.md#windows)). One line installs kib as a service, control plane and
 node on this host: the latest release, its signature and checksum verified, `crun`,
 `iproute2` and `iptables` from the distribution, the systemd units started
 ([docs/install.md](docs/install.md): joining nodes, TLS, uninstall):
