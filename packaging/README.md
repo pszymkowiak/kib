@@ -47,7 +47,7 @@ mounts and crun, so those modules build only for Linux (`#[cfg(target_os = "linu
 in `src/main.rs`); on macOS the commands say they need Linux and exit 1. What is left
 is the client (`kib tui`, `kib apply`, `kib convert`, `kib version`) and the control
 plane (`kib server`: API, store, scheduler, controllers), built natively on a
-`macos-14` runner for both architectures and signed ad hoc. On Linux nothing changes.
+`macos-15` runner for both architectures and signed ad hoc. On Linux nothing changes.
 CI's `macos` job builds and runs it on every push. From Linux, without an Apple
 toolchain, `cargo check --release --target aarch64-apple-darwin` (or `x86_64-apple-darwin`)
 works once `CC_<target>` names a stand-in compiler for the C code of ring and mimalloc

@@ -69,7 +69,7 @@ jobs:
   # The node needs Linux; on macOS kib is the client and the control plane. Built natively,
   # then a server on loopback, a ConfigMap applied and read back, and the node refused.
   macos:
-    runs-on: macos-14
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
