@@ -36,8 +36,8 @@ DNF 5 (Fedora 41 and later), whose `config-manager` takes a subcommand:
     sudo dnf config-manager addrepo --from-repofile=https://<owner>.github.io/kib/rpm/kib.repo
     sudo dnf install kib
 
-The APT and YUM repositories and the Homebrew tap exist once the workflow has run with the
-secrets below; without them a release has the binaries and the packages only.
+The APT and YUM repositories are served since 0.5.65. The Homebrew tap exists once the workflow has
+run with its secret below.
 
 Secrets the workflow needs (each step is skipped without its secret): `GPG_PRIVATE_KEY` and
 `GPG_PASSPHRASE` to sign the repositories, `HOMEBREW_TAP_TOKEN` to push the formula.

@@ -10,8 +10,8 @@
 **Kubernetes for your homelab and small clusters, in one static binary.** The same API
 (kubectl, Helm, operators all work), without the stack of components and the memory they eat.
 
-One static binary for x86-64 Linux (8 MB at 0.5.65, against 133 MB for kubelet, containerd
-and its shim; arm64 builds from source) · Kubernetes v1.37.3 conformance: **462 of 462** tests
+One static binary for Linux, x86-64 and arm64 (8 MB at 0.5.65, against 133 MB for kubelet,
+containerd and its shim) · Kubernetes v1.37.3 conformance: **462 of 462** tests
 passed · runs a whole cluster, or joins your kubeadm cluster in place of kubelet and containerd · Apache-2.0.
 
 <p align="center">
@@ -63,7 +63,7 @@ sudo kubectl --kubeconfig /etc/kib/admin.kubeconfig get nodes
 
 Or by hand, as root; the state directory must not be on an overlayfs (as `/tmp` is inside
 most containers). The binary, from the [latest release](https://github.com/pszymkowiak/kib/releases)
-(x86-64 Linux):
+(here for x86-64; on arm64, `linux-arm64`):
 
 ```sh
 VERSION=0.5.65
@@ -91,9 +91,24 @@ sharing the state by Raft ([docs/cluster.md](docs/cluster.md)). A real cluster, 
 a token, systemd units, nodes joining it: [docs/running.md](docs/running.md). `kib` with no
 arguments prints every command and option.
 
-Packages (`.deb`, `.rpm`, `.apk`, Arch), the arm64 binary, the APT and YUM repositories and the
-Homebrew tap are made by the release workflow ([packaging/README.md](packaging/README.md));
-the releases since 0.5.35 were built without it and carry the x86-64 binary only.
+Or as a package, x86-64 or arm64, from kib's signed repositories, updated with the rest of the
+system:
+
+```sh
+# Debian, Ubuntu
+curl -fsSL https://pszymkowiak.github.io/kib/kib.gpg | sudo gpg --dearmor -o /usr/share/keyrings/kib.gpg
+echo "deb [signed-by=/usr/share/keyrings/kib.gpg] https://pszymkowiak.github.io/kib/apt stable main" | sudo tee /etc/apt/sources.list.d/kib.list
+sudo apt update && sudo apt install kib
+# Fedora 41 and later (RHEL, Rocky, Alma: packaging/README.md)
+sudo dnf config-manager addrepo --from-repofile=https://pszymkowiak.github.io/kib/rpm/kib.repo
+sudo dnf install kib
+# then, the control plane and a node on this machine
+sudo systemctl enable --now kib-server kib-node
+```
+
+The [release](https://github.com/pszymkowiak/kib/releases) also has `.apk` and Arch packages, and
+kib for macOS: its client commands and the control plane, as the node needs Linux
+([packaging/README.md](packaging/README.md)).
 
 ## Works with your Kubernetes
 
