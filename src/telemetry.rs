@@ -19,9 +19,13 @@ use std::sync::atomic::{AtomicI64, AtomicU64, AtomicU8, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
-/// The PostHog project's key. Empty until the project exists: nothing is sent while it is
-/// (a key given by `telemetry-key` in the configuration, for testing, stands in for it).
-pub const KEY: &str = "";
+/// The PostHog project's key, given at build time (KIB_TELEMETRY_KEY, a secret of the release
+/// workflow): it is not in the source. Without it the build sends nothing; `telemetry-key` in
+/// the configuration, for testing, stands in for it.
+pub const KEY: &str = match option_env!("KIB_TELEMETRY_KEY") {
+    Some(key) => key,
+    None => "",
+};
 /// PostHog's capture endpoint (US cloud).
 pub const ENDPOINT: &str = "https://us.i.posthog.com/i/v0/e/";
 pub const DOC: &str = "https://github.com/pszymkowiak/kib/blob/main/TELEMETRY.md";
