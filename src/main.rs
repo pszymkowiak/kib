@@ -198,10 +198,11 @@ kib node              a node: runs the pods the scheduler binds to it
 
 kib serve             server and node in one process, on one host: the options of both
 
-kib telemetry show|on|off  the anonymous usage report kib sends once a day (on by default;
-                      TELEMETRY.md lists every field): show prints it as it would go now;
-                      on/off write `telemetry:` into --config FILE (default: those of
-                      /etc/kib/kib.toon and /etc/kib/node.toon that exist)
+kib telemetry off|on|show  the anonymous usage report kib sends once a day (on by default;
+                      TELEMETRY.md lists every field). off stops it, at once and for good: for
+                      your commands and clusters, and (with sudo) for kib's services here, in
+                      /etc/kib/*.toon; or in --config FILE alone. on: sends it again. show:
+                      prints it as it would go now
   --telemetry off     (or `telemetry: off` in the configuration, DO_NOT_TRACK=1 or
                       KIB_TELEMETRY=0 in the environment) sends nothing
   --telemetry-endpoint URL, --telemetry-key K  where reports go, and the PostHog project
@@ -555,22 +556,30 @@ fn telemetry_command(a: &Args, tel: &telemetry::Settings) {
             print!("{}", telemetry::show(&dir, tel));
         }
         sub @ ("on" | "off") => {
+            // Without --config: this user's commands and clusters, and kib's services here.
             let files: Vec<String> = match a.given("--config") {
                 Some(f) => vec![f],
-                None => telemetry::CONFIGS.iter().filter(|f| std::path::Path::new(f).exists()).map(|f| f.to_string()).collect(),
+                None => {
+                    cluster::keep_telemetry(sub == "off").unwrap_or_else(|e| die(e));
+                    println!("telemetry: {sub}, for your commands and your clusters");
+                    telemetry::CONFIGS.iter().filter(|f| std::path::Path::new(f).exists()).map(|f| f.to_string()).collect()
+                }
             };
-            if files.is_empty() {
-                die(format!("no configuration file known (none given by --config, no {}): add `telemetry: {sub}` to the one kib runs with, \
-                    or run it with --telemetry {sub}{}", telemetry::CONFIGS.join(" nor "), if sub == "off" { ", or with DO_NOT_TRACK=1 or KIB_TELEMETRY=0 in its environment" } else { "" }));
-            }
             for f in &files {
-                let text = std::fs::read_to_string(f).unwrap_or_else(|e| die(format!("{f}: {e}")));
-                std::fs::write(f, telemetry::set_in_config(&text, sub == "on")).unwrap_or_else(|e| die(format!("{f}: {e}")));
-                println!("{f}: telemetry: {sub}");
+                let written = std::fs::read_to_string(f).and_then(|text| std::fs::write(f, telemetry::set_in_config(&text, sub == "on")));
+                match written {
+                    Ok(()) => println!("telemetry: {sub}, in {f}"),
+                    Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => die(format!("{f}: {e}; for kib's services on this machine: sudo kib telemetry {sub}")),
+                    Err(e) => die(format!("{f}: {e}")),
+                }
             }
-            println!("Restart kib for it to take effect (systemctl restart kib-server kib-node).");
-            if sub == "on" && !tel.why.is_empty() && !tel.why.starts_with("set off") {
-                println!("Still off here: {}.", tel.why);
+            if sub == "off" {
+                println!("Nothing more is sent, by a kib already running included.");
+            } else {
+                println!("A kib started while it was off needs a restart (systemctl restart kib-server kib-node).");
+                if tel.why.contains(" is set") {
+                    println!("Still off here: {}.", tel.why);
+                }
             }
         }
         other => die(format!("kib telemetry {other}: show, on or off")),
@@ -633,17 +642,19 @@ fn main() {
     telemetry::feature("config_format", serde_json::json!(config_format));
     if let Some(f) = config {
         let text = std::fs::read_to_string(&f).unwrap_or_else(|e| die(format!("{f}: {e}")));
-        let cfg = toon::parse(&text).unwrap_or_else(|e| die(format!("{f}: {e}")));
-        let Some(obj) = cfg.as_object() else { die(format!("{f}: the configuration must be an object")) };
+        let mut cfg = toon::parse(&text).unwrap_or_else(|e| die(format!("{f}: {e}")));
+        let Some(obj) = cfg.as_object_mut() else { die(format!("{f}: the configuration must be an object")) };
+        telemetry::config_file(&f);
+        // `telemetry: true` and `false` say on and off: a boolean becomes a flag without a value, or none.
+        if let Some(b) = obj.get("telemetry").and_then(serde_json::Value::as_bool) {
+            obj.insert("telemetry".into(), serde_json::json!(if b { "on" } else { "off" }));
+        }
         log_cfg = obj.get("log").cloned();
         a.0.extend(config_flags(obj, ""));
-        // `telemetry: false` stands for no flag at all, like every false; it means off.
-        if obj.get("telemetry") == Some(&serde_json::Value::Bool(false)) {
-            a.0.extend(["--telemetry".to_string(), "off".to_string()]);
-        }
     }
     log::init(log_cfg.as_ref());
-    let tel = telemetry::settings(a.given("--telemetry").as_deref(), a.given("--telemetry-key").as_deref(), a.given("--telemetry-endpoint").as_deref(), &|k| std::env::var(k).ok());
+    let tel = telemetry::settings(a.given("--telemetry").as_deref(), a.given("--telemetry-key").as_deref(), a.given("--telemetry-endpoint").as_deref(), &|k| std::env::var(k).ok())
+        .unless(telemetry::kept_off());
     let dir = PathBuf::from(a.flag("--dir", "/var/lib/kib"));
     if matches!(cmd.as_str(), "apply" | "convert" | "tui" | "pull" | "version") {
         telemetry::client(&cmd, telemetry::client_dir(a.given("--dir").as_deref()), tel.clone());

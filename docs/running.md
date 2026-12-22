@@ -33,7 +33,8 @@ On macOS, kib builds (`cargo build --release`) with the client tools (`kib tui`,
 (`kib server`, for Linux nodes to join); `kib node`, `kib serve` and `kib pull` need
 Linux and say so. Or `brew install pszymkowiak/tap/kib`, on macOS and Linux.
 
-kib sends an anonymous usage report once a day, and one event the first time a cluster reaches a milestone (first pod running, first Deployment, ...), with no names, images, addresses or contents; [TELEMETRY.md](../TELEMETRY.md) lists every field and how to turn it off (`telemetry: off`).
+kib sends an anonymous usage report once a day: nothing you named, no private image, no address, no content.
+`kib telemetry off` stops it; [TELEMETRY.md](../TELEMETRY.md) lists every field.
 
 kib updates itself once a day (on by default; `auto-update: off` in its configuration turns it
 off) to releases signed with the release key, restarting with its pods kept and rolling back

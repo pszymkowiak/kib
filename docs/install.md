@@ -49,7 +49,9 @@ curl -fsSL https://raw.githubusercontent.com/pszymkowiak/kib/main/install.sh | s
    `KIB_NO_START=1` or systemd does not run (then it prints the commands to run).
 7. Writes `/etc/kib/admin.kubeconfig` (mode 600) for this host's API.
 
-Nothing is sent anywhere but the requests to GitHub for the release.
+The script sends nothing anywhere but the requests to GitHub for the release. kib itself sends anonymous
+usage statistics once a day ([TELEMETRY.md](../TELEMETRY.md)): `sudo kib telemetry off` stops them, and
+`KIB_TELEMETRY=off` in the script's environment does it before the first start.
 
 ## Settings
 

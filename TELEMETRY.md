@@ -3,23 +3,45 @@
 kib sends an anonymous usage report once a day. It tells us which versions,
 systems and features are in use, how big clusters get and what fails most,
 so that work goes where it matters. It is **on by default** and off with one
-line. The rule it follows: **usage, never content**. Nothing a user named,
+command, `kib telemetry off`. The rule it follows: **usage, never content**. Nothing a user named,
 wrote or runs is sent: every name and value in a report comes from a fixed list
 in kib's source ([src/telemetry.rs](src/telemetry.rs)), and anything else is
 dropped or sent as `other`.
 
+## In short
+
+| In the report | Never in it |
+|---|---|
+| kib's version, its role, how it was installed and started | your name, account, e-mail, organization |
+| the system: distribution and version, kernel, init, libc, swap, cgroups, security modules | the machine's name, serial numbers, machine id, exact models |
+| the machine's kind: virtual, server, laptop, board; CPU threads, memory and disk in ranges; GPU vendor; the kind of link and its speed | IP and MAC addresses, interface names, domains, the time zone, the language, the country |
+| the cluster's size in ranges, the kinds of objects and features in use | names of objects, namespaces, nodes, users, labels' values |
+| well-known public projects and images, from a list (`cert-manager`, `nginx`) | private images, registries and CRDs: only counted |
+| counts of requests, starts, restarts and errors; durations | logs, error messages, secrets, environment variables, file paths, any content |
+
+`kib telemetry show` prints the report itself, before it goes. [Every field](#installation-and-system)
+is below, with an example and what it is for.
+
 ## Turning it off
 
-Any one of these:
+```sh
+kib telemetry off         # your commands (kib apply, kib tui...) and your clusters (kib cluster create)
+sudo kib telemetry off    # and kib's services on this machine, for all its users
+```
 
-- `telemetry: off` in kib's configuration (`/etc/kib/kib.toon`,
-  `/etc/kib/node.toon`, or the file given to `--config`); the packaged files
+It holds for good, and a kib already running stops too: it looks before each report.
+`kib telemetry on` undoes it. An off wins wherever it is said:
+
+- `telemetry: off` in kib's configuration (`/etc/kib/kib.toon`, `/etc/kib/node.toon`, or the
+  file given to `--config`): what the command writes for the services; the packaged files
   carry the line, commented out
-- `kib telemetry off`: writes that line into the packaged files that exist, or
-  into `--config FILE`; restart kib after (`kib telemetry on` undoes it)
+- `~/.local/state/kib/telemetry`, holding `off`: what it writes for you; and
+  `/etc/kib/telemetry` in the containers of your clusters
 - `--telemetry off` on the command line
-- `DO_NOT_TRACK=1` or `KIB_TELEMETRY=0` in kib's environment (they win over
-  the configuration)
+- `DO_NOT_TRACK=1` or `KIB_TELEMETRY=0` in kib's environment
+
+To have it off before kib first starts: `KIB_TELEMETRY=off` or `DO_NOT_TRACK=1` in the
+environment of `install.sh`, or the command, between installing a package and starting it.
 
 `kib telemetry show` prints whether it is on and the exact JSON a report would
 carry now, counters so far included (a running daemon refreshes it every 5
@@ -52,18 +74,36 @@ of the pods looked at, rounded to 10; `1` means some, under 5%.
 | `distinct_id` | a random id made at the first start, kept in `<dir>/telemetry-id`; delete the file for a new one | to count installations, not people |
 | `kib_version` | `0.5.39` | which versions run, when to drop old ones |
 | `role` | `server`, `node`, `serve` or `client` (the `kib` commands) | how kib is deployed |
-| `os`, `arch` | `linux`, `x86_64` | which builds to ship |
-| `os_id` | the distribution's id from `/etc/os-release` if well known (`debian`, `ubuntu`, ...), else `other` | which distributions to test on |
-| `os_version` | `13`: the major number of `VERSION_ID`, for a well-known distribution only | which releases to test on |
+| `os`, `arch` | `linux` or `macos`, `x86_64` or `aarch64` | which builds to ship |
+| `os_id` | the distribution's id from `/etc/os-release` if well known (`debian`, `ubuntu`, ...), `macos`, else `other` | which distributions to test on |
+| `os_version` | `13`, `24.04`: the major and minor numbers of `VERSION_ID`, for a well-known distribution only; macOS's | which releases to test on |
 | `kernel` | `6.12` (major.minor only) | kernel features kib can rely on |
-| `cpus`, `memory` | `8`, `16-64GB` | the hardware kib runs on |
+| `cpu_threads`, `memory` | `5-8`, `16-64GB`: ranges | the hardware kib runs on |
 | `environment.virtualization` | `none` (bare metal), `kvm`, `vmware`, `microsoft` (Hyper-V), `xen`, `oracle` (VirtualBox), `amazon`, `google`, `parallels`, `vm_other`, `wsl`, `docker`, `podman`, `lxc`, `systemd-nspawn`, `kubernetes`, `container_other`: from `/run/systemd/container`, PID 1's `container=`, `/.dockerenv`, the kernel release and the DMI vendor strings (never sent) | where kib runs, which to test |
 | `environment.cloud` | `aws`, `gcp`, `azure`, `hetzner`, `ovh`, `scaleway`, `digitalocean`, `linode`, `vultr`, `oracle`, `alibaba`, `exoscale`, `upcloud`, `openstack`, `qemu` (a QEMU machine of no known cloud: Proxmox, libvirt), `none`, `unknown`: matched in the DMI strings | which clouds matter |
 | `environment.cgroup` | `v2`, `v1`, `none` | whether cgroup v1 still matters |
 | `environment.filesystem` | the filesystem of kib's directory: `ext4` (also ext2/3), `xfs`, `btrfs`, `zfs`, `overlay`, `tmpfs`, `f2fs`, `nfs`, `9p`, `other` | storage behaviour to test |
-| `environment.cpu_vendor` | `intel`, `amd`, `hygon`, `arm`, `riscv`, `other` | builds and tuning |
+| `environment.cpu_vendor` | `intel`, `amd`, `hygon`, `arm`, `apple`, `riscv`, `other` | builds and tuning |
+| `environment.init` | `systemd`, `openrc`, `runit`, `s6`, `launchd`, `other` | which services to ship |
+| `environment.libc` | `glibc`, `musl`, `none` (an image with neither) | which builds to ship |
+| `environment.kernel_flavor` | whose kernel, by the words of its release: `generic` (Ubuntu's), `debian`, `rhel`, `fedora`, `arch`, `suse`, `amazon`, `cloud`, `azure`, `aws`, `gcp`, `oracle`, `kvm`, `virt`, `proxmox`, `raspberry_pi`, `tegra`, `wsl`, `rt`, `lowlatency`, `lts`, `hardened`, `zen`, `talos`, `flatcar`, `other` | which kernels to test |
+| `environment.page_size_kb` | `4`, `16`, `64` | Arm kernels with large pages |
+| `environment.swap` | `none`, `zram`, `disk` | memory behaviour |
+| `environment.cgroup_controllers` | those of `cpu`, `cpuset`, `hugetlb`, `io`, `memory`, `pids` that are on | limits kib can set |
+| `environment.security_modules` | those of `apparmor`, `bpf`, `landlock`, `selinux`, `smack`, `tomoyo` that are on | confinement to support |
+| `environment.selinux` | `enforcing`, `permissive`, `off` | the same |
 | `environment.install_method` | `deb`, `rpm`, `apk` (`/usr/bin/kib` and the package database knows kib), `brew`, `container`, `install_sh` (`/usr/local/bin/kib`), `binary` (anywhere else) | which packages to keep |
 | `environment.launcher` | `cluster_create` (`KIB_CLUSTER_CREATED` is set in kib's environment, as `kib cluster create` is to set it), `systemd` (`INVOCATION_ID` is set), `container`, `shell` | how kib is started |
+| `hardware.machine` | `virtual`, `server`, `desktop`, `laptop`, `mini_pc`, `board`, `embedded`, `mac`, `unknown`: by the chassis type | what people run kib on |
+| `hardware.board` | a single-board computer's family: `raspberry_pi_5`, `raspberry_pi_4`, `raspberry_pi_3`, `raspberry_pi_other`, `orange_pi`, `banana_pi`, `nanopi`, `radxa`, `odroid`, `jetson`, `khadas`, `pine64`, `turing`, `visionfive`, `other`, `none` | which boards to test |
+| `hardware.cpu_level` | `x86-64-v1` to `x86-64-v4`, `armv8.0`, `armv8.1+`, `unknown` | what a build may ask of the CPU |
+| `hardware.numa_nodes` | `1`, `2`, `3-4`, ... | large machines |
+| `hardware.disk` | the kind of disk under kib's directory: `nvme`, `ssd`, `hdd`, `sd_emmc`, `virtual`, `network`, `other`, `unknown` | the store's speed, wear |
+| `hardware.disk_size`, `disk_used_percent` | `512GB-2TB` (a range), `40` (rounded to 10; `1` is under 5%) | room for images |
+| `hardware.gpu_vendors` | `["nvidia"]`: of `nvidia`, `amd`, `intel`, `other` | device work |
+| `hardware.network` | how the default route leaves: `ethernet`, `wifi`, `bond`, `bridge`, `vlan`, `tunnel`, `virtual`, `none` | networks to test |
+| `hardware.link_speed` | `<1G`, `1G`, `2.5G`, `5G`, `10G`, `25G`, `40G+`, `unknown` | image pulls |
+| `hardware.ip_families` | `ipv4`, `dual`, `ipv6`, `none`: never an address | IPv6 work |
 | `process.rss` | kib's memory in a range (`50-100MB`) | kib's footprint |
 | `process.cpu_percent` | `1.4`: kib's average CPU since it started | kib's cost |
 | `process.uptime_hours` | `72` | stability |
@@ -96,6 +136,9 @@ of the pods looked at, rounded to 10; `1` means some, under 5%.
 | `cluster.ecosystem.custom_crd_groups` | a range: the other API groups (never named) | how much is custom |
 | `cluster.gpus` | `nvidia`, `amd`, `intel`: ranges of the GPUs nodes offer (`nvidia.com/gpu`, `amd.com/gpu`, `gpu.intel.com/*`) | device work |
 | `cluster.node_runtimes` | `crun`, `runc`, `containerd`, `cri-o`, `docker`, `kib-sim`, `youki`, `other`: ranges of the nodes' container runtimes (kubelets joined to kib included) | mixed clusters |
+| `cluster.node_architectures` | `amd64`, `arm64`, `arm`, `riscv64`, `other`: ranges of nodes | mixed clusters |
+| `cluster.node_systems` | `{"debian": "1-10"}`: ranges of nodes by well-known distribution, else `other` | mixed clusters |
+| `cluster.cpu_threads`, `cluster.memory` | `33-64`, `64-256GB`: the nodes' sum, in ranges | how big clusters get |
 | `cluster.pods_looked_at` | a range: the pods the next fields come from (all, or at most 5000 spread over all) | to read them |
 | `cluster.pod_features_percent.*` | shares of pods with: `liveness_probe`, `readiness_probe`, `startup_probe`, `requests`, `limits`, `run_as_non_root`, `privileged`, `capabilities_added`, `read_only_root_fs`, `host_network`, `host_pid`, `host_ipc`, `host_path`, `init_containers`, `native_sidecars`, `ephemeral_containers`, `node_affinity`, `pod_affinity`, `pod_anti_affinity`, `topology_spread`, `node_selector`, `tolerations` (but not-ready/unreachable, which every pod gets), `priority_class`, `runtime_class`, `user_namespaces`, `resource_claims`, `scheduling_gates`, `owned` (made by a controller) | which pod features to keep, improve or drop |
 | `cluster.probe_types` | `http`, `tcp`, `exec`, `grpc`: ranges of probes | probe work |
@@ -159,7 +202,7 @@ event's properties are only `milestone`, `kib_version`, `role`,
 
 | Field | Example | Why |
 |---|---|---|
-| `$process_person_profile: false`, `$geoip_disable: true`, `$ip: null` | PostHog settings, in every event | no person profile, no location, no IP kept |
+| `$process_person_profile: false`, `$geoip_disable: true`, `$ip: "0.0.0.0"` | PostHog settings, in every event | no person profile, no location, and an address of nobody in place of yours |
 
 A full sample, the `kib_install` report of `kib serve --simulate` after
 `hack/telemetry-e2e.sh` applied a Deployment, a Pod, a Service, a Helm
@@ -168,14 +211,15 @@ release and two CRDs (`KEEP=FILE hack/telemetry-e2e.sh` writes it):
 ```json
 {
   "api_key": "phc_...",
-  "distinct_id": "e49671b6-3b66-8dcc-ab31-979974ca30c6",
+  "distinct_id": "2078adcb-2784-f44a-7757-d317a5f84e11",
   "event": "kib_install",
   "properties": {
     "$geoip_disable": true,
-    "$ip": null,
+    "$ip": "0.0.0.0",
     "$process_person_profile": false,
     "arch": "x86_64",
     "cluster": {
+      "cpu_threads": "513+",
       "crds": "1-10",
       "csi_drivers": [],
       "ecosystem": {
@@ -212,7 +256,15 @@ release and two CRDs (`KEEP=FILE hack/telemetry-e2e.sh` writes it):
           "registry_k8s": "0"
         }
       },
+      "memory": "1TB+",
       "namespaces": "1-10",
+      "node_architectures": {
+        "amd64": "1-10",
+        "arm": "0",
+        "arm64": "0",
+        "other": "0",
+        "riscv64": "0"
+      },
       "node_runtimes": {
         "containerd": "0",
         "cri-o": "0",
@@ -222,6 +274,9 @@ release and two CRDs (`KEEP=FILE hack/telemetry-e2e.sh` writes it):
         "other": "0",
         "runc": "0",
         "youki": "0"
+      },
+      "node_systems": {
+        "ubuntu": "1-10"
       },
       "nodes": "1-10",
       "pod_features_percent": {
@@ -358,14 +413,29 @@ release and two CRDs (`KEEP=FILE hack/telemetry-e2e.sh` writes it):
         "validatingwebhooks": "0"
       }
     },
-    "cpus": 16,
+    "cpu_threads": "9-16",
     "environment": {
       "cgroup": "v2",
+      "cgroup_controllers": [
+        "cpu",
+        "cpuset",
+        "hugetlb",
+        "io",
+        "memory",
+        "pids"
+      ],
       "cloud": "unknown",
       "cpu_vendor": "amd",
       "filesystem": "tmpfs",
+      "init": "systemd",
       "install_method": "binary",
+      "kernel_flavor": "wsl",
       "launcher": "shell",
+      "libc": "glibc",
+      "page_size_kb": 4,
+      "security_modules": [],
+      "selinux": "off",
+      "swap": "disk",
       "virtualization": "wsl"
     },
     "features": {
@@ -385,8 +455,23 @@ release and two CRDs (`KEEP=FILE hack/telemetry-e2e.sh` writes it):
       "tls": false,
       "userns_range": false
     },
+    "hardware": {
+      "board": "none",
+      "cpu_level": "x86-64-v4",
+      "disk": "unknown",
+      "disk_size": "<32GB",
+      "disk_used_percent": 30,
+      "gpu_vendors": [
+        "other"
+      ],
+      "ip_families": "ipv4",
+      "link_speed": "10G",
+      "machine": "virtual",
+      "network": "ethernet",
+      "numa_nodes": "1"
+    },
     "kernel": "6.18",
-    "kib_version": "0.5.38",
+    "kib_version": "0.5.66",
     "lifecycle": {
       "days_since_first_pod": null,
       "days_since_install": 0,
@@ -395,10 +480,10 @@ release and two CRDs (`KEEP=FILE hack/telemetry-e2e.sh` writes it):
     "memory": "16-64GB",
     "os": "linux",
     "os_id": "ubuntu",
-    "os_version": "26",
+    "os_version": "26.04",
     "period_hours": 0,
     "process": {
-      "cpu_percent": 0.3,
+      "cpu_percent": 0.7,
       "rss": "<50MB",
       "uptime_hours": 0
     },
@@ -413,7 +498,7 @@ release and two CRDs (`KEEP=FILE hack/telemetry-e2e.sh` writes it):
           "p99": 1
         },
         "GET": {
-          "count": 13,
+          "count": 14,
           "p50": 1,
           "p95": 1,
           "p99": 1
@@ -427,14 +512,14 @@ release and two CRDs (`KEEP=FILE hack/telemetry-e2e.sh` writes it):
         "PATCH": {
           "count": 6,
           "p50": 1,
-          "p95": 1,
-          "p99": 1
+          "p95": 10,
+          "p99": 10
         },
         "POST": {
           "count": 2,
           "p50": 1,
-          "p95": 1,
-          "p99": 1
+          "p95": 5,
+          "p99": 5
         }
       },
       "api_requests": {
@@ -447,7 +532,7 @@ release and two CRDs (`KEEP=FILE hack/telemetry-e2e.sh` writes it):
         "GET CustomResourceDefinition": 2,
         "GET Deployment": 1,
         "GET Namespace": 1,
-        "GET Node": 1,
+        "GET Node": 2,
         "GET Pod": 1,
         "GET Secret": 1,
         "GET Service": 1,
@@ -468,7 +553,7 @@ release and two CRDs (`KEEP=FILE hack/telemetry-e2e.sh` writes it):
       },
       "clients": {
         "curl": 1,
-        "kib": 27,
+        "kib": 28,
         "kubectl": 2,
         "other": 1
       },
@@ -518,14 +603,15 @@ release and two CRDs (`KEEP=FILE hack/telemetry-e2e.sh` writes it):
       "watches_open": "1-10"
     }
   },
-  "timestamp": "2026-12-17T22:05:01Z"
+  "timestamp": "2026-12-22T20:33:48Z"
 }
 ```
 
 ## What is never sent
 
 Names of anything (objects, namespaces, images, registries, nodes, hosts,
-users, CRDs and their groups), IP addresses, domains, URLs (the Kubernetes
+users, CRDs and their groups), IP addresses, MAC addresses, serial numbers,
+machine and disk models, the time zone, the language or the country, domains, URLs (the Kubernetes
 server's included), label and annotation values (label keys only from the
 fixed list above), environment variables, secrets, logs, error messages, file
 paths, User-Agent headers, image tags or digests, or the contents of anything
@@ -543,8 +629,16 @@ in it; `hack/telemetry-e2e.sh` does the same against a running kib.
 ## Where it goes, and how long it stays
 
 To [PostHog](https://posthog.com)'s US cloud (`https://us.i.posthog.com`),
-into kib's project there. The event asks PostHog to keep no person profile, to
-do no GeoIP lookup and to keep no IP address (`$ip: null`).
+into kib's project there. The event asks PostHog to keep no person profile and
+to do no GeoIP lookup, and carries `0.0.0.0` as its address. Like any server on
+the Internet, PostHog sees the address a report comes from; it writes it in the
+event when the event has none. Up to 0.5.66 kib sent `$ip: null`, which PostHog
+takes for none: the reports of these versions were kept with their sender's
+address. `kib telemetry off` is the way to not reach PostHog at all.
+
+How long an event stays is PostHog's
+[retention](https://posthog.com/docs/data/events-retention): one year on its free
+plan, two by default on the paid ones.
 
 The project's key is not in kib's source: the release workflow gives it to the
 build (`KIB_TELEMETRY_KEY`). A build without it, from source for instance,

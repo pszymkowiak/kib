@@ -211,6 +211,37 @@ fn clusters_root() -> PathBuf {
     data.join("kib/clusters")
 }
 
+/// Where `kib telemetry off` is kept for the user kib works for: what their commands and the
+/// clusters they make go by.
+pub fn telemetry_file() -> PathBuf {
+    std::env::var("XDG_STATE_HOME").ok().filter(|d| d.starts_with('/')).map(PathBuf::from)
+        .unwrap_or_else(|| user().0.join(".local/state")).join("kib/telemetry")
+}
+
+/// Keeps telemetry off, or not any more, for this user: their commands, and the clusters they
+/// made in containers, whose nodes see it at once (their pki is mounted as /etc/kib).
+pub fn keep_telemetry(off: bool) -> Result<(), String> {
+    let own = telemetry_file();
+    if off {
+        // The directories made on the way are theirs too, under sudo.
+        let missing: Vec<&Path> = own.ancestors().skip(1).take_while(|d| !d.exists()).collect();
+        fs::create_dir_all(own.parent().unwrap_or(Path::new("/"))).map_err(|e| format!("{}: {e}", own.display()))?;
+        missing.into_iter().for_each(give_back);
+    }
+    let nodes = records().into_iter().map(|r| cluster_dir(&r.name).join("pki")).filter(|d| d.is_dir()).map(|d| d.join("telemetry"));
+    for f in std::iter::once(own).chain(nodes) {
+        if off {
+            write_file(&f, b"off\n", 0o644)?;
+            give_back(&f);
+        } else if let Err(e) = fs::remove_file(&f) {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                return Err(format!("{}: {e}", f.display()));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn cluster_dir(name: &str) -> PathBuf {
     clusters_root().join(name)
 }
@@ -766,6 +797,9 @@ fn create_containers(o: &Opts, rec: &Record, dir: &Path, rt: &str, image: &str) 
     let names: Vec<String> = (1..=n).map(|i| node_name(&o.name, i)).collect();
     let pki_dir = dir.join("pki");
     let (ca, token) = make_pki(&pki_dir, &names)?;
+    if !crate::telemetry::on_here() {
+        write_file(&pki_dir.join("telemetry"), b"off\n", 0o644)?;
+    }
     let label = format!("{LABEL}={}", o.name);
     let net = format!("kib-{}", o.name);
     run(Command::new(rt).args(["network", "create", "--label", &label, &net]))?;

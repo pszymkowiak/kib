@@ -1,16 +1,17 @@
 //! Usage telemetry: how kib is used, never what it runs. Once a day (and once at the first
 //! start) one event goes to PostHog's US capture endpoint: an anonymous installation id, the
 //! version, the role, the system and environment (OS, kernel major.minor, virtualization,
-//! cloud, install method), cluster sizes and shapes in ranges, the features pods use as
+//! cloud, install method), the kind of hardware, cluster sizes and shapes in ranges, the features pods use as
 //! shares, public projects and images by well-known name, API clients by family, gaps,
 //! latencies and counters since the last report; and once per milestone (first pod running,
 //! ...) a `kib_milestone` event. Every key and value sent is a count, a range, a boolean, a
 //! percentile, or comes from a fixed list in this file (kinds, verbs, reasons, buckets,
 //! well-known projects, images, plugins, drivers): nothing a user named or wrote (objects,
 //! namespaces, private images, registries, CRD groups, hosts, addresses, labels' values,
-//! messages, paths, User-Agents) can reach the payload. TELEMETRY.md lists every field. Off
-//! with `telemetry: off` in the configuration, --telemetry off, DO_NOT_TRACK=1 or
-//! KIB_TELEMETRY=0.
+//! messages, paths, User-Agents) can reach the payload. TELEMETRY.md lists every field. On
+//! by default. `kib telemetry off` stops it for good, the kib running included; so do
+//! `telemetry: off` in the configuration, --telemetry off, DO_NOT_TRACK=1 and KIB_TELEMETRY=0:
+//! an off wins wherever it is said.
 use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
 use std::io;
@@ -31,6 +32,9 @@ pub const ENDPOINT: &str = "https://us.i.posthog.com/i/v0/e/";
 pub const DOC: &str = "https://github.com/pszymkowiak/kib/blob/main/TELEMETRY.md";
 /// The packaged configuration files, which `kib telemetry on|off` changes when given none.
 pub const CONFIGS: [&str; 2] = ["/etc/kib/kib.toon", "/etc/kib/node.toon"];
+/// The choice `kib cluster create` and `kib telemetry` give a cluster's containers, which have
+/// the cluster's own directory here.
+const CONTAINER_CHOICE: &str = "/etc/kib/telemetry";
 const DAY: i64 = 86_400;
 /// How often a daemon writes its counters down (they outlive a restart) and checks whether
 /// a report is due.
@@ -73,6 +77,44 @@ pub fn settings(flag: Option<&str>, key: Option<&str>, endpoint: Option<&str>, e
     }
 }
 
+impl Settings {
+    /// These settings, off when a choice kept says so (`kept_off`).
+    pub fn unless(mut self, kept: Option<String>) -> Settings {
+        if let Some(why) = kept.filter(|_| self.on) {
+            self.on = false;
+            self.why = why;
+        }
+        self
+    }
+}
+
+/// Whether a configuration says `telemetry: off` (at its top level, not commented out).
+fn off_in_config(text: &str) -> bool {
+    text.lines().filter_map(|l| l.strip_prefix("telemetry:")).any(|v| says_off(v.trim().trim_matches('"')))
+}
+
+/// The file given to --config, when this kib was given one: read again before each report.
+static CONFIG: OnceLock<PathBuf> = OnceLock::new();
+
+pub fn config_file(f: &str) {
+    let _ = CONFIG.set(PathBuf::from(f));
+}
+
+/// Where telemetry was turned off for good, if it was: in the configuration of this kib or of
+/// those the packages set up here, by `kib telemetry off` for this user, or for the cluster
+/// this container is a node of.
+pub fn kept_off() -> Option<String> {
+    let off = |f: &Path, is_off: fn(&str) -> bool| std::fs::read_to_string(f).is_ok_and(|t| is_off(&t)).then(|| format!("off in {}", f.display()));
+    CONFIG.get().map(PathBuf::as_path).into_iter().chain(CONFIGS.iter().map(Path::new)).find_map(|f| off(f, off_in_config))
+        .or_else(|| off(Path::new(CONTAINER_CHOICE), says_off))
+        .or_else(|| off(&crate::cluster::telemetry_file(), says_off))
+}
+
+/// Whether a command run here, now, would report.
+pub fn on_here() -> bool {
+    settings(None, None, None, &|k| std::env::var(k).ok()).unless(kept_off()).on
+}
+
 // What is counted, and the only names a counter may have.
 
 /// Counters without a name part.
@@ -102,6 +144,9 @@ const CSIS: &[&str] = &["driver.longhorn.io", "hostpath.csi.k8s.io", "nfs.csi.k8
 /// Well-known distributions (/etc/os-release's ID); any other is "other".
 const OSES: &[&str] = &["debian", "ubuntu", "fedora", "rhel", "centos", "rocky", "almalinux", "alpine", "arch", "opensuse-leap",
     "opensuse-tumbleweed", "sles", "nixos", "talos", "flatcar", "amzn", "raspbian", "linuxmint", "pop", "gentoo", "ol", "photon", "void"];
+
+/// The nodes' architectures, as Kubernetes names them.
+const ARCHS: &[&str] = &["amd64", "arm64", "arm", "riscv64"];
 
 fn kind_ok(kind: &str) -> bool {
     matches!(kind, "custom" | "other" | "nonresource") || crate::obj::RES.iter().any(|r| r.kind == kind)
@@ -199,7 +244,9 @@ fn memory_range(b: u64) -> &'static str {
         b if b < 4096 * MB => "1-4GB",
         b if b < 16384 * MB => "4-16GB",
         b if b < 65536 * MB => "16-64GB",
-        _ => "64GB+",
+        b if b < 262_144 * MB => "64-256GB",
+        b if b < 1_048_576 * MB => "256GB-1TB",
+        _ => "1TB+",
     }
 }
 
@@ -783,6 +830,8 @@ pub fn cluster_figures<'a>(objs: impl Iterator<Item = (&'a str, &'a str)>) -> Fi
     let mut svc: BTreeMap<&str, u64> = BTreeMap::new();
     let mut gpus: BTreeMap<&str, u64> = BTreeMap::new();
     let mut runtimes: BTreeMap<&str, u64> = BTreeMap::new();
+    let (mut archs, mut systems): (BTreeMap<&str, u64>, BTreeMap<&str, u64>) = Default::default();
+    let (mut threads, mut memory) = (0f64, 0f64);
     for (k, raw) in objs {
         objects += 1;
         bytes += raw.len() as u64;
@@ -828,7 +877,13 @@ pub fn cluster_figures<'a>(objs: impl Iterator<Item = (&'a str, &'a str)>) -> Fi
                     };
                     *gpus.entry(vendor).or_insert(0) += crate::obj::quantity(q).unwrap_or(0.0) as u64;
                 }
-                let rt = v["status"]["nodeInfo"]["containerRuntimeVersion"].as_str().unwrap_or("").split("://").next().unwrap_or("");
+                let info = &v["status"]["nodeInfo"];
+                *archs.entry(ARCHS.iter().find(|a| info["architecture"] == **a).copied().unwrap_or("other")).or_insert(0) += 1;
+                *systems.entry(os_of_image(info["osImage"].as_str().unwrap_or(""))).or_insert(0) += 1;
+                let capacity = |r: &str| crate::obj::quantity(&v["status"]["capacity"][r]).unwrap_or(0.0);
+                threads += capacity("cpu");
+                memory += capacity("memory");
+                let rt = info["containerRuntimeVersion"].as_str().unwrap_or("").split("://").next().unwrap_or("");
                 *runtimes.entry(RUNTIMES.iter().find(|r| **r == rt).copied().unwrap_or("other")).or_insert(0) += 1;
             }
             _ => {}
@@ -860,6 +915,10 @@ pub fn cluster_figures<'a>(objs: impl Iterator<Item = (&'a str, &'a str)>) -> Fi
     m.insert("ecosystem".into(), json!({"projects": projects, "custom_crd_groups": range(custom_groups as u64)}));
     m.insert("gpus".into(), Value::Object(ranges(["nvidia", "amd", "intel"].into_iter(), &gpus)));
     m.insert("node_runtimes".into(), Value::Object(ranges(RUNTIMES.iter().copied(), &runtimes)));
+    m.insert("node_architectures".into(), Value::Object(ranges(ARCHS.iter().copied().chain(["other"]), &archs)));
+    m.insert("node_systems".into(), Value::Object(systems.iter().map(|(s, n)| (s.to_string(), json!(range(*n)))).collect()));
+    m.insert("cpu_threads".into(), json!(cpu_range(threads as u64)));
+    m.insert("memory".into(), json!(memory_range(memory as u64)));
     m.extend(pod_figures(&pods));
     let mut milestones = Vec::new();
     for (reached, name) in [(running > 0, "first_pod_running"), (count("deployments") > 0, "first_deployment"), (helm > 0, "first_helm_release"),
@@ -1012,18 +1071,27 @@ fn system() -> Map<String, Value> {
     };
     let os_release = std::fs::read_to_string("/etc/os-release").unwrap_or_default();
     let os_id = os_release.lines().find_map(|l| l.strip_prefix("ID=")).map(|v| v.trim().trim_matches('"').to_string()).unwrap_or_default();
-    let mem = std::fs::read_to_string("/proc/meminfo").unwrap_or_default().lines()
-        .find_map(|l| l.strip_prefix("MemTotal:")).and_then(|v| v.split_whitespace().next()?.parse::<u64>().ok()).unwrap_or(0) * 1024;
     let mut m = Map::new();
     m.insert("os".into(), json!(std::env::consts::OS));
     let known = OSES.iter().find(|o| **o == os_id).copied();
-    m.insert("os_id".into(), json!(known.unwrap_or("other")));
-    m.insert("os_version".into(), json!(if known.is_some() { os_version(&os_release) } else { String::new() }));
+    let (id, version) = match known {
+        _ if cfg!(target_os = "macos") => ("macos", macos_version(&std::fs::read_to_string("/System/Library/CoreServices/SystemVersion.plist").unwrap_or_default())),
+        Some(k) => (k, os_version(&os_release)),
+        None => ("other", String::new()),
+    };
+    m.insert("os_id".into(), json!(id));
+    m.insert("os_version".into(), json!(version));
     m.insert("arch".into(), json!(std::env::consts::ARCH));
     m.insert("kernel".into(), json!(kernel_version(&release)));
-    m.insert("cpus".into(), json!(std::thread::available_parallelism().map_or(0, |n| n.get())));
-    m.insert("memory".into(), json!(memory_range(mem)));
-    m.insert("environment".into(), Value::Object(environment(DIR.get().map(PathBuf::as_path))));
+    m.insert("cpu_threads".into(), json!(cpu_range(std::thread::available_parallelism().map_or(0, |n| n.get()) as u64)));
+    m.insert("memory".into(), json!(memory_range(machine_memory())));
+    let dir = DIR.get().map(PathBuf::as_path);
+    let mut env = environment(dir);
+    env.extend(system_parts(&release));
+    let cpuinfo = std::fs::read_to_string("/proc/cpuinfo").unwrap_or_default();
+    let vm = cpuinfo.contains(" hypervisor") || ["kvm", "vmware", "microsoft", "xen", "oracle", "amazon", "google", "parallels", "vm_other", "wsl"].iter().any(|v| env["virtualization"] == *v);
+    m.insert("environment".into(), Value::Object(env));
+    m.insert("hardware".into(), Value::Object(hardware(dir, vm, &cpuinfo)));
     m
 }
 
@@ -1133,6 +1201,7 @@ fn fs_type(dir: &Path) -> &'static str {
 
 fn cpu_vendor(arch: &str, cpuinfo: &str) -> &'static str {
     match arch {
+        "aarch64" if cfg!(target_os = "macos") => return "apple",
         "aarch64" | "arm" => return "arm",
         "riscv64" => return "riscv",
         _ => {}
@@ -1167,11 +1236,357 @@ fn install_method(i: &Installed) -> &'static str {
     }
 }
 
-/// VERSION_ID's major number (13 of "13", 24 of "24.04"), when it is one.
+/// VERSION_ID's major and minor numbers (13 of "13", 24.04 of "24.04"), when it is one.
 fn os_version(os_release: &str) -> String {
-    let v = os_release.lines().find_map(|l| l.strip_prefix("VERSION_ID=")).map(|v| v.trim().trim_matches('"')).unwrap_or("");
-    let major = v.split('.').next().unwrap_or("");
-    if small_number(major) || (major.len() == 4 && major.bytes().all(|b| b.is_ascii_digit())) { major.to_string() } else { String::new() }
+    major_minor_of(os_release.lines().find_map(|l| l.strip_prefix("VERSION_ID=")).map(|v| v.trim().trim_matches('"')).unwrap_or(""))
+}
+
+/// The machine and its system, each from a fixed list or a range: what kib is to be tested
+/// on. Only names of kinds go: no serial, model, interface, address, path, time zone or
+/// language, which say whose machine it is or where.
+fn hardware(dir: Option<&Path>, virtual_machine: bool, cpuinfo: &str) -> Map<String, Value> {
+    let read = |p: &str| std::fs::read_to_string(p).unwrap_or_default().trim_matches(['\0', '\n', ' ']).to_string();
+    let count = |d: &str, prefix: &str| std::fs::read_dir(d).map_or(0, |l| {
+        l.flatten().filter(|e| e.file_name().to_string_lossy().strip_prefix(prefix).is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))).count()
+    });
+    let board = board(&read("/proc/device-tree/model"));
+    let mut m = Map::new();
+    m.insert("machine".into(), json!(match () {
+        _ if virtual_machine => "virtual",
+        _ if cfg!(target_os = "macos") => "mac",
+        _ if board != "none" => "board",
+        _ => chassis(&read("/sys/class/dmi/id/chassis_type")),
+    }));
+    m.insert("board".into(), json!(board));
+    m.insert("cpu_level".into(), json!(cpu_level(std::env::consts::ARCH, cpuinfo)));
+    m.insert("numa_nodes".into(), json!(cpu_range(count("/sys/devices/system/node", "node") as u64)));
+    m.insert("disk".into(), json!(dir.map_or("unknown", disk)));
+    let (size, used) = dir.and_then(disk_space).unwrap_or((0, 0));
+    m.insert("disk_size".into(), json!(disk_range(size)));
+    m.insert("disk_used_percent".into(), json!(share(used, size)));
+    let mut gpus: Vec<&str> = std::fs::read_dir("/sys/bus/pci/devices").into_iter().flatten().flatten()
+        .filter(|d| std::fs::read_to_string(d.path().join("class")).is_ok_and(|c| c.starts_with("0x03")))
+        .map(|d| gpu_vendor(std::fs::read_to_string(d.path().join("vendor")).unwrap_or_default().trim())).collect();
+    gpus.sort();
+    gpus.dedup();
+    m.insert("gpu_vendors".into(), json!(gpus));
+    let routes = read("/proc/net/route");
+    let link = default_link(&routes);
+    let (kind, speed) = link.map_or(("none", "unknown"), |l| {
+        let d = Path::new("/sys/class/net").join(l);
+        let f = |n: &str| std::fs::read_to_string(d.join(n)).unwrap_or_default();
+        (link_kind(&f("uevent"), f("type").trim(), &|n| d.join(n).exists()), link_speed(f("speed").trim()))
+    });
+    m.insert("network".into(), json!(kind));
+    m.insert("link_speed".into(), json!(speed));
+    m.insert("ip_families".into(), json!(ip_families(link.is_some(), &read("/proc/net/if_inet6"))));
+    m
+}
+
+/// The system's parts kib leans on.
+fn system_parts(release: &str) -> Map<String, Value> {
+    let read = |p: &str| std::fs::read_to_string(p).unwrap_or_default();
+    let is = |p: &str| Path::new(p).exists();
+    let mut m = Map::new();
+    m.insert("init".into(), json!(match () {
+        _ if cfg!(target_os = "macos") => "launchd",
+        _ if is("/run/systemd/system") => "systemd",
+        _ if is("/run/openrc") => "openrc",
+        _ if is("/run/runit") => "runit",
+        _ if is("/run/s6") => "s6",
+        _ => "other",
+    }));
+    let loader = |start: &str| ["/lib", "/lib64"].iter().any(|d| {
+        std::fs::read_dir(d).is_ok_and(|l| l.flatten().any(|e| e.file_name().to_string_lossy().starts_with(start)))
+    });
+    m.insert("libc".into(), json!(if loader("ld-musl-") { "musl" } else if loader("ld-linux") { "glibc" } else { "none" }));
+    m.insert("kernel_flavor".into(), json!(kernel_flavor(release)));
+    m.insert("page_size_kb".into(), json!(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(0) / 1024));
+    m.insert("swap".into(), json!(swap(&read("/proc/swaps"))));
+    m.insert("cgroup_controllers".into(), json!(of_list(&read("/sys/fs/cgroup/cgroup.controllers"), &["cpu", "cpuset", "hugetlb", "io", "memory", "pids"])));
+    // securityfs is not mounted everywhere: the modules' own files, then.
+    let mut lsm = read("/sys/kernel/security/lsm");
+    if lsm.trim().is_empty() {
+        lsm = format!("{},{}", if is("/sys/fs/selinux/enforce") { "selinux" } else { "" }, if read("/sys/module/apparmor/parameters/enabled").starts_with('Y') { "apparmor" } else { "" });
+    }
+    m.insert("security_modules".into(), json!(of_list(&lsm, &["apparmor", "bpf", "landlock", "selinux", "smack", "tomoyo"])));
+    m.insert("selinux".into(), json!(match read("/sys/fs/selinux/enforce").trim() { "1" => "enforcing", "0" => "permissive", _ => "off" }));
+    m
+}
+
+/// The names of `list` that `text` holds, as words.
+fn of_list(text: &str, list: &[&'static str]) -> Vec<&'static str> {
+    list.iter().filter(|l| text.split([',', ' ', '\n']).any(|w| w == **l)).copied().collect()
+}
+
+/// A number of CPUs (or of what comes in as few) in a range: an odd one tells a machine apart.
+fn cpu_range(n: u64) -> &'static str {
+    match n {
+        0 => "unknown",
+        1 => "1",
+        2 => "2",
+        3..=4 => "3-4",
+        5..=8 => "5-8",
+        9..=16 => "9-16",
+        17..=32 => "17-32",
+        33..=64 => "33-64",
+        65..=128 => "65-128",
+        129..=512 => "129-512",
+        _ => "513+",
+    }
+}
+
+fn disk_range(b: u64) -> &'static str {
+    const GB: u64 = 1_000_000_000;
+    match b / GB {
+        _ if b == 0 => "unknown",
+        0..=31 => "<32GB",
+        32..=127 => "32-128GB",
+        128..=511 => "128-512GB",
+        512..=1999 => "512GB-2TB",
+        2000..=9999 => "2-10TB",
+        _ => "10TB+",
+    }
+}
+
+/// A computer's kind, by the SMBIOS chassis type.
+fn chassis(t: &str) -> &'static str {
+    match t.parse::<u32>().unwrap_or(0) {
+        3..=7 | 13 | 15 | 16 | 24 => "desktop",
+        8..=11 | 14 | 30..=32 => "laptop",
+        17 | 23 | 25 | 28 | 29 => "server",
+        33 | 34 => "embedded",
+        35 | 36 => "mini_pc",
+        _ => "unknown",
+    }
+}
+
+/// A single-board computer's family, by the device tree's model.
+fn board(model: &str) -> &'static str {
+    const BOARDS: &[(&str, &str)] = &[("raspberry pi 5", "raspberry_pi_5"), ("raspberry pi compute module 5", "raspberry_pi_5"), ("raspberry pi 4", "raspberry_pi_4"),
+        ("raspberry pi compute module 4", "raspberry_pi_4"), ("raspberry pi 3", "raspberry_pi_3"), ("raspberry pi", "raspberry_pi_other"), ("orange pi", "orange_pi"),
+        ("banana pi", "banana_pi"), ("nanopi", "nanopi"), ("radxa", "radxa"), ("rock pi", "radxa"), ("odroid", "odroid"), ("jetson", "jetson"), ("khadas", "khadas"),
+        ("pine64", "pine64"), ("rockpro64", "pine64"), ("turing", "turing"), ("visionfive", "visionfive")];
+    if model.is_empty() {
+        return "none";
+    }
+    let m = model.to_ascii_lowercase();
+    BOARDS.iter().find(|(k, _)| m.contains(k)).map_or("other", |(_, b)| b)
+}
+
+/// What a build may ask of the CPU: the x86-64 level, or Arm's atomics (8.1).
+fn cpu_level(arch: &str, cpuinfo: &str) -> &'static str {
+    let words = |k: &str| cpuinfo.lines().find(|l| l.starts_with(k)).and_then(|l| l.split_once(':')).map(|(_, v)| v.split_whitespace().collect::<Vec<_>>()).unwrap_or_default();
+    match arch {
+        "x86_64" => {
+            let f = words("flags");
+            let all = |l: &[&str]| l.iter().all(|x| f.contains(x));
+            match () {
+                _ if f.is_empty() => "unknown",
+                _ if !all(&["cx16", "lahf_lm", "popcnt", "pni", "sse4_1", "sse4_2", "ssse3"]) => "x86-64-v1",
+                _ if !all(&["avx", "avx2", "bmi1", "bmi2", "f16c", "fma", "abm", "movbe"]) => "x86-64-v2",
+                _ if !all(&["avx512f", "avx512bw", "avx512cd", "avx512dq", "avx512vl"]) => "x86-64-v3",
+                _ => "x86-64-v4",
+            }
+        }
+        "aarch64" => match words("Features") {
+            f if f.is_empty() => "unknown",
+            f if f.contains(&"atomics") => "armv8.1+",
+            _ => "armv8.0",
+        },
+        _ => "unknown",
+    }
+}
+
+/// The kind of disk under a directory: its device in sysfs, through the volumes and
+/// partitions over it.
+fn disk(dir: &Path) -> &'static str {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(dir) = dir.canonicalize() else { return "unknown" };
+    let Ok(meta) = dir.metadata() else { return "unknown" };
+    let numbers = |d: u64| (((d >> 8) & 0xfff) | ((d >> 32) & 0xffff_f000), (d & 0xff) | ((d >> 12) & 0xffff_ff00));
+    let mut dev = numbers(meta.dev());
+    if dev.0 == 0 {
+        // btrfs and the like have a device number of their own: the mount says which disk.
+        let mounts = std::fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
+        let Some(source) = mount_source(&mounts, &dir) else { return "unknown" };
+        if source.contains(':') {
+            return "network";
+        }
+        let Some(d) = Some(source).filter(|s| s.starts_with("/dev/")).and_then(|s| std::fs::metadata(s).ok()) else { return "unknown" };
+        dev = numbers(d.rdev());
+    }
+    let Ok(mut at) = Path::new(&format!("/sys/dev/block/{}:{}", dev.0, dev.1)).canonicalize() else { return "unknown" };
+    for _ in 0..8 {
+        let Some(under) = std::fs::read_dir(at.join("slaves")).ok().and_then(|mut l| l.next()?.ok()).and_then(|e| e.path().canonicalize().ok()) else { break };
+        at = under;
+    }
+    if at.join("partition").exists() {
+        at.pop();
+    }
+    let read = |f: &str| std::fs::read_to_string(at.join(f)).unwrap_or_default().trim().to_string();
+    disk_kind(&at.file_name().unwrap_or_default().to_string_lossy(), &read("queue/rotational"), &format!("{} {}", read("device/vendor"), read("device/model")))
+}
+
+/// The source of the mount a directory is on: the deepest mount point over it, the last of
+/// equal ones.
+fn mount_source<'a>(mountinfo: &'a str, dir: &Path) -> Option<&'a str> {
+    mountinfo.lines().filter_map(|l| Some((l.split(' ').nth(4)?, l.split_once(" - ")?.1.split(' ').nth(1)?)))
+        .filter(|(at, _)| dir.starts_with(at)).max_by_key(|(at, _)| at.len()).map(|(_, s)| s)
+}
+
+fn disk_kind(name: &str, rotational: &str, maker: &str) -> &'static str {
+    let maker = maker.to_ascii_lowercase();
+    match () {
+        _ if name.starts_with("vd") || name.starts_with("xvd") => "virtual",
+        _ if ["msft", "qemu", "vmware", "vbox", "virtual"].iter().any(|v| maker.contains(v)) => "virtual",
+        _ if name.starts_with("nvme") => "nvme",
+        _ if name.starts_with("mmcblk") => "sd_emmc",
+        _ if !name.starts_with("sd") => "other",
+        _ if rotational == "1" => "hdd",
+        _ if rotational == "0" => "ssd",
+        _ => "unknown",
+    }
+}
+
+/// The size of a directory's filesystem and what is used of it, in bytes.
+fn disk_space(dir: &Path) -> Option<(u64, u64)> {
+    let c = std::ffi::CString::new(dir.as_os_str().as_encoded_bytes()).ok()?;
+    let mut s: libc::statvfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::statvfs(c.as_ptr(), &mut s) } != 0 {
+        return None;
+    }
+    #[allow(clippy::unnecessary_cast)]
+    let (unit, blocks, free) = (s.f_frsize as u64, s.f_blocks as u64, s.f_bfree as u64);
+    Some((blocks.saturating_mul(unit), blocks.saturating_sub(free).saturating_mul(unit)))
+}
+
+fn gpu_vendor(id: &str) -> &'static str {
+    match id {
+        "0x10de" => "nvidia",
+        "0x1002" => "amd",
+        "0x8086" => "intel",
+        _ => "other",
+    }
+}
+
+/// The interface of the default route (its name is only looked up, never sent).
+fn default_link(routes: &str) -> Option<&str> {
+    routes.lines().skip(1).map(|l| l.split_whitespace().collect::<Vec<_>>()).find(|f| f.len() > 7 && f[1] == "00000000" && f[7] == "00000000").map(|f| f[0])
+}
+
+fn link_kind(uevent: &str, arp_type: &str, has: &dyn Fn(&str) -> bool) -> &'static str {
+    let devtype = uevent.lines().find_map(|l| l.strip_prefix("DEVTYPE=")).unwrap_or("");
+    match devtype {
+        "wlan" => "wifi",
+        "bond" => "bond",
+        "bridge" => "bridge",
+        "vlan" => "vlan",
+        "wireguard" => "tunnel",
+        _ if has("wireless") => "wifi",
+        _ if has("bonding") => "bond",
+        _ if has("bridge") => "bridge",
+        _ if arp_type == "65534" => "tunnel",
+        _ if has("device") => "ethernet",
+        _ => "virtual",
+    }
+}
+
+fn link_speed(mbit: &str) -> &'static str {
+    match mbit.parse::<i64>().unwrap_or(-1) {
+        ..=0 => "unknown",
+        1..=999 => "<1G",
+        1000..=2499 => "1G",
+        2500..=4999 => "2.5G",
+        5000..=9999 => "5G",
+        10000..=24999 => "10G",
+        25000..=39999 => "25G",
+        _ => "40G+",
+    }
+}
+
+/// Whether the machine reaches the network by IPv4, IPv6 or both: a default route, and an
+/// address of the Internet's (scope global, not fc00::/7). The addresses are not sent.
+fn ip_families(v4: bool, if_inet6: &str) -> &'static str {
+    let v6 = if_inet6.lines().any(|l| {
+        let f: Vec<&str> = l.split_whitespace().collect();
+        f.len() > 5 && f[3] == "00" && !f[0].starts_with("fc") && !f[0].starts_with("fd")
+    });
+    match (v4, v6) {
+        (true, true) => "dual",
+        (true, false) => "ipv4",
+        (false, true) => "ipv6",
+        _ => "none",
+    }
+}
+
+fn swap(swaps: &str) -> &'static str {
+    let on: Vec<&str> = swaps.lines().skip(1).filter(|l| !l.trim().is_empty()).collect();
+    match () {
+        _ if on.is_empty() => "none",
+        _ if on.iter().any(|l| l.contains("zram")) => "zram",
+        _ => "disk",
+    }
+}
+
+/// Whose kernel it is, by the words of its release ("6.8.0-31-generic"): the special ones
+/// first, a word of nobody's list is `other`.
+fn kernel_flavor(release: &str) -> &'static str {
+    const FLAVORS: &[(&str, &str)] = &[("microsoft", "wsl"), ("rt", "rt"), ("lowlatency", "lowlatency"), ("cloud", "cloud"), ("azure", "azure"), ("aws", "aws"), ("gcp", "gcp"),
+        ("oracle", "oracle"), ("kvm", "kvm"), ("virt", "virt"), ("pve", "proxmox"), ("raspi", "raspberry_pi"), ("rpi", "raspberry_pi"), ("rpt", "raspberry_pi"), ("tegra", "tegra"),
+        ("hardened", "hardened"), ("zen", "zen"), ("talos", "talos"), ("flatcar", "flatcar"), ("lts", "lts"), ("amzn", "amazon"), ("el", "rhel"), ("fc", "fedora"),
+        ("deb", "debian"), ("arch", "arch"), ("generic", "generic"), ("default", "suse")];
+    let words: Vec<String> = release.to_ascii_lowercase().split(|c: char| !c.is_ascii_alphanumeric())
+        .map(|w| w.trim_end_matches(|c: char| c.is_ascii_digit()).to_string()).collect();
+    FLAVORS.iter().find(|(k, _)| words.iter().any(|w| w == k)).map_or("other", |(_, f)| f)
+}
+
+/// A distribution's id, by the name a node gives its system ("Debian GNU/Linux 13 (trixie)").
+fn os_of_image(image: &str) -> &'static str {
+    const NAMES: &[(&str, &str)] = &[("debian", "debian"), ("ubuntu", "ubuntu"), ("fedora", "fedora"), ("red hat", "rhel"), ("centos", "centos"), ("rocky", "rocky"), ("almalinux", "almalinux"),
+        ("alpine", "alpine"), ("arch linux", "arch"), ("leap", "opensuse-leap"), ("tumbleweed", "opensuse-tumbleweed"), ("suse linux enterprise", "sles"), ("nixos", "nixos"),
+        ("talos", "talos"), ("flatcar", "flatcar"), ("amazon linux", "amzn"), ("raspbian", "raspbian"), ("oracle linux", "ol")];
+    let i = image.to_ascii_lowercase();
+    NAMES.iter().find(|(k, _)| i.starts_with(k) || (i.contains("suse") && i.contains(k))).map_or("other", |(_, n)| n)
+}
+
+/// macOS's version ("15.6"), from the file the system keeps it in.
+fn macos_version(plist: &str) -> String {
+    plist.split_once("<key>ProductVersion</key>").and_then(|(_, r)| r.split_once("<string>")?.1.split_once("</string>")).map_or(String::new(), |(v, _)| major_minor_of(v))
+}
+
+/// "24.04.3" is 24.04, "13" is 13, and what is no number is nothing.
+fn major_minor_of(v: &str) -> String {
+    let short = |p: &str, n: usize| !p.is_empty() && p.len() <= n && p.bytes().all(|b| b.is_ascii_digit());
+    let mut p = v.split('.');
+    match (p.next().unwrap_or(""), p.next()) {
+        (a, _) if !short(a, 4) => String::new(),
+        (a, Some(b)) if short(b, 2) => format!("{a}.{b}"),
+        (a, _) => a.to_string(),
+    }
+}
+
+/// The machine's memory, in bytes.
+fn machine_memory() -> u64 {
+    #[cfg(target_os = "macos")]
+    {
+        let (mut n, mut len) = (0u64, std::mem::size_of::<u64>());
+        let r = unsafe { libc::sysctlbyname(c"hw.memsize".as_ptr(), (&mut n as *mut u64).cast(), &mut len, std::ptr::null_mut(), 0) };
+        return if r == 0 { n } else { 0 };
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        std::fs::read_to_string("/proc/meminfo").unwrap_or_default().lines()
+            .find_map(|l| l.strip_prefix("MemTotal:")).and_then(|v| v.split_whitespace().next()?.parse::<u64>().ok()).unwrap_or(0) * 1024
+    }
+}
+
+/// What tells PostHog to keep nobody: no person profile, no place, and an address of no one.
+/// The address has to be one: PostHog writes the connection's over a missing or null `$ip`.
+fn keep_nobody(p: &mut Map<String, Value>) {
+    p.insert("$process_person_profile".into(), json!(false));
+    p.insert("$geoip_disable".into(), json!(true));
+    p.insert("$ip".into(), json!("0.0.0.0"));
 }
 
 /// The process's resident memory, in bytes.
@@ -1268,7 +1683,7 @@ fn usage(counts: &BTreeMap<String, u64>, minutes: u64) -> Map<String, Value> {
     m
 }
 
-/// The event as PostHog takes it: no person profile, no GeoIP, no IP kept.
+/// The event as PostHog takes it.
 #[allow(clippy::too_many_arguments)]
 pub fn build(event: &str, id: &str, key: &str, role: &str, counts: &BTreeMap<String, u64>, features: &Map<String, Value>, cluster: &Map<String, Value>, period_hours: i64) -> Value {
     let mut p = Map::new();
@@ -1284,9 +1699,7 @@ pub fn build(event: &str, id: &str, key: &str, role: &str, counts: &BTreeMap<Str
     // The counters' period, for rates: since the last report, else since the process started.
     let minutes = if period_hours > 0 { period_hours as u64 * 60 } else { p["process"]["uptime_hours"].as_u64().unwrap_or(0) * 60 + 1 };
     p.insert("usage".into(), Value::Object(usage(counts, minutes)));
-    p.insert("$process_person_profile".into(), json!(false));
-    p.insert("$geoip_disable".into(), json!(true));
-    p.insert("$ip".into(), Value::Null);
+    keep_nobody(&mut p);
     json!({"api_key": key, "event": event, "distinct_id": id, "properties": p, "timestamp": crate::util::now()})
 }
 
@@ -1435,9 +1848,12 @@ fn milestones(dir: &Path, s: &Settings, id: &str, role: &str, retry: bool) {
     }
     let days = days_since_install(dir, now);
     for (name, (_, sent)) in kept.iter_mut().filter(|(n, (_, sent))| !sent && (retry || fresh.contains(&n.as_str()))) {
-        let body = json!({"api_key": s.key, "event": "kib_milestone", "distinct_id": id, "timestamp": crate::util::now(), "properties": {
-            "milestone": name, "kib_version": env!("CARGO_PKG_VERSION"), "role": role, "days_since_install": days,
-            "$process_person_profile": false, "$geoip_disable": true, "$ip": null}});
+        let mut p = Map::new();
+        for (k, v) in [("milestone", json!(name)), ("kib_version", json!(env!("CARGO_PKG_VERSION"))), ("role", json!(role)), ("days_since_install", json!(days))] {
+            p.insert(k.into(), v);
+        }
+        keep_nobody(&mut p);
+        let body = json!({"api_key": s.key, "event": "kib_milestone", "distinct_id": id, "timestamp": crate::util::now(), "properties": p});
         match crate::client::post(&s.endpoint, body.to_string().as_bytes(), TIMEOUT) {
             Ok(code) if (200..300).contains(&code) => *sent = true,
             failed => debug!("telemetry: milestone not sent: {}", failed.map_or_else(|e| e.to_string(), |c| format!("status {c}"))),
@@ -1466,11 +1882,11 @@ fn report(dir: &Path, s: &Settings, event: &str, id: &str, role: &str) {
 }
 
 fn notice(dir: &Path, s: &Settings) {
-    info!("telemetry: kib sends anonymous usage statistics once a day to PostHog (US, {}): its version, role, OS, architecture, kernel \
-        and environment, cluster sizes and shapes in ranges, the features in use, well-known public projects and images, client families, \
+    info!("telemetry: kib sends anonymous usage statistics once a day to PostHog (US, {}): its version, role, OS, architecture, kernel, \
+        environment and kind of hardware, cluster sizes and shapes in ranges, the features in use, well-known public projects and images, client families, \
         latencies and usage counters, and an event per first-time milestone, under a random installation id ({}); never names, private \
-        images, addresses, labels' values, logs, messages or secrets. Turn it off with `telemetry: off` in kib's configuration, --telemetry off, \
-        DO_NOT_TRACK=1 or KIB_TELEMETRY=0. Details: {DOC}", s.endpoint, id_file(dir).display());
+        images, addresses, labels' values, logs, messages or secrets. Stop it with `kib telemetry off` (or `telemetry: off` in kib's \
+        configuration, DO_NOT_TRACK=1 or KIB_TELEMETRY=0). Details: {DOC}", s.endpoint, id_file(dir).display());
 }
 
 /// Starts telemetry for a daemon (server, node, serve) keeping its state in `dir`: the
@@ -1503,12 +1919,18 @@ pub fn start(role: &'static str, dir: &Path, s: Settings) {
             // A few seconds in, for the figures of a started process.
             std::thread::sleep(Duration::from_secs(10));
             flush(&dir, role);
-            report(&dir, &s, "kib_install", &id, role);
-            milestones(&dir, &s, &id, role, false);
+            if !stopped() {
+                report(&dir, &s, "kib_install", &id, role);
+                milestones(&dir, &s, &id, role, false);
+            }
         }
         loop {
             std::thread::sleep(FLUSH);
             flush(&dir, role);
+            if stopped() {
+                let _ = std::fs::remove_file(state(&dir, role, "next.json"));
+                continue;
+            }
             let next = current(&dir, "kib_heartbeat", &id, &s.key, role, &with_counts(&dir, role, |m| m.clone()).unwrap_or_default());
             let _ = std::fs::write(state(&dir, role, "next.json"), serde_json::to_vec_pretty(&next).unwrap_or_default());
             let due = due(last_sent(&dir, role), crate::util::unix());
@@ -1518,6 +1940,17 @@ pub fn start(role: &'static str, dir: &Path, s: Settings) {
             milestones(&dir, &s, &id, role, due);
         }
     });
+}
+
+/// Whether `kib telemetry off` was said since this kib started: looked at before anything is
+/// sent, so that it need not be restarted. Said once in the log.
+fn stopped() -> bool {
+    static SAID: OnceLock<()> = OnceLock::new();
+    let kept = kept_off();
+    if let Some(why) = &kept {
+        SAID.get_or_init(|| info!("telemetry: {why}: nothing more is sent"));
+    }
+    kept.is_some()
 }
 
 /// Where a command keeps its telemetry state: --dir; else kib's own directory when it can
@@ -1559,6 +1992,8 @@ pub fn client(cmd: &str, dir: Option<PathBuf>, s: Settings) {
 
 /// `kib telemetry show`: whether it is on, and the JSON a report would carry now.
 pub fn show(dir: &Path, s: &Settings) -> String {
+    // The disk and filesystem of the report are this directory's, as when it goes.
+    let _ = DIR.set(dir.to_path_buf());
     let mut out = String::new();
     if !s.on {
         out.push_str(&format!("telemetry: off ({}): nothing is sent.\n", s.why));
@@ -1739,14 +2174,27 @@ mod tests {
         let pr = &p["properties"];
         assert_eq!(pr["$process_person_profile"], false);
         assert_eq!(pr["$geoip_disable"], true);
-        assert!(pr["$ip"].is_null() && pr.as_object().unwrap().contains_key("$ip"));
+        // Not null: PostHog would write the sender's address over it.
+        assert_eq!(pr["$ip"], "0.0.0.0");
         assert_eq!(pr["kib_version"], env!("CARGO_PKG_VERSION"));
         assert_eq!(pr["role"], "serve");
         assert_eq!(pr["os"], "linux");
         assert!(pr["kernel"].as_str().unwrap().split('.').count() == 2 || pr["kernel"] == "unknown");
         assert!(pr["process"]["rss"].is_string() && pr["process"]["cpu_percent"].is_number() && pr["process"]["uptime_hours"].is_number());
-        for k in ["virtualization", "cloud", "cgroup", "filesystem", "cpu_vendor", "install_method", "launcher"] {
+        for k in ["virtualization", "cloud", "cgroup", "filesystem", "cpu_vendor", "install_method", "launcher", "init", "libc", "kernel_flavor", "swap", "selinux"] {
             assert!(pr["environment"][k].is_string(), "environment.{k}");
+        }
+        for k in ["machine", "board", "cpu_level", "numa_nodes", "disk", "disk_size", "network", "link_speed", "ip_families"] {
+            assert!(pr["hardware"][k].is_string(), "hardware.{k}");
+        }
+        assert!(pr["cpu_threads"].is_string() && pr.get("cpus").is_none());
+        // Every field is in TELEMETRY.md.
+        let doc = include_str!("../TELEMETRY.md");
+        let (fields, _) = doc.split_once("A full sample").unwrap();
+        for part in [pr, &pr["environment"], &pr["hardware"], &pr["process"], &pr["cluster"], &pr["usage"]] {
+            for k in part.as_object().unwrap().keys() {
+                assert!(fields.split(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '$').any(|w| w == k), "{k} is not in TELEMETRY.md");
+            }
         }
         let c = &pr["cluster"];
         assert_eq!(c["nodes"], "1-10");
@@ -2064,12 +2512,63 @@ mod tests {
         assert_eq!(i("/home/bob/kib/target/release/kib", false, false, false, false), "binary");
         assert_eq!(i("/kib", false, false, false, true), "container");
         assert_eq!(os_version("ID=debian\nVERSION_ID=\"13\"\n"), "13");
-        assert_eq!(os_version("VERSION_ID=24.04"), "24");
+        assert_eq!(os_version("VERSION_ID=24.04"), "24.04");
+        assert_eq!(os_version("VERSION_ID=3.21.2"), "3.21");
+        assert_eq!(os_version("VERSION_ID=9.acme"), "9");
         assert_eq!(os_version("VERSION_ID=acme-7"), "");
         assert_eq!(runtime_name("crun://1.21.0"), "crun 1.21");
         assert_eq!(runtime_name("acme://9.9"), "other");
         assert_eq!(runtime_name("kib-sim://1"), "kib-sim");
         assert!(["ext4", "xfs", "btrfs", "zfs", "overlay", "tmpfs", "f2fs", "nfs", "9p", "other", "unknown"].contains(&fs_type(&std::env::temp_dir())));
+    }
+
+    /// The machine, from what real ones say.
+    #[test]
+    fn hardware_from_fixed_lists() {
+        assert_eq!([1, 2, 4, 6, 12, 44, 96, 384].map(cpu_range), ["1", "2", "3-4", "5-8", "9-16", "33-64", "65-128", "129-512"]);
+        assert_eq!(["3", "10", "23", "35", "2", ""].map(chassis), ["desktop", "laptop", "server", "mini_pc", "unknown", "unknown"]);
+        assert_eq!(["Raspberry Pi 5 Model B Rev 1.0", "Raspberry Pi Zero 2 W Rev 1.0", "Radxa ROCK 5B", "Bob's board", ""].map(board),
+            ["raspberry_pi_5", "raspberry_pi_other", "radxa", "other", "none"]);
+        let v2 = "flags\t\t: fpu cx16 lahf_lm popcnt pni sse4_1 sse4_2 ssse3";
+        assert_eq!(cpu_level("x86_64", "flags\t\t: fpu sse2"), "x86-64-v1");
+        assert_eq!(cpu_level("x86_64", v2), "x86-64-v2");
+        assert_eq!(cpu_level("x86_64", &format!("{v2} avx avx2 bmi1 bmi2 f16c fma abm movbe")), "x86-64-v3");
+        assert_eq!(cpu_level("aarch64", "Features\t: fp asimd atomics"), "armv8.1+");
+        assert_eq!(cpu_level("aarch64", "Features\t: fp asimd"), "armv8.0");
+        assert_eq!(disk_kind("nvme0n1", "0", "Samsung SSD 990 PRO 1TB"), "nvme");
+        assert_eq!(disk_kind("sda", "0", "ATA CT500MX500SSD1"), "ssd");
+        assert_eq!(disk_kind("sdb", "1", "ATA WDC WD40EFRX"), "hdd");
+        assert_eq!(disk_kind("sdd", "1", "Msft Virtual Disk"), "virtual");
+        assert_eq!(disk_kind("vda", "1", ""), "virtual");
+        assert_eq!(disk_kind("mmcblk0", "0", ""), "sd_emmc");
+        let mounts = "22 1 0:20 / / rw,relatime shared:1 - btrfs /dev/nvme0n1p3 rw\n23 22 0:21 / /srv rw - nfs4 nas.corp.example:/x rw\n";
+        assert_eq!(mount_source(mounts, Path::new("/var/lib/kib")), Some("/dev/nvme0n1p3"));
+        assert_eq!(mount_source(mounts, Path::new("/srv/kib")), Some("nas.corp.example:/x"));
+        let routes = "Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\nkib0\t000A0A0A\t00000000\t1\t0\t0\t0\t00FFFFFF\neth0\t00000000\t0101A8C0\t3\t0\t0\t0\t00000000\n";
+        assert_eq!(default_link(routes), Some("eth0"));
+        let kind = |uevent, t, has: &[&str]| link_kind(uevent, t, &|n| has.contains(&n));
+        assert_eq!(kind("INTERFACE=eth0", "1", &["device"]), "ethernet");
+        assert_eq!(kind("DEVTYPE=wlan\nINTERFACE=wlp2s0", "1", &["device"]), "wifi");
+        assert_eq!(kind("DEVTYPE=bridge", "1", &["bridge"]), "bridge");
+        assert_eq!(kind("INTERFACE=tun0", "65534", &[]), "tunnel");
+        assert_eq!(kind("INTERFACE=eth0", "1", &[]), "virtual");
+        assert_eq!(["-1", "", "100", "1000", "2500", "10000", "100000"].map(link_speed), ["unknown", "unknown", "<1G", "1G", "2.5G", "10G", "40G+"]);
+        let v6 = |a: &str, scope: &str| format!("{a} 02 40 {scope} 80 eth0\n");
+        assert_eq!(ip_families(true, &v6("20010db8000000000000000000000001", "00")), "dual");
+        assert_eq!(ip_families(true, &(v6("fd000000000000000000000000000001", "00") + &v6("fe800000000000000000000000000001", "20"))), "ipv4");
+        assert_eq!(swap("Filename\tType\n"), "none");
+        assert_eq!(swap("Filename\n/dev/zram0 partition\n"), "zram");
+        assert_eq!(swap("Filename\n/dev/sda2 partition\n"), "disk");
+        for (r, f) in [("6.8.0-31-generic", "generic"), ("6.12.115+deb13.1-amd64", "debian"), ("6.12.48+deb13-cloud-amd64", "cloud"), ("6.18.58.1-microsoft-standard-WSL2", "wsl"),
+            ("6.8.12-4-pve", "proxmox"), ("5.14.0-503.el9.x86_64", "rhel"), ("6.17.1-300.fc43.x86_64", "fedora"), ("6.12.10-0-lts", "lts"), ("6.1.0-acme-prod", "other")] {
+            assert_eq!(kernel_flavor(r), f, "{r}");
+        }
+        for (i, o) in [("Debian GNU/Linux 13 (trixie)", "debian"), ("Ubuntu 24.04.3 LTS", "ubuntu"), ("openSUSE Leap 15.6", "opensuse-leap"), ("Red Hat Enterprise Linux 9.5", "rhel"), ("Acme OS", "other")] {
+            assert_eq!(os_of_image(i), o, "{i}");
+        }
+        assert_eq!(of_list("lockdown,capability,landlock,yama,apparmor", &["apparmor", "landlock", "selinux"]), ["apparmor", "landlock"]);
+        assert_eq!(macos_version("<key>ProductVersion</key>\n\t<string>15.6.1</string>"), "15.6");
+        assert_eq!([0, 20, 250, 1000, 4000].map(|g| disk_range(g * 1_000_000_000)), ["unknown", "<32GB", "128-512GB", "512GB-2TB", "2-10TB"]);
     }
 
     #[test]
@@ -2111,6 +2610,23 @@ mod tests {
         std::fs::remove_file(d.join("telemetry-id")).unwrap();
         assert_ne!(id_of(&d).unwrap().0, id, "a new id once the file is removed");
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn an_off_kept_anywhere_wins() {
+        let on = settings(Some("on"), None, None, &env_of(&[]));
+        assert!(on.clone().unless(None).on);
+        let off = on.unless(Some("off in /etc/kib/kib.toon".into()));
+        assert!(!off.on && off.why == "off in /etc/kib/kib.toon");
+        let dnt = settings(None, None, None, &env_of(&[("DO_NOT_TRACK", "1")])).unless(Some("off in x".into()));
+        assert_eq!(dnt.why, "DO_NOT_TRACK is set");
+        for t in ["telemetry: off\n", "dir: /x\ntelemetry: false\nlog:\n  level: info\n", "telemetry: \"off\"\n"] {
+            assert!(off_in_config(t), "{t}");
+        }
+        for t in ["", "# telemetry: off\n", "telemetry: on\n", "log:\n  telemetry: off\n", "telemetry-key: off\n"] {
+            assert!(!off_in_config(t), "{t}");
+        }
+        assert!(off_in_config(&set_in_config("# telemetry: off\n", false)) && !off_in_config(&set_in_config("telemetry: off\n", true)));
     }
 
     #[test]

@@ -17,6 +17,7 @@
 #   KIB_NO_START=1              write everything, start nothing
 #   KIB_RECONFIGURE=1           replace an existing /etc/kib/*.toon (the old one kept as .bak)
 #   KIB_TAKE_OVER=1             start the node even though kubelet runs here (kib node --take-over)
+#   KIB_TELEMETRY=off           no anonymous usage statistics (kib telemetry off, before the first start)
 #   server, serve:
 #   KIB_TLS=self-signed         listen on 0.0.0.0:6443 with a CA, a certificate and a token
 #                               made here with openssl (kib refuses to listen beyond loopback without)
@@ -32,7 +33,7 @@
 #   KIB_GITHUB_TOKEN=...        a GitHub token for the API and the download
 #   KIB_REPO=owner/name         default pszymkowiak/kib
 #
-# Nothing is sent anywhere but the requests to GitHub for the release.
+# This script sends nothing anywhere but the requests to GitHub for the release.
 set -eu
 
 REPO=${KIB_REPO:-pszymkowiak/kib}
@@ -82,7 +83,7 @@ after_dir() {
 cleanup() { [ -z "$TMP" ] || rm -rf "$TMP"; }
 
 usage() {
-  sed -n '2,36p' "$0" 2> /dev/null | sed 's/^# \{0,1\}//' || true
+  sed -n '2,37p' "$0" 2> /dev/null | sed 's/^# \{0,1\}//' || true
   echo "Usage: install.sh [--dry-run] [--uninstall] [--help]"
 }
 
@@ -144,7 +145,7 @@ log-sync: fsync
 # tls-cert: /etc/kib/server.pem
 # tls-key: /etc/kib/server-key.pem
 # token-file: /etc/kib/token
-# Anonymous usage statistics, once a day (TELEMETRY.md lists every field): uncomment to turn them off.
+# Anonymous usage statistics, once a day (TELEMETRY.md lists every field): `kib telemetry off` stops them.
 # telemetry: off
 # kib updates itself once a day, at a time of its own, to signed releases (docs/update.md):
 # auto-update: off
@@ -165,7 +166,7 @@ server: http://127.0.0.1:6443
 dir: /var/lib/kib
 # token-file: /etc/kib/token
 # ca-file: /etc/kib/ca.pem
-# Anonymous usage statistics, once a day (TELEMETRY.md lists every field): uncomment to turn them off.
+# Anonymous usage statistics, once a day (TELEMETRY.md lists every field): `kib telemetry off` stops them.
 # telemetry: off
 # kib updates itself once a day, at a time of its own, to signed releases (docs/update.md):
 # auto-update: off
@@ -410,7 +411,7 @@ install_binary() {
   run cp "$TMP/x/kib" "$BIN_DIR/kib.new"
   run chmod 0755 "$BIN_DIR/kib.new"
   run mv "$BIN_DIR/kib.new" "$BIN_DIR/kib"
-  note "$("$BIN_DIR/kib" version)"
+  note "$(KIB_TELEMETRY=0 "$BIN_DIR/kib" version)" # nothing is sent before telemetry() says so
 }
 
 # The host's addresses and names, for the server certificate.
@@ -526,6 +527,22 @@ node_config() {
   addr=${KIB_NODE_ADDRESS:-}
   [ -n "$addr" ] || addr="this host's address toward the server"
   note "node name: $name; address: $addr"
+}
+
+# The usage statistics: said before anything starts, with how to stop them; the choice given by
+# KIB_TELEMETRY or DO_NOT_TRACK kept in the configuration.
+telemetry() {
+  choice=${KIB_TELEMETRY:-}
+  case ${DO_NOT_TRACK:-} in "" | 0 | false) ;; *) choice=off ;; esac
+  case $choice in 0 | no | false) choice=off ;; 1 | yes | true) choice=on ;; esac
+  [ -z "$choice" ] || run "$BIN_DIR/kib" telemetry "$choice"
+  if [ "$choice" = off ] || { [ -z "$choice" ] && grep -Eqs '^telemetry: *"?(off|false)' "$ETC/kib.toon" "$ETC/node.toon"; }; then
+    say "Usage statistics: off"
+    return
+  fi
+  say "Usage statistics: on. To stop them: sudo kib telemetry off"
+  note "Once a day: kib's version, the system, the cluster's size and the features used. Never a name,"
+  note "an image, an address or a content. Every field: https://github.com/$REPO/blob/main/TELEMETRY.md"
 }
 
 # The token and CA a joining node is given.
@@ -755,6 +772,7 @@ main() {
     esac
   done
   case $ROLE in serve | server | node) ;; *) die "KIB_ROLE=$ROLE: serve, server or node" ;; esac
+  case ${KIB_TELEMETRY:-} in "" | on | off | 0 | 1 | yes | no | true | false) ;; *) die "KIB_TELEMETRY=$KIB_TELEMETRY: on or off" ;; esac
   case ${KIB_TLS:-} in "" | self-signed) ;; *) die "KIB_TLS=$KIB_TLS: only self-signed (or set tls-cert, tls-key and token-file in $ETC/kib.toon yourself)" ;; esac
   [ "$DRY" != 1 ] || say "Dry run: the steps are printed, nothing is changed"
   if [ "$DRY" != 1 ] && [ "$(id -u)" != 0 ]; then die "run as root (sudo sh install.sh, or curl … | sudo sh)"; fi
@@ -777,6 +795,7 @@ main() {
   fi
   [ "$ROLE" = node ] || server_config
   [ "$ROLE" = server ] || node_config
+  telemetry
   units
   [ "$ROLE" = node ] || summary
   if [ "$ROLE" = node ]; then say "Done: the node registers with ${KIB_SERVER}; kubectl get nodes there shows it"; fi

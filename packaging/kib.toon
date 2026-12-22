@@ -7,7 +7,7 @@ log-sync: fsync
 # tls-cert: /etc/kib/server.pem
 # tls-key: /etc/kib/server-key.pem
 # token-file: /etc/kib/token
-# Anonymous usage statistics, once a day (TELEMETRY.md lists every field): uncomment to turn them off.
+# Anonymous usage statistics, once a day (TELEMETRY.md lists every field): `kib telemetry off` stops them.
 # telemetry: off
 # kib updates itself once a day, at a time of its own, to signed releases (docs/update.md):
 # auto-update: off
