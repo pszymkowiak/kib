@@ -1,12 +1,12 @@
 # A release, on a tag v*: static binaries (x86_64, arm64), macOS binaries of the client
 # commands and the control plane (arm64, x86_64), Linux packages (deb, rpm, apk,
 # Arch) made by nfpm, signed APT and YUM repositories on GitHub Pages (as Terraform's
-# apt.releases.hashicorp.com, or kubectl's pkgs.k8s.io), the node image on ghcr.io, a
-# Homebrew formula, and the GitHub release with checksums.
+# apt.releases.hashicorp.com, or kubectl's pkgs.k8s.io), the node image on ghcr.io,
+# and the GitHub release with checksums. The Homebrew tap (pszymkowiak/homebrew-tap) reads
+# that release and updates its formula by itself.
 #
 # Secrets, each step skipped while its secret is unset:
 #   GPG_PRIVATE_KEY, GPG_PASSPHRASE  sign the APT and YUM repositories
-#   HOMEBREW_TAP_TOKEN               push the formula to <owner>/homebrew-tap
 #   KIB_SIGNING_KEY                  the Ed25519 private key (PEM) signing SHA256SUMS into
 #                                    SHA256SUMS.sig: kib's self-update takes only signed
 #                                    releases (docs/update.md, hack/sign-release.sh)
@@ -212,33 +212,3 @@ jobs:
         with:
           files: dist/*
           generate_release_notes: true
-
-  homebrew:
-    needs: release
-    runs-on: ubuntu-24.04
-    env:
-      HAVE_TAP: ${{ secrets.HOMEBREW_TAP_TOKEN != '' }}
-    steps:
-      - if: env.HAVE_TAP == 'true'
-        uses: actions/checkout@v4
-      - if: env.HAVE_TAP == 'true'
-        uses: actions/download-artifact@v4
-        with: {pattern: bin-*, path: dist, merge-multiple: true}
-      - if: env.HAVE_TAP == 'true'
-        uses: actions/download-artifact@v4
-        with: {pattern: darwin-*, path: dist, merge-multiple: true}
-      - if: env.HAVE_TAP == 'true'
-        name: The formula, for Linux and macOS (amd64, arm64)
-        env:
-          GH_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
-        run: |
-          v=${GITHUB_REF_NAME#v}
-          sha() { sha256sum "dist/kib-$v-$1.tar.gz" | cut -d' ' -f1; }
-          sed -e "s/@VERSION@/$v/g" -e "s/@SHA_AMD64@/$(sha linux-amd64)/" -e "s/@SHA_ARM64@/$(sha linux-arm64)/" \
-            -e "s/@SHA_DARWIN_AMD64@/$(sha darwin-amd64)/" -e "s/@SHA_DARWIN_ARM64@/$(sha darwin-arm64)/" \
-            -e "s|@REPO@|$GITHUB_REPOSITORY|g" packaging/homebrew/kib.rb > kib.rb
-          if grep -q '@[A-Z_0-9]*@' kib.rb; then echo "kib.rb: a placeholder left"; exit 1; fi
-          git clone "https://x-access-token:$GH_TOKEN@github.com/${GITHUB_REPOSITORY_OWNER}/homebrew-tap.git" tap
-          mkdir -p tap/Formula && cp kib.rb tap/Formula/kib.rb
-          cd tap && git config user.name "kib release" && git config user.email "noreply@github.com"
-          git add Formula/kib.rb && git commit -m "kib $v" && git push

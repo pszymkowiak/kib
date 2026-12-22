@@ -106,8 +106,9 @@ sudo dnf install kib
 sudo systemctl enable --now kib-server kib-node
 ```
 
-The [release](https://github.com/pszymkowiak/kib/releases) also has `.apk` and Arch packages, and
-kib for macOS: its client commands and the control plane, as the node needs Linux
+On macOS, `brew install pszymkowiak/tap/kib` (Linux too): the client commands, clusters in docker or
+podman, and the control plane, as the node needs Linux. The
+[release](https://github.com/pszymkowiak/kib/releases) also has `.apk` and Arch packages
 ([packaging/README.md](packaging/README.md)).
 
 ## Works with your Kubernetes
