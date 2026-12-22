@@ -2282,8 +2282,8 @@ impl Runtime {
             if only_these && pod.is_none() {
                 continue;
             }
-            // The containers that still run, the sidecars with them.
-            let pids: HashMap<String, u32> = pod.into_iter().flat_map(|p| p["spec"]["containers"].as_array().into_iter().flatten().cloned().chain(sidecars_of(p)))
+            // The containers that still run, of every kind.
+            let pids: HashMap<String, u32> = pod.into_iter().flat_map(|p| ["containers", "initContainers", "ephemeralContainers"].iter().flat_map(|k| p["spec"][*k].as_array().into_iter().flatten()))
                 .filter_map(|c| Some((s(&c["name"]).to_string(), self.running(&cid(&uid, s(&c["name"])))?))).collect();
             let alive = pod.map_or(false, |p| p["spec"]["containers"].as_array().into_iter().flatten().any(|c| pids.contains_key(s(&c["name"]))));
             let back = pod.zip(octet).and_then(|(p, octet)| {
@@ -2292,17 +2292,20 @@ impl Runtime {
                 let over = matches!(s(&p["status"]["phase"]), "Succeeded" | "Failed") || !p["metadata"]["deletionTimestamp"].is_null();
                 // One that does not run is only taken back with an octet no other pod has now.
                 let its_own = owners.get(&octet).is_none_or(|u| *u == uid);
-                (alive || !over && its_own && ended_meanwhile(&sb, &p)).then_some((p, sb))
+                let ended = !alive && ended_meanwhile(&sb, &p);
+                // Past its init containers; or still at one of them, and taken back there.
+                sb.initialized.store(alive || ended || inits_done(&sb, &p), SeqCst);
+                (alive || !over && its_own && (ended || starting(&sb, &p, &pids))).then_some((p, sb))
             });
             match back {
                 Some((pod, sb)) => {
                     let key = sb.key.clone();
                     self.keep_netns(&pod, &uid, sb.octet);
-                    sb.initialized.store(true, SeqCst);
                     // Known before the sandbox is: a pod deleted at once stops them with SIGTERM.
                     *lock(&sb.pids) = pids;
                     boxes.insert(key.clone(), sb.clone());
                     lock(&self.pods).insert(key, pod.clone());
+                    follow_ephemeral(self, &sb, &pod);
                     self.follow(pod, sb, true);
                     taken += 1;
                 }
@@ -2432,6 +2435,26 @@ fn ended_meanwhile(sb: &Sandbox, pod: &Value) -> bool {
         st.state["terminated"]["exitCode"].is_null() && ended_unseen(st, &cdir) && mounts_under(&cdir)
     });
     unseen || over_for_good(sb, pod)
+}
+
+/// Whether an init container ended while kib was down, its end still to be handled: its root is
+/// mounted, which one kib only said running (its image pulled, say) never had.
+fn init_ended_unseen(sb: &Sandbox, i: usize, c: &Value) -> bool {
+    let cdir = sb.dir.join("c").join(s(&c["name"]));
+    lock(&sb.init).get(i).is_some_and(|st| st.state["terminated"].is_null() && ended_unseen(st, &cdir)) && mounts_under(&cdir)
+}
+
+/// Whether a pod none of whose own containers runs is taken back over at its init containers
+/// (`pids`: what runs of it): one of them runs, or ended while kib was down. Killed and run
+/// again from the first, a migration would be cut in its middle.
+fn starting(sb: &Sandbox, pod: &Value, pids: &HashMap<String, u32>) -> bool {
+    inits_of(pod).iter().enumerate().any(|(i, c)| pids.contains_key(s(&c["name"])) || init_ended_unseen(sb, i, c))
+}
+
+/// Whether a pod's init containers are all done, and its sidecars started, as last reported.
+fn inits_done(sb: &Sandbox, pod: &Value) -> bool {
+    let l = lock(&sb.init);
+    inits_of(pod).iter().zip(l.iter()).all(|(c, st)| if c["restartPolicy"] == "Always" { st.started } else { st.state["terminated"]["exitCode"] == 0 })
 }
 
 /// Whether all the containers of a pod, none of which runs any more, ended for good: as last
@@ -4002,6 +4025,46 @@ struct Exit {
     state: Value,
 }
 
+/// The ephemeral containers of a pod taken back over: known as they were last reported, so that
+/// none is run a second time (a debugging session would be killed for it), and those that run
+/// waited for. One that had not run yet is left to start_ephemeral.
+fn follow_ephemeral(rt: &Arc<Runtime>, sb: &Arc<Sandbox>, p: &Value) {
+    for c in p["spec"]["ephemeralContainers"].as_array().into_iter().flatten() {
+        let name = s(&c["name"]);
+        let pid = lock(&sb.pids).get(name).copied();
+        let told = p["status"]["ephemeralContainerStatuses"].as_array().into_iter().flatten().find(|st| st["name"] == name).cloned().unwrap_or_default();
+        let mut st = CState { state: told["state"].clone(), id: s(&told["containerID"]).trim_start_matches("crun://").into(), image_id: s(&told["imageID"]).into(), ..Default::default() };
+        if pid.is_none() && st.state["terminated"].is_null() {
+            let cdir = sb.dir.join("c").join(name);
+            if !(ended_unseen(&st, &cdir) && mounts_under(&cdir)) {
+                continue;
+            }
+            st.state = ended_before(rt, sb, c, &st).state;
+        }
+        lock(&sb.eph_names).push(name.into());
+        let idx = {
+            let mut l = lock(&sb.eph);
+            l.push(st);
+            l.len() - 1
+        };
+        if pid.is_some() {
+            run_ephemeral(rt, sb, p, c, idx, pid);
+        }
+    }
+}
+
+/// Runs an ephemeral container in a thread of its own, or waits for the one that runs (`pid`).
+fn run_ephemeral(rt: &Arc<Runtime>, sb: &Arc<Sandbox>, p: &Value, c: &Value, idx: usize, pid: Option<u32>) {
+    let (rt, sb, pod, c) = (rt.clone(), sb.clone(), p.clone(), c.clone());
+    std::thread::spawn(move || {
+        if let Some(exit) = run_container(&rt, &pod, &sb, &c, Kind::Ephemeral, idx, pid) {
+            lock(&sb.eph)[idx].state = exit.state;
+            let pod = lock(&sb.pod).clone();
+            report(&rt, &sb, &pod);
+        }
+    });
+}
+
 /// Starts the ephemeral containers of `p` not started yet, each in a thread of its own.
 fn start_ephemeral(rt: &Arc<Runtime>, sb: &Arc<Sandbox>, p: &Value) {
     for c in p["spec"]["ephemeralContainers"].as_array().into_iter().flatten() {
@@ -4016,14 +4079,7 @@ fn start_ephemeral(rt: &Arc<Runtime>, sb: &Arc<Sandbox>, p: &Value) {
             st.push(CState { state: json!({"waiting": {"reason": "ContainerCreating"}}), ..Default::default() });
             st.len() - 1
         };
-        let (rt, sb, pod, c) = (rt.clone(), sb.clone(), p.clone(), c.clone());
-        std::thread::spawn(move || {
-            if let Some(exit) = run_container(&rt, &pod, &sb, &c, Kind::Ephemeral, idx, None) {
-                lock(&sb.eph)[idx].state = exit.state;
-                let pod = lock(&sb.pod).clone();
-                report(&rt, &sb, &pod);
-            }
-        });
+        run_ephemeral(rt, sb, p, c, idx, None);
     }
 }
 
@@ -4935,12 +4991,15 @@ fn run_pod(rt_arc: &Arc<Runtime>, pod: &Value, sb_arc: &Arc<Sandbox>, adopted: b
                 }
             }
         }
-        // Init containers: each to completion, in order.
-        let inits: Vec<Value> = pod["spec"]["initContainers"].as_array().cloned().unwrap_or_default();
-        for (i, c) in inits.iter().enumerate() {
+    }
+    if !sb.initialized.load(SeqCst) {
+        // Init containers: each to completion, in order. Of a pod taken back over at them, those
+        // done are not run again, and the one that runs is waited for.
+        for (i, c) in inits_of(pod).iter().enumerate() {
+            let mut running = back.get(s(&c["name"])).copied();
             if c["restartPolicy"] == "Always" {
                 // A sidecar: running from now on; the next one waits until it has started.
-                follow(i, c, None);
+                follow(i, c, running);
                 while !sb.stop.load(SeqCst) && !(lock(&sb.init)[i].started && lock(&sb.init)[i].state["running"].is_object()) {
                     std::thread::sleep(Duration::from_millis(50));
                 }
@@ -4950,13 +5009,23 @@ fn run_pod(rt_arc: &Arc<Runtime>, pod: &Value, sb_arc: &Arc<Sandbox>, adopted: b
                 }
                 continue;
             }
+            if adopted && lock(&sb.init)[i].state["terminated"]["exitCode"] == 0 {
+                continue;
+            }
+            let mut unseen = (adopted && running.is_none() && init_ended_unseen(sb, i, c)).then(|| {
+                let st = lock(&sb.init)[i].clone();
+                ended_before(rt, sb, c, &st)
+            });
             loop {
-                if sb.stop.load(SeqCst) {
+                // One that runs is waited for, even in a pod that is stopping already.
+                if sb.stop.load(SeqCst) && running.is_none() {
                     rt.teardown(dir, &sb.uid, Some(sb.octet));
                     return;
                 }
-                lock(&sb.init)[i].state = json!({"running": {"startedAt": util::now()}});
-                match run_container(rt, pod, sb, c, Kind::Init, i, None) {
+                if running.is_none() && unseen.is_none() {
+                    lock(&sb.init)[i].state = json!({"running": {"startedAt": util::now()}});
+                }
+                match unseen.take().or_else(|| run_container(rt, pod, sb, c, Kind::Init, i, running.take())) {
                     Some(Exit { code: 0, state }) => {
                         let mut l = lock(&sb.init);
                         l[i].state = state;
@@ -6301,6 +6370,34 @@ mod tests {
         // No server: no answer, and the next read tries again.
         let nowhere = test_runtime(Api { base: crate::client::Url::parse("http://127.0.0.1:1").unwrap(), token: None, tls: None });
         assert_eq!((nowhere.get("/x"), nowhere.get("/x")), (None, None));
+    }
+
+    /// A pod kib finds at its init containers when it starts again: taken back there, by what
+    /// runs and what is done.
+    #[test]
+    fn a_pod_is_taken_back_at_its_init_containers() {
+        let done = |code: i64| json!({"terminated": {"exitCode": code, "startedAt": "2026-01-01T00:00:00Z", "finishedAt": "2026-01-01T00:00:01Z"}});
+        let running = json!({"running": {"startedAt": "2026-01-01T00:00:00Z"}});
+        let pod = |wait: Value, migrate: Value, proxy_started: bool| json!({"metadata": {"name": "p", "namespace": "ns", "uid": "u"},
+            "spec": {"initContainers": [{"name": "wait"}, {"name": "migrate"}, {"name": "proxy", "restartPolicy": "Always"}], "containers": [{"name": "app"}]},
+            "status": {"phase": "Pending", "containerStatuses": [{"name": "app", "restartCount": 0, "state": {"waiting": {"reason": "PodInitializing"}}}],
+                "initContainerStatuses": [{"name": "wait", "restartCount": 0, "state": wait}, {"name": "migrate", "restartCount": 0, "state": migrate},
+                    {"name": "proxy", "restartCount": 0, "started": proxy_started, "state": {"waiting": {"reason": "PodInitializing"}}}]}});
+        let dir = PathBuf::from("/nonexistent/u");
+        let look = |p: &Value, runs: &[&str]| {
+            let sb = restored(&Arc::new(p.clone()), 7, &dir);
+            let pids = runs.iter().map(|n| (n.to_string(), 1u32)).collect();
+            (starting(&sb, p, &pids), inits_done(&sb, p))
+        };
+        // The second runs, the first done: taken back, still to initialize.
+        assert_eq!(look(&pod(done(0), running.clone(), false), &["migrate"]), (true, false));
+        // Said running, but nothing of it is here (its image was being pulled, or the node was
+        // started again): from the start.
+        assert_eq!(look(&pod(done(0), running.clone(), false), &[]), (false, false));
+        // All done and the sidecar runs: only its containers are left to start.
+        assert_eq!(look(&pod(done(0), done(0), true), &["proxy"]), (true, true));
+        assert_eq!(look(&pod(done(0), done(0), false), &["proxy"]), (true, false));
+        assert_eq!(look(&pod(done(0), done(1), true), &["proxy"]), (true, false));
     }
 
     /// An API that cannot say whether an optional ConfigMap is there: the pod waits, rather than
