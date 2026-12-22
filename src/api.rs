@@ -1323,6 +1323,13 @@ fn rbac_write_in(g: &crate::store::Inner, res: &Res, ns: &str, o: &Value) -> Res
         res.name, res.group, user["username"].as_str().unwrap_or(""), groups)))
 }
 
+/// An apply that would create asks for the right to: its request was only allowed to patch.
+fn may_create(g: &Inner, res: &Res, ns: &str, n: &str) -> Result<(), Fail> {
+    let user = who();
+    let a = crate::rbac::Attrs { verb: "create".into(), group: res.group.into(), resource: res.name.into(), name: n.into(), ns: ns.into(), ..Default::default() };
+    crate::rbac::authorize(g, &user, &a).map(drop).map_err(|()| fail(403, "Forbidden", &crate::rbac::forbidden(&user, &a)))
+}
+
 /// Whether what a service account token is bound to still exists, as it was: its account (by
 /// uid) and, if it names one, its pod or node (by uid, not past its deletion). A token
 /// outlives none of them.
@@ -2672,6 +2679,7 @@ fn act_core(st: &Store, r: &Req, res: &Res, ns: &str, name: Option<&str>, sub: &
             }
             // An apply that creates goes the way of every create (admission included).
             if apply && sub.is_empty() && st.get(&k).is_none() {
+                may_create(&st.lock(), res, ns, n)?;
                 let mut made = b.clone();
                 made["metadata"]["name"] = json!(n);
                 if res.namespaced && made["metadata"]["namespace"].is_null() {
@@ -2695,6 +2703,7 @@ fn act_core(st: &Store, r: &Req, res: &Res, ns: &str, name: Option<&str>, sub: &
             let out = st.write(|g| -> Result<String, Fail> {
                 let Some(cur) = g.value(&k) else {
                     if apply && sub.is_empty() {
+                        may_create(g, res, ns, n)?;
                         let mut b = b.clone();
                         b["metadata"]["name"] = json!(n);
                         rbac_write_in(g, res, ns, &b)?;
@@ -4105,6 +4114,21 @@ mod tests {
         assert_eq!(ask("PUT", &format!("{all}/headless"), JSON, &svc("headless", json!({"ports": [{"port": 81}]}))).0, 200);
         assert_eq!((own("mine")["clusterIP"].clone(), own("headless")["clusterIP"].clone()), (ip, json!("None")));
         assert_eq!(ask("PATCH", &format!("{all}/name"), MERGE, &json!({"spec": {"type": "ClusterIP", "externalName": null, "clusterIP": "10.96.0.200"}})).0, 200);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn an_apply_that_creates_asks_for_the_right_to() {
+        let (ask, st, dir) = jane(json!([{"apiGroups": [""], "resources": ["configmaps", "secrets"], "verbs": ["patch", "get"]}, {"apiGroups": [""], "resources": ["configmaps"], "verbs": ["create"]}]));
+        let of = |res: &str, kind: &str| ask("PATCH", &format!("/api/v1/namespaces/default/{res}/a?fieldManager=t"), APPLY_YAML, &json!({"apiVersion": "v1", "kind": kind, "metadata": {"name": "a"}, "data": {"k": "dg=="}}));
+        let (code, said) = of("secrets", "Secret");
+        assert_eq!(code, 403, "{said}");
+        assert_eq!(said["message"], "secrets \"a\" is forbidden: User \"jane\" cannot create resource \"secrets\" in API group \"\" in the namespace \"default\"");
+        assert!(st.get("secrets/default/a").is_none());
+        assert_eq!(of("configmaps", "ConfigMap").0, 201);
+        // One that is there is hers to patch.
+        st.write(|g| create(g, obj::res("secrets"), "default", json!({"metadata": {"name": "a"}})).unwrap()).unwrap();
+        assert_eq!(of("secrets", "Secret").0, 200);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
