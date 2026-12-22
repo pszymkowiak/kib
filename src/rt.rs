@@ -1883,6 +1883,27 @@ fn container_stdin(cdir: &Path) -> std::io::Result<fs::File> {
     fs::File::open(&fifo)
 }
 
+/// Why a container of `runAsNonRoot: true` may not run, as kubelet has it: as root, by its
+/// runAsUser or its image's USER (none is root), or as a user the image names without its number.
+fn root_refused(pod: &Value, c: &Value, image_user: &str) -> Option<String> {
+    let of = |k: &str| Some(&c["securityContext"][k]).filter(|v| !v.is_null()).unwrap_or(&pod["spec"]["securityContext"][k]);
+    if of("runAsNonRoot") != true {
+        return None;
+    }
+    let m = &pod["metadata"];
+    let who = format!("(pod: \"{}_{}({})\", container: {})", s(&m["name"]), s(&m["namespace"]), s(&m["uid"]), s(&c["name"]));
+    if let Some(uid) = of("runAsUser").as_i64() {
+        return (uid == 0).then(|| format!("container's runAsUser breaks non-root policy {who}"));
+    }
+    let user = image_user.split(':').next().unwrap_or("");
+    match user.parse::<i64>() {
+        Ok(0) => Some(format!("container has runAsNonRoot and image will run as root {who}")),
+        Ok(_) => None,
+        Err(_) if user.is_empty() => Some(format!("container has runAsNonRoot and image will run as root {who}")),
+        Err(_) => Some(format!("container has runAsNonRoot and image has non-numeric user ({user}), cannot verify user is non-root {who}")),
+    }
+}
+
 /// An image's USER (`uid`, `uid:gid`, `name`, `name:group`) as numbers, from its /etc/passwd
 /// and /etc/group for names; None when it names no one (root, then).
 fn image_user(root: &Path, user: &str) -> Option<(u32, u32)> {
@@ -4101,6 +4122,12 @@ fn run_container(rt: &Runtime, pod: &Value, sb: &Sandbox, c: &Value, kind: Kind,
             let c = &c_run;
             let env: serde_json::Map<String, Value> = env.into_iter().map(|(k, v)| (k, Value::String(v))).collect();
             let image_config: Value = fs::read(lower.with_extension("json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or(Value::Null);
+            if let Some(e) = root_refused(pod, c, s(&image_config["User"])) {
+                warn!("pod {}: {name}: {e}", sb.key);
+                event(pod, Some((list_of(kind), name)), true, "Failed", &format!("Error: {e}"));
+                set(&|st| st.state = waiting("CreateContainerConfigError", &e));
+                return None;
+            }
             // Its devices: what its device plugins' Allocate gave, and the CDI devices they or its
             // runtime handler name; their environment over the container's own, as containerd has it.
             let devices = match container_devices(sb, c, &image_config, &env) {
@@ -5711,6 +5738,28 @@ mod tests {
         // Only a probe with a check is one to run.
         assert!(!has_probes(&c) && !has_probes(&json!({"readinessProbe": {}, "livenessProbe": {"periodSeconds": 5}})));
         assert!(has_probes(&json!({"livenessProbe": {"tcpSocket": {"port": 80}}})) && has_probes(&json!({"startupProbe": {"exec": {"command": ["true"]}}})));
+    }
+
+    #[test]
+    fn run_as_non_root_is_held_to() {
+        let pod = |sc: Value| json!({"metadata": {"name": "web", "namespace": "ns", "uid": "u1"}, "spec": {"securityContext": sc}});
+        let c = |sc: Value| json!({"name": "c1", "securityContext": sc});
+        let (non_root, none) = (pod(json!({"runAsNonRoot": true})), c(Value::Null));
+        // The image's user: none is root; a name is not known not to be.
+        let who = "(pod: \"web_ns(u1)\", container: c1)";
+        for user in ["", "0", "0:1000"] {
+            assert_eq!(root_refused(&non_root, &none, user), Some(format!("container has runAsNonRoot and image will run as root {who}")), "{user:?}");
+        }
+        assert_eq!(root_refused(&non_root, &none, "nginx:nginx"), Some(format!("container has runAsNonRoot and image has non-numeric user (nginx), cannot verify user is non-root {who}")));
+        assert_eq!(root_refused(&non_root, &none, "65532:65532"), None);
+        // runAsUser, the container's before the pod's, whatever the image says.
+        assert_eq!(root_refused(&pod(json!({"runAsNonRoot": true, "runAsUser": 1000})), &none, ""), None);
+        assert_eq!(root_refused(&pod(json!({"runAsNonRoot": true, "runAsUser": 1000})), &c(json!({"runAsUser": 0})), "1000"),
+            Some(format!("container's runAsUser breaks non-root policy {who}")));
+        // Not asked, or the container says otherwise.
+        assert_eq!(root_refused(&pod(Value::Null), &none, ""), None);
+        assert_eq!(root_refused(&non_root, &c(json!({"runAsNonRoot": false})), ""), None);
+        assert!(root_refused(&pod(Value::Null), &c(json!({"runAsNonRoot": true})), "").is_some());
     }
 
     #[test]
