@@ -336,9 +336,21 @@ fn own_network(net: &Net) {
         }
 }
 
+/// What only root may read of the node's state, closed to its other users, as kubelet's and
+/// containerd's own directories are: the pods' (their Secrets, their accounts' tokens, their
+/// writable layers), the claims' data, the images (their set-uid programs would run here as
+/// root), the unpacked checkpoints (a process's memory). `bin` stays open: a container of a pod
+/// in a user namespace runs its init from there.
+fn private_state(dir: &Path) -> Result<(), String> {
+    for d in ["pods", "claims", "images", "checkpoints"] {
+        util::private_dir(&dir.join(d)).map_err(|e| format!("{}: {e}", dir.join(d).display()))?;
+    }
+    Ok(())
+}
+
 impl Runtime {
     pub fn new(dir: PathBuf, runtime: String, net: Net, host_ip: String, up: Arc<Updates>, api: Api, cni: Option<crate::cni::Cni>) -> Result<Arc<Runtime>, String> {
-        fs::create_dir_all(dir.join("pods")).map_err(|e| format!("{}: {e}", dir.display()))?;
+        private_state(&dir)?;
         init_copy(&dir.join("bin"));
         // Containers' inits become our children once the runtime exits, so we can reap them.
         unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1) };
@@ -3508,6 +3520,11 @@ fn bundle(dir: &Path, pod: &Value, c: &Value, octet: u8) -> Value {
                 let _ = fs::set_permissions(&src, fs::Permissions::from_mode(0o777));
             }
         }
+        // A volume's link (an image's, a CSI mount's) followed here for a pod in a user namespace:
+        // crun reads it as the pod's root, who may not enter kib's directories.
+        if pod_userns(dir, pod).is_some() {
+            src = fs::canonicalize(&src).unwrap_or(src);
+        }
         // Volumes the node writes (ConfigMap, Secret, projected, downward API) are always read-only
         // in the container, as kubelet mounts them: a container must not plant links in them.
         let node_written = ["configMap", "secret", "projected", "downwardAPI"].iter().any(|k| v[*k].is_object());
@@ -5715,6 +5732,14 @@ mod tests {
         // What the pod asked for is kept.
         assert_eq!(propagation("/in"), ["rslave"]);
         assert_eq!(propagation("/both"), ["rshared"]);
+        // A volume that is a link (an image's, a CSI mount's): crun, in the pod's user namespace,
+        // may not enter the pod's directory to read it.
+        fs::rename(d.join("vol/data"), d.join("elsewhere")).unwrap();
+        std::os::unix::fs::symlink(d.join("elsewhere"), d.join("vol/data")).unwrap();
+        let real = fs::canonicalize(d.join("elsewhere")).unwrap();
+        let b = bundle(&d, &pod, &c, 7);
+        let source = |dst: &str| PathBuf::from(s(&b["mounts"].as_array().unwrap().iter().find(|m| m["destination"] == dst).unwrap()["source"]));
+        assert_eq!((source("/data"), source("/data/sub")), (real.clone(), real.join("sub")));
         let _ = fs::remove_dir_all(&d);
     }
 

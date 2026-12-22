@@ -482,7 +482,7 @@ pub fn pull(image: &str, cache: &Path, always: bool, creds: &[Cred], off: &dyn F
     let config = manifest["config"]["digest"].as_str().ok_or("the manifest names no config")?;
     let config = json(reg.get(&format!("blobs/{config}"), "*/*")?.1)?;
 
-    fs::create_dir_all(cache).map_err(e)?;
+    crate::util::private_dir(cache).map_err(e)?;
     let root = cache.join(format!("{safe}.tmp"));
     let _ = fs::remove_dir_all(&root);
     fs::create_dir_all(&root).map_err(e)?;
