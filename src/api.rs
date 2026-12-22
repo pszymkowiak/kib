@@ -1259,15 +1259,13 @@ impl Write for Both<'_> {
 /// RBAC's checks of a role or binding about to be written, by any verb (create, update, patch,
 /// apply): rules well formed (resources or URLs, not both; no URLs in a Role), and no escalation:
 /// rules its author does not hold (without `escalate`), or a binding to a role whose rules the
-/// author does not hold or that does not exist (without `bind`), are refused.
-fn rbac_write(res: &Res, ns: &str, o: &Value) -> Result<(), Fail> {
+/// author does not hold or that does not exist (without `bind`), are refused. A ClusterRole that
+/// aggregates others (or did) takes whatever rules they have, or will: only who may do all writes it.
+fn rbac_write(st: &Store, res: &Res, ns: &str, o: &Value) -> Result<(), Fail> {
     if res.group != "rbac.authorization.k8s.io" {
         return Ok(());
     }
-    match SERVED.get() {
-        Some(st) => rbac_write_in(&st.lock(), res, ns, o),
-        None => Ok(()),
-    }
+    rbac_write_in(&st.lock(), res, ns, o)
 }
 
 /// `rbac_write` with the store's lock already held.
@@ -1298,6 +1296,13 @@ fn rbac_write_in(g: &crate::store::Inner, res: &Res, ns: &str, o: &Value) -> Res
     let rules = if res.store().ends_with("roles") {
         if ok("escalate", res.name, &name) {
             return Ok(());
+        }
+        let aggregates = |v: &Value| v["aggregationRule"]["clusterRoleSelectors"].as_array().is_some_and(|l| !l.is_empty());
+        if res.store() == "clusterroles" && (aggregates(o) || g.value(&obj::key("clusterroles", "", &name)).is_some_and(|v| aggregates(&v))) {
+            let all = json!([{"apiGroups": ["*"], "resources": ["*"], "verbs": ["*"]}, {"nonResourceURLs": ["*"], "verbs": ["*"]}]);
+            if crate::rbac::covers(g, &user, ns, &all).is_err() {
+                return Err(fail(403, "Forbidden", &format!("{}.{} \"{name}\" is forbidden: must have cluster-admin privileges to use the aggregationRule", res.name, res.group)));
+            }
         }
         o["rules"].clone()
     } else {
@@ -2646,7 +2651,7 @@ fn act_core(st: &Store, r: &Req, res: &Res, ns: &str, name: Option<&str>, sub: &
                         break;
                     }
                     if sub.is_empty() {
-                        rbac_write(res, ns, &new)?;
+                        rbac_write(st, res, ns, &new)?;
                     }
                     crate::admission::run(st, res, sub, "UPDATE", ns, n, Some(&mut new), Some(&cur))
                         .map_err(|(code, msg)| fail(code, crate::admission::reason_of(code), &msg))?;
@@ -3141,7 +3146,7 @@ fn create_shared(st: &Store, res: &Res, ns: &str, o: Value) -> Result<Result<O, 
     if let Err((code, msg)) = crate::admission::run(st, res, "", "CREATE", &ns, &name, Some(&mut o), None) {
         return Ok(Err(fail(code, crate::admission::reason_of(code), &msg)));
     }
-    if let Err(e) = rbac_write(res, &ns, &o) {
+    if let Err(e) = rbac_write(st, res, &ns, &o) {
         return Ok(Err(e));
     }
     let quotas = res.namespaced && st.lock().list(&format!("resourcequotas/{ns}/")).next().is_some();
@@ -3928,6 +3933,58 @@ mod tests {
                 return (head, all[end + 4..].to_vec());
             }
         }
+    }
+
+    /// A server with the bootstrap policy, whose user jane holds `rules` everywhere; what it answers
+    /// her (method, path, content type, body), and the store.
+    fn jane(rules: Value) -> (impl Fn(&str, &str, &str, &Value) -> (u16, Value), Arc<Store>, std::path::PathBuf) {
+        let (st, dir) = store();
+        st.write(|g| {
+            crate::rbac::bootstrap(g);
+            crate::rbac::aggregate(g);
+            create(g, obj::res("clusterroles"), "", json!({"metadata": {"name": "janes"}, "rules": rules})).unwrap();
+            create(g, obj::res("clusterrolebindings"), "", json!({"metadata": {"name": "janes"}, "roleRef": {"apiGroup": "rbac.authorization.k8s.io", "kind": "ClusterRole", "name": "janes"},
+                "subjects": [{"kind": "User", "name": "jane"}]})).unwrap();
+        }).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let served = st.clone();
+        std::thread::spawn(move || serve(Server { st: served, tls: None, token: Some("secret".into()) }, listener));
+        let ask = move |method: &str, path: &str, ctype: &str, body: &Value| {
+            let body = if body.is_null() { String::new() } else { body.to_string() };
+            let (head, out) = http(addr, &format!("{method} {path} HTTP/1.1\r\nAuthorization: Bearer secret\r\nImpersonate-User: jane\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()));
+            (head[9..12].parse().unwrap(), serde_json::from_slice(&out).unwrap_or(Value::Null))
+        };
+        (ask, st, dir)
+    }
+
+    const JSON: &str = "application/json";
+    const MERGE: &str = "application/merge-patch+json";
+    const APPLY_YAML: &str = "application/apply-patch+yaml";
+
+    #[test]
+    fn a_role_that_aggregates_is_written_by_who_may_do_all() {
+        let (ask, st, dir) = jane(json!([{"apiGroups": ["rbac.authorization.k8s.io"], "resources": ["clusterroles"], "verbs": ["create", "update", "patch", "get"]}]));
+        let roles = "/apis/rbac.authorization.k8s.io/v1/clusterroles";
+        let every = json!({"clusterRoleSelectors": [{"matchLabels": {"kubernetes.io/bootstrapping": "rbac-defaults"}}]});
+        let role = |name: &str, more: Value| {
+            let mut r = json!({"apiVersion": "rbac.authorization.k8s.io/v1", "kind": "ClusterRole", "metadata": {"name": name}, "rules": []});
+            r.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+            r
+        };
+        // Her own role given every bootstrap role's rules, cluster-admin's with them, whichever the verb.
+        for (what, (code, said)) in [("create", ask("POST", roles, JSON, &role("new", json!({"aggregationRule": every})))),
+            ("patch", ask("PATCH", &format!("{roles}/janes"), MERGE, &json!({"aggregationRule": every}))),
+            ("apply", ask("PATCH", &format!("{roles}/applied?fieldManager=t"), APPLY_YAML, &role("applied", json!({"aggregationRule": every})))),
+            // One that aggregates is not taken over either, its rule gone or not.
+            ("update", ask("PATCH", &format!("{roles}/view"), MERGE, &json!({"aggregationRule": null, "rules": []})))] {
+            assert_eq!(code, 403, "{what}: {said}");
+            assert!(s(&said["message"]).contains("must have cluster-admin privileges to use the aggregationRule"), "{what}: {said}");
+        }
+        assert!(st.get("clusterroles//new").is_none() && st.get("clusterroles//applied").is_none());
+        // A role that aggregates nothing is hers to make, with rules she holds.
+        assert_eq!(ask("POST", roles, JSON, &role("plain", json!({"rules": [{"apiGroups": ["rbac.authorization.k8s.io"], "resources": ["clusterroles"], "verbs": ["get"]}]}))).0, 201);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// What anyone can send is bounded before it is read whole: a request's headers, and how deep
