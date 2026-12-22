@@ -91,52 +91,105 @@ pub fn creds(secrets: &[Value]) -> Vec<Cred> {
     out
 }
 
+/// Why a registry gave nothing.
+enum No {
+    /// It answered: not to these credentials, or it has no such thing.
+    Refused(String),
+    /// It did not answer, or not for now (a server's trouble, a rate limit).
+    Unreachable(String),
+}
+
+impl No {
+    /// What an HTTP status other than success means.
+    fn status(code: u16, why: String) -> No {
+        if (400..500).contains(&code) && code != 408 && code != 429 { No::Refused(why) } else { No::Unreachable(why) }
+    }
+}
+
+impl From<No> for String {
+    fn from(no: No) -> String {
+        match no {
+            No::Refused(why) | No::Unreachable(why) => why,
+        }
+    }
+}
+
 impl Registry {
     /// GET under `/v2/<repo>/`, answering the registry's challenge: Basic with the pod's
-    /// credentials, or Bearer with a pull token (asked with them, or anonymously).
-    fn get(&mut self, path: &str, accept: &str) -> R<(client::Response, client::Reader)> {
+    /// credentials, or Bearer with a pull token (asked with them, or anonymously). A token lasts
+    /// a few minutes, less than a large image's pull: challenged again, another is asked.
+    fn get(&mut self, path: &str, accept: &str) -> Result<(client::Response, client::Reader), No> {
         let plain = self.host.starts_with("localhost") || self.host.starts_with("127.") || INSECURE.get().is_some_and(|l| l.iter().any(|h| *h == self.host));
         let url = format!("{}://{}/v2/{}/{path}", if plain { "http" } else { "https" }, self.host, self.repo);
-        for _ in 0..2 {
+        let mut answered = false;
+        loop {
             let mut hs = vec![("Accept", accept)];
             if let Some(a) = &self.auth {
                 hs.push(("Authorization", a.as_str()));
             }
-            let (resp, body) = client::get(&url, &hs).map_err(|x| format!("{url}: {x}"))?;
+            let (resp, body) = client::get(&url, &hs).map_err(|x| No::Unreachable(format!("{url}: {x}")))?;
             debug!("registry {}: GET /v2/{}/{path}: HTTP {}", self.host, self.repo, resp.status);
             match resp.status {
                 200..=299 => return Ok((resp, body)),
-                401 if self.auth.is_none() => {
-                    let h = resp.header("www-authenticate").unwrap_or("").to_string();
-                    let basic = self.login.as_ref().map(|l| format!("Basic {}", util::b64(l.as_bytes())));
-                    if h.to_ascii_lowercase().starts_with("basic") {
-                        debug!("registry {}: basic auth asked, {}", self.host, if basic.is_some() { "with the pod's pull secret" } else { "and no pull secret" });
-                        self.auth = Some(basic.ok_or(format!("{url}: the registry asks for credentials, and the pod's pull secrets have none for {}", self.host))?);
-                        continue;
-                    }
-                    let field = |k: &str| h.split(&format!("{k}=\"")).nth(1).and_then(|x| x.split('"').next()).unwrap_or("").to_string();
-                    let scope = format!("repository:{}:pull", self.repo);
-                    let realm = format!("{}?service={}&scope={}", field("realm"), client::q(&field("service")), client::q(&scope));
-                    let mut th = Vec::new();
-                    if let Some(b) = &basic {
-                        th.push(("Authorization", b.as_str()));
-                    }
-                    let (r, b) = client::get(&realm, &th).map_err(|x| format!("registry token: {x}"))?;
-                    // The realm without its query: the scope is in the line above, never a secret.
-                    debug!("registry {}: token from {}: HTTP {}{}", self.host, field("realm"), r.status, if basic.is_some() { " (with the pod's pull secret)" } else { "" });
-                    if r.status != 200 {
-                        return Err(format!("registry token: HTTP {}{}", r.status, if basic.is_some() { " (with the pod's pull secret)" } else { "" }));
-                    }
-                    let t = json(b)?;
-                    let token = t["token"].as_str().or(t["access_token"].as_str()).ok_or("the registry gave no token")?;
-                    self.auth = Some(format!("Bearer {token}"));
+                401 if !answered => {
+                    self.auth = Some(self.answer(&url, resp.header("www-authenticate").unwrap_or(""))?);
+                    answered = true;
                 }
-                401 if self.login.is_none() => return Err(format!("{url}: unauthorized (no pull secret for {})", self.host)),
-                code => return Err(format!("{url}: HTTP {code}")),
+                401 if self.login.is_none() => return Err(No::Refused(format!("{url}: unauthorized (no pull secret for {})", self.host))),
+                401 => return Err(No::Refused(format!("{url}: unauthorized"))),
+                code => return Err(No::status(code, format!("{url}: HTTP {code}"))),
             }
         }
-        Err(format!("{url}: unauthorized"))
     }
+
+    /// The Authorization header a challenge of the registry (WWW-Authenticate) asks for.
+    fn answer(&self, url: &str, challenge: &str) -> Result<String, No> {
+        let basic = self.login.as_ref().map(|l| format!("Basic {}", util::b64(l.as_bytes())));
+        if challenge.to_ascii_lowercase().starts_with("basic") {
+            debug!("registry {}: basic auth asked, {}", self.host, if basic.is_some() { "with the pod's pull secret" } else { "and no pull secret" });
+            return basic.ok_or(No::Refused(format!("{url}: the registry asks for credentials, and the pod's pull secrets have none for {}", self.host)));
+        }
+        let field = |k: &str| challenge.split(&format!("{k}=\"")).nth(1).and_then(|x| x.split('"').next()).unwrap_or("").to_string();
+        let scope = format!("repository:{}:pull", self.repo);
+        let realm = format!("{}?service={}&scope={}", field("realm"), client::q(&field("service")), client::q(&scope));
+        let mut th = Vec::new();
+        if let Some(b) = &basic {
+            th.push(("Authorization", b.as_str()));
+        }
+        let (r, b) = client::get(&realm, &th).map_err(|x| No::Unreachable(format!("registry token: {x}")))?;
+        // The realm without its query: the scope is in the line above, never a secret.
+        let with = if basic.is_some() { " (with the pod's pull secret)" } else { "" };
+        debug!("registry {}: token from {}: HTTP {}{with}", self.host, field("realm"), r.status);
+        if r.status != 200 {
+            return Err(No::status(r.status, format!("registry token: HTTP {}{with}", r.status)));
+        }
+        let t = json(b).map_err(No::Unreachable)?;
+        let token = t["token"].as_str().or(t["access_token"].as_str()).ok_or(No::Unreachable("the registry gave no token".into()))?;
+        Ok(format!("Bearer {token}"))
+    }
+}
+
+/// The most a manifest or an image's configuration may weigh (containerd's limit is 8 MiB).
+const DOCUMENT: u64 = 16 << 20;
+
+/// A manifest or a configuration, which must be of the digest it was asked by (or is said to
+/// have) when there is one: what a registry, or who answers in its place, sends instead is
+/// refused. With its digest.
+fn document(r: impl Read, digest: Option<&str>) -> R<(Value, String)> {
+    let mut b = Vec::new();
+    r.take(DOCUMENT + 1).read_to_end(&mut b).map_err(e)?;
+    if b.len() as u64 > DOCUMENT {
+        return Err(format!("{}: over {} MiB", digest.unwrap_or("the manifest"), DOCUMENT >> 20));
+    }
+    let got = match digest.and_then(|d| d.split_once(':')) {
+        Some(("sha512", _)) => format!("sha512:{}", util::hex(&sha2::Sha512::digest(&b))),
+        Some((algorithm, _)) if algorithm != "sha256" => return Err(format!("digest algorithm {algorithm} is not supported")),
+        _ => format!("sha256:{}", util::hex(&Sha256::digest(&b))),
+    };
+    if digest.is_some_and(|d| d != got) {
+        return Err(format!("{}: the registry sent something else ({got})", digest.unwrap_or("")));
+    }
+    Ok((serde_json::from_slice(&b).map_err(e)?, got))
 }
 
 fn json(mut r: client::Reader) -> R<Value> {
@@ -225,6 +278,135 @@ mod tests {
         assert!(fs::symlink_metadata(root.join("etc/escape")).is_err());
         assert!(fs::symlink_metadata(outside.join("planted")).is_err(), "nothing made outside the image");
         fs::remove_dir_all(&outside).unwrap();
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// A registry of the paths given (under /v2/app/) that wants a token, each good for `uses`
+    /// requests; `answer` may give another status to a request instead. Its address, and how many
+    /// tokens it gave.
+    fn token_registry(files: Vec<(String, Vec<u8>)>, uses: usize, answer: std::sync::Arc<dyn Fn(&str) -> Option<u16> + Send + Sync>) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        use std::io::Write;
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let host = format!("127.0.0.1:{}", l.local_addr().unwrap().port());
+        let tokens = std::sync::Arc::new(AtomicUsize::new(0));
+        let (given, me) = (tokens.clone(), host.clone());
+        std::thread::spawn(move || {
+            let mut left = 0;
+            for mut c in l.incoming().flatten() {
+                let mut rd = io::BufReader::new(c.try_clone().unwrap());
+                let (mut first, mut auth) = (String::new(), String::new());
+                let _ = rd.read_line(&mut first);
+                loop {
+                    let mut h = String::new();
+                    if rd.read_line(&mut h).unwrap_or(0) == 0 || h.trim().is_empty() {
+                        break;
+                    }
+                    if let Some(v) = h.strip_prefix("Authorization: ") {
+                        auth = v.trim().to_string();
+                    }
+                }
+                let path = first.split_whitespace().nth(1).unwrap_or("").to_string();
+                let mut send = |code: u16, more: &str, body: &[u8]| {
+                    let _ = write!(c, "HTTP/1.1 {code} X\r\n{more}Content-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+                    let _ = c.write_all(body);
+                };
+                if path.starts_with("/token") {
+                    left = uses;
+                    send(200, "", format!("{{\"token\": \"t{}\"}}", given.fetch_add(1, SeqCst) + 1).as_bytes());
+                } else if let Some(code) = answer(&path) {
+                    send(code, "", b"");
+                } else if left == 0 || auth != format!("Bearer t{}", given.load(SeqCst)) {
+                    send(401, &format!("WWW-Authenticate: Bearer realm=\"http://{me}/token\",service=\"r\"\r\n"), b"");
+                } else if let Some((_, body)) = files.iter().find(|(p, _)| path == format!("/v2/app/{p}")) {
+                    left -= 1;
+                    send(200, "", body);
+                } else {
+                    send(404, "", b"");
+                }
+            }
+        });
+        (host, tokens)
+    }
+
+    /// An image of two layers, as a registry's files; and its manifest's digest.
+    fn small_image() -> (Vec<(String, Vec<u8>)>, String) {
+        let sha = |b: &[u8]| format!("sha256:{}", util::hex(&Sha256::digest(b)));
+        let (one, d1) = layer_of(&[("etc/one", Some("1"), None)]);
+        let (two, d2) = layer_of(&[("etc/two", Some("2"), None)]);
+        let config = br#"{"config": {"User": "1000"}}"#.to_vec();
+        let layer = |d: &str| serde_json::json!({"digest": d, "mediaType": "application/vnd.oci.image.layer.v1.tar+gzip"});
+        let manifest = serde_json::json!({"config": {"digest": sha(&config)}, "layers": [layer(&d1), layer(&d2)]}).to_string().into_bytes();
+        let top = sha(&manifest);
+        (vec![("manifests/v1".into(), manifest.clone()), (format!("manifests/{top}"), manifest), (format!("blobs/{}", sha(&config)), config), (format!("blobs/{d1}"), one), (format!("blobs/{d2}"), two)], top)
+    }
+
+    #[test]
+    fn a_token_that_ends_during_the_pull_is_renewed() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let d = std::env::temp_dir().join(format!("kib-token-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        let (files, top) = small_image();
+        // The manifest, the configuration, then the layers: a token for two of them only.
+        let (host, tokens) = token_registry(files.clone(), 2, std::sync::Arc::new(|_| None));
+        let root = pull(&format!("{host}/app:v1"), &d, false, &[], &|| false).unwrap();
+        assert_eq!((fs::read(root.join("etc/one")).unwrap(), fs::read(root.join("etc/two")).unwrap()), (b"1".to_vec(), b"2".to_vec()));
+        assert_eq!(tokens.load(SeqCst), 2);
+        // No digest in the registry's answer: the manifest's own.
+        assert_eq!(fs::read_to_string(root.with_extension("digest")).unwrap(), top);
+        // One refused as soon as it is given is not asked for ever.
+        let (host, tokens) = token_registry(files, 0, std::sync::Arc::new(|_| None));
+        let no = pull(&format!("{host}/app:v1"), &d, false, &[], &|| false).unwrap_err();
+        assert!(no.contains("unauthorized (no pull secret"), "{no}");
+        assert_eq!(tokens.load(SeqCst), 1);
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn a_cached_image_is_not_for_who_is_refused_it() {
+        use std::sync::atomic::{AtomicU16, Ordering::SeqCst};
+        let d = std::env::temp_dir().join(format!("kib-refused-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        static CODE: AtomicU16 = AtomicU16::new(0);
+        let (host, _) = token_registry(small_image().0, 100, std::sync::Arc::new(|_| Some(CODE.load(SeqCst)).filter(|c| *c != 0)));
+        let image = format!("{host}/app:v1");
+        let root = pull(&image, &d, true, &[], &|| false).unwrap();
+        for (code, used) in [(500, true), (503, true), (429, true), (403, false), (404, false), (0, true)] {
+            CODE.store(code, SeqCst);
+            assert_eq!(pull(&image, &d, true, &[], &|| false).is_ok(), used, "HTTP {code}");
+            // Not asked for its latest: as it is, whatever the registry would say.
+            assert_eq!(pull(&image, &d, false, &[], &|| false).unwrap(), root);
+        }
+        // A registry that is not there at all.
+        let gone = "127.0.0.1:1/app:v1";
+        fs::create_dir_all(d.join(format!("{}.root", safe_name(gone)))).unwrap();
+        assert!(pull(gone, &d, true, &[], &|| false).is_ok());
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn what_a_digest_does_not_match_is_refused() {
+        let d = std::env::temp_dir().join(format!("kib-digest-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        let (files, top) = small_image();
+        let pulled = |files: Vec<(String, Vec<u8>)>, reference: &str| {
+            let (host, _) = token_registry(files, 100, std::sync::Arc::new(|_| None));
+            pull(&format!("{host}/app{reference}"), &d, false, &[], &|| false)
+        };
+        assert!(pulled(files.clone(), &format!("@{top}")).is_ok());
+        // Another manifest in the place of the one asked for, then another configuration.
+        let asked = format!("sha256:{}", "a".repeat(64));
+        let mut other = files.clone();
+        other.push((format!("manifests/{asked}"), files[0].1.clone()));
+        let no = pulled(other, &format!("@{asked}")).unwrap_err();
+        assert!(no.contains(&asked) && no.contains(&top), "{no}");
+        let mut other = files.clone();
+        other[2].1 = br#"{"config": {"User": "0"}}"#.to_vec();
+        assert!(pulled(other, ":v1").unwrap_err().contains("something else"));
+        assert!(document(&b"{}"[..], Some("md5:x")).is_err());
+        let sha512 = format!("sha512:{}", util::hex(&sha2::Sha512::digest(b"{}")));
+        assert_eq!(document(&b"{}"[..], Some(&sha512)).unwrap().1, sha512);
+        assert!(document(io::repeat(b' '), None).unwrap_err().contains("over 16 MiB"));
         fs::remove_dir_all(&d).unwrap();
     }
 
@@ -422,9 +604,6 @@ fn set_file_caps(path: &Path, value: &[u8]) {
     }
 }
 
-/// The root directory for `image`, pulled and unpacked if `cache` does not have it yet.
-/// With `always`, the registry is asked whether the tag moved, as for `imagePullPolicy: Always`;
-/// a cached image is used when the registry cannot be reached.
 /// The name an image's files go by in the cache: `<name>.root`, `.json`, `.digest`.
 pub fn safe_name(image: &str) -> String {
     image.chars().map(|c| if c.is_ascii_alphanumeric() || c == '.' || c == '-' { c } else { '_' }).collect()
@@ -437,6 +616,10 @@ fn touch(out: &Path) {
     }
 }
 
+/// The root directory for `image`, pulled and unpacked if `cache` does not have it yet.
+/// With `always`, the registry is asked whether the tag moved, as for `imagePullPolicy: Always`;
+/// a cached image is used when the registry cannot be reached, not when it refuses the pod
+/// the image: another pod's credentials pulled that one.
 /// `off`: nobody wants the image any more, and from its first yes on it stays so. The pull ends
 /// at the layer's next read, and what it had unpacked is removed.
 pub fn pull(image: &str, cache: &Path, always: bool, creds: &[Cred], off: &dyn Fn() -> bool) -> R<PathBuf> {
@@ -453,21 +636,29 @@ pub fn pull(image: &str, cache: &Path, always: bool, creds: &[Cred], off: &dyn F
     let mut reg = Registry { host, repo, auth: None, login };
     let first = match reg.get(&format!("manifests/{reference}"), MANIFESTS) {
         Ok(r) => r,
-        Err(x) if out.exists() => {
+        Err(No::Unreachable(x)) if out.exists() => {
             warn!("image {image}: registry unreachable ({x}); using the cached copy");
             touch(&out);
             return Ok(out);
         }
-        Err(x) => return Err(x),
+        Err(x) => return Err(x.into()),
     };
-    let top = first.0.header("docker-content-digest").unwrap_or("").to_string();
+    // The image's digest: the one it is asked by, else what the registry says the tag is.
+    let said = if reference.contains(':') { Some(reference.as_str()) } else { first.0.header("docker-content-digest").filter(|d| !d.is_empty()) };
     let digest_file = out.with_extension("digest");
-    if out.exists() && !top.is_empty() && fs::read_to_string(&digest_file).map_or(false, |d| d == top) {
+    let cached = |top: &str| out.exists() && fs::read_to_string(&digest_file).is_ok_and(|d| d == top);
+    let unchanged = |top: &str| {
         debug!("image {image}: cached, {top} unchanged");
         touch(&out);
-        return Ok(out);
+        Ok(out.clone())
+    };
+    if let Some(top) = said.filter(|d| cached(d)) {
+        return unchanged(top);
     }
-    let mut manifest = json(first.1)?;
+    let (mut manifest, top) = document(first.1, said).map_err(|x| format!("{image}: {x}"))?;
+    if said.is_none() && cached(&top) {
+        return unchanged(&top);
+    }
     if let Some(list) = manifest["manifests"].as_array() {
         let arch = match std::env::consts::ARCH {
             "x86_64" => "amd64",
@@ -477,10 +668,10 @@ pub fn pull(image: &str, cache: &Path, always: bool, creds: &[Cred], off: &dyn F
         let entry = list.iter().find(|m| m["platform"]["os"] == "linux" && m["platform"]["architecture"] == arch);
         let digest = entry.and_then(|m| m["digest"].as_str()).ok_or(format!("{image} has no linux/{arch} variant"))?.to_string();
         debug!("image {image}: linux/{arch} is {digest}");
-        manifest = json(reg.get(&format!("manifests/{digest}"), MANIFESTS)?.1)?;
+        manifest = document(reg.get(&format!("manifests/{digest}"), MANIFESTS)?.1, Some(&digest)).map_err(|x| format!("{image}: {x}"))?.0;
     }
     let config = manifest["config"]["digest"].as_str().ok_or("the manifest names no config")?;
-    let config = json(reg.get(&format!("blobs/{config}"), "*/*")?.1)?;
+    let config = document(reg.get(&format!("blobs/{config}"), "*/*")?.1, Some(config)).map_err(|x| format!("{image}: {x}"))?.0;
 
     crate::util::private_dir(cache).map_err(e)?;
     let root = cache.join(format!("{safe}.tmp"));
@@ -496,7 +687,7 @@ pub fn pull(image: &str, cache: &Path, always: bool, creds: &[Cred], off: &dyn F
             return Err(format!("layer type {media} is not supported, only tar, gzip and zstd"));
         }
         let t = std::time::Instant::now();
-        let got = if off() { Err(GIVEN_UP.into()) } else { reg.get(&format!("blobs/{digest}"), "*/*") };
+        let got = if off() { Err(GIVEN_UP.into()) } else { reg.get(&format!("blobs/{digest}"), "*/*").map_err(String::from) };
         if let Err(x) = got.and_then(|(_, blob)| layer(Wanted { inner: blob, off }, digest, &root)) {
             if off() {
                 let _ = fs::remove_dir_all(&root);
@@ -521,7 +712,7 @@ pub fn pull(image: &str, cache: &Path, always: bool, creds: &[Cred], off: &dyn F
     }
     let bytes: u64 = layers.iter().filter_map(|l| l["size"].as_u64()).sum();
     crate::telemetry::image_pulled(bytes, begun.elapsed());
-    info!("image {image} pulled: {}, {} layers, {bytes} bytes in {:.1} s", if top.is_empty() { "no digest" } else { top.as_str() }, layers.len(), begun.elapsed().as_secs_f64());
+    info!("image {image} pulled: {}, {} layers, {bytes} bytes in {:.1} s", top, layers.len(), begun.elapsed().as_secs_f64());
     Ok(out)
 }
 
