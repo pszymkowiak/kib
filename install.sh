@@ -541,8 +541,8 @@ telemetry() {
     return
   fi
   say "Usage statistics: on. To stop them: sudo kib telemetry off"
-  note "Once a day: kib's version, the system, the cluster's size and the features used. Never a name,"
-  note "an image, an address or a content. Every field: https://github.com/$REPO/blob/main/TELEMETRY.md"
+  note "Once a day: kib's version, the system, the cluster's size and the features used. Never what you named,"
+  note "a private image, an address or a content. Every field: https://github.com/$REPO/blob/main/TELEMETRY.md"
 }
 
 # The token and CA a joining node is given.
