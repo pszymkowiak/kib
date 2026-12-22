@@ -52,6 +52,8 @@ pub fn parse(src: &str) -> Result<Value, String> {
             }
             p.i += 1;
             p.ws();
+            // The tables its header and its key open are levels too.
+            p.depth = cur.len() + path.len() - 1;
             let v = p.value()?;
             p.end_of_line()?;
             let full: Vec<String> = cur.iter().chain(path.iter()).cloned().collect();
@@ -104,7 +106,8 @@ struct P<'a> {
     depth: usize,
 }
 
-/// How deep arrays and inline tables may nest (each level a frame of the recursive reader).
+/// How deep a value may nest: its table, the parts of its key, arrays and inline tables. Each
+/// level is a frame of the recursive reader, or of what goes through the value after it.
 const MAX_DEPTH: usize = 100;
 
 impl P<'_> {
@@ -194,6 +197,9 @@ impl P<'_> {
                 }
             };
             parts.push(part);
+            if parts.len() > MAX_DEPTH {
+                return Err(self.err(&format!("exceeded max depth of {MAX_DEPTH}")));
+            }
             self.ws();
             if self.peek() != Some(b'.') {
                 return Ok(parts);
@@ -251,7 +257,9 @@ impl P<'_> {
                     }
                     self.i += 1;
                     self.ws();
+                    self.depth += path.len() - 1;
                     let v = self.value()?;
+                    self.depth -= path.len() - 1;
                     insert(&mut t, &path, v).map_err(|e| self.err_at(at, &e))?;
                     self.ws();
                     match self.peek() {
@@ -676,6 +684,14 @@ q = 1
         }
         let deep = format!("x = {}{}", "[".repeat(500), "]".repeat(500));
         assert!(parse(&deep).unwrap_err().contains("max depth"));
+        // A dotted key opens a table for each of its parts: in a key, a header, an inline table,
+        // and in all of them together.
+        let dots = |n: usize| vec!["a"; n].join(".");
+        for text in [format!("{} = 1", dots(5000)), format!("[{}]", dots(5000)), format!("[[{}]]", dots(5000)), format!("x = {{{} = 1}}", dots(5000)),
+            format!("[{}]\n{} = 1", dots(60), dots(60)), format!("[{}]\nb = {{{} = 1}}", dots(60), dots(60)), format!("{} = {}1{}", dots(60), "[".repeat(60), "]".repeat(60))] {
+            assert!(parse(&text).unwrap_err().contains("max depth"), "{}", &text[..40.min(text.len())]);
+        }
+        assert!(parse(&format!("[{}]\n{} = 1", dots(50), dots(50))).is_ok());
     }
 
     #[test]

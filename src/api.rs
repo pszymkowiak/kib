@@ -147,6 +147,9 @@ impl Write for Sniff<'_> {
     }
 }
 
+/// The most a request's line and headers may take together.
+const MAX_HEAD: usize = 1 << 20;
+
 /// One header or request line read into `line` (the same text for every line of a connection),
 /// bounded so a client cannot make us buffer without end.
 fn line(rd: &mut impl BufRead, line: &mut String) -> std::io::Result<()> {
@@ -192,8 +195,15 @@ fn conn(raw: TcpStream, sv: &Server) -> std::io::Result<()> {
         let (mut upgrade, mut ws_key, mut ws_proto) = (String::new(), String::new(), String::new());
         // Impersonation: the user, groups, uid and extras the request acts as.
         let (mut as_user, mut as_groups, mut as_uid, mut as_extra) = (None::<String>, Vec::<String>::new(), String::new(), Vec::<(String, String)>::new());
+        let mut head = h.len();
         loop {
             line(&mut rd, &mut h)?;
+            // All of it before anyone is authenticated: bounded, as Go's server bounds it.
+            head += h.len();
+            if head > MAX_HEAD {
+                send(rd.get_mut(), 431, "application/json", fail(431, "RequestHeaderFieldsTooLarge", "the request's headers are over 1 MiB").1.to_string().as_bytes())?;
+                return Ok(());
+            }
             if h.trim_end().is_empty() {
                 break;
             }
@@ -2067,6 +2077,9 @@ fn body_of(r: &Req) -> Result<Value, Fail> {
             let f = crate::formats::Format::of_media(&r.ctype);
             let text = std::str::from_utf8(&r.body).map_err(|e| fail(400, "BadRequest", &format!("the body is not UTF-8: {e}")))?;
             let v = crate::formats::parse(text, f).map_err(|e| fail(400, "BadRequest", &format!("error converting {} to JSON: {e}", f.media())))?;
+            if obj::depth(&v) > obj::MAX_DEPTH {
+                return Err(fail(400, "BadRequest", &format!("the body nests deeper than {} levels", obj::MAX_DEPTH)));
+            }
             if !v.is_object() {
                 return Err(fail(400, "BadRequest", "the body must be an object"));
             }
@@ -3678,18 +3691,23 @@ fn read_chunked(rd: &mut impl std::io::BufRead, max: usize) -> std::io::Result<O
     let mut body = Vec::new();
     let mut size_line = String::new();
     loop {
-        size_line.clear();
-        if rd.read_line(&mut size_line)? == 0 {
+        line(rd, &mut size_line)?;
+        if size_line.is_empty() {
             return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "the chunked body ends early"));
         }
         let hex = size_line.trim().split(';').next().unwrap_or("").trim();
         let n = usize::from_str_radix(hex, 16).map_err(|_| std::io::Error::other(format!("a bad chunk size {hex:?}")))?;
         if n == 0 {
-            // The trailer: header lines up to an empty one.
+            // The trailer: header lines up to an empty one, no more of them than of headers.
+            let mut trailer = 0;
             loop {
-                size_line.clear();
-                if rd.read_line(&mut size_line)? == 0 || size_line.trim_end().is_empty() {
+                line(rd, &mut size_line)?;
+                if size_line.trim_end().is_empty() {
                     return Ok(Some(body));
+                }
+                trailer += size_line.len();
+                if trailer > MAX_HEAD {
+                    return Err(std::io::Error::other("the trailer of a chunked body is over 1 MiB"));
                 }
             }
         }
@@ -3716,6 +3734,12 @@ mod tests {
         let mut big = std::io::BufReader::new(&b"10\r\n0123456789abcdef\r\n0\r\n\r\n"[..]);
         assert!(super::read_chunked(&mut big, 8).unwrap().is_none());
         assert!(super::read_chunked(&mut std::io::BufReader::new(&b"zz\r\n"[..]), 8).is_err());
+        // A size line, or a trailer, that never ends is given up, not kept.
+        for (byte, most) in [(b'f', 64 << 10), (b'0', 2 << 20)] {
+            let mut endless = std::io::BufReader::new(std::io::Read::take(std::io::repeat(byte), 1 << 30));
+            assert!(super::read_chunked(&mut endless, 8).is_err());
+            assert!(endless.get_ref().limit() > (1 << 30) - most, "read on past the bound");
+        }
     }
 
     #[test]
@@ -3904,6 +3928,33 @@ mod tests {
                 return (head, all[end + 4..].to_vec());
             }
         }
+    }
+
+    /// What anyone can send is bounded before it is read whole: a request's headers, and how deep
+    /// a body nests (the thread that reads it has a small stack, and its overflow ends the server).
+    #[test]
+    fn headers_and_nesting_are_bounded() {
+        let (st, dir) = store();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || serve(Server { st, tls: None, token: None }, listener));
+        // Groups without end, to the byte that passes the bound.
+        let start = "GET /version HTTP/1.1\r\n";
+        let group = format!("Impersonate-Group: {}\r\n", "g".repeat(8000));
+        let head = format!("{start}{}", group.repeat(MAX_HEAD / group.len() + 1));
+        let (answer, body) = http(addr, &head);
+        assert!(answer.starts_with("HTTP/1.1 431 "), "{answer}");
+        assert!(String::from_utf8_lossy(&body).contains("over 1 MiB"));
+        // The most Kubernetes clients send is far below.
+        assert!(http(addr, &format!("{start}{}\r\n", group.repeat(20))).0.starts_with("HTTP/1.1 200 "));
+        let toon: String = (0..500).map(|i| format!("{}a:\n", "  ".repeat(i))).collect();
+        for (ctype, body) in [("application/toml", format!("spec.{}a = 1", "a.".repeat(5000))), ("application/toon", toon)] {
+            let (answer, said) = http(addr, &format!("POST /apis/authorization.k8s.io/v1/selfsubjectaccessreviews HTTP/1.1\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\n\r\n{body}", body.len()));
+            assert!(answer.starts_with("HTTP/1.1 400 "), "{ctype}: {answer}");
+            assert!(String::from_utf8_lossy(&said).contains("max depth"), "{ctype}");
+        }
+        assert!(http(addr, "GET /version HTTP/1.1\r\n\r\n").0.starts_with("HTTP/1.1 200 "), "the server goes on");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// Objects sent in YAML, TOML and TOON become what JSON would have made; answers come in
