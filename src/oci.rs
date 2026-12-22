@@ -428,16 +428,28 @@ mod tests {
         fs::create_dir_all(d.join("busybox.old.ab12cd34/bin")).unwrap();
         fs::create_dir_all(d.join("nginx.tmp")).unwrap();
         let keep: std::collections::HashSet<String> = ["used".to_string()].into();
-        // No pressure: only what a moved tag left (no mount holds it); a fresh .tmp stays.
-        assert_eq!(gc_with(&d, &keep, 85, 80, &|| 50), vec!["busybox.old.ab12cd34".to_string()]);
+        // What a moved tag left, while a container is on it: that very root, not the one that has
+        // its name now; or any of the name, when the container's is not known.
+        let old = d.join("busybox.old.ab12cd34");
+        fs::create_dir_all(d.join("busybox.root")).unwrap();
+        for held in [Held { roots: root_id(&old).into_iter().collect(), ..Held::default() }, Held { names: ["busybox".to_string()].into(), ..Held::default() }] {
+            assert!(gc_with(&d, &keep, &held, 85, 80, &|| 50).is_empty() && old.exists(), "{held:?}");
+        }
+        // Its image's new root is: the old one goes, and that one stays even under pressure.
+        let on_new = Held { roots: root_id(&d.join("busybox.root")).into_iter().collect(), ..Held::default() };
+        assert_eq!(gc_with(&d, &["old", "older", "used", "recent"].map(String::from).into(), &on_new, 85, 80, &|| 95), vec!["busybox.old.ab12cd34".to_string()]);
+        fs::remove_dir(d.join("busybox.root")).unwrap();
+        fs::create_dir_all(old.join("bin")).unwrap();
+        // No pressure: only what a moved tag left (no container is on it); a fresh .tmp stays.
+        assert_eq!(gc_with(&d, &keep, &Held::default(), 85, 80, &|| 50), vec!["busybox.old.ab12cd34".to_string()]);
         assert!(d.join("nginx.tmp").exists() && d.join("older.root").exists());
         // Under pressure: unused images, least recently used first, until below the low mark.
         let left = std::cell::Cell::new(3);
         let used = || if left.get() > 1 { left.set(left.get() - 1); 90 } else { 70 };
-        assert_eq!(gc_with(&d, &keep, 85, 80, &used), vec!["older.root".to_string()]);
+        assert_eq!(gc_with(&d, &keep, &Held::default(), 85, 80, &used), vec!["older.root".to_string()]);
         assert!(!d.join("older.json").exists() && d.join("old.root").exists() && d.join("used.root").exists());
         // Pressure that stays: every image no pod names goes, never one a pod names.
-        let mut all = gc_with(&d, &keep, 85, 80, &|| 95);
+        let mut all = gc_with(&d, &keep, &Held::default(), 85, 80, &|| 95);
         all.sort();
         assert_eq!(all, vec!["old.root".to_string(), "recent.root".to_string()]);
         assert!(d.join("used.root").exists());
@@ -739,25 +751,38 @@ pub fn used_percent(dir: &Path) -> Option<u64> {
     (total > 0).then(|| used * 100 / total)
 }
 
-/// The image GC, as kubelet's: what tag moves and failed pulls left (`.old.*` once no mount
-/// holds them, `.tmp` after an hour) always; and from `high` percent of the disk used, images
-/// no pod here names and no mount holds, least recently used first, down to `low`. `keep`:
-/// the cache names of the images the node's pods name. Returns what it removed.
-pub fn gc(cache: &Path, keep: &std::collections::HashSet<String>, high: u64, low: u64) -> Vec<String> {
-    gc_with(cache, keep, high, low, &|| used_percent(cache).unwrap_or(0))
+/// The image roots the node's running containers are on. By inode: a moved tag's root keeps its
+/// own under another name, while the mounts go on naming the one it had.
+#[derive(Default, Debug, PartialEq)]
+pub struct Held {
+    pub roots: std::collections::HashSet<u64>,
+    /// The cache names of those whose root is not known (containers an earlier kib started):
+    /// every root of the name is held.
+    pub names: std::collections::HashSet<String>,
 }
 
-fn gc_with(cache: &Path, keep: &std::collections::HashSet<String>, high: u64, low: u64, used: &dyn Fn() -> u64) -> Vec<String> {
-    let mounts = fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
-    // A container's overlay names its image's root as it was mounted (a moved tag's old root
-    // still under the `.root` name), an image volume its bind's source likewise.
-    let held = |safe: &str| mounts.contains(&format!("{}/{safe}.root", cache.display()));
+/// The inode of an image's root, as `Held` has it.
+pub fn root_id(root: &Path) -> Option<u64> {
+    use std::os::unix::fs::MetadataExt;
+    fs::metadata(root).ok().map(|m| m.ino())
+}
+
+/// The image GC, as kubelet's: what tag moves and failed pulls left (`.old.*` once no container
+/// is on them, `.tmp` after an hour) always; and from `high` percent of the disk used, images
+/// no pod here names and no container is on, least recently used first, down to `low`. `keep`:
+/// the cache names of the images the node's pods name. Returns what it removed.
+pub fn gc(cache: &Path, keep: &std::collections::HashSet<String>, held: &Held, high: u64, low: u64) -> Vec<String> {
+    gc_with(cache, keep, held, high, low, &|| used_percent(cache).unwrap_or(0))
+}
+
+fn gc_with(cache: &Path, keep: &std::collections::HashSet<String>, held: &Held, high: u64, low: u64, used: &dyn Fn() -> u64) -> Vec<String> {
+    let held = |safe: &str, root: &Path| held.names.contains(safe) || root_id(root).is_some_and(|i| held.roots.contains(&i));
     let mut removed = Vec::new();
     let mut roots = Vec::new();
     for e in fs::read_dir(cache).into_iter().flatten().flatten() {
         let name = e.file_name().to_string_lossy().into_owned();
         if let Some(i) = name.find(".old.") {
-            if !held(&name[..i]) && fs::remove_dir_all(e.path()).is_ok() {
+            if !held(&name[..i], &e.path()) && fs::remove_dir_all(e.path()).is_ok() {
                 removed.push(name);
             }
         } else if let Some(safe) = name.strip_suffix(".tmp") {
@@ -766,7 +791,7 @@ fn gc_with(cache: &Path, keep: &std::collections::HashSet<String>, high: u64, lo
                 removed.push(name);
             }
         } else if let Some(safe) = name.strip_suffix(".root") {
-            if !keep.contains(safe) && !held(safe) {
+            if !keep.contains(safe) && !held(safe, &e.path()) {
                 let last = fs::metadata(cache.join(format!("{safe}.json"))).and_then(|m| m.modified()).unwrap_or(std::time::UNIX_EPOCH);
                 roots.push((last, safe.to_string()));
             }

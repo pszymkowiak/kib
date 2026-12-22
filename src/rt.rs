@@ -529,9 +529,10 @@ impl Runtime {
                 }
             }
         }
-        let cache = self.dir.join("images");
+        let (cache, pods) = (self.dir.join("images"), self.dir.join("pods"));
         std::thread::spawn(move || {
-            let removed = oci::gc(&cache, &keep, 85, 80);
+            let held = held_images(&pods, &fs::read_to_string("/proc/self/mountinfo").unwrap_or_default());
+            let removed = oci::gc(&cache, &keep, &held, 85, 80);
             if !removed.is_empty() {
                 info!("node: image GC removed {}", removed.join(", "));
             }
@@ -2861,6 +2862,25 @@ fn mounts_at_or_under(dir: &Path, mountinfo: &str) -> Vec<String> {
     m
 }
 
+/// The file beside a container's that says which image roots it is on (their inodes): its own
+/// image's, and its image volumes'.
+const IMAGE_ROOTS: &str = "image-roots";
+
+/// The image roots of the containers whose root is mounted, each by what it was started with.
+fn held_images(pods: &Path, mountinfo: &str) -> oci::Held {
+    let mut held = oci::Held::default();
+    for l in mountinfo.lines() {
+        let at = Path::new(l.split(' ').nth(4).unwrap_or(""));
+        let Some(cdir) = at.parent().filter(|_| at.starts_with(pods) && at.ends_with("rootfs")) else { continue };
+        match fs::read_to_string(cdir.join(IMAGE_ROOTS)) {
+            Ok(ids) => held.roots.extend(ids.lines().filter_map(|i| i.parse::<u64>().ok())),
+            Err(_) => held.names.extend(l.split("lowerdir=").nth(1).and_then(|r| r.split(',').next())
+                .and_then(|r| Path::new(r).file_name()?.to_str()?.strip_suffix(".root")).map(String::from)),
+        }
+    }
+    held
+}
+
 /// The idmapped mounts among `mountinfo`'s that are at one of `paths`, once for each.
 fn idmapped_at(paths: &[&str], mountinfo: &str) -> Vec<String> {
     mountinfo.lines().filter_map(|l| {
@@ -3467,6 +3487,13 @@ fn volume_source(dir: &Path, pod: &Value, v: &Value) -> PathBuf {
     } else {
         dir.join("vol").join(s(&v["name"]))
     }
+}
+
+/// The image volumes a container mounts, by the node directory each is.
+fn image_volumes(dir: &Path, pod: &Value, c: &Value) -> Vec<PathBuf> {
+    c["volumeMounts"].as_array().into_iter().flatten()
+        .filter_map(|m| pod["spec"]["volumes"].as_array()?.iter().find(|v| v["name"] == m["name"] && v["image"].is_object()))
+        .map(|v| volume_source(dir, pod, v)).collect()
 }
 
 /// Why a subPath would leave its volume: absolute, with '..', or through a symbolic link (one
@@ -4280,7 +4307,16 @@ fn run_container(rt: &Runtime, pod: &Value, sb: &Sandbox, c: &Value, kind: Kind,
                     layer = at;
                 }
                 let opts = format!("lowerdir={},upperdir={},workdir={}", layer.display(), cdir.join("upper").display(), cdir.join("work").display());
+                // The roots it is on, for the image GC: a tag may move meanwhile, before the mount
+                // or after, and both are then kept.
+                let roots = || std::iter::once(lower.clone()).chain(image_volumes(dir, pod, c)).filter_map(|r| oci::root_id(&r)).map(|i| format!("{i}\n")).collect::<String>();
+                let before = roots();
+                fs::write(cdir.join(IMAGE_ROOTS), &before)?;
                 let made = mount("overlay", &cdir.join("rootfs"), "overlay", &opts);
+                let after = roots();
+                if after != before {
+                    fs::write(cdir.join(IMAGE_ROOTS), before + &after)?;
+                }
                 if layer != lower {
                     umount(&layer);
                 }
@@ -5798,6 +5834,31 @@ mod tests {
         let b = bundle(&d, &json!({"metadata": {"uid": "u1"}, "spec": {"hostUsers": true}}), &c, 7);
         assert!(b["linux"]["uidMappings"].is_null());
         assert!(!b["mounts"].to_string().contains("rprivate"));
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn the_images_containers_are_on_are_held() {
+        let d = std::env::temp_dir().join(format!("kib-held-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        let pods = d.join("pods");
+        for (c, roots) in [("u1/c/a", Some("11\n12\n")), ("u2/c/b", Some("13\n")), ("u3/c/old", None), ("u4/c/over", Some("99\n"))] {
+            fs::create_dir_all(pods.join(c)).unwrap();
+            if let Some(r) = roots {
+                fs::write(pods.join(c).join(IMAGE_ROOTS), r).unwrap();
+            }
+        }
+        // b's is of a pod in a user namespace: its lower directory is not the image's. The container
+        // `over` has no root mounted any more; another mount is no container's.
+        let p = pods.display();
+        let info = format!("1 0 0:1 / {p}/u1/c/a/rootfs rw - overlay overlay rw,lowerdir=/i/app_v1.root,upperdir=/x\n\
+                            2 0 0:2 / {p}/u2/c/b/rootfs rw - overlay overlay rw,lowerdir={p}/u2/c/b/lower,upperdir=/x\n\
+                            3 0 0:3 / {p}/u3/c/old/rootfs rw - overlay overlay rw,lowerdir=/i/db_17.root,upperdir=/x\n\
+                            4 0 0:4 / /elsewhere/rootfs rw - overlay overlay rw,lowerdir=/i/other.root,upperdir=/x\n");
+        assert_eq!(held_images(&pods, &info), oci::Held { roots: [11, 12, 13].into(), names: ["db_17".to_string()].into() });
+        let pod = json!({"spec": {"volumes": [{"name": "files", "image": {"reference": "app:v1"}}, {"name": "tmp", "emptyDir": {}}]}});
+        let c = json!({"volumeMounts": [{"name": "files", "mountPath": "/f"}, {"name": "tmp", "mountPath": "/t"}]});
+        assert_eq!(image_volumes(&pods.join("u1"), &pod, &c), [pods.join("u1/vol/files")]);
         let _ = fs::remove_dir_all(&d);
     }
 
