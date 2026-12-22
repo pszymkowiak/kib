@@ -930,14 +930,24 @@ impl Runtime {
         }
     }
 
-    /// One read of the API, on a connection kept from an earlier one when there is one
-    /// (a new connection is a TLS handshake; the volumes alone read every ten seconds).
+    /// What the API has at `path`; none too when it could not be read, for what does without.
     fn get(&self, path: &str) -> Option<Value> {
+        self.look(path).ok().flatten()
+    }
+
+    /// One read of the API, on a connection kept from an earlier one when there is one
+    /// (a new connection is a TLS handshake; the volumes alone read every ten seconds). None is
+    /// the API's own word that there is no such thing; anything else that went wrong, an error.
+    fn look(&self, path: &str) -> Result<Option<Value>, String> {
         // The one used last, unless it has been quiet for so long that something on the way
         // may have dropped it without a word.
         let kept = lock(&self.idle).pop().filter(|(_, used)| used.elapsed() < Duration::from_secs(30));
         let mut c = kept.map_or_else(|| self.api.conn(), |(c, _)| c);
-        let got = c.json("GET", path, None).ok();
+        let got = match c.json("GET", path, None) {
+            Ok(v) => Ok(Some(v)),
+            Err(e) if e.code == 404 => Ok(None),
+            Err(e) => Err(format!("{}: {e}", path.split('?').next().unwrap_or(""))),
+        };
         let mut idle = lock(&self.idle);
         if idle.len() < 2 {
             idle.push((c, Instant::now()));
@@ -1042,9 +1052,10 @@ impl Runtime {
         Want { rt: self, build }
     }
 
-    /// A ConfigMap's or a Secret's data, as bytes per key.
-    fn source(&self, kind: &str, ns: &str, name: &str) -> Option<BTreeMap<String, Vec<u8>>> {
-        let o = self.get(&format!("/api/v1/namespaces/{ns}/{kind}/{}", crate::client::q(name)))?;
+    /// A ConfigMap's or a Secret's data, as bytes per key; none when there is no such object, an
+    /// error when that is not known: one that is optional is not taken for absent then.
+    fn source(&self, kind: &str, ns: &str, name: &str) -> Result<Option<BTreeMap<String, Vec<u8>>>, String> {
+        let Some(o) = self.look(&format!("/api/v1/namespaces/{ns}/{kind}/{}", crate::client::q(name)))? else { return Ok(None) };
         let mut out = BTreeMap::new();
         for (k, v) in o["data"].as_object().into_iter().flatten() {
             let bytes = if kind == "secrets" { util::unb64(s(v)).unwrap_or_default() } else { s(v).as_bytes().to_vec() };
@@ -1053,16 +1064,29 @@ impl Runtime {
         for (k, v) in o["binaryData"].as_object().into_iter().flatten() {
             out.insert(k.clone(), util::unb64(s(v)).unwrap_or_default());
         }
-        Some(out)
+        Ok(Some(out))
+    }
+
+    /// The files of a volume's ConfigMap or Secret, `src` its source: none when it is optional
+    /// and not there.
+    fn projected_source(&self, kind: &str, ns: &str, name: &str, src: &Value, mode: u32) -> Result<Vec<(String, Vec<u8>, u32)>, String> {
+        let optional = src["optional"] == true;
+        match self.source(kind, ns, name)? {
+            Some(data) => project(&data, &src["items"], mode, optional),
+            None if optional => Ok(Vec::new()),
+            None => Err(format!("{kind} \"{name}\" not found")),
+        }
     }
 
     /// Makes or refreshes the pod's volumes under `dir/vol`. On the first call a
-    /// missing ConfigMap or Secret that is not optional is an error, as for kubelet.
+    /// missing ConfigMap or Secret that is not optional is an error, as for kubelet; so is one
+    /// that cannot be read, optional or not. Later, what cannot be had leaves its volume as it
+    /// is, and the others are refreshed.
     /// `gone`: the pod stops, an image volume is waited for no more.
     fn volumes(&self, pod: &Value, dir: &Path, first: bool, gone: &dyn Fn() -> bool) -> Result<(), String> {
         let ns = s(&pod["metadata"]["namespace"]);
         let gid = pod["spec"]["securityContext"]["fsGroup"].as_u64().map(|g| g as u32);
-        for spec in pod["spec"]["volumes"].as_array().into_iter().flatten() {
+        'volumes: for spec in pod["spec"]["volumes"].as_array().into_iter().flatten() {
             let v = &*crate::volumes::as_claim(pod, spec);
             let name = s(&v["name"]);
             let path = dir.join("vol").join(name);
@@ -1102,12 +1126,12 @@ impl Runtime {
             } else if v["persistentVolumeClaim"].is_object() {
                 if first {
                     if spec["ephemeral"].is_object() {
-                        crate::volumes::own_claim(&|p| self.get(p), pod, v)?;
+                        crate::volumes::own_claim(&|p| self.look(p), pod, v)?;
                     }
                     // The claim's PersistentVolume: kib's own storage, or the volume's own place on
                     // the node (a hostPath, a local disk, an NFS or CSI mount), linked from the pod's
                     // directory; never an empty directory standing in for data elsewhere.
-                    match crate::volumes::claim(&|p| self.get(p), pod, v)? {
+                    match crate::volumes::claim(&|p| self.look(p), pod, v)? {
                         crate::volumes::Source::Kib => {
                             let d = claim_dir(dir, ns, s(&v["persistentVolumeClaim"]["claimName"]));
                             fs::create_dir_all(&d).map_err(|e| e.to_string())?;
@@ -1132,11 +1156,10 @@ impl Runtime {
             } else if v["configMap"].is_object() || v["secret"].is_object() {
                 let (src, kind, key) = if v["configMap"].is_object() { (&v["configMap"], "configmaps", "name") } else { (&v["secret"], "secrets", "secretName") };
                 let mode = src["defaultMode"].as_u64().unwrap_or(0o644) as u32;
-                match self.source(kind, ns, s(&src[key])) {
-                    Some(data) => files = Some(project(&data, &src["items"], mode, src["optional"] == true)?),
-                    None if src["optional"] == true => files = Some(Vec::new()),
-                    None if first => return Err(format!("{kind} \"{}\" not found", s(&src[key]))),
-                    None => {}
+                match self.projected_source(kind, ns, s(&src[key]), src, mode) {
+                    Ok(f) => files = Some(f),
+                    Err(e) if first => return Err(e),
+                    Err(e) => debug!("volume {name}: left as it is: {e}"),
                 }
             } else if v["downwardAPI"].is_object() {
                 let mode = v["downwardAPI"]["defaultMode"].as_u64().unwrap_or(0o644) as u32;
@@ -1149,11 +1172,13 @@ impl Runtime {
                         if !src.is_object() {
                             continue;
                         }
-                        match self.source(kind, ns, s(&src["name"])) {
-                            Some(data) => all.extend(project(&data, &src["items"], mode, src["optional"] == true)?),
-                            None if src["optional"] == true => {}
-                            None if first => return Err(format!("{kind} \"{}\" not found", s(&src["name"]))),
-                            None => return Ok(()),
+                        match self.projected_source(kind, ns, s(&src["name"]), src, mode) {
+                            Ok(f) => all.extend(f),
+                            Err(e) if first => return Err(e),
+                            Err(e) => {
+                                debug!("volume {name}: left as it is: {e}");
+                                continue 'volumes;
+                            }
                         }
                     }
                     if p["downwardAPI"].is_object() {
@@ -1175,7 +1200,7 @@ impl Runtime {
                                 }
                             }
                             None if first => return Err(format!("no certificate from signer {} yet", s(&pc["signerName"]))),
-                            None => return Ok(()),
+                            None => continue 'volumes,
                         }
                     }
                     if p["serviceAccountToken"].is_object() {
@@ -1184,17 +1209,26 @@ impl Runtime {
                         match self.account_token(pod, t) {
                             Some(token) => all.push((s(&t["path"]).to_string(), token.into_bytes(), mode)),
                             None if first => return Err(format!("cannot get a token for service account {}", s(&pod["spec"]["serviceAccountName"]))),
-                            None => return Ok(()),
+                            None => continue 'volumes,
                         }
                     }
                     if p["clusterTrustBundle"].is_object() {
                         // The bundles named, or of a signer and a selector, in one PEM file.
                         let ctb = &p["clusterTrustBundle"];
+                        let found = match ctb["name"].as_str() {
+                            Some(n) => self.look(&format!("/apis/certificates.k8s.io/v1/clustertrustbundles/{}", crate::client::q(n))),
+                            None => self.look("/apis/certificates.k8s.io/v1/clustertrustbundles"),
+                        };
+                        let found = match found {
+                            Ok(f) => f,
+                            Err(e) if first => return Err(e),
+                            Err(_) => continue 'volumes,
+                        };
                         let bundles: Vec<Value> = match ctb["name"].as_str() {
-                            Some(n) => self.get(&format!("/apis/certificates.k8s.io/v1/clustertrustbundles/{}", crate::client::q(n))).into_iter().collect(),
+                            Some(_) => found.into_iter().collect(),
                             None => {
                                 let sel = obj::selector_reqs(&ctb["labelSelector"]).unwrap_or_default();
-                                self.get("/apis/certificates.k8s.io/v1/clustertrustbundles").and_then(|l| l["items"].as_array().cloned()).unwrap_or_default()
+                                found.and_then(|l| l["items"].as_array().cloned()).unwrap_or_default()
                                     .into_iter().filter(|b| b["spec"]["signerName"] == ctb["signerName"] && (!ctb["labelSelector"].is_null() && obj::labels_match(b, &sel))).collect()
                             }
                         };
@@ -1203,7 +1237,7 @@ impl Runtime {
                             if first {
                                 return Err("no ClusterTrustBundle matches".into());
                             }
-                            return Ok(());
+                            continue 'volumes;
                         }
                         // Optional and none found: the file is there, empty, as kubelet writes it.
                         all.push((s(&ctb["path"]).to_string(), pem.into_bytes(), mode));
@@ -1236,13 +1270,16 @@ impl Runtime {
         // The services' variables first (the pod's own env wins): the kubernetes service's
         // always, those of the pod's namespace when enableServiceLinks.
         let mut svcs: Vec<Value> = Vec::new();
+        // Without them a container would not find the API: it waits until they are read, unless
+        // the pod is a static one, which may be the API server itself.
+        let look = |path: &str| self.look(path).or_else(|e| if is_static(pod) { Ok(None) } else { Err(format!("services: {e}")) });
         if pod["spec"]["enableServiceLinks"] != false {
-            if let Some(l) = self.get(&format!("/api/v1/namespaces/{ns}/services")) {
+            if let Some(l) = look(&format!("/api/v1/namespaces/{ns}/services"))? {
                 svcs.extend(l["items"].as_array().cloned().unwrap_or_default());
             }
         }
         if ns != "default" || pod["spec"]["enableServiceLinks"] == false {
-            if let Some(k) = self.get("/api/v1/namespaces/default/services/kubernetes") {
+            if let Some(k) = look("/api/v1/namespaces/default/services/kubernetes")? {
                 svcs.retain(|x| x["metadata"]["name"] != "kubernetes");
                 svcs.push(k);
             }
@@ -1253,7 +1290,7 @@ impl Runtime {
         for f in c["envFrom"].as_array().into_iter().flatten() {
             let prefix = s(&f["prefix"]);
             let (src, kind) = if f["configMapRef"].is_object() { (&f["configMapRef"], "configmaps") } else { (&f["secretRef"], "secrets") };
-            match self.source(kind, ns, s(&src["name"])) {
+            match self.source(kind, ns, s(&src["name"]))? {
                 Some(data) => {
                     for (k, v) in data {
                         put(format!("{prefix}{k}"), String::from_utf8_lossy(&v).into_owned(), &mut out);
@@ -1268,7 +1305,7 @@ impl Runtime {
             let from = &e["valueFrom"];
             let value = if from["configMapKeyRef"].is_object() || from["secretKeyRef"].is_object() {
                 let (r, kind) = if from["configMapKeyRef"].is_object() { (&from["configMapKeyRef"], "configmaps") } else { (&from["secretKeyRef"], "secrets") };
-                match self.source(kind, ns, s(&r["name"])).and_then(|d| d.get(s(&r["key"])).cloned()) {
+                match self.source(kind, ns, s(&r["name"]))?.and_then(|d| d.get(s(&r["key"])).cloned()) {
                     Some(v) => String::from_utf8_lossy(&v).into_owned(),
                     None if r["optional"] == true => continue,
                     None => return Err(format!("couldn't find key {} in {kind} {ns}/{}", s(&r["key"]), s(&r["name"]))),
@@ -4755,7 +4792,10 @@ fn run_pod(rt_arc: &Arc<Runtime>, pod: &Value, sb_arc: &Arc<Sandbox>, adopted: b
             // a handler the node maps to CDI devices (--runtime-handler) is crun plus them.
             let mut cdi_kind = None;
             if let Some(rc) = pod["spec"]["runtimeClassName"].as_str().filter(|n| !n.is_empty()) {
-                let handler = rt.get(&format!("/apis/node.k8s.io/v1/runtimeclasses/{}", crate::client::q(rc))).map(|v| s(&v["handler"]).to_string()).unwrap_or_default();
+                // Not known, it is not the default one: a pod for a GPU would start without it.
+                let class = rt.look(&format!("/apis/node.k8s.io/v1/runtimeclasses/{}", crate::client::q(rc))).and_then(|c| c.ok_or_else(|| format!("RuntimeClass \"{rc}\" not found")));
+                let class = class.map_err(|e| format!("Failed to create pod sandbox: {e}"))?;
+                let handler = s(&class["handler"]).to_string();
                 cdi_kind = crate::cdi::handler_kind(&handler);
                 if !matches!(handler.as_str(), "" | "runc" | "crun") && cdi_kind.is_none() {
                     let e = format!("Failed to create pod sandbox: rpc error: code = Unknown desc = failed to get sandbox runtime: no runtime for \"{handler}\" is configured");
@@ -6226,6 +6266,62 @@ mod tests {
         // No server: no answer, and the next read tries again.
         let nowhere = test_runtime(Api { base: crate::client::Url::parse("http://127.0.0.1:1").unwrap(), token: None, tls: None });
         assert_eq!((nowhere.get("/x"), nowhere.get("/x")), (None, None));
+    }
+
+    /// An API that cannot say whether an optional ConfigMap is there: the pod waits, rather than
+    /// starting without it; and what a running one has of it stays.
+    #[test]
+    fn an_optional_source_not_read_is_not_absent() {
+        use std::io::{BufRead, BufReader};
+        use std::sync::atomic::AtomicU16;
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let code = Arc::new(AtomicU16::new(503));
+        let now = code.clone();
+        std::thread::spawn(move || {
+            for mut c in l.incoming().flatten() {
+                let mut rd = BufReader::new(c.try_clone().unwrap());
+                let (mut first, mut h) = (String::new(), String::new());
+                let _ = rd.read_line(&mut first);
+                while rd.read_line(&mut h).unwrap_or(0) > 0 && !h.trim().is_empty() {
+                    h.clear();
+                }
+                // `cm` is what the test makes of it; `other`, always there.
+                let code = if first.contains("/configmaps/cm ") { now.load(SeqCst) } else { 200 };
+                let body = json!({"data": {"k": first.split_whitespace().nth(1)}, "items": []}).to_string();
+                let _ = write!(c, "HTTP/1.1 {code} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+            }
+        });
+        let rt = test_runtime(Api { base: crate::client::Url::parse(&format!("http://127.0.0.1:{port}")).unwrap(), token: None, tls: None });
+        let d = std::env::temp_dir().join(format!("kib-optional-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        let volume = |n: &str, cm: &str| json!({"name": n, "configMap": {"name": cm, "optional": true}});
+        let pod = json!({"metadata": {"name": "p", "namespace": "ns", "uid": "u"}, "spec": {"volumes": [volume("a", "cm"),
+            {"name": "b", "projected": {"sources": [{"configMap": {"name": "cm", "optional": true}}]}}, volume("c", "other")]}});
+        let c = json!({"name": "c", "envFrom": [{"configMapRef": {"name": "cm", "optional": true}}], "env": [{"name": "K", "valueFrom": {"configMapKeyRef": {"name": "cm", "key": "k", "optional": true}}}]});
+        let has = |v: &str| d.join("vol").join(v).join("k").exists();
+        for bad in [500, 503, 403] {
+            code.store(bad, SeqCst);
+            let e = rt.volumes(&pod, &d, true, &|| false).unwrap_err();
+            assert!(e.contains(&bad.to_string()), "{e}");
+            assert!(rt.environment(&pod, &c, "10.0.0.1").is_err());
+        }
+        // Absent for sure: empty volumes, and no variable.
+        code.store(404, SeqCst);
+        rt.volumes(&pod, &d, true, &|| false).unwrap();
+        assert_eq!([has("a"), has("b"), has("c")], [false, false, true]);
+        assert!(!rt.environment(&pod, &c, "10.0.0.1").unwrap().iter().any(|(k, _)| k == "K" || k == "k"));
+        // There since; then not to be read again: it stays, and the volumes after it are refreshed.
+        code.store(200, SeqCst);
+        rt.volumes(&pod, &d, false, &|| false).unwrap();
+        assert_eq!([has("a"), has("b"), has("c")], [true, true, true]);
+        assert!(rt.environment(&pod, &c, "10.0.0.1").unwrap().iter().any(|(k, _)| k == "K"));
+        code.store(503, SeqCst);
+        fs::remove_dir_all(d.join("vol/c")).unwrap();
+        fs::create_dir_all(d.join("vol/c")).unwrap();
+        rt.volumes(&pod, &d, false, &|| false).unwrap();
+        assert_eq!([has("a"), has("b"), has("c")], [true, true, true]);
+        let _ = fs::remove_dir_all(&d);
     }
 
     #[test]

@@ -53,13 +53,16 @@ pub enum Source {
     Path(PathBuf),
 }
 
+/// A read of the API: none when it has no such object, an error when that is not known.
+pub type Get<'a> = dyn Fn(&str) -> Result<Option<Value>, String> + 'a;
+
 /// The PersistentVolume of the claim of pod volume `v`, ready: mounted when it is to be.
 /// `get` reads the API. An error keeps the pod waiting, as kubelet does: an unbound claim,
 /// a volume not attached yet, a driver not registered yet.
-pub fn claim(get: &dyn Fn(&str) -> Option<Value>, pod: &Value, v: &Value) -> Result<Source, String> {
+pub fn claim(get: &Get, pod: &Value, v: &Value) -> Result<Source, String> {
     let ns = s(&pod["metadata"]["namespace"]);
     let name = s(&v["persistentVolumeClaim"]["claimName"]);
-    let pvc = get(&format!("/api/v1/namespaces/{ns}/persistentvolumeclaims/{}", crate::client::q(name)))
+    let pvc = get(&format!("/api/v1/namespaces/{ns}/persistentvolumeclaims/{}", crate::client::q(name)))?
         .ok_or_else(|| format!("persistentvolumeclaim \"{name}\" not found"))?;
     let pv_name = s(&pvc["spec"]["volumeName"]);
     // Not bound: kib's own local storage when its class is kib's (kib's API server binds those
@@ -73,7 +76,7 @@ pub fn claim(get: &dyn Fn(&str) -> Option<Value>, pod: &Value, v: &Value) -> Res
         debug!("claim {ns}/{name}: waits to be bound");
         return Err(format!("persistentvolumeclaim \"{name}\" is not bound"));
     }
-    let pv = get(&format!("/api/v1/persistentvolumes/{}", crate::client::q(pv_name))).ok_or_else(|| format!("persistentvolume \"{pv_name}\" not found"))?;
+    let pv = get(&format!("/api/v1/persistentvolumes/{}", crate::client::q(pv_name)))?.ok_or_else(|| format!("persistentvolume \"{pv_name}\" not found"))?;
     let spec = &pv["spec"];
     if pv["metadata"]["annotations"]["pv.kubernetes.io/provisioned-by"] == "kib.io/local" {
         return Ok(Source::Kib);
@@ -128,9 +131,9 @@ pub fn as_claim<'a>(pod: &Value, v: &'a Value) -> std::borrow::Cow<'a, Value> {
 }
 
 /// The claim of an ephemeral volume is this pod's own, not one that has its name by chance.
-pub fn own_claim(get: &dyn Fn(&str) -> Option<Value>, pod: &Value, claim: &Value) -> Result<(), String> {
+pub fn own_claim(get: &Get, pod: &Value, claim: &Value) -> Result<(), String> {
     let (ns, name) = (s(&pod["metadata"]["namespace"]), s(&claim["persistentVolumeClaim"]["claimName"]));
-    let pvc = get(&format!("/api/v1/namespaces/{ns}/persistentvolumeclaims/{}", crate::client::q(name)))
+    let pvc = get(&format!("/api/v1/namespaces/{ns}/persistentvolumeclaims/{}", crate::client::q(name)))?
         .ok_or_else(|| format!("persistentvolumeclaim \"{name}\" not found"))?;
     let own = pvc["metadata"]["ownerReferences"].as_array().into_iter().flatten().any(|o| o["uid"] == pod["metadata"]["uid"] && o["controller"] == true);
     if own { Ok(()) } else { Err(format!("PVC {ns}/{name} was not created for pod {ns}/{} (pod is not owner)", s(&pod["metadata"]["name"]))) }
@@ -156,12 +159,13 @@ pub fn inline(pod: &Value, v: &Value) -> Result<PathBuf, String> {
 }
 
 /// The provisioner of a claim's StorageClass: the one it names, else the default one; none for
-/// a claim asking for no class ("").
-fn class_provisioner(get: &dyn Fn(&str) -> Option<Value>, pvc: &Value) -> Option<String> {
+/// a claim asking for no class (""), or where the node may not read the classes (a kubelet's
+/// account may not): the claim then waits to be bound, as any other's.
+fn class_provisioner(get: &Get, pvc: &Value) -> Option<String> {
     let class = match &pvc["spec"]["storageClassName"] {
         Value::String(c) if c.is_empty() => return None,
-        Value::String(c) => get(&format!("/apis/storage.k8s.io/v1/storageclasses/{}", crate::client::q(c)))?,
-        _ => get("/apis/storage.k8s.io/v1/storageclasses")?["items"].as_array()?.iter()
+        Value::String(c) => get(&format!("/apis/storage.k8s.io/v1/storageclasses/{}", crate::client::q(c))).ok()??,
+        _ => get("/apis/storage.k8s.io/v1/storageclasses").ok()??["items"].as_array()?.iter()
             .find(|c| c["metadata"]["annotations"]["storageclass.kubernetes.io/is-default-class"] == "true")?.clone(),
     };
     class["provisioner"].as_str().map(String::from)
@@ -216,12 +220,12 @@ pub fn attachment_name(handle: &str, driver: &str, node: &str) -> String {
 }
 
 /// A Secret's data, for a driver (nodeStageSecretRef, nodePublishSecretRef).
-fn secret(get: &dyn Fn(&str) -> Option<Value>, r: &Value) -> Result<BTreeMap<String, String>, String> {
+fn secret(get: &Get, r: &Value) -> Result<BTreeMap<String, String>, String> {
     if !r.is_object() {
         return Ok(BTreeMap::new());
     }
     let (ns, name) = (s(&r["namespace"]), s(&r["name"]));
-    let o = get(&format!("/api/v1/namespaces/{ns}/secrets/{}", crate::client::q(name))).ok_or_else(|| format!("secret {ns}/{name} not found"))?;
+    let o = get(&format!("/api/v1/namespaces/{ns}/secrets/{}", crate::client::q(name)))?.ok_or_else(|| format!("secret {ns}/{name} not found"))?;
     Ok(o["data"].as_object().into_iter().flatten()
         .map(|(k, v)| (k.clone(), String::from_utf8_lossy(&crate::util::unb64(s(v)).unwrap_or_default()).into_owned())).collect())
 }
@@ -237,7 +241,7 @@ fn record_path(uid: &str, pv: &str) -> PathBuf {
 
 /// A CSI volume of the pod: attached (when its driver wants it), staged, published at kubelet's
 /// target path, its group the pod's fsGroup when kubelet would set it.
-fn csi_volume(get: &dyn Fn(&str) -> Option<Value>, pod: &Value, pv: &str, spec: &Value, read_only: bool) -> Result<PathBuf, String> {
+fn csi_volume(get: &Get, pod: &Value, pv: &str, spec: &Value, read_only: bool) -> Result<PathBuf, String> {
     let c = &spec["csi"];
     let (driver, handle) = (s(&c["driver"]), s(&c["volumeHandle"]));
     let uid = s(&pod["metadata"]["uid"]);
@@ -257,11 +261,11 @@ fn csi_volume(get: &dyn Fn(&str) -> Option<Value>, pod: &Value, pv: &str, spec: 
         lock(&IN_USE).insert(unique);
         return Ok(target);
     }
-    let driver_obj = get(&format!("/apis/storage.k8s.io/v1/csidrivers/{driver}")).unwrap_or(Value::Null);
+    let driver_obj = get(&format!("/apis/storage.k8s.io/v1/csidrivers/{driver}"))?.unwrap_or(Value::Null);
     let attach = driver_obj["spec"]["attachRequired"] != false;
     let attachment = attachment_name(handle, driver, node);
     let publish_context = if attach {
-        let Some(va) = get(&format!("/apis/storage.k8s.io/v1/volumeattachments/{attachment}")) else {
+        let Some(va) = get(&format!("/apis/storage.k8s.io/v1/volumeattachments/{attachment}"))? else {
             debug!("csi {driver}: volume {handle} waits for VolumeAttachment {attachment}");
             return Err(format!("volume {handle} has no VolumeAttachment for node {node} yet"));
         };
@@ -688,8 +692,8 @@ fn csinode(api: &Api, node: &str, change: impl Fn(&mut Vec<Value>)) -> Result<()
 mod tests {
     use super::*;
 
-    fn api(objects: Vec<(&'static str, Value)>) -> impl Fn(&str) -> Option<Value> {
-        move |p: &str| objects.iter().find(|(k, _)| *k == p).map(|(_, v)| v.clone())
+    fn api(objects: Vec<(&'static str, Value)>) -> impl Fn(&str) -> Result<Option<Value>, String> {
+        move |p: &str| Ok(objects.iter().find(|(k, _)| *k == p).map(|(_, v)| v.clone()))
     }
 
     fn pod() -> Value {
@@ -736,11 +740,13 @@ mod tests {
         let p = json!({"metadata": {"namespace": "ns", "name": "web", "uid": "u9"}});
         let c = as_claim(&p, &e);
         assert_eq!(c["persistentVolumeClaim"]["claimName"], "web-scratch");
-        let owned = |uid: &str| { let uid = uid.to_string(); move |path: &str| (path == "/api/v1/namespaces/ns/persistentvolumeclaims/web-scratch").then(|| json!({"metadata": {"ownerReferences": [{"uid": uid, "controller": true}]}})) };
+        let owned = |uid: &str| { let uid = uid.to_string(); move |path: &str| Ok((path == "/api/v1/namespaces/ns/persistentvolumeclaims/web-scratch").then(|| json!({"metadata": {"ownerReferences": [{"uid": uid, "controller": true}]}}))) };
         assert!(own_claim(&owned("u9"), &p, &c).is_ok() && own_claim(&owned("u8"), &p, &c).is_err());
         assert_eq!(inline(&p, &json!({"name": "x", "iscsi": {"targetPortal": "t"}})), Err("volume \"x\": iscsi volumes are not supported by kib".into()));
         assert!(inline_kind(&json!({"name": "x"})).is_none() && inline_kind(&json!({"name": "x", "nfs": {}})) == Some("nfs"));
         assert_eq!(claim(&get, &pod(), &vol("iscsi")), Err("persistentvolume \"pv-i\": iscsi volumes are not supported by kib".into()));
+        // Not read is not "not found".
+        assert_eq!(claim(&|_| Err("503 no leader".into()), &pod(), &vol("kib")), Err("503 no leader".into()));
         // A CSI volume waits for its driver.
         assert_eq!(claim(&get, &pod(), &vol("lh")), Err("driver name driver.longhorn.io not found in the list of registered CSI drivers".into()));
         let _ = fs::remove_dir_all(&tmp);
