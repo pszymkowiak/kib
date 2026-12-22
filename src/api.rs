@@ -2621,7 +2621,11 @@ fn act_core(st: &Store, r: &Req, res: &Res, ns: &str, name: Option<&str>, sub: &
             // A node's status update, the commonest write of all: the patch is merged into
             // the stored status in place, and nothing else of the object is copied or compared.
             let status_only = b.as_object().map_or(false, |m| m.keys().all(|k| matches!(k.as_str(), "status" | "apiVersion" | "kind")));
-            if sub == "status" && r.ctype.contains("merge-patch") && !r.ctype.contains("strategic") && b["status"].is_object() && status_only {
+            // Not those with rules of their own (who approves a certificate, a custom resource's
+            // schema), nor those admission has something to say of.
+            let plain = res.custom.is_none() && res.store() != "certificatesigningrequests";
+            if sub == "status" && r.ctype.contains("merge-patch") && !r.ctype.contains("strategic") && b["status"].is_object() && status_only && plain
+                && !crate::admission::concerns(st, res, sub, "UPDATE") {
                 for _ in 0..8 {
                     let Some(cur_o) = st.get(&k) else { break };
                     let mut cur = cur_o.value();
@@ -3095,6 +3099,13 @@ fn builtin_admission(g: &Inner, res: &Res, ns: &str, o: &mut Value) -> Result<()
     }
     if res.store() == "pods" || res.store() == "persistentvolumeclaims" {
         limit_range_admission(g, res, ns, o)?;
+    }
+    // CertificateSubjectRestriction: no request for a certificate that may do all.
+    if res.store() == "certificatesigningrequests" {
+        let signer = s(&o["spec"]["signerName"]);
+        if let Some(why) = crate::pki::requested(&o["spec"]).and_then(|(cn, orgs)| crate::pki::never_signed(signer, &cn, &orgs)) {
+            return Err(fail(403, "Forbidden", &format!("certificatesigningrequests.certificates.k8s.io \"{}\" is forbidden: {why}", s(&o["metadata"]["name"]))));
+        }
     }
     // StorageObjectInUseProtection: a claim stays while a pod uses it, a volume while it is bound.
     if let Some(f) = match res.store() { "persistentvolumeclaims" => Some(crate::ctl::PVC_PROTECTION), "persistentvolumes" => Some(crate::ctl::PV_PROTECTION), _ => None } {
@@ -3984,6 +3995,32 @@ mod tests {
         assert!(st.get("clusterroles//new").is_none() && st.get("clusterroles//applied").is_none());
         // A role that aggregates nothing is hers to make, with rules she holds.
         assert_eq!(ask("POST", roles, JSON, &role("plain", json!({"rules": [{"apiGroups": ["rbac.authorization.k8s.io"], "resources": ["clusterroles"], "verbs": ["get"]}]}))).0, 201);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_certificate_is_not_approved_through_its_status_nor_asked_for_an_admin() {
+        let (ask, st, dir) = jane(json!([{"apiGroups": ["certificates.k8s.io"], "resources": ["certificatesigningrequests", "certificatesigningrequests/status"], "verbs": ["create", "get", "patch"]}]));
+        let csrs = "/apis/certificates.k8s.io/v1/certificatesigningrequests";
+        let csr = |name: &str, cn: &str, orgs: &[&str], signer: &str| json!({"apiVersion": "certificates.k8s.io/v1", "kind": "CertificateSigningRequest", "metadata": {"name": name},
+            "spec": {"request": crate::pki::tests::request(cn, orgs), "signerName": signer, "usages": ["client auth"]}});
+        let client = "kubernetes.io/kube-apiserver-client";
+        assert_eq!(ask("POST", csrs, JSON, &csr("jane", "jane", &["devs"], client)).0, 201);
+        let approved = json!({"status": {"conditions": [{"type": "Approved", "status": "True", "reason": "Me", "message": "me"}]}});
+        for ctype in [MERGE, "application/strategic-merge-patch+json"] {
+            let (code, said) = ask("PATCH", &format!("{csrs}/jane/status"), ctype, &approved);
+            assert_eq!(code, 422, "{ctype}: {said}");
+        }
+        assert!(st.get("certificatesigningrequests//jane").unwrap().value()["status"]["conditions"].is_null());
+        // The rest of the status is written there as before.
+        assert_eq!(ask("PATCH", &format!("{csrs}/jane/status"), MERGE, &json!({"status": {"conditions": [{"type": "Failed", "status": "True"}]}})).0, 200);
+        // Nor a certificate of system:masters, or of one of the control plane's servers.
+        for (name, cn, orgs, signer) in [("a", "jane", &["devs", "system:masters"][..], client), ("b", "kib-raft-1", &[], client), ("c", "jane", &["system:masters"], "kubernetes.io/legacy-unknown")] {
+            let (code, said) = ask("POST", csrs, JSON, &csr(name, cn, orgs, signer));
+            assert_eq!(code, 403, "{cn} {orgs:?}: {said}");
+        }
+        // Another signer's CA is its own affair.
+        assert_eq!(ask("POST", csrs, JSON, &csr("d", "x", &["system:masters"], "example.com/ca")).0, 201);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

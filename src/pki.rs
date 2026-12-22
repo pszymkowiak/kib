@@ -3,6 +3,7 @@
 //! client certificate (CN the user, O the groups) for the API server's authentication.
 //! DER is read and written by hand: only the few structures this needs.
 use crate::util;
+use serde_json::Value;
 use std::sync::OnceLock;
 
 /// The SHA-256 of the node server's certificate, as the Node object names it.
@@ -126,6 +127,25 @@ pub fn parse_csr(b: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
     let parts = children(b, &info);
     let (subject, spki) = (parts.get(1)?, parts.get(2)?);
     (subject.tag == 0x30 && spki.tag == 0x30).then(|| (b[subject.start..subject.end].to_vec(), b[spki.start..spki.end].to_vec()))
+}
+
+/// The common name and organizations a CertificateSigningRequest's spec asks for.
+pub fn requested(spec: &Value) -> Option<(String, Vec<String>)> {
+    let pem = String::from_utf8(util::unb64(spec["request"].as_str()?)?).ok()?;
+    parse_csr(&pem_block(&pem, "CERTIFICATE REQUEST")?).map(|(subject, _)| names(&subject))
+}
+
+/// Why the cluster's CA signs no certificate of this subject, whoever approved it: it may do all
+/// (system:masters, as kube-apiserver's CertificateSubjectRestriction), or it is a server of the
+/// control plane to the others.
+pub fn never_signed(signer: &str, cn: &str, orgs: &[String]) -> Option<String> {
+    if !signer.starts_with("kubernetes.io/") {
+        return None;
+    }
+    if orgs.iter().any(|o| o == "system:masters") {
+        return Some(format!("use of {signer} signer with system:masters group is not allowed"));
+    }
+    cn.starts_with("kib-raft-").then(|| format!("use of {signer} signer for {cn}, a server of the control plane, is not allowed"))
 }
 
 /// A certificate's subject (DER), and its notAfter in seconds.
@@ -437,9 +457,33 @@ fn build(subject: Vec<u8>, spki: Vec<u8>, issuer: Vec<u8>, issuer_id: Vec<u8>, k
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
     use std::process::Command;
+
+    /// A CertificateSigningRequest's spec.request for this subject, unsigned: only its subject
+    /// and the shape of its key are there.
+    pub fn request(cn: &str, orgs: &[&str]) -> String {
+        let name = |id: &str, v: &str| der(0x31, &seq(&[oid(id), der(0x0c, v.as_bytes())]));
+        let mut subject: Vec<Vec<u8>> = orgs.iter().map(|o| name("2.5.4.10", o)).collect();
+        subject.push(name("2.5.4.3", cn));
+        let key = seq(&[seq(&[oid("1.2.840.10045.2.1")]), der(0x03, &[0, 4])]);
+        let csr = seq(&[seq(&[der(0x02, &[0]), seq(&subject), key]), seq(&[oid("1.2.840.10045.4.3.2")]), der(0x03, &[0])]);
+        util::b64(pem("CERTIFICATE REQUEST", &csr).as_bytes())
+    }
+
+    #[test]
+    fn who_is_never_signed_for() {
+        let spec = |cn: &str, orgs: &[&str]| serde_json::json!({"request": request(cn, orgs)});
+        let of = |signer: &str, cn: &str, orgs: &[&str]| requested(&spec(cn, orgs)).and_then(|(cn, orgs)| never_signed(signer, &cn, &orgs));
+        assert_eq!(requested(&spec("jane", &["dev", "ops"])), Some(("jane".into(), vec!["dev".into(), "ops".into()])));
+        let client = "kubernetes.io/kube-apiserver-client";
+        assert_eq!(of(client, "jane", &["dev", "ops"]), None);
+        assert_eq!(of(client, "jane", &["dev", "system:masters"]).unwrap(), "use of kubernetes.io/kube-apiserver-client signer with system:masters group is not allowed");
+        assert!(of("kubernetes.io/legacy-unknown", "jane", &["system:masters"]).is_some());
+        assert!(of(client, "kib-raft-2", &[]).is_some());
+        assert_eq!(of("example.com/ca", "jane", &["system:masters"]), None);
+    }
 
     #[test]
     fn signs_a_request_openssl_accepts() {

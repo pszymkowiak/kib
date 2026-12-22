@@ -1485,10 +1485,15 @@ impl Ctl {
         let usages: Vec<String> = v["spec"]["usages"].as_array().into_iter().flatten().filter_map(|u| u.as_str().map(String::from)).collect();
         // The kubelet signers sign nodes only: CN system:node:<name>, the one group system:nodes.
         let kubelet = matches!(signer, "kubernetes.io/kube-apiserver-client-kubelet" | "kubernetes.io/kubelet-serving");
-        let subject_ok = crate::pki::parse_csr(&der).map(|(subject, _)| crate::pki::names(&subject)).is_some_and(|(cn, orgs)| {
-            !kubelet || (cn.starts_with("system:node:") && cn.len() > "system:node:".len() && orgs == ["system:nodes"])
-        });
-        let signed = if subject_ok { crate::pki::sign(&der, seconds, &usages) } else { Err(format!("{signer} signs only subjects CN=system:node:<name>, O=system:nodes")) };
+        let (cn, orgs) = crate::pki::requested(&v["spec"]).unwrap_or_default();
+        let node = cn.starts_with("system:node:") && cn.len() > "system:node:".len() && orgs == ["system:nodes"];
+        let signed = if let Some(why) = crate::pki::never_signed(signer, &cn, &orgs) {
+            Err(why)
+        } else if kubelet && !node {
+            Err(format!("{signer} signs only subjects CN=system:node:<name>, O=system:nodes"))
+        } else {
+            crate::pki::sign(&der, seconds, &usages)
+        };
         let csr = s(&v["metadata"]["name"]);
         match &signed {
             Ok(_) => info!("certificatesigningrequest {csr}: signed by {signer} for {seconds}s, usages {usages:?}"),
