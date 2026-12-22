@@ -110,8 +110,28 @@ curl -fsSL https://raw.githubusercontent.com/pszymkowiak/kib/main/install.sh | s
 (or `KIB_UNINSTALL=1`) stops and removes the units, the binary and `/etc/kib`. It keeps
 `/var/lib/kib` (the state, images and pod data) and the pods' containers, which outlive the
 node agent: `KIB_PURGE=1` also stops those, unmounts what is mounted under `/var/lib/kib`,
-deletes it, and removes the pods' network namespaces and the `kib0` bridge. The iptables nat
-chains `KIB-SERVICES`, `KIB-DNS` and `KIB-HOSTPORTS` stay until reboot.
+deletes it, and removes the pods' network namespaces, the `kib0` bridge and the iptables rules
+kib made. Without it the rules stay, as the pods do.
+
+## Windows
+
+kib runs on Windows inside WSL 2, in a distribution with systemd (Ubuntu has it on): the same
+line, typed in its terminal. From Windows, `kubectl.exe` and a browser reach the API and the
+NodePorts on `127.0.0.1`.
+
+WSL stops a distribution that nobody uses, 15 seconds after its last terminal closes, and kib with
+it: its pods start again when it is opened. To keep it running, in `%UserProfile%\.wslconfig`
+([Microsoft's reference](https://learn.microsoft.com/en-us/windows/wsl/wsl-config)):
+
+```ini
+[general]
+instanceIdleTimeout=-1
+```
+
+then `wsl --shutdown`, which stops every distribution, for WSL to read it.
+
+All the distributions of a machine share one network: kib's bridge and iptables rules are seen from
+the others, and stay after `wsl --unregister`. Uninstall kib first, with `KIB_PURGE=1`.
 
 ## Packages
 

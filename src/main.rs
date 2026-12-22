@@ -142,7 +142,7 @@ kib node              a node: runs the pods the scheduler binds to it
                       kubeadm cluster's /etc/kubernetes/kubelet.conf)
   --token-file FILE   bearer token for the API server, also asked of log readers
   --ca-file FILE      CA bundle of the API server's certificate
-  --name NAME         name of the node                 (default the hostname)
+  --name NAME         name of the node, lower case     (default the hostname)
   --dir DIR           images and pod files             (default /var/lib/kib)
   --runtime FILE      the OCI runtime                  (default crun)
   --address IP        address the cluster reaches this node at (default: found)
@@ -447,7 +447,7 @@ fn node_cfg(a: &Args, dir: PathBuf, server: &str) -> node::Cfg {
     rt::set_crashloop_max_backoff(a.given("--crashloop-max-backoff").map(|n| n.parse().unwrap_or(0))).unwrap_or_else(|e| die(e));
     node::Cfg {
         api,
-        name: a.flag("--name", hostname.trim()),
+        name: node::name_of(a.given("--name").as_deref(), &hostname).unwrap_or_else(|e| die(e)),
         dir,
         runtime: a.flag("--runtime", "crun"),
         simulate,

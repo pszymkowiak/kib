@@ -3280,7 +3280,7 @@ fn prepare(res: &Res, ns: &str, mut o: Value) -> Result<(String, String, Value),
         if name.parse::<std::net::IpAddr>().map_or(true, |ip| ip.to_string() != name) {
             return Err(fail(422, "Invalid", &format!("IPAddress \"{name}\" is invalid: metadata.name: Invalid value: \"{name}\": must be a valid IP address in canonical form")));
         }
-    } else if !obj::valid_name(&name, label) && !matches!(res.store(), "events" | "leases" | "nodes") {
+    } else if !obj::valid_name(&name, label) && !matches!(res.store(), "events" | "leases") {
         return Err(fail(422, "Invalid", &format!("{} \"{name}\" is invalid: metadata.name: Invalid value: a lowercase RFC 1123 {} must consist of lower case alphanumeric characters, '-' or '.'", res.kind, if label { "label" } else { "subdomain" })));
     }
     let ns = match (res.namespaced, ns, o["metadata"]["namespace"].as_str()) {
@@ -3976,6 +3976,11 @@ mod tests {
         assert_eq!(made["metadata"]["uid"].as_str().unwrap().len(), 36);
         assert_eq!(st.write(|g| create(g, obj::res("pods"), "", pod())).unwrap().unwrap_err().0, 409);
         assert_eq!(st.write(|g| create(g, obj::res("pods"), "", json!({"metadata": {}}))).unwrap().unwrap_err().0, 422);
+        // A Node's name is a DNS one, as kube-apiserver checks it.
+        for (name, ok) in [("Alex", false), ("BAD_Name", false), ("alex", true), ("node-1.home.lan", true)] {
+            let made = st.write(|g| create(g, obj::res("nodes"), "", json!({"metadata": {"name": name}}))).unwrap();
+            assert_eq!(made.map_err(|e| e.0).map(|_| ()), if ok { Ok(()) } else { Err(422) }, "{name}");
+        }
         assert_eq!(st.write(|g| create(g, obj::res("pods"), "nope", pod())).unwrap().unwrap_err().0, 404);
         drop(st);
         let again = Store::open(&dir, None).unwrap();

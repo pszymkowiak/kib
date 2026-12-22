@@ -702,6 +702,7 @@ impl Runtime {
             crate::userns::get().ok().and_then(|pool| crate::userns::free(pool, &used))
         }).flatten();
         let sb = new_box(key, &p, octet, userns, dir, own);
+        count_the_stop(&sb, &p);
         boxes.insert(key.to_string(), sb.clone());
         drop(boxes);
         self.follow(p, sb, false);
@@ -2421,14 +2422,43 @@ fn octet_owners(pods: &Path) -> HashMap<u8, String> {
     last.into_iter().map(|(o, (_, u))| (o, u)).collect()
 }
 
+/// A pod's status as last reported: the API's; for a static pod, which has no container statuses
+/// yet (read from its manifest, before the API), the one kept beside it.
+fn last_status<'a>(pod: &'a Value, dir: &Path) -> std::borrow::Cow<'a, Value> {
+    let kept = pod["status"]["containerStatuses"].is_null().then(|| fs::read_to_string(dir.join("kib/status.json")).ok()
+        .and_then(|t| serde_json::from_str::<Value>(&t).ok())).flatten();
+    kept.map_or(std::borrow::Cow::Borrowed(&pod["status"]), std::borrow::Cow::Owned)
+}
+
+/// A pod started anew whose containers ran before (the machine stopped, and its sandbox is gone):
+/// they are started again, not for the first time. One restart more for each that ran, its end as
+/// containerd tells it for a container it finds dead: exit code 255, Unknown.
+fn count_the_stop(sb: &Sandbox, pod: &Value) {
+    let status = last_status(pod, &sb.dir);
+    for (list, spec, field) in [(&sb.init, "initContainers", "initContainerStatuses"), (&sb.main, "containers", "containerStatuses")] {
+        let mut l = lock(list);
+        for (st, c) in l.iter_mut().zip(pod["spec"][spec].as_array().into_iter().flatten()) {
+            let Some(was) = status[field].as_array().into_iter().flatten().find(|w| w["name"] == c["name"]) else { continue };
+            st.restarts = was["restartCount"].as_u64().unwrap_or(0);
+            st.last = was["lastState"].clone();
+            if was["state"]["terminated"].is_object() {
+                st.last = was["state"].clone();
+            } else if was["state"]["running"].is_object() {
+                st.last = json!({"terminated": {"exitCode": 255, "reason": "Unknown", "startedAt": was["state"]["running"]["startedAt"],
+                    "finishedAt": util::now(), "containerID": was["containerID"]}});
+            } else {
+                // Waiting: it never ran, or its last end is counted already.
+                continue;
+            }
+            st.restarts += 1;
+        }
+    }
+}
+
 /// The sandbox of a pod kib ran before it restarted, its containers as last reported.
 fn restored(pod: &Arc<Value>, octet: u8, dir: &Path) -> Arc<Sandbox> {
     let key = format!("pods/{}/{}", s(&pod["metadata"]["namespace"]), s(&pod["metadata"]["name"]));
-    // A static pod has no container statuses yet (read from its manifest, before the
-    // API): the status kept beside it.
-    let kept = pod["status"]["containerStatuses"].is_null().then(|| fs::read_to_string(dir.join("kib/status.json")).ok()
-        .and_then(|t| serde_json::from_str::<Value>(&t).ok())).flatten();
-    let status = kept.as_ref().unwrap_or(&pod["status"]);
+    let status = last_status(pod, dir);
     let userns = fs::read_to_string(dir.join("kib/userns")).ok().and_then(|b| b.trim().parse::<u64>().ok());
     let sb = new_box(&key, pod, octet, userns, dir.to_path_buf(), None);
     // The counts and states it had, so they carry on.
@@ -6587,6 +6617,44 @@ mod tests {
         // The API's list, still saying Running, does not start it again.
         rt.sync("pods/ns/whole", Some(p));
         assert!(lock(&rt.finished).contains("whole") && lock(&rt.boxes).is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_pod_started_anew_after_the_machine_stopped_counts_a_restart() {
+        let dir = std::env::temp_dir().join(format!("kib-stop-{}", util::hex(&util::random(6))));
+        let ran = json!({"running": {"startedAt": "2026-12-22T16:54:44Z"}});
+        let waits = json!({"waiting": {"reason": "CrashLoopBackOff"}});
+        let done = json!({"terminated": {"exitCode": 0, "reason": "Completed"}});
+        let failed = json!({"terminated": {"exitCode": 3, "reason": "Error"}});
+        let st = |name: &str, n: u64, state: &Value, last: &Value| json!({"name": name, "restartCount": n, "state": state, "lastState": last, "containerID": format!("crun://{name}")});
+        let status = json!({"phase": "Running", "initContainerStatuses": [st("init", 0, &done, &json!({}))],
+            // Not in the spec's order, as a kubelet before kib may have left them.
+            "containerStatuses": [st("crash", 3, &waits, &failed), st("new", 0, &json!({"waiting": {"reason": "ContainerCreating"}}), &json!({})), st("web", 2, &ran, &json!({}))]});
+        let pod = |status: Value| Arc::new(json!({"metadata": {"name": "p", "namespace": "ns", "uid": "u"}, "status": status,
+            "spec": {"initContainers": [{"name": "init"}], "containers": [{"name": "web"}, {"name": "crash"}, {"name": "new"}]}}));
+        let begun = |p: &Arc<Value>| {
+            let sb = new_box("pods/ns/p", p, 7, None, dir.clone(), Some("10.90.0.7".into()));
+            count_the_stop(&sb, p);
+            sb
+        };
+        let counts = |sb: &Sandbox| (lock(&sb.init).iter().map(|c| c.restarts).collect::<Vec<_>>(), lock(&sb.main).iter().map(|c| c.restarts).collect::<Vec<_>>());
+        let sb = begun(&pod(status.clone()));
+        assert_eq!(counts(&sb), (vec![1], vec![3, 3, 0]));
+        {
+            let l = lock(&sb.main);
+            let t = &l[0].last["terminated"];
+            assert_eq!((t["exitCode"].as_i64(), s(&t["reason"]), s(&t["startedAt"]), s(&t["containerID"])), (Some(255), "Unknown", "2026-12-22T16:54:44Z", "crun://web"), "{t}");
+            assert_eq!((&l[1].last, l[2].last["terminated"].is_null()), (&failed, true));
+            // Started again, not said to run nor to be ready before it does.
+            assert!(l.iter().all(|c| !c.ready && !c.started && c.state["running"].is_null()));
+        }
+        assert_eq!(lock(&sb.init)[0].last, done);
+        // A pod never started: nothing to count.
+        assert_eq!(counts(&begun(&pod(Value::Null))), (vec![0], vec![0, 0, 0]));
+        // A static pod, whose manifest has no status: from the one kept beside it.
+        keep_status(&dir, &status);
+        assert_eq!(counts(&begun(&pod(Value::Null))), (vec![1], vec![3, 3, 0]));
         let _ = fs::remove_dir_all(&dir);
     }
 
