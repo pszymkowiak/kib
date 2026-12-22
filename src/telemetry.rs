@@ -8,9 +8,10 @@
 //! percentile, or comes from a fixed list in this file (kinds, verbs, reasons, buckets,
 //! well-known projects, images, plugins, drivers): nothing a user named or wrote (objects,
 //! namespaces, private images, registries, CRD groups, hosts, addresses, labels' values,
-//! messages, paths, User-Agents) can reach the payload. TELEMETRY.md lists every field. Off
-//! with `telemetry: off` in the configuration, --telemetry off, DO_NOT_TRACK=1 or
-//! KIB_TELEMETRY=0.
+//! messages, paths, User-Agents) can reach the payload. TELEMETRY.md lists every field. On
+//! by default. `kib telemetry off` stops it for good, the kib running included; so do
+//! `telemetry: off` in the configuration, --telemetry off, DO_NOT_TRACK=1 and KIB_TELEMETRY=0:
+//! an off wins wherever it is said.
 use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
 use std::io;
@@ -31,6 +32,9 @@ pub const ENDPOINT: &str = "https://us.i.posthog.com/i/v0/e/";
 pub const DOC: &str = "https://github.com/pszymkowiak/kib/blob/main/TELEMETRY.md";
 /// The packaged configuration files, which `kib telemetry on|off` changes when given none.
 pub const CONFIGS: [&str; 2] = ["/etc/kib/kib.toon", "/etc/kib/node.toon"];
+/// The choice `kib cluster create` and `kib telemetry` give a cluster's containers, which have
+/// the cluster's own directory here.
+const CONTAINER_CHOICE: &str = "/etc/kib/telemetry";
 const DAY: i64 = 86_400;
 /// How often a daemon writes its counters down (they outlive a restart) and checks whether
 /// a report is due.
@@ -71,6 +75,44 @@ pub fn settings(flag: Option<&str>, key: Option<&str>, endpoint: Option<&str>, e
         key: key.filter(|k| !k.is_empty()).unwrap_or(KEY).to_string(),
         endpoint: endpoint.filter(|e| !e.is_empty()).unwrap_or(ENDPOINT).to_string(),
     }
+}
+
+impl Settings {
+    /// These settings, off when a choice kept says so (`kept_off`).
+    pub fn unless(mut self, kept: Option<String>) -> Settings {
+        if let Some(why) = kept.filter(|_| self.on) {
+            self.on = false;
+            self.why = why;
+        }
+        self
+    }
+}
+
+/// Whether a configuration says `telemetry: off` (at its top level, not commented out).
+fn off_in_config(text: &str) -> bool {
+    text.lines().filter_map(|l| l.strip_prefix("telemetry:")).any(|v| says_off(v.trim().trim_matches('"')))
+}
+
+/// The file given to --config, when this kib was given one: read again before each report.
+static CONFIG: OnceLock<PathBuf> = OnceLock::new();
+
+pub fn config_file(f: &str) {
+    let _ = CONFIG.set(PathBuf::from(f));
+}
+
+/// Where telemetry was turned off for good, if it was: in the configuration of this kib or of
+/// those the packages set up here, by `kib telemetry off` for this user, or for the cluster
+/// this container is a node of.
+pub fn kept_off() -> Option<String> {
+    let off = |f: &Path, is_off: fn(&str) -> bool| std::fs::read_to_string(f).is_ok_and(|t| is_off(&t)).then(|| format!("off in {}", f.display()));
+    CONFIG.get().map(PathBuf::as_path).into_iter().chain(CONFIGS.iter().map(Path::new)).find_map(|f| off(f, off_in_config))
+        .or_else(|| off(Path::new(CONTAINER_CHOICE), says_off))
+        .or_else(|| off(&crate::cluster::telemetry_file(), says_off))
+}
+
+/// Whether a command run here, now, would report.
+pub fn on_here() -> bool {
+    settings(None, None, None, &|k| std::env::var(k).ok()).unless(kept_off()).on
 }
 
 // What is counted, and the only names a counter may have.
@@ -1469,8 +1511,8 @@ fn notice(dir: &Path, s: &Settings) {
     info!("telemetry: kib sends anonymous usage statistics once a day to PostHog (US, {}): its version, role, OS, architecture, kernel \
         and environment, cluster sizes and shapes in ranges, the features in use, well-known public projects and images, client families, \
         latencies and usage counters, and an event per first-time milestone, under a random installation id ({}); never names, private \
-        images, addresses, labels' values, logs, messages or secrets. Turn it off with `telemetry: off` in kib's configuration, --telemetry off, \
-        DO_NOT_TRACK=1 or KIB_TELEMETRY=0. Details: {DOC}", s.endpoint, id_file(dir).display());
+        images, addresses, labels' values, logs, messages or secrets. Stop it with `kib telemetry off` (or `telemetry: off` in kib's \
+        configuration, DO_NOT_TRACK=1 or KIB_TELEMETRY=0). Details: {DOC}", s.endpoint, id_file(dir).display());
 }
 
 /// Starts telemetry for a daemon (server, node, serve) keeping its state in `dir`: the
@@ -1503,12 +1545,18 @@ pub fn start(role: &'static str, dir: &Path, s: Settings) {
             // A few seconds in, for the figures of a started process.
             std::thread::sleep(Duration::from_secs(10));
             flush(&dir, role);
-            report(&dir, &s, "kib_install", &id, role);
-            milestones(&dir, &s, &id, role, false);
+            if !stopped() {
+                report(&dir, &s, "kib_install", &id, role);
+                milestones(&dir, &s, &id, role, false);
+            }
         }
         loop {
             std::thread::sleep(FLUSH);
             flush(&dir, role);
+            if stopped() {
+                let _ = std::fs::remove_file(state(&dir, role, "next.json"));
+                continue;
+            }
             let next = current(&dir, "kib_heartbeat", &id, &s.key, role, &with_counts(&dir, role, |m| m.clone()).unwrap_or_default());
             let _ = std::fs::write(state(&dir, role, "next.json"), serde_json::to_vec_pretty(&next).unwrap_or_default());
             let due = due(last_sent(&dir, role), crate::util::unix());
@@ -1518,6 +1566,17 @@ pub fn start(role: &'static str, dir: &Path, s: Settings) {
             milestones(&dir, &s, &id, role, due);
         }
     });
+}
+
+/// Whether `kib telemetry off` was said since this kib started: looked at before anything is
+/// sent, so that it need not be restarted. Said once in the log.
+fn stopped() -> bool {
+    static SAID: OnceLock<()> = OnceLock::new();
+    let kept = kept_off();
+    if let Some(why) = &kept {
+        SAID.get_or_init(|| info!("telemetry: {why}: nothing more is sent"));
+    }
+    kept.is_some()
 }
 
 /// Where a command keeps its telemetry state: --dir; else kib's own directory when it can
@@ -2111,6 +2170,23 @@ mod tests {
         std::fs::remove_file(d.join("telemetry-id")).unwrap();
         assert_ne!(id_of(&d).unwrap().0, id, "a new id once the file is removed");
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn an_off_kept_anywhere_wins() {
+        let on = settings(Some("on"), None, None, &env_of(&[]));
+        assert!(on.clone().unless(None).on);
+        let off = on.unless(Some("off in /etc/kib/kib.toon".into()));
+        assert!(!off.on && off.why == "off in /etc/kib/kib.toon");
+        let dnt = settings(None, None, None, &env_of(&[("DO_NOT_TRACK", "1")])).unless(Some("off in x".into()));
+        assert_eq!(dnt.why, "DO_NOT_TRACK is set");
+        for t in ["telemetry: off\n", "dir: /x\ntelemetry: false\nlog:\n  level: info\n", "telemetry: \"off\"\n"] {
+            assert!(off_in_config(t), "{t}");
+        }
+        for t in ["", "# telemetry: off\n", "telemetry: on\n", "log:\n  telemetry: off\n", "telemetry-key: off\n"] {
+            assert!(!off_in_config(t), "{t}");
+        }
+        assert!(off_in_config(&set_in_config("# telemetry: off\n", false)) && !off_in_config(&set_in_config("telemetry: off\n", true)));
     }
 
     #[test]

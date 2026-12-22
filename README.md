@@ -294,9 +294,9 @@ is what fills the nodes, kib saves only the control plane's fee ($73 a month).
 - **Self-update**, daily and on by default, to Ed25519-signed releases, health-checked and
   rolled back if the new version does not report healthy; `auto-update: off` turns it off:
   [docs/update.md](docs/update.md).
-- **Telemetry**, anonymous, on by default: a usage report once a day, and one event the first
-  time a cluster reaches a milestone (first pod running, first Deployment, ...); no names,
-  images, addresses or contents; every field, and how to turn it off (`telemetry: off`, `DO_NOT_TRACK=1`), in
+- **Telemetry**, anonymous, on by default; **`kib telemetry off` stops it**. A usage report once a
+  day, and one event the first time a cluster reaches a milestone (first pod running, first
+  Deployment, ...); no names, images, addresses or contents. Every field is in
   [TELEMETRY.md](TELEMETRY.md).
 
 ## Status and limits

@@ -5,7 +5,7 @@ server: http://127.0.0.1:6443
 dir: /var/lib/kib
 # token-file: /etc/kib/token
 # ca-file: /etc/kib/ca.pem
-# Anonymous usage statistics, once a day (TELEMETRY.md lists every field): uncomment to turn them off.
+# Anonymous usage statistics, once a day (TELEMETRY.md lists every field): `kib telemetry off` stops them.
 # telemetry: off
 # kib updates itself once a day, at a time of its own, to signed releases (docs/update.md):
 # auto-update: off

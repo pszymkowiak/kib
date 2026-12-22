@@ -157,4 +157,20 @@ assert all(m["properties"]["$ip"] is None and set(m["properties"]) == {"mileston
 PY
 "$KIB" telemetry show --dir "$D/kib" --telemetry-key phc_e2e | grep -q '^telemetry: on' && ok "kib telemetry show" || ko "kib telemetry show"
 DO_NOT_TRACK=1 "$KIB" telemetry show --dir "$D/kib" | grep -q '^telemetry: off (DO_NOT_TRACK' && ok "DO_NOT_TRACK turns it off" || ko "DO_NOT_TRACK turns it off"
+# `kib telemetry off` without a configuration, as on a laptop: kept for this user, and a kib
+# already running stops, here before its first report (10 s after its start).
+export HOME="$D/home" XDG_STATE_HOME= XDG_DATA_HOME=; mkdir -p "$HOME"; unset DO_NOT_TRACK KIB_TELEMETRY SUDO_USER
+if [ -e /etc/kib/kib.toon ] || [ -e /etc/kib/node.toon ]; then
+  echo "skip kib telemetry off (kib is installed here: it would change its configuration)"
+else
+  posted=$(wc -l < "$D/posted")
+  "$KIB" serve --simulate --dir "$D/kib2" --listen 127.0.0.1:$((API + 7)) --port $((LOGS + 7)) \
+    --telemetry-endpoint http://127.0.0.1:$SINK/i/v0/e/ --telemetry-key phc_e2e > "$D/log2" 2>&1 & kib2=$!
+  sleep 2; "$KIB" telemetry off > /dev/null && ok "kib telemetry off" || ko "kib telemetry off"
+  sleep 12; kill $kib2
+  "$KIB" version --telemetry-endpoint http://127.0.0.1:$SINK/i/v0/e/ --telemetry-key phc_e2e > /dev/null; sleep 1
+  [ "$(grep -c 'nothing more is sent' "$D/log2")" = 1 ] && [ "$(grep -vc kib_milestone "$D/posted")" = "$(head -$posted "$D/posted" | grep -vc kib_milestone)" ] && ok "nothing sent after it, by a running kib nor a command" || ko "nothing sent after it" "$(tail -3 "$D/log2")"
+  "$KIB" telemetry show --telemetry-key phc_e2e | grep -q '^telemetry: off (off in ' && ok "shown off" || ko "shown off"
+  "$KIB" telemetry on > /dev/null && "$KIB" telemetry show --telemetry-key phc_e2e | grep -q '^telemetry: on' && ok "kib telemetry on" || ko "kib telemetry on"
+fi
 [ $fails = 0 ] && echo "PASS" || { echo "$fails failed; kib's log:"; tail -20 "$D/log"; exit 1; }

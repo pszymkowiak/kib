@@ -3,23 +3,31 @@
 kib sends an anonymous usage report once a day. It tells us which versions,
 systems and features are in use, how big clusters get and what fails most,
 so that work goes where it matters. It is **on by default** and off with one
-line. The rule it follows: **usage, never content**. Nothing a user named,
+command, `kib telemetry off`. The rule it follows: **usage, never content**. Nothing a user named,
 wrote or runs is sent: every name and value in a report comes from a fixed list
 in kib's source ([src/telemetry.rs](src/telemetry.rs)), and anything else is
 dropped or sent as `other`.
 
 ## Turning it off
 
-Any one of these:
+```sh
+kib telemetry off         # your commands (kib apply, kib tui...) and your clusters (kib cluster create)
+sudo kib telemetry off    # and kib's services on this machine, for all its users
+```
 
-- `telemetry: off` in kib's configuration (`/etc/kib/kib.toon`,
-  `/etc/kib/node.toon`, or the file given to `--config`); the packaged files
+It holds for good, and a kib already running stops too: it looks before each report.
+`kib telemetry on` undoes it. An off wins wherever it is said:
+
+- `telemetry: off` in kib's configuration (`/etc/kib/kib.toon`, `/etc/kib/node.toon`, or the
+  file given to `--config`): what the command writes for the services; the packaged files
   carry the line, commented out
-- `kib telemetry off`: writes that line into the packaged files that exist, or
-  into `--config FILE`; restart kib after (`kib telemetry on` undoes it)
+- `~/.local/state/kib/telemetry`, holding `off`: what it writes for you; and
+  `/etc/kib/telemetry` in the containers of your clusters
 - `--telemetry off` on the command line
-- `DO_NOT_TRACK=1` or `KIB_TELEMETRY=0` in kib's environment (they win over
-  the configuration)
+- `DO_NOT_TRACK=1` or `KIB_TELEMETRY=0` in kib's environment
+
+To have it off before kib first starts: `KIB_TELEMETRY=off` or `DO_NOT_TRACK=1` in the
+environment of `install.sh`, or the command, between installing a package and starting it.
 
 `kib telemetry show` prints whether it is on and the exact JSON a report would
 carry now, counters so far included (a running daemon refreshes it every 5
