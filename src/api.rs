@@ -2949,8 +2949,8 @@ fn change_of(res: &Res, cur: &Value, b: &Value, r: &Req, sub: &str, n: &str) -> 
                 spec.remove("clusterIP");
                 spec.remove("clusterIPs");
             }
-        } else if new["spec"]["clusterIP"].as_str().map_or(true, str::is_empty) && cur["spec"]["clusterIP"].as_str().map_or(false, |c| !c.is_empty() && c != "None") {
-            // The address stays when an update leaves it out.
+        } else if new["spec"]["clusterIP"].as_str().map_or(true, str::is_empty) && cur["spec"]["clusterIP"].as_str().map_or(false, |c| !c.is_empty()) {
+            // The address stays (or that it wants none) when an update leaves it out.
             new["spec"]["clusterIP"] = cur["spec"]["clusterIP"].clone();
             new["spec"]["clusterIPs"] = cur["spec"]["clusterIPs"].clone();
         }
@@ -3271,10 +3271,54 @@ fn prepare(res: &Res, ns: &str, mut o: Value) -> Result<(String, String, Value),
     Ok((k, ns, o))
 }
 
+/// The address and node ports a service names itself, where they are not those it has already:
+/// of the ranges services take theirs from, and no other service's. The nodes send whatever goes
+/// to a service's address to its pods, so another's, or one outside, would take its traffic.
+fn own_addresses(g: &Inner, o: &Value) -> Result<(), Fail> {
+    let (spec, name) = (&o["spec"], s(&o["metadata"]["name"]));
+    let k = key("services", s(&o["metadata"]["namespace"]), name);
+    let cur = g.value(&k).map(|v| v["spec"].clone()).filter(|c| c["type"] != "ExternalName").unwrap_or_default();
+    let invalid = |why: String| Err(fail(422, "Invalid", &format!("Service \"{name}\" is invalid: {why}")));
+    let ip = s(&spec["clusterIP"]);
+    if !ip.is_empty() && !s(&cur["clusterIP"]).is_empty() && spec["clusterIP"] != cur["clusterIP"] {
+        return invalid(format!("spec.clusterIPs[0]: Invalid value: [\"{ip}\"]: may not change once set"));
+    }
+    if !ip.is_empty() && ip != "None" && spec["clusterIP"] != cur["clusterIP"] {
+        let base = &net().services;
+        let bad = |why: String| invalid(format!("spec.clusterIPs: Invalid value: [\"{ip}\"]: failed to allocate IP {ip}: {why}"));
+        // As it is written: 10.96.0.012 and the like are no address.
+        let within = ip.parse::<std::net::Ipv4Addr>().is_ok_and(|a| a.to_string() == ip) && ip.strip_prefix(base.as_str()).is_some_and(|r| r.starts_with('.') && r != ".0.0" && r != ".255.255");
+        if !within {
+            return bad(format!("the provided IP ({ip}) is not in the valid range. The range of valid IPs is {base}.0.0/16"));
+        }
+        if g.list("services/").any(|(other, o)| **other != *k && matches!(obj::pluck(&o.raw, ["spec.clusterIP"].into_iter()).pop(), Some(obj::Leaf::Str(x)) if x == ip)) {
+            return bad("provided IP is already allocated".into());
+        }
+    }
+    if matches!(s(&spec["type"]), "NodePort" | "LoadBalancer") {
+        let ports = |spec: &Value| -> Vec<u64> { spec["ports"].as_array().into_iter().flatten().filter_map(|p| p["nodePort"].as_u64()).collect() };
+        let had = ports(&cur);
+        let new: Vec<(usize, u64)> = spec["ports"].as_array().into_iter().flatten().enumerate().filter_map(|(i, p)| Some((i, p["nodePort"].as_u64()?))).filter(|(_, p)| !had.contains(p)).collect();
+        if !new.is_empty() {
+            let taken: Vec<u64> = g.list("services/").filter(|(other, _)| ***other != *k).flat_map(|(_, o)| ports(&o.value()["spec"])).collect();
+            for (i, p) in new {
+                if !(30000..=32767).contains(&p) {
+                    return invalid(format!("spec.ports[{i}].nodePort: Invalid value: {p}: provided port is not in the valid range. The range of valid ports is 30000-32767"));
+                }
+                if taken.contains(&p) {
+                    return invalid(format!("spec.ports[{i}].nodePort: Invalid value: {p}: provided port is already allocated"));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// The addresses a new service or node takes from what is stored.
 fn allocated(g: &Inner, res: &Res, mut o: Value) -> Result<Value, Fail> {
     match res.store() {
         "services" if o["spec"]["type"] != "ExternalName" => {
+            own_addresses(g, &o)?;
             if o["spec"]["clusterIP"].as_str().map_or(true, |c| c.is_empty()) {
                 let ip = allocate(g, "clusterIP").ok_or_else(|| fail(500, "InternalError", "the service network is full"))?;
                 o["spec"]["clusterIP"] = ip.clone();
@@ -4021,6 +4065,46 @@ mod tests {
         }
         // Another signer's CA is its own affair.
         assert_eq!(ask("POST", csrs, JSON, &csr("d", "x", &["system:masters"], "example.com/ca")).0, 201);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_service_takes_no_address_or_port_of_another() {
+        let (ask, st, dir) = jane(json!([{"apiGroups": [""], "resources": ["services"], "verbs": ["create", "get", "patch", "update"]}]));
+        let all = "/api/v1/namespaces/default/services";
+        let svc = |name: &str, spec: Value| {
+            let mut o = json!({"apiVersion": "v1", "kind": "Service", "metadata": {"name": name}, "spec": {"ports": [{"port": 80}]}});
+            o["spec"].as_object_mut().unwrap().extend(spec.as_object().unwrap().clone());
+            o
+        };
+        assert_eq!(ask("POST", all, JSON, &svc("dns", json!({"clusterIP": "10.96.0.10"}))).0, 201);
+        assert_eq!(ask("POST", all, JSON, &svc("np", json!({"type": "NodePort", "ports": [{"port": 80, "nodePort": 30080}]}))).0, 201);
+        let refused = |(code, said): (u16, Value), why: &str| assert!(code == 422 && s(&said["message"]).contains(why), "{why}: {code} {said}");
+        refused(ask("POST", all, JSON, &svc("x", json!({"clusterIP": "10.96.0.10"}))), "provided IP is already allocated");
+        // A pod's, a node's, one of the Internet, and what only looks like one of the range.
+        for ip in ["10.90.0.5", "192.0.2.1", "10.96.0.0", "10.96.255.255", "10.96.0.010", "10.96.1", "10.96.0.12;x", "::1"] {
+            refused(ask("POST", all, JSON, &svc("x", json!({"clusterIP": ip}))), "is not in the valid range");
+        }
+        refused(ask("POST", all, JSON, &svc("x", json!({"type": "NodePort", "ports": [{"port": 80, "nodePort": 30080}]}))), "provided port is already allocated");
+        refused(ask("POST", all, JSON, &svc("x", json!({"type": "LoadBalancer", "ports": [{"port": 80, "nodePort": 22}]}))), "The range of valid ports is 30000-32767");
+        assert!(st.get("services/default/x").is_none());
+        // Nor later: an address is kept as given, headless ones without, and out of ExternalName it is checked anew.
+        let own = |name: &str| st.get(&format!("services/default/{name}")).unwrap().value()["spec"].clone();
+        assert_eq!(ask("POST", all, JSON, &svc("mine", json!({}))).0, 201);
+        assert_eq!(ask("POST", all, JSON, &svc("headless", json!({"clusterIP": "None"}))).0, 201);
+        assert_eq!(ask("POST", all, JSON, &svc("name", json!({"type": "ExternalName", "externalName": "example.com"}))).0, 201);
+        let ip = own("mine")["clusterIP"].clone();
+        for name in ["mine", "headless"] {
+            refused(ask("PATCH", &format!("{all}/{name}"), MERGE, &json!({"spec": {"clusterIP": "10.96.7.7", "clusterIPs": ["10.96.7.7"]}})), "may not change once set");
+        }
+        refused(ask("PATCH", &format!("{all}/name"), MERGE, &json!({"spec": {"type": "ClusterIP", "clusterIP": "10.96.0.10"}})), "already allocated");
+        refused(ask("PATCH", &format!("{all}/mine"), MERGE, &json!({"spec": {"type": "NodePort", "ports": [{"port": 80, "nodePort": 30080}]}})), "already allocated");
+        // What changes nothing of them goes through, as does leaving the address out.
+        assert_eq!(ask("PATCH", &format!("{all}/np"), MERGE, &json!({"spec": {"ports": [{"port": 81, "nodePort": 30080}]}})).0, 200);
+        assert_eq!(ask("PUT", &format!("{all}/mine"), JSON, &svc("mine", json!({"ports": [{"port": 81}]}))).0, 200);
+        assert_eq!(ask("PUT", &format!("{all}/headless"), JSON, &svc("headless", json!({"ports": [{"port": 81}]}))).0, 200);
+        assert_eq!((own("mine")["clusterIP"].clone(), own("headless")["clusterIP"].clone()), (ip, json!("None")));
+        assert_eq!(ask("PATCH", &format!("{all}/name"), MERGE, &json!({"spec": {"type": "ClusterIP", "externalName": null, "clusterIP": "10.96.0.200"}})).0, 200);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
