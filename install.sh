@@ -535,6 +535,7 @@ telemetry() {
   choice=${KIB_TELEMETRY:-}
   case ${DO_NOT_TRACK:-} in "" | 0 | false) ;; *) choice=off ;; esac
   case $choice in 0 | no | false) choice=off ;; 1 | yes | true) choice=on ;; esac
+  if [ -z "$choice" ] && [ "$WAS_OFF" = 1 ]; then choice=off; fi
   [ -z "$choice" ] || run "$BIN_DIR/kib" telemetry "$choice"
   if [ "$choice" = off ] || { [ -z "$choice" ] && grep -Eqs '^telemetry: *"?(off|false)' "$ETC/kib.toon" "$ETC/node.toon"; }; then
     say "Usage statistics: off"
@@ -793,6 +794,9 @@ main() {
     has openssl || [ "$DRY" = 1 ] || die "KIB_TLS=self-signed needs openssl"
     self_signed
   fi
+  # An off is kept when KIB_RECONFIGURE replaces the configuration that said it.
+  WAS_OFF=0
+  if grep -Eqs '^telemetry: *"?(off|false)' "$ETC/kib.toon" "$ETC/node.toon"; then WAS_OFF=1; fi
   [ "$ROLE" = node ] || server_config
   [ "$ROLE" = server ] || node_config
   telemetry

@@ -66,7 +66,7 @@ All are environment variables, all optional. With `curl … | sudo sh`, put them
 | `KIB_SKIP_DEPS` | | `1`: install no package, only say what lacks |
 | `KIB_ISCSI` | | `1`: also install and start `iscsid` (`open-iscsi`), for CSI drivers such as Longhorn |
 | `KIB_NO_START` | | `1`: write everything, start nothing |
-| `KIB_RECONFIGURE` | | `1`: replace existing `/etc/kib/*.toon` |
+| `KIB_RECONFIGURE` | | `1`: replace existing `/etc/kib/*.toon` (the old ones kept as `.bak`; usage statistics turned off stay off) |
 | `KIB_TAKE_OVER` | | `1`: set up the node although kubelet runs here |
 | `KIB_TLS` | | `self-signed`: listen on `0.0.0.0:6443` with TLS and a token (server, serve) |
 | `KIB_SANS` | | more names or addresses for the server certificate, comma-separated |
