@@ -42,6 +42,46 @@ pub fn argv(spec: &Value) -> Vec<String> {
 #[cfg(test)]
 mod tests {
 
+    /// A command's effective capabilities, started by a process that is not root and has all of
+    /// them as inheritable and ambient, `through` what the init does before it or not. None
+    /// where the test may not make a user namespace.
+    fn effective_after(through: bool) -> Option<u64> {
+        use std::os::unix::process::CommandExt;
+        let mut cmd = std::process::Command::new("grep");
+        cmd.args(["CapEff", "/proc/self/status"]);
+        unsafe {
+            cmd.pre_exec(move || {
+                let failed = || Err(std::io::Error::last_os_error());
+                // A namespace of its own, no user mapped: not root in it, and every capability.
+                if libc::unshare(libc::CLONE_NEWUSER) != 0 {
+                    return failed();
+                }
+                let mut head = [0x2008_0522u32, 0];
+                let mut sets = [[0u32; 3]; 2];
+                libc::syscall(libc::SYS_capget, head.as_mut_ptr(), sets.as_mut_ptr());
+                for s in &mut sets {
+                    s[2] = s[1];
+                }
+                if libc::syscall(libc::SYS_capset, head.as_mut_ptr(), sets.as_ptr()) != 0
+                    || libc::prctl(libc::PR_CAP_AMBIENT, libc::PR_CAP_AMBIENT_RAISE, 10 /* NET_BIND_SERVICE */, 0, 0) != 0 {
+                    return failed();
+                }
+                if through { super::capabilities_not_inherited() } else { Ok(()) }
+            });
+        }
+        let out = cmd.output().ok()?;
+        u64::from_str_radix(String::from_utf8_lossy(&out.stdout).split_whitespace().nth(1)?, 16).ok()
+    }
+
+    #[test]
+    fn a_users_command_does_not_get_the_inits_capabilities() {
+        let Some(before) = effective_after(false) else {
+            return eprintln!("no user namespaces here: not tested");
+        };
+        assert_eq!(before, 1 << 10, "what an ambient capability gives");
+        assert_eq!(effective_after(true), Some(0));
+    }
+
     #[test]
     fn groups_already_set_are_not_set_again() {
         let mut have = [0 as libc::gid_t; 256];
@@ -179,6 +219,24 @@ fn exit(code: i32) -> ! {
     std::process::exit(code)
 }
 
+/// Empties the inheritable capabilities of this process, and with them the ambient ones (always
+/// a part of them): what it execs next gets none for being its child.
+fn capabilities_not_inherited() -> std::io::Result<()> {
+    // Version 3 of capget's and capset's header, this process; the low and the high 32 of each set.
+    let mut head = [0x2008_0522u32, 0];
+    let mut sets = [[0u32; 3]; 2]; // effective, permitted, inheritable
+    let failed = |r: libc::c_long| if r == 0 { Ok(()) } else { Err(std::io::Error::last_os_error()) };
+    failed(unsafe { libc::syscall(libc::SYS_capget, head.as_mut_ptr(), sets.as_mut_ptr()) })?;
+    if sets[0][2] == 0 && sets[1][2] == 0 {
+        return Ok(());
+    }
+    sets[0][2] = 0;
+    sets[1][2] = 0;
+    // A seccomp profile of the pod's own may refuse capset: the ambient ones alone, then.
+    failed(unsafe { libc::syscall(libc::SYS_capset, head.as_mut_ptr(), sets.as_ptr()) })
+        .or_else(|_| failed(unsafe { libc::prctl(libc::PR_CAP_AMBIENT, libc::PR_CAP_AMBIENT_CLEAR_ALL, 0, 0, 0) } as libc::c_long))
+}
+
 /// The PATH a command has when neither its image nor its pod gives one.
 pub const PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 
@@ -259,6 +317,13 @@ pub fn run() -> ! {
                 Ok(())
             });
         }
+    }
+    // As a user, this init holds the container's capabilities as inheritable and ambient, to have
+    // them still after its own start: not the command, which gets those its file gives, as under
+    // the runtimes of kubelet (permitted stays, or no_new_privs would refuse it even those).
+    {
+        use std::os::unix::process::CommandExt;
+        unsafe { cmd.pre_exec(capabilities_not_inherited) };
     }
     // The command in this process's place, PID 1: its parent on the node does the rest.
     if spec["pid1"].as_bool() == Some(true) {

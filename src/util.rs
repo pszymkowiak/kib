@@ -413,10 +413,39 @@ pub fn output_within(mut child: std::process::Child, limit: std::time::Duration)
     Ok(std::process::Output { status, stdout: out.recv_timeout(wait).unwrap_or_default(), stderr: err.recv_timeout(wait).unwrap_or_default() })
 }
 
+/// A directory of kib's state that only root may enter, made or, from a kib before, closed: a
+/// file in it that is open to all (a Secret's, 0644 by default) is then no other user's to read.
+pub fn private_dir(p: &std::path::Path) -> std::io::Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(p)?;
+    if std::fs::metadata(p)?.permissions().mode() & 0o777 != 0o700 {
+        std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod bounded_tests {
     use super::*;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn a_private_directory_is_made_closed_or_closed_later() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = std::env::temp_dir().join(format!("kib-private-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        private_dir(&d.join("new")).unwrap();
+        assert_eq!(mode(&d.join("new")), 0o700);
+        // One an earlier kib left open to all, with what is in it.
+        std::fs::create_dir(d.join("old")).unwrap();
+        std::fs::write(d.join("old/token"), "x").unwrap();
+        std::fs::set_permissions(d.join("old"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        private_dir(&d.join("old")).unwrap();
+        assert_eq!(mode(&d.join("old")), 0o700);
+        assert_eq!(std::fs::read_to_string(d.join("old/token")).unwrap(), "x");
+        std::fs::remove_dir_all(&d).unwrap();
+    }
 
     #[test]
     fn what_takes_too_long_is_not_waited_for() {

@@ -336,9 +336,21 @@ fn own_network(net: &Net) {
         }
 }
 
+/// What only root may read of the node's state, closed to its other users, as kubelet's and
+/// containerd's own directories are: the pods' (their Secrets, their accounts' tokens, their
+/// writable layers), the claims' data, the images (their set-uid programs would run here as
+/// root), the unpacked checkpoints (a process's memory). `bin` stays open: a container of a pod
+/// in a user namespace runs its init from there.
+fn private_state(dir: &Path) -> Result<(), String> {
+    for d in ["pods", "claims", "images", "checkpoints"] {
+        util::private_dir(&dir.join(d)).map_err(|e| format!("{}: {e}", dir.join(d).display()))?;
+    }
+    Ok(())
+}
+
 impl Runtime {
     pub fn new(dir: PathBuf, runtime: String, net: Net, host_ip: String, up: Arc<Updates>, api: Api, cni: Option<crate::cni::Cni>) -> Result<Arc<Runtime>, String> {
-        fs::create_dir_all(dir.join("pods")).map_err(|e| format!("{}: {e}", dir.display()))?;
+        private_state(&dir)?;
         init_copy(&dir.join("bin"));
         // Containers' inits become our children once the runtime exits, so we can reap them.
         unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1) };
@@ -408,6 +420,7 @@ impl Runtime {
             let mut n = 0u64;
             // The last error of each pod's volumes given back late: a warning when it changes.
             let mut said: HashMap<String, String> = HashMap::new();
+            let mut growing: Option<(Instant, std::thread::JoinHandle<()>)> = None;
             loop {
                 // Anything a missed event left behind; every 10 s, volumes brought up to date.
                 std::thread::sleep(Duration::from_secs(1));
@@ -491,6 +504,17 @@ impl Runtime {
                             warn!("pod {}: volumes: {e}", b.key);
                         }
                     }
+                    // Claims made larger, once a minute: in a thread of its own, one at a time, as
+                    // a driver may take its time.
+                    if growing.as_ref().is_none_or(|(begun, t)| begun.elapsed() >= Duration::from_secs(60) && t.is_finished()) {
+                        let (r, boxes) = (r.clone(), boxes.clone());
+                        growing = Some((Instant::now(), std::thread::spawn(move || {
+                            for b in boxes.iter().filter(|b| !b.stop.load(SeqCst) && !b.done.load(SeqCst)) {
+                                let pod = lock(&b.pod).clone();
+                                r.grow_claims(&pod);
+                            }
+                        })));
+                    }
                 }
             }
         });
@@ -517,9 +541,10 @@ impl Runtime {
                 }
             }
         }
-        let cache = self.dir.join("images");
+        let (cache, pods) = (self.dir.join("images"), self.dir.join("pods"));
         std::thread::spawn(move || {
-            let removed = oci::gc(&cache, &keep, 85, 80);
+            let held = held_images(&pods, &fs::read_to_string("/proc/self/mountinfo").unwrap_or_default());
+            let removed = oci::gc(&cache, &keep, &held, 85, 80);
             if !removed.is_empty() {
                 info!("node: image GC removed {}", removed.join(", "));
             }
@@ -917,14 +942,24 @@ impl Runtime {
         }
     }
 
-    /// One read of the API, on a connection kept from an earlier one when there is one
-    /// (a new connection is a TLS handshake; the volumes alone read every ten seconds).
+    /// What the API has at `path`; none too when it could not be read, for what does without.
     fn get(&self, path: &str) -> Option<Value> {
+        self.look(path).ok().flatten()
+    }
+
+    /// One read of the API, on a connection kept from an earlier one when there is one
+    /// (a new connection is a TLS handshake; the volumes alone read every ten seconds). None is
+    /// the API's own word that there is no such thing; anything else that went wrong, an error.
+    fn look(&self, path: &str) -> Result<Option<Value>, String> {
         // The one used last, unless it has been quiet for so long that something on the way
         // may have dropped it without a word.
         let kept = lock(&self.idle).pop().filter(|(_, used)| used.elapsed() < Duration::from_secs(30));
         let mut c = kept.map_or_else(|| self.api.conn(), |(c, _)| c);
-        let got = c.json("GET", path, None).ok();
+        let got = match c.json("GET", path, None) {
+            Ok(v) => Ok(Some(v)),
+            Err(e) if e.code == 404 => Ok(None),
+            Err(e) => Err(format!("{}: {e}", path.split('?').next().unwrap_or(""))),
+        };
         let mut idle = lock(&self.idle);
         if idle.len() < 2 {
             idle.push((c, Instant::now()));
@@ -1029,9 +1064,10 @@ impl Runtime {
         Want { rt: self, build }
     }
 
-    /// A ConfigMap's or a Secret's data, as bytes per key.
-    fn source(&self, kind: &str, ns: &str, name: &str) -> Option<BTreeMap<String, Vec<u8>>> {
-        let o = self.get(&format!("/api/v1/namespaces/{ns}/{kind}/{}", crate::client::q(name)))?;
+    /// A ConfigMap's or a Secret's data, as bytes per key; none when there is no such object, an
+    /// error when that is not known: one that is optional is not taken for absent then.
+    fn source(&self, kind: &str, ns: &str, name: &str) -> Result<Option<BTreeMap<String, Vec<u8>>>, String> {
+        let Some(o) = self.look(&format!("/api/v1/namespaces/{ns}/{kind}/{}", crate::client::q(name)))? else { return Ok(None) };
         let mut out = BTreeMap::new();
         for (k, v) in o["data"].as_object().into_iter().flatten() {
             let bytes = if kind == "secrets" { util::unb64(s(v)).unwrap_or_default() } else { s(v).as_bytes().to_vec() };
@@ -1040,16 +1076,48 @@ impl Runtime {
         for (k, v) in o["binaryData"].as_object().into_iter().flatten() {
             out.insert(k.clone(), util::unb64(s(v)).unwrap_or_default());
         }
-        Some(out)
+        Ok(Some(out))
+    }
+
+    /// The node's part of the pod's claims made larger (crate::volumes::grow).
+    fn grow_claims(&self, pod: &Value) {
+        let patch = |path: &str, body: &Value| self.api.conn().merge_patch_quiet(path, body).map_err(|e| e.to_string());
+        for spec in pod["spec"]["volumes"].as_array().into_iter().flatten() {
+            let v = &*crate::volumes::as_claim(pod, spec);
+            if !v["persistentVolumeClaim"].is_object() {
+                continue;
+            }
+            match crate::volumes::grow(&|p| self.look(p), &patch, pod, v) {
+                Ok(None) => {}
+                Ok(Some(done)) => event(pod, None, false, "FileSystemResizeSuccessful", &done),
+                Err(e) => {
+                    warn!("pod {}/{}: volume {}: {e}", s(&pod["metadata"]["namespace"]), s(&pod["metadata"]["name"]), s(&v["name"]));
+                    event(pod, None, true, "VolumeResizeFailed", &e);
+                }
+            }
+        }
+    }
+
+    /// The files of a volume's ConfigMap or Secret, `src` its source: none when it is optional
+    /// and not there.
+    fn projected_source(&self, kind: &str, ns: &str, name: &str, src: &Value, mode: u32) -> Result<Vec<(String, Vec<u8>, u32)>, String> {
+        let optional = src["optional"] == true;
+        match self.source(kind, ns, name)? {
+            Some(data) => project(&data, &src["items"], mode, optional),
+            None if optional => Ok(Vec::new()),
+            None => Err(format!("{kind} \"{name}\" not found")),
+        }
     }
 
     /// Makes or refreshes the pod's volumes under `dir/vol`. On the first call a
-    /// missing ConfigMap or Secret that is not optional is an error, as for kubelet.
+    /// missing ConfigMap or Secret that is not optional is an error, as for kubelet; so is one
+    /// that cannot be read, optional or not. Later, what cannot be had leaves its volume as it
+    /// is, and the others are refreshed.
     /// `gone`: the pod stops, an image volume is waited for no more.
     fn volumes(&self, pod: &Value, dir: &Path, first: bool, gone: &dyn Fn() -> bool) -> Result<(), String> {
         let ns = s(&pod["metadata"]["namespace"]);
         let gid = pod["spec"]["securityContext"]["fsGroup"].as_u64().map(|g| g as u32);
-        for spec in pod["spec"]["volumes"].as_array().into_iter().flatten() {
+        'volumes: for spec in pod["spec"]["volumes"].as_array().into_iter().flatten() {
             let v = &*crate::volumes::as_claim(pod, spec);
             let name = s(&v["name"]);
             let path = dir.join("vol").join(name);
@@ -1089,12 +1157,12 @@ impl Runtime {
             } else if v["persistentVolumeClaim"].is_object() {
                 if first {
                     if spec["ephemeral"].is_object() {
-                        crate::volumes::own_claim(&|p| self.get(p), pod, v)?;
+                        crate::volumes::own_claim(&|p| self.look(p), pod, v)?;
                     }
                     // The claim's PersistentVolume: kib's own storage, or the volume's own place on
                     // the node (a hostPath, a local disk, an NFS or CSI mount), linked from the pod's
                     // directory; never an empty directory standing in for data elsewhere.
-                    match crate::volumes::claim(&|p| self.get(p), pod, v)? {
+                    match crate::volumes::claim(&|p| self.look(p), pod, v)? {
                         crate::volumes::Source::Kib => {
                             let d = claim_dir(dir, ns, s(&v["persistentVolumeClaim"]["claimName"]));
                             fs::create_dir_all(&d).map_err(|e| e.to_string())?;
@@ -1119,11 +1187,10 @@ impl Runtime {
             } else if v["configMap"].is_object() || v["secret"].is_object() {
                 let (src, kind, key) = if v["configMap"].is_object() { (&v["configMap"], "configmaps", "name") } else { (&v["secret"], "secrets", "secretName") };
                 let mode = src["defaultMode"].as_u64().unwrap_or(0o644) as u32;
-                match self.source(kind, ns, s(&src[key])) {
-                    Some(data) => files = Some(project(&data, &src["items"], mode, src["optional"] == true)?),
-                    None if src["optional"] == true => files = Some(Vec::new()),
-                    None if first => return Err(format!("{kind} \"{}\" not found", s(&src[key]))),
-                    None => {}
+                match self.projected_source(kind, ns, s(&src[key]), src, mode) {
+                    Ok(f) => files = Some(f),
+                    Err(e) if first => return Err(e),
+                    Err(e) => debug!("volume {name}: left as it is: {e}"),
                 }
             } else if v["downwardAPI"].is_object() {
                 let mode = v["downwardAPI"]["defaultMode"].as_u64().unwrap_or(0o644) as u32;
@@ -1136,11 +1203,13 @@ impl Runtime {
                         if !src.is_object() {
                             continue;
                         }
-                        match self.source(kind, ns, s(&src["name"])) {
-                            Some(data) => all.extend(project(&data, &src["items"], mode, src["optional"] == true)?),
-                            None if src["optional"] == true => {}
-                            None if first => return Err(format!("{kind} \"{}\" not found", s(&src["name"]))),
-                            None => return Ok(()),
+                        match self.projected_source(kind, ns, s(&src["name"]), src, mode) {
+                            Ok(f) => all.extend(f),
+                            Err(e) if first => return Err(e),
+                            Err(e) => {
+                                debug!("volume {name}: left as it is: {e}");
+                                continue 'volumes;
+                            }
                         }
                     }
                     if p["downwardAPI"].is_object() {
@@ -1162,7 +1231,7 @@ impl Runtime {
                                 }
                             }
                             None if first => return Err(format!("no certificate from signer {} yet", s(&pc["signerName"]))),
-                            None => return Ok(()),
+                            None => continue 'volumes,
                         }
                     }
                     if p["serviceAccountToken"].is_object() {
@@ -1171,17 +1240,26 @@ impl Runtime {
                         match self.account_token(pod, t) {
                             Some(token) => all.push((s(&t["path"]).to_string(), token.into_bytes(), mode)),
                             None if first => return Err(format!("cannot get a token for service account {}", s(&pod["spec"]["serviceAccountName"]))),
-                            None => return Ok(()),
+                            None => continue 'volumes,
                         }
                     }
                     if p["clusterTrustBundle"].is_object() {
                         // The bundles named, or of a signer and a selector, in one PEM file.
                         let ctb = &p["clusterTrustBundle"];
+                        let found = match ctb["name"].as_str() {
+                            Some(n) => self.look(&format!("/apis/certificates.k8s.io/v1/clustertrustbundles/{}", crate::client::q(n))),
+                            None => self.look("/apis/certificates.k8s.io/v1/clustertrustbundles"),
+                        };
+                        let found = match found {
+                            Ok(f) => f,
+                            Err(e) if first => return Err(e),
+                            Err(_) => continue 'volumes,
+                        };
                         let bundles: Vec<Value> = match ctb["name"].as_str() {
-                            Some(n) => self.get(&format!("/apis/certificates.k8s.io/v1/clustertrustbundles/{}", crate::client::q(n))).into_iter().collect(),
+                            Some(_) => found.into_iter().collect(),
                             None => {
                                 let sel = obj::selector_reqs(&ctb["labelSelector"]).unwrap_or_default();
-                                self.get("/apis/certificates.k8s.io/v1/clustertrustbundles").and_then(|l| l["items"].as_array().cloned()).unwrap_or_default()
+                                found.and_then(|l| l["items"].as_array().cloned()).unwrap_or_default()
                                     .into_iter().filter(|b| b["spec"]["signerName"] == ctb["signerName"] && (!ctb["labelSelector"].is_null() && obj::labels_match(b, &sel))).collect()
                             }
                         };
@@ -1190,7 +1268,7 @@ impl Runtime {
                             if first {
                                 return Err("no ClusterTrustBundle matches".into());
                             }
-                            return Ok(());
+                            continue 'volumes;
                         }
                         // Optional and none found: the file is there, empty, as kubelet writes it.
                         all.push((s(&ctb["path"]).to_string(), pem.into_bytes(), mode));
@@ -1223,13 +1301,16 @@ impl Runtime {
         // The services' variables first (the pod's own env wins): the kubernetes service's
         // always, those of the pod's namespace when enableServiceLinks.
         let mut svcs: Vec<Value> = Vec::new();
+        // Without them a container would not find the API: it waits until they are read, unless
+        // the pod is a static one, which may be the API server itself.
+        let look = |path: &str| self.look(path).or_else(|e| if is_static(pod) { Ok(None) } else { Err(format!("services: {e}")) });
         if pod["spec"]["enableServiceLinks"] != false {
-            if let Some(l) = self.get(&format!("/api/v1/namespaces/{ns}/services")) {
+            if let Some(l) = look(&format!("/api/v1/namespaces/{ns}/services"))? {
                 svcs.extend(l["items"].as_array().cloned().unwrap_or_default());
             }
         }
         if ns != "default" || pod["spec"]["enableServiceLinks"] == false {
-            if let Some(k) = self.get("/api/v1/namespaces/default/services/kubernetes") {
+            if let Some(k) = look("/api/v1/namespaces/default/services/kubernetes")? {
                 svcs.retain(|x| x["metadata"]["name"] != "kubernetes");
                 svcs.push(k);
             }
@@ -1240,7 +1321,7 @@ impl Runtime {
         for f in c["envFrom"].as_array().into_iter().flatten() {
             let prefix = s(&f["prefix"]);
             let (src, kind) = if f["configMapRef"].is_object() { (&f["configMapRef"], "configmaps") } else { (&f["secretRef"], "secrets") };
-            match self.source(kind, ns, s(&src["name"])) {
+            match self.source(kind, ns, s(&src["name"]))? {
                 Some(data) => {
                     for (k, v) in data {
                         put(format!("{prefix}{k}"), String::from_utf8_lossy(&v).into_owned(), &mut out);
@@ -1255,7 +1336,7 @@ impl Runtime {
             let from = &e["valueFrom"];
             let value = if from["configMapKeyRef"].is_object() || from["secretKeyRef"].is_object() {
                 let (r, kind) = if from["configMapKeyRef"].is_object() { (&from["configMapKeyRef"], "configmaps") } else { (&from["secretKeyRef"], "secrets") };
-                match self.source(kind, ns, s(&r["name"])).and_then(|d| d.get(s(&r["key"])).cloned()) {
+                match self.source(kind, ns, s(&r["name"]))?.and_then(|d| d.get(s(&r["key"])).cloned()) {
                     Some(v) => String::from_utf8_lossy(&v).into_owned(),
                     None if r["optional"] == true => continue,
                     None => return Err(format!("couldn't find key {} in {kind} {ns}/{}", s(&r["key"]), s(&r["name"]))),
@@ -1871,6 +1952,27 @@ fn container_stdin(cdir: &Path) -> std::io::Result<fs::File> {
     fs::File::open(&fifo)
 }
 
+/// Why a container of `runAsNonRoot: true` may not run, as kubelet has it: as root, by its
+/// runAsUser or its image's USER (none is root), or as a user the image names without its number.
+fn root_refused(pod: &Value, c: &Value, image_user: &str) -> Option<String> {
+    let of = |k: &str| Some(&c["securityContext"][k]).filter(|v| !v.is_null()).unwrap_or(&pod["spec"]["securityContext"][k]);
+    if of("runAsNonRoot") != true {
+        return None;
+    }
+    let m = &pod["metadata"];
+    let who = format!("(pod: \"{}_{}({})\", container: {})", s(&m["name"]), s(&m["namespace"]), s(&m["uid"]), s(&c["name"]));
+    if let Some(uid) = of("runAsUser").as_i64() {
+        return (uid == 0).then(|| format!("container's runAsUser breaks non-root policy {who}"));
+    }
+    let user = image_user.split(':').next().unwrap_or("");
+    match user.parse::<i64>() {
+        Ok(0) => Some(format!("container has runAsNonRoot and image will run as root {who}")),
+        Ok(_) => None,
+        Err(_) if user.is_empty() => Some(format!("container has runAsNonRoot and image will run as root {who}")),
+        Err(_) => Some(format!("container has runAsNonRoot and image has non-numeric user ({user}), cannot verify user is non-root {who}")),
+    }
+}
+
 /// An image's USER (`uid`, `uid:gid`, `name`, `name:group`) as numbers, from its /etc/passwd
 /// and /etc/group for names; None when it names no one (root, then).
 fn image_user(root: &Path, user: &str) -> Option<(u32, u32)> {
@@ -2073,7 +2175,7 @@ impl Runner for Arc<Runtime> {
         }
         // The program only: its arguments may carry secrets.
         debug!("pod {key}: {container}: exec {}", cmd[0]);
-        Command::new(&self.runtime).args(["exec", "--cwd"]).arg(exec_dir(&sb.config(container))).arg(cid(&sb.uid, container)).args(cmd)
+        exec_command(&self.runtime, &sb.config(container), &cid(&sb.uid, container), cmd, None).map_err(|e| warn!("pod {key}: {container}: exec: {e}")).ok()?
             .stdin(if stdin { Stdio::piped() } else { Stdio::null() }).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().ok()
     }
 
@@ -2087,13 +2189,7 @@ impl Runner for Arc<Runtime> {
         let sock = console_socket();
         let listener = std::os::unix::net::UnixListener::bind(&sock).map_err(|e| format!("console socket: {e}"))?;
         let got = (|| {
-            // The container's environment, TERM added: crun's --env replaces the whole of it.
-            let cfg = sb.config(container);
-            let mut env: Vec<String> = cfg["process"]["env"].as_array().into_iter().flatten().filter_map(|v| v.as_str().map(String::from)).collect();
-            if !env.iter().any(|e| e.starts_with("TERM=")) {
-                env.push("TERM=xterm".into());
-            }
-            let mut child = Command::new(&self.runtime).args(["exec", "--tty", "--console-socket"]).arg(&sock).args(env.iter().flat_map(|e| ["--env", e.as_str()])).arg("--cwd").arg(exec_dir(&cfg)).arg(cid(&sb.uid, container)).args(cmd)
+            let mut child = exec_command(&self.runtime, &sb.config(container), &cid(&sb.uid, container), cmd, Some(&sock)).map_err(|e| format!("exec: {e}"))?
                 .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped()).spawn().map_err(|e| format!("{}: {e}", self.runtime))?;
             console(&listener, &mut child).map(|m| (child, m))
         })();
@@ -2217,8 +2313,8 @@ impl Runtime {
             if only_these && pod.is_none() {
                 continue;
             }
-            // The containers that still run, the sidecars with them.
-            let pids: HashMap<String, u32> = pod.into_iter().flat_map(|p| p["spec"]["containers"].as_array().into_iter().flatten().cloned().chain(sidecars_of(p)))
+            // The containers that still run, of every kind.
+            let pids: HashMap<String, u32> = pod.into_iter().flat_map(|p| ["containers", "initContainers", "ephemeralContainers"].iter().flat_map(|k| p["spec"][*k].as_array().into_iter().flatten()))
                 .filter_map(|c| Some((s(&c["name"]).to_string(), self.running(&cid(&uid, s(&c["name"])))?))).collect();
             let alive = pod.map_or(false, |p| p["spec"]["containers"].as_array().into_iter().flatten().any(|c| pids.contains_key(s(&c["name"]))));
             let back = pod.zip(octet).and_then(|(p, octet)| {
@@ -2227,17 +2323,20 @@ impl Runtime {
                 let over = matches!(s(&p["status"]["phase"]), "Succeeded" | "Failed") || !p["metadata"]["deletionTimestamp"].is_null();
                 // One that does not run is only taken back with an octet no other pod has now.
                 let its_own = owners.get(&octet).is_none_or(|u| *u == uid);
-                (alive || !over && its_own && ended_meanwhile(&sb, &p)).then_some((p, sb))
+                let ended = !alive && ended_meanwhile(&sb, &p);
+                // Past its init containers; or still at one of them, and taken back there.
+                sb.initialized.store(alive || ended || inits_done(&sb, &p), SeqCst);
+                (alive || !over && its_own && (ended || starting(&sb, &p, &pids))).then_some((p, sb))
             });
             match back {
                 Some((pod, sb)) => {
                     let key = sb.key.clone();
                     self.keep_netns(&pod, &uid, sb.octet);
-                    sb.initialized.store(true, SeqCst);
                     // Known before the sandbox is: a pod deleted at once stops them with SIGTERM.
                     *lock(&sb.pids) = pids;
                     boxes.insert(key.clone(), sb.clone());
                     lock(&self.pods).insert(key, pod.clone());
+                    follow_ephemeral(self, &sb, &pod);
                     self.follow(pod, sb, true);
                     taken += 1;
                 }
@@ -2367,6 +2466,26 @@ fn ended_meanwhile(sb: &Sandbox, pod: &Value) -> bool {
         st.state["terminated"]["exitCode"].is_null() && ended_unseen(st, &cdir) && mounts_under(&cdir)
     });
     unseen || over_for_good(sb, pod)
+}
+
+/// Whether an init container ended while kib was down, its end still to be handled: its root is
+/// mounted, which one kib only said running (its image pulled, say) never had.
+fn init_ended_unseen(sb: &Sandbox, i: usize, c: &Value) -> bool {
+    let cdir = sb.dir.join("c").join(s(&c["name"]));
+    lock(&sb.init).get(i).is_some_and(|st| st.state["terminated"].is_null() && ended_unseen(st, &cdir)) && mounts_under(&cdir)
+}
+
+/// Whether a pod none of whose own containers runs is taken back over at its init containers
+/// (`pids`: what runs of it): one of them runs, or ended while kib was down. Killed and run
+/// again from the first, a migration would be cut in its middle.
+fn starting(sb: &Sandbox, pod: &Value, pids: &HashMap<String, u32>) -> bool {
+    inits_of(pod).iter().enumerate().any(|(i, c)| pids.contains_key(s(&c["name"])) || init_ended_unseen(sb, i, c))
+}
+
+/// Whether a pod's init containers are all done, and its sidecars started, as last reported.
+fn inits_done(sb: &Sandbox, pod: &Value) -> bool {
+    let l = lock(&sb.init);
+    inits_of(pod).iter().zip(l.iter()).all(|(c, st)| if c["restartPolicy"] == "Always" { st.started } else { st.state["terminated"]["exitCode"] == 0 })
 }
 
 /// Whether all the containers of a pod, none of which runs any more, ended for good: as last
@@ -2834,6 +2953,25 @@ fn mounts_at_or_under(dir: &Path, mountinfo: &str) -> Vec<String> {
     m
 }
 
+/// The file beside a container's that says which image roots it is on (their inodes): its own
+/// image's, and its image volumes'.
+const IMAGE_ROOTS: &str = "image-roots";
+
+/// The image roots of the containers whose root is mounted, each by what it was started with.
+fn held_images(pods: &Path, mountinfo: &str) -> oci::Held {
+    let mut held = oci::Held::default();
+    for l in mountinfo.lines() {
+        let at = Path::new(l.split(' ').nth(4).unwrap_or(""));
+        let Some(cdir) = at.parent().filter(|_| at.starts_with(pods) && at.ends_with("rootfs")) else { continue };
+        match fs::read_to_string(cdir.join(IMAGE_ROOTS)) {
+            Ok(ids) => held.roots.extend(ids.lines().filter_map(|i| i.parse::<u64>().ok())),
+            Err(_) => held.names.extend(l.split("lowerdir=").nth(1).and_then(|r| r.split(',').next())
+                .and_then(|r| Path::new(r).file_name()?.to_str()?.strip_suffix(".root")).map(String::from)),
+        }
+    }
+    held
+}
+
 /// The idmapped mounts among `mountinfo`'s that are at one of `paths`, once for each.
 fn idmapped_at(paths: &[&str], mountinfo: &str) -> Vec<String> {
     mountinfo.lines().filter_map(|l| {
@@ -3166,15 +3304,60 @@ fn drain(s: &mut impl Read, deadline: Instant) {
 trait ReadWrite: Read + Write {}
 impl<T: Read + Write> ReadWrite for T {}
 
-/// The directory a command run in a container starts in: the container's own (crun's exec takes
-/// / when not told).
-fn exec_dir(config: &Value) -> String {
-    config["process"]["cwd"].as_str().unwrap_or("/").to_string()
+/// The OCI process of a command run later in a container of this `config`: its own process's
+/// user, environment and directory. As a user, not the capabilities kib's init was given to
+/// last through its start: the command has those its file gives, as the container's has. On a
+/// terminal (`tty`), TERM added.
+fn exec_process(config: &Value, cmd: &[String], tty: bool) -> Value {
+    let mut p = config["process"].clone();
+    p["args"] = json!(cmd);
+    p["terminal"] = json!(tty);
+    if p["cwd"].is_null() {
+        p["cwd"] = json!("/");
+    }
+    if let Some(caps) = p["capabilities"].as_object_mut() {
+        caps.remove("inheritable");
+        caps.remove("ambient");
+    }
+    if let Some(env) = p["env"].as_array_mut().filter(|env| tty && !env.iter().any(|e| s(e).starts_with("TERM="))) {
+        env.push(json!("TERM=xterm"));
+    }
+    p
 }
 
-/// Runs `cmd` inside a running container, from `dir`; its exit code and output.
-pub(crate) fn exec_in(runtime: &str, id: &str, dir: &str, cmd: &[String], timeout: Duration) -> Option<(i32, Vec<u8>)> {
-    let mut child = Command::new(runtime).args(["exec", "--cwd", dir]).arg(id).args(cmd).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().ok()?;
+/// The runtime's exec of `cmd` in the running container `id`, on a terminal sent to the socket
+/// `console` when there is one. The process is given in a file of its own, in memory, that only
+/// the runtime's process has: the environment may hold secrets.
+fn exec_command(runtime: &str, config: &Value, id: &str, cmd: &[String], console: Option<&Path>) -> std::io::Result<Command> {
+    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::os::unix::process::CommandExt;
+    if !config["process"].is_object() {
+        return Err(std::io::Error::other("the container's configuration cannot be read"));
+    }
+    let fd = unsafe { libc::memfd_create(c"kib-exec".as_ptr(), libc::MFD_CLOEXEC) };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let mut file = unsafe { fs::File::from_raw_fd(fd) };
+    file.write_all(exec_process(config, cmd, console.is_some()).to_string().as_bytes())?;
+    let mut run = Command::new(runtime);
+    run.arg("exec");
+    if let Some(socket) = console {
+        run.arg("--console-socket").arg(socket);
+    }
+    run.arg("--process").arg(format!("/proc/self/fd/{fd}")).arg(id);
+    unsafe {
+        run.pre_exec(move || match libc::fcntl(file.as_raw_fd(), libc::F_SETFD, 0) {
+            0 => Ok(()),
+            _ => Err(std::io::Error::last_os_error()),
+        });
+    }
+    Ok(run)
+}
+
+/// Runs `cmd` inside a running container of this `config`; its exit code and output.
+fn exec_in(runtime: &str, id: &str, config: &Value, cmd: &[String], timeout: Duration) -> Option<(i32, Vec<u8>)> {
+    let mut child = exec_command(runtime, config, id, cmd, None).ok()?.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().ok()?;
     let pid = child.id() as i32;
     lock(&WAITED).push(pid);
     let out = wait_for(&mut child, timeout);
@@ -3182,29 +3365,52 @@ pub(crate) fn exec_in(runtime: &str, id: &str, dir: &str, cmd: &[String], timeou
     out
 }
 
+/// The most of a command's output that is kept: the rest is read, and dropped.
+const OUTPUT_KEPT: usize = 64 << 10;
+
+/// Reads what a pipe that does not block has now, `out` kept to OUTPUT_KEPT; false at its end.
+/// Not for ever, if it is filled as fast as it is read.
+fn drain_now(pipe: &mut impl Read, out: &mut Vec<u8>) -> bool {
+    let mut buf = [0u8; 8192];
+    for _ in 0..64 {
+        match pipe.read(&mut buf) {
+            Ok(0) => return false,
+            Ok(n) => out.extend_from_slice(&buf[..n.min(OUTPUT_KEPT.saturating_sub(out.len()))]),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return e.kind() == std::io::ErrorKind::WouldBlock,
+        }
+    }
+    true
+}
+
 /// The child's exit code and output, or None once `timeout` is over (the child is then
-/// killed). Its end wakes the wait through a pidfd; a kernel without them is asked every 10 ms.
+/// killed). Its output is read as it comes, or a long one would block it; and it is over when
+/// the child is, though something it left running (a hook's `... &`) still has the pipes. Its
+/// end wakes the wait through a pidfd; a kernel without them is asked every 10 ms.
 fn wait_for(child: &mut std::process::Child, timeout: Duration) -> Option<(i32, Vec<u8>)> {
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
     let deadline = Instant::now() + timeout;
     let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, child.id() as libc::pid_t, 0) } as i32;
     let pidfd = (fd >= 0).then(|| unsafe { OwnedFd::from_raw_fd(fd) });
+    let mut pipes: Vec<(fs::File, Vec<u8>, bool)> = [child.stdout.take().map(OwnedFd::from), child.stderr.take().map(OwnedFd::from)].into_iter().flatten()
+        .map(|fd| {
+            unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFL, libc::fcntl(fd.as_raw_fd(), libc::F_GETFL) | libc::O_NONBLOCK) };
+            (fs::File::from(fd), Vec::new(), true)
+        }).collect();
     loop {
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                let mut out = Vec::new();
-                child.stdout.take().map(|mut o| o.read_to_end(&mut out));
-                child.stderr.take().map(|mut e| e.read_to_end(&mut out));
-                return Some((status.code().unwrap_or(137), out));
+        // Asked before the last read: what it wrote before its end is there then.
+        let over = child.try_wait();
+        for (pipe, out, open) in pipes.iter_mut().filter(|p| p.2) {
+            *open = drain_now(pipe, out);
+        }
+        match over {
+            Ok(Some(status)) => return Some((status.code().unwrap_or(137), pipes.into_iter().flat_map(|(_, out, _)| out).collect())),
+            Ok(None) if Instant::now() < deadline => {
+                let left = deadline.saturating_duration_since(Instant::now()).as_millis().clamp(1, if pidfd.is_some() { 60_000 } else { 10 }) as i32;
+                let mut on: Vec<libc::pollfd> = pidfd.iter().map(|f| f.as_raw_fd()).chain(pipes.iter().filter(|p| p.2).map(|p| p.0.as_raw_fd()))
+                    .map(|fd| libc::pollfd { fd, events: libc::POLLIN, revents: 0 }).collect();
+                unsafe { libc::poll(on.as_mut_ptr(), on.len() as libc::nfds_t, left) };
             }
-            Ok(None) if Instant::now() < deadline => match &pidfd {
-                Some(fd) => {
-                    let left = deadline.saturating_duration_since(Instant::now()).as_millis().clamp(1, 60_000) as i32;
-                    let mut p = libc::pollfd { fd: fd.as_raw_fd(), events: libc::POLLIN, revents: 0 };
-                    unsafe { libc::poll(&mut p, 1, left) };
-                }
-                None => std::thread::sleep(Duration::from_millis(10)),
-            },
             _ => {
                 let _ = child.kill();
                 let _ = child.wait();
@@ -3215,7 +3421,7 @@ fn wait_for(child: &mut std::process::Child, timeout: Duration) -> Option<(i32, 
 }
 
 fn exec(rt: &Runtime, sb: &Sandbox, name: &str, cmd: &[String], timeout: Duration) -> Option<(i32, Vec<u8>)> {
-    exec_in(&rt.runtime, &cid(&sb.uid, name), &exec_dir(&sb.config(name)), cmd, timeout)
+    exec_in(&rt.runtime, &cid(&sb.uid, name), &sb.config(name), cmd, timeout)
 }
 
 /// A postStart or preStop hook: exec, HTTP GET or sleep.
@@ -3397,6 +3603,13 @@ fn volume_source(dir: &Path, pod: &Value, v: &Value) -> PathBuf {
     }
 }
 
+/// The image volumes a container mounts, by the node directory each is.
+fn image_volumes(dir: &Path, pod: &Value, c: &Value) -> Vec<PathBuf> {
+    c["volumeMounts"].as_array().into_iter().flatten()
+        .filter_map(|m| pod["spec"]["volumes"].as_array()?.iter().find(|v| v["name"] == m["name"] && v["image"].is_object()))
+        .map(|v| volume_source(dir, pod, v)).collect()
+}
+
 /// Why a subPath would leave its volume: absolute, with '..', or through a symbolic link (one
 /// a container planted) pointing out of it; None when it stays inside.
 fn subpath_problem(base: &Path, sub: &str) -> Option<String> {
@@ -3507,6 +3720,11 @@ fn bundle(dir: &Path, pod: &Value, c: &Value, octet: u8) -> Value {
                 let _ = fs::create_dir_all(&src);
                 let _ = fs::set_permissions(&src, fs::Permissions::from_mode(0o777));
             }
+        }
+        // A volume's link (an image's, a CSI mount's) followed here for a pod in a user namespace:
+        // crun reads it as the pod's root, who may not enter kib's directories.
+        if pod_userns(dir, pod).is_some() {
+            src = fs::canonicalize(&src).unwrap_or(src);
         }
         // Volumes the node writes (ConfigMap, Secret, projected, downward API) are always read-only
         // in the container, as kubelet mounts them: a container must not plant links in them.
@@ -3838,6 +4056,46 @@ struct Exit {
     state: Value,
 }
 
+/// The ephemeral containers of a pod taken back over: known as they were last reported, so that
+/// none is run a second time (a debugging session would be killed for it), and those that run
+/// waited for. One that had not run yet is left to start_ephemeral.
+fn follow_ephemeral(rt: &Arc<Runtime>, sb: &Arc<Sandbox>, p: &Value) {
+    for c in p["spec"]["ephemeralContainers"].as_array().into_iter().flatten() {
+        let name = s(&c["name"]);
+        let pid = lock(&sb.pids).get(name).copied();
+        let told = p["status"]["ephemeralContainerStatuses"].as_array().into_iter().flatten().find(|st| st["name"] == name).cloned().unwrap_or_default();
+        let mut st = CState { state: told["state"].clone(), id: s(&told["containerID"]).trim_start_matches("crun://").into(), image_id: s(&told["imageID"]).into(), ..Default::default() };
+        if pid.is_none() && st.state["terminated"].is_null() {
+            let cdir = sb.dir.join("c").join(name);
+            if !(ended_unseen(&st, &cdir) && mounts_under(&cdir)) {
+                continue;
+            }
+            st.state = ended_before(rt, sb, c, &st).state;
+        }
+        lock(&sb.eph_names).push(name.into());
+        let idx = {
+            let mut l = lock(&sb.eph);
+            l.push(st);
+            l.len() - 1
+        };
+        if pid.is_some() {
+            run_ephemeral(rt, sb, p, c, idx, pid);
+        }
+    }
+}
+
+/// Runs an ephemeral container in a thread of its own, or waits for the one that runs (`pid`).
+fn run_ephemeral(rt: &Arc<Runtime>, sb: &Arc<Sandbox>, p: &Value, c: &Value, idx: usize, pid: Option<u32>) {
+    let (rt, sb, pod, c) = (rt.clone(), sb.clone(), p.clone(), c.clone());
+    std::thread::spawn(move || {
+        if let Some(exit) = run_container(&rt, &pod, &sb, &c, Kind::Ephemeral, idx, pid) {
+            lock(&sb.eph)[idx].state = exit.state;
+            let pod = lock(&sb.pod).clone();
+            report(&rt, &sb, &pod);
+        }
+    });
+}
+
 /// Starts the ephemeral containers of `p` not started yet, each in a thread of its own.
 fn start_ephemeral(rt: &Arc<Runtime>, sb: &Arc<Sandbox>, p: &Value) {
     for c in p["spec"]["ephemeralContainers"].as_array().into_iter().flatten() {
@@ -3852,14 +4110,7 @@ fn start_ephemeral(rt: &Arc<Runtime>, sb: &Arc<Sandbox>, p: &Value) {
             st.push(CState { state: json!({"waiting": {"reason": "ContainerCreating"}}), ..Default::default() });
             st.len() - 1
         };
-        let (rt, sb, pod, c) = (rt.clone(), sb.clone(), p.clone(), c.clone());
-        std::thread::spawn(move || {
-            if let Some(exit) = run_container(&rt, &pod, &sb, &c, Kind::Ephemeral, idx, None) {
-                lock(&sb.eph)[idx].state = exit.state;
-                let pod = lock(&sb.pod).clone();
-                report(&rt, &sb, &pod);
-            }
-        });
+        run_ephemeral(rt, sb, p, c, idx, None);
     }
 }
 
@@ -4045,6 +4296,12 @@ fn run_container(rt: &Runtime, pod: &Value, sb: &Sandbox, c: &Value, kind: Kind,
             let c = &c_run;
             let env: serde_json::Map<String, Value> = env.into_iter().map(|(k, v)| (k, Value::String(v))).collect();
             let image_config: Value = fs::read(lower.with_extension("json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or(Value::Null);
+            if let Some(e) = root_refused(pod, c, s(&image_config["User"])) {
+                warn!("pod {}: {name}: {e}", sb.key);
+                event(pod, Some((list_of(kind), name)), true, "Failed", &format!("Error: {e}"));
+                set(&|st| st.state = waiting("CreateContainerConfigError", &e));
+                return None;
+            }
             // Its devices: what its device plugins' Allocate gave, and the CDI devices they or its
             // runtime handler name; their environment over the container's own, as containerd has it.
             let devices = match container_devices(sb, c, &image_config, &env) {
@@ -4122,8 +4379,9 @@ fn run_container(rt: &Runtime, pod: &Value, sb: &Sandbox, c: &Value, kind: Kind,
                 }
                 // A container run as a user: the capabilities it was given survive kib's init in
                 // between (its exec, as a user, would drop them; and with no_new_privs a binary's
-                // own capabilities cannot raise them back): inheritable and ambient too. Under
-                // runc, that the workload gets them, as runc execs it directly.
+                // own capabilities could not raise them back): inheritable and ambient too. The
+                // init's alone: it takes them out of both before the command (crate::init), and
+                // so does what is run in the container later (exec_process).
                 if b["process"]["user"]["uid"].as_u64().unwrap_or(0) != 0 {
                     let caps = b["process"]["capabilities"]["bounding"].clone();
                     b["process"]["capabilities"]["inheritable"] = caps.clone();
@@ -4196,7 +4454,16 @@ fn run_container(rt: &Runtime, pod: &Value, sb: &Sandbox, c: &Value, kind: Kind,
                     layer = at;
                 }
                 let opts = format!("lowerdir={},upperdir={},workdir={}", layer.display(), cdir.join("upper").display(), cdir.join("work").display());
+                // The roots it is on, for the image GC: a tag may move meanwhile, before the mount
+                // or after, and both are then kept.
+                let roots = || std::iter::once(lower.clone()).chain(image_volumes(dir, pod, c)).filter_map(|r| oci::root_id(&r)).map(|i| format!("{i}\n")).collect::<String>();
+                let before = roots();
+                fs::write(cdir.join(IMAGE_ROOTS), &before)?;
                 let made = mount("overlay", &cdir.join("rootfs"), "overlay", &opts);
+                let after = roots();
+                if after != before {
+                    fs::write(cdir.join(IMAGE_ROOTS), before + &after)?;
+                }
                 if layer != lower {
                     umount(&layer);
                 }
@@ -4635,7 +4902,10 @@ fn run_pod(rt_arc: &Arc<Runtime>, pod: &Value, sb_arc: &Arc<Sandbox>, adopted: b
             // a handler the node maps to CDI devices (--runtime-handler) is crun plus them.
             let mut cdi_kind = None;
             if let Some(rc) = pod["spec"]["runtimeClassName"].as_str().filter(|n| !n.is_empty()) {
-                let handler = rt.get(&format!("/apis/node.k8s.io/v1/runtimeclasses/{}", crate::client::q(rc))).map(|v| s(&v["handler"]).to_string()).unwrap_or_default();
+                // Not known, it is not the default one: a pod for a GPU would start without it.
+                let class = rt.look(&format!("/apis/node.k8s.io/v1/runtimeclasses/{}", crate::client::q(rc))).and_then(|c| c.ok_or_else(|| format!("RuntimeClass \"{rc}\" not found")));
+                let class = class.map_err(|e| format!("Failed to create pod sandbox: {e}"))?;
+                let handler = s(&class["handler"]).to_string();
                 cdi_kind = crate::cdi::handler_kind(&handler);
                 if !matches!(handler.as_str(), "" | "runc" | "crun") && cdi_kind.is_none() {
                     let e = format!("Failed to create pod sandbox: rpc error: code = Unknown desc = failed to get sandbox runtime: no runtime for \"{handler}\" is configured");
@@ -4752,12 +5022,15 @@ fn run_pod(rt_arc: &Arc<Runtime>, pod: &Value, sb_arc: &Arc<Sandbox>, adopted: b
                 }
             }
         }
-        // Init containers: each to completion, in order.
-        let inits: Vec<Value> = pod["spec"]["initContainers"].as_array().cloned().unwrap_or_default();
-        for (i, c) in inits.iter().enumerate() {
+    }
+    if !sb.initialized.load(SeqCst) {
+        // Init containers: each to completion, in order. Of a pod taken back over at them, those
+        // done are not run again, and the one that runs is waited for.
+        for (i, c) in inits_of(pod).iter().enumerate() {
+            let mut running = back.get(s(&c["name"])).copied();
             if c["restartPolicy"] == "Always" {
                 // A sidecar: running from now on; the next one waits until it has started.
-                follow(i, c, None);
+                follow(i, c, running);
                 while !sb.stop.load(SeqCst) && !(lock(&sb.init)[i].started && lock(&sb.init)[i].state["running"].is_object()) {
                     std::thread::sleep(Duration::from_millis(50));
                 }
@@ -4767,13 +5040,23 @@ fn run_pod(rt_arc: &Arc<Runtime>, pod: &Value, sb_arc: &Arc<Sandbox>, adopted: b
                 }
                 continue;
             }
+            if adopted && lock(&sb.init)[i].state["terminated"]["exitCode"] == 0 {
+                continue;
+            }
+            let mut unseen = (adopted && running.is_none() && init_ended_unseen(sb, i, c)).then(|| {
+                let st = lock(&sb.init)[i].clone();
+                ended_before(rt, sb, c, &st)
+            });
             loop {
-                if sb.stop.load(SeqCst) {
+                // One that runs is waited for, even in a pod that is stopping already.
+                if sb.stop.load(SeqCst) && running.is_none() {
                     rt.teardown(dir, &sb.uid, Some(sb.octet));
                     return;
                 }
-                lock(&sb.init)[i].state = json!({"running": {"startedAt": util::now()}});
-                match run_container(rt, pod, sb, c, Kind::Init, i, None) {
+                if running.is_none() && unseen.is_none() {
+                    lock(&sb.init)[i].state = json!({"running": {"startedAt": util::now()}});
+                }
+                match unseen.take().or_else(|| run_container(rt, pod, sb, c, Kind::Init, i, running.take())) {
                     Some(Exit { code: 0, state }) => {
                         let mut l = lock(&sb.init);
                         l[i].state = state;
@@ -5474,8 +5757,19 @@ mod tests {
     /// the connection open after its Content-Length must not hold the probe.
     #[test]
     fn a_command_starts_in_the_containers_directory() {
-        assert_eq!(exec_dir(&json!({"process": {"cwd": "/app"}})), "/app");
-        assert_eq!(exec_dir(&Value::Null), "/");
+        let caps = json!({"bounding": ["CAP_CHOWN"], "effective": ["CAP_CHOWN"], "permitted": ["CAP_CHOWN"], "inheritable": ["CAP_CHOWN"], "ambient": ["CAP_CHOWN"]});
+        let config = json!({"process": {"cwd": "/app", "args": ["/.kib/init"], "user": {"uid": 1000}, "env": ["A=1"], "capabilities": caps, "noNewPrivileges": true}});
+        let p = exec_process(&config, &["ls".into(), "-l".into()], false);
+        assert_eq!((&p["cwd"], &p["args"], &p["user"]["uid"], &p["env"], &p["terminal"]), (&json!("/app"), &json!(["ls", "-l"]), &json!(1000), &json!(["A=1"]), &json!(false)));
+        assert_eq!(p["noNewPrivileges"], true);
+        // As the container's own command: not what its init holds for itself.
+        assert_eq!(p["capabilities"], json!({"bounding": ["CAP_CHOWN"], "effective": ["CAP_CHOWN"], "permitted": ["CAP_CHOWN"]}));
+        // On a terminal, TERM unless the container has its own.
+        assert_eq!(exec_process(&config, &["sh".into()], true)["env"], json!(["A=1", "TERM=xterm"]));
+        assert_eq!(exec_process(&json!({"process": {"env": ["TERM=vt100"]}}), &["sh".into()], true)["env"], json!(["TERM=vt100"]));
+        assert_eq!(exec_process(&json!({"process": {}}), &["sh".into()], false)["cwd"], "/");
+        // Nothing known of the container: not run as root for want of a user.
+        assert!(exec_command("crun", &Value::Null, "id", &["sh".into()], None).is_err());
     }
 
     #[test]
@@ -5646,6 +5940,28 @@ mod tests {
     }
 
     #[test]
+    fn run_as_non_root_is_held_to() {
+        let pod = |sc: Value| json!({"metadata": {"name": "web", "namespace": "ns", "uid": "u1"}, "spec": {"securityContext": sc}});
+        let c = |sc: Value| json!({"name": "c1", "securityContext": sc});
+        let (non_root, none) = (pod(json!({"runAsNonRoot": true})), c(Value::Null));
+        // The image's user: none is root; a name is not known not to be.
+        let who = "(pod: \"web_ns(u1)\", container: c1)";
+        for user in ["", "0", "0:1000"] {
+            assert_eq!(root_refused(&non_root, &none, user), Some(format!("container has runAsNonRoot and image will run as root {who}")), "{user:?}");
+        }
+        assert_eq!(root_refused(&non_root, &none, "nginx:nginx"), Some(format!("container has runAsNonRoot and image has non-numeric user (nginx), cannot verify user is non-root {who}")));
+        assert_eq!(root_refused(&non_root, &none, "65532:65532"), None);
+        // runAsUser, the container's before the pod's, whatever the image says.
+        assert_eq!(root_refused(&pod(json!({"runAsNonRoot": true, "runAsUser": 1000})), &none, ""), None);
+        assert_eq!(root_refused(&pod(json!({"runAsNonRoot": true, "runAsUser": 1000})), &c(json!({"runAsUser": 0})), "1000"),
+            Some(format!("container's runAsUser breaks non-root policy {who}")));
+        // Not asked, or the container says otherwise.
+        assert_eq!(root_refused(&pod(Value::Null), &none, ""), None);
+        assert_eq!(root_refused(&non_root, &c(json!({"runAsNonRoot": false})), ""), None);
+        assert!(root_refused(&pod(Value::Null), &c(json!({"runAsNonRoot": true})), "").is_some());
+    }
+
+    #[test]
     fn the_bundle_runs_kib_as_init_in_the_pod_network() {
         let pod = json!({"metadata": {"name": "web", "uid": "u1"}, "spec": {"volumes": [{"name": "data", "emptyDir": {}}]}});
         let c = json!({"name": "c1", "resources": {"limits": {"memory": "128Mi", "cpu": "500m"}}, "volumeMounts": [{"name": "data", "mountPath": "/data"}]});
@@ -5685,6 +6001,31 @@ mod tests {
     }
 
     #[test]
+    fn the_images_containers_are_on_are_held() {
+        let d = std::env::temp_dir().join(format!("kib-held-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        let pods = d.join("pods");
+        for (c, roots) in [("u1/c/a", Some("11\n12\n")), ("u2/c/b", Some("13\n")), ("u3/c/old", None), ("u4/c/over", Some("99\n"))] {
+            fs::create_dir_all(pods.join(c)).unwrap();
+            if let Some(r) = roots {
+                fs::write(pods.join(c).join(IMAGE_ROOTS), r).unwrap();
+            }
+        }
+        // b's is of a pod in a user namespace: its lower directory is not the image's. The container
+        // `over` has no root mounted any more; another mount is no container's.
+        let p = pods.display();
+        let info = format!("1 0 0:1 / {p}/u1/c/a/rootfs rw - overlay overlay rw,lowerdir=/i/app_v1.root,upperdir=/x\n\
+                            2 0 0:2 / {p}/u2/c/b/rootfs rw - overlay overlay rw,lowerdir={p}/u2/c/b/lower,upperdir=/x\n\
+                            3 0 0:3 / {p}/u3/c/old/rootfs rw - overlay overlay rw,lowerdir=/i/db_17.root,upperdir=/x\n\
+                            4 0 0:4 / /elsewhere/rootfs rw - overlay overlay rw,lowerdir=/i/other.root,upperdir=/x\n");
+        assert_eq!(held_images(&pods, &info), oci::Held { roots: [11, 12, 13].into(), names: ["db_17".to_string()].into() });
+        let pod = json!({"spec": {"volumes": [{"name": "files", "image": {"reference": "app:v1"}}, {"name": "tmp", "emptyDir": {}}]}});
+        let c = json!({"volumeMounts": [{"name": "files", "mountPath": "/f"}, {"name": "tmp", "mountPath": "/t"}]});
+        assert_eq!(image_volumes(&pods.join("u1"), &pod, &c), [pods.join("u1/vol/files")]);
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
     fn only_idmapped_mounts_at_the_paths_are_undone() {
         let info = "30 1 8:1 / /p/vol/v rw,relatime shared:1 - ext4 /dev/a rw\n\
                     31 30 8:1 /p/vol/v/sub /p/vol/v/sub rw,relatime,idmapped shared:1 - ext4 /dev/a rw\n\
@@ -5715,6 +6056,14 @@ mod tests {
         // What the pod asked for is kept.
         assert_eq!(propagation("/in"), ["rslave"]);
         assert_eq!(propagation("/both"), ["rshared"]);
+        // A volume that is a link (an image's, a CSI mount's): crun, in the pod's user namespace,
+        // may not enter the pod's directory to read it.
+        fs::rename(d.join("vol/data"), d.join("elsewhere")).unwrap();
+        std::os::unix::fs::symlink(d.join("elsewhere"), d.join("vol/data")).unwrap();
+        let real = fs::canonicalize(d.join("elsewhere")).unwrap();
+        let b = bundle(&d, &pod, &c, 7);
+        let source = |dst: &str| PathBuf::from(s(&b["mounts"].as_array().unwrap().iter().find(|m| m["destination"] == dst).unwrap()["source"]));
+        assert_eq!((source("/data"), source("/data/sub")), (real.clone(), real.join("sub")));
         let _ = fs::remove_dir_all(&d);
     }
 
@@ -5984,6 +6333,18 @@ mod tests {
         let (done, took) = run("sleep 30", Duration::from_millis(300));
         assert_eq!(done, None);
         assert!(took >= Duration::from_millis(300) && took < Duration::from_secs(10), "{took:?}");
+        // Something it leaves behind holds its output, or fills it: over all the same.
+        for left in ["sleep 3", "timeout 3 yes"] {
+            let (done, took) = run(&format!("echo out; {left} & exit 4"), Duration::from_secs(20));
+            let (code, out) = done.unwrap();
+            assert!(code == 4 && out.starts_with(b"out\n"), "{left}: {code}");
+            assert!(took < Duration::from_secs(2), "{left}: {took:?}");
+        }
+        // More than a pipe holds: it ends, and the start of it is kept; or it is killed in time.
+        let (done, _) = run("head -c 1000000 /dev/zero; echo end >&2", Duration::from_secs(20));
+        assert_eq!(done.map(|(code, out)| (code, out.len())), Some((0, OUTPUT_KEPT + 4)));
+        let (done, took) = run("exec yes", Duration::from_millis(300));
+        assert!(done.is_none() && took < Duration::from_secs(5), "{took:?}");
     }
 
     /// A runtime that touches nothing of the host: for what needs one without running pods.
@@ -6040,6 +6401,90 @@ mod tests {
         // No server: no answer, and the next read tries again.
         let nowhere = test_runtime(Api { base: crate::client::Url::parse("http://127.0.0.1:1").unwrap(), token: None, tls: None });
         assert_eq!((nowhere.get("/x"), nowhere.get("/x")), (None, None));
+    }
+
+    /// A pod kib finds at its init containers when it starts again: taken back there, by what
+    /// runs and what is done.
+    #[test]
+    fn a_pod_is_taken_back_at_its_init_containers() {
+        let done = |code: i64| json!({"terminated": {"exitCode": code, "startedAt": "2026-01-01T00:00:00Z", "finishedAt": "2026-01-01T00:00:01Z"}});
+        let running = json!({"running": {"startedAt": "2026-01-01T00:00:00Z"}});
+        let pod = |wait: Value, migrate: Value, proxy_started: bool| json!({"metadata": {"name": "p", "namespace": "ns", "uid": "u"},
+            "spec": {"initContainers": [{"name": "wait"}, {"name": "migrate"}, {"name": "proxy", "restartPolicy": "Always"}], "containers": [{"name": "app"}]},
+            "status": {"phase": "Pending", "containerStatuses": [{"name": "app", "restartCount": 0, "state": {"waiting": {"reason": "PodInitializing"}}}],
+                "initContainerStatuses": [{"name": "wait", "restartCount": 0, "state": wait}, {"name": "migrate", "restartCount": 0, "state": migrate},
+                    {"name": "proxy", "restartCount": 0, "started": proxy_started, "state": {"waiting": {"reason": "PodInitializing"}}}]}});
+        let dir = PathBuf::from("/nonexistent/u");
+        let look = |p: &Value, runs: &[&str]| {
+            let sb = restored(&Arc::new(p.clone()), 7, &dir);
+            let pids = runs.iter().map(|n| (n.to_string(), 1u32)).collect();
+            (starting(&sb, p, &pids), inits_done(&sb, p))
+        };
+        // The second runs, the first done: taken back, still to initialize.
+        assert_eq!(look(&pod(done(0), running.clone(), false), &["migrate"]), (true, false));
+        // Said running, but nothing of it is here (its image was being pulled, or the node was
+        // started again): from the start.
+        assert_eq!(look(&pod(done(0), running.clone(), false), &[]), (false, false));
+        // All done and the sidecar runs: only its containers are left to start.
+        assert_eq!(look(&pod(done(0), done(0), true), &["proxy"]), (true, true));
+        assert_eq!(look(&pod(done(0), done(0), false), &["proxy"]), (true, false));
+        assert_eq!(look(&pod(done(0), done(1), true), &["proxy"]), (true, false));
+    }
+
+    /// An API that cannot say whether an optional ConfigMap is there: the pod waits, rather than
+    /// starting without it; and what a running one has of it stays.
+    #[test]
+    fn an_optional_source_not_read_is_not_absent() {
+        use std::io::{BufRead, BufReader};
+        use std::sync::atomic::AtomicU16;
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let code = Arc::new(AtomicU16::new(503));
+        let now = code.clone();
+        std::thread::spawn(move || {
+            for mut c in l.incoming().flatten() {
+                let mut rd = BufReader::new(c.try_clone().unwrap());
+                let (mut first, mut h) = (String::new(), String::new());
+                let _ = rd.read_line(&mut first);
+                while rd.read_line(&mut h).unwrap_or(0) > 0 && !h.trim().is_empty() {
+                    h.clear();
+                }
+                // `cm` is what the test makes of it; `other`, always there.
+                let code = if first.contains("/configmaps/cm ") { now.load(SeqCst) } else { 200 };
+                let body = json!({"data": {"k": first.split_whitespace().nth(1)}, "items": []}).to_string();
+                let _ = write!(c, "HTTP/1.1 {code} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+            }
+        });
+        let rt = test_runtime(Api { base: crate::client::Url::parse(&format!("http://127.0.0.1:{port}")).unwrap(), token: None, tls: None });
+        let d = std::env::temp_dir().join(format!("kib-optional-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        let volume = |n: &str, cm: &str| json!({"name": n, "configMap": {"name": cm, "optional": true}});
+        let pod = json!({"metadata": {"name": "p", "namespace": "ns", "uid": "u"}, "spec": {"volumes": [volume("a", "cm"),
+            {"name": "b", "projected": {"sources": [{"configMap": {"name": "cm", "optional": true}}]}}, volume("c", "other")]}});
+        let c = json!({"name": "c", "envFrom": [{"configMapRef": {"name": "cm", "optional": true}}], "env": [{"name": "K", "valueFrom": {"configMapKeyRef": {"name": "cm", "key": "k", "optional": true}}}]});
+        let has = |v: &str| d.join("vol").join(v).join("k").exists();
+        for bad in [500, 503, 403] {
+            code.store(bad, SeqCst);
+            let e = rt.volumes(&pod, &d, true, &|| false).unwrap_err();
+            assert!(e.contains(&bad.to_string()), "{e}");
+            assert!(rt.environment(&pod, &c, "10.0.0.1").is_err());
+        }
+        // Absent for sure: empty volumes, and no variable.
+        code.store(404, SeqCst);
+        rt.volumes(&pod, &d, true, &|| false).unwrap();
+        assert_eq!([has("a"), has("b"), has("c")], [false, false, true]);
+        assert!(!rt.environment(&pod, &c, "10.0.0.1").unwrap().iter().any(|(k, _)| k == "K" || k == "k"));
+        // There since; then not to be read again: it stays, and the volumes after it are refreshed.
+        code.store(200, SeqCst);
+        rt.volumes(&pod, &d, false, &|| false).unwrap();
+        assert_eq!([has("a"), has("b"), has("c")], [true, true, true]);
+        assert!(rt.environment(&pod, &c, "10.0.0.1").unwrap().iter().any(|(k, _)| k == "K"));
+        code.store(503, SeqCst);
+        fs::remove_dir_all(d.join("vol/c")).unwrap();
+        fs::create_dir_all(d.join("vol/c")).unwrap();
+        rt.volumes(&pod, &d, false, &|| false).unwrap();
+        assert_eq!([has("a"), has("b"), has("c")], [true, true, true]);
+        let _ = fs::remove_dir_all(&d);
     }
 
     #[test]

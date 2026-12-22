@@ -290,16 +290,23 @@ impl Cfg {
             token: self.token.clone(), ca: self.ca.clone(), pod_cidr: None, cluster_cidr: self.cluster_cidr.clone(), cni: self.cni.clone(), cluster_dns: self.cluster_dns.clone(), workers: self.workers, proxy: false, nodes: 1, static_pods: None, userns_range: self.userns_range.clone(), device_plugins: false }
     }
 
-    fn status(&self, runtime_version: &str) -> Value {
+    /// The Node's status as it is now; `before`: its conditions as the API has them, whose last
+    /// transition stays while they do.
+    fn status(&self, runtime_version: &str, before: &Value) -> Value {
+        // A simulated node's conditions never change: since this process began.
+        static BEGAN: std::sync::OnceLock<String> = std::sync::OnceLock::new();
         let now = util::now();
+        let first = if self.simulate { BEGAN.get_or_init(util::now) } else { &now };
         let (cpu, mem) = if self.simulate {
             ("1000".to_string(), "4Ti".to_string())
         } else {
             let n = std::thread::available_parallelism().map_or(1, |n| n.get());
             (n.to_string(), format!("{}Ki", meminfo() / 1024))
         };
-        let cond = |t: &str, st: &str, reason: &str, msg: &str| json!({"type": t, "status": st, "reason": reason, "message": msg,
-            "lastHeartbeatTime": now, "lastTransitionTime": now});
+        let cond = |t: &str, st: &str, reason: &str, msg: &str| {
+            let since = before.as_array().into_iter().flatten().find(|c| c["type"] == t && c["status"] == st).and_then(|c| c["lastTransitionTime"].as_str());
+            json!({"type": t, "status": st, "reason": reason, "message": msg, "lastHeartbeatTime": now, "lastTransitionTime": since.unwrap_or(first)})
+        };
         // The disk kib's directory is on, as kubelet reports its root filesystem's.
         let disk = if self.simulate { None } else { crate::oci::fs_bytes(&self.dir) };
         let storage = disk.map_or_else(|| "100Gi".to_string(), |b| format!("{}Ki", b / 1024));
@@ -438,6 +445,14 @@ fn disk_pressure(cond: &dyn Fn(&str, &str, &str, &str) -> Value, dir: &std::path
     }
 }
 
+/// Sends the Node's status; its conditions then, as the API has them. A strategic merge, as
+/// kubelet's: the conditions others keep on the Node (NetworkUnavailable, a network plugin's)
+/// stay beside these.
+fn post_status(cfg: &Cfg, c: &mut Conn, runtime_version: &str, before: &Value) -> Result<Value, client::Failure> {
+    let mut node = c.strategic_patch(&format!("/api/v1/nodes/{}/status", cfg.name), &json!({"status": cfg.status(runtime_version, before)}))?;
+    Ok(node["status"]["conditions"].take())
+}
+
 /// Registers the Node, or takes over an existing one; returns its pod network.
 fn register(cfg: &Cfg, c: &mut Conn, runtime_version: &str) -> Result<Option<String>, client::Failure> {
     let path = format!("/api/v1/nodes/{}", cfg.name);
@@ -453,10 +468,11 @@ fn register(cfg: &Cfg, c: &mut Conn, runtime_version: &str) -> Result<Option<Str
         (false, Some((_, sha))) => json!({SERVING_ANNOTATION: sha, "volumes.kubernetes.io/controller-managed-attach-detach": "true"}),
         _ => json!({}),
     };
-    match c.json("GET", &path, None) {
-        Ok(_) => {
+    let before = match c.json("GET", &path, None) {
+        Ok(node) => {
             debug!("node {}: the Node exists, taken over", cfg.name);
             c.merge_patch(&path, &json!({"metadata": {"labels": labels, "annotations": annotations}}))?;
+            node["status"]["conditions"].clone()
         }
         Err(e) if e.code == 404 => {
             let mut node = json!({"apiVersion": "v1", "kind": "Node", "metadata": {"name": cfg.name, "labels": labels, "annotations": annotations}, "spec": {}});
@@ -472,10 +488,11 @@ fn register(cfg: &Cfg, c: &mut Conn, runtime_version: &str) -> Result<Option<Str
                 Err(e) if e.code == 409 => debug!("node {}: the Node made meanwhile by another", cfg.name),
                 Err(e) => return Err(e),
             }
+            Value::Null
         }
         Err(e) => return Err(e),
-    }
-    c.merge_patch(&format!("{path}/status"), &json!({"status": cfg.status(runtime_version)}))?;
+    };
+    post_status(cfg, c, runtime_version, &before)?;
     if cfg.simulate {
         return Ok(None);
     }
@@ -502,6 +519,8 @@ fn heartbeat(cfg: Arc<Cfg>, runtime_version: String) {
     let mut n = 0u64;
     // Since when the lease, or the status, has failed: told once it works again.
     let (mut lease_failing, mut status_failing): (Option<Instant>, Option<Instant>) = (None, None);
+    // The Node's conditions, as the API last had them.
+    let mut conditions = Value::Null;
     loop {
         let body = json!({"apiVersion": "coordination.k8s.io/v1", "kind": "Lease", "metadata": {"name": cfg.name, "namespace": "kube-node-lease"},
             "spec": {"holderIdentity": cfg.name, "leaseDurationSeconds": 40, "renewTime": util::now_micro()}});
@@ -538,8 +557,10 @@ fn heartbeat(cfg: Arc<Cfg>, runtime_version: String) {
             _ => {}
         }
         if n % 6 == 0 {
-            let path = format!("/api/v1/nodes/{}", cfg.name);
-            let ok = match c.merge_patch(&format!("{path}/status"), &json!({"status": cfg.status(&runtime_version)})) {
+            if conditions.is_null() {
+                conditions = c.json("GET", &format!("/api/v1/nodes/{}", cfg.name), None).map(|mut n| n["status"]["conditions"].take()).unwrap_or_default();
+            }
+            let ok = match post_status(&cfg, &mut c, &runtime_version, &conditions) {
                 Err(e) if e.code == 404 => {
                     // Someone deleted the Node: register again.
                     match register(&cfg, &mut c, &runtime_version) {
@@ -557,7 +578,8 @@ fn heartbeat(cfg: Arc<Cfg>, runtime_version: String) {
                     warn!("node: status: {e}");
                     false
                 }
-                Ok(_) => {
+                Ok(now) => {
+                    conditions = now;
                     trace!("node {}: status posted", cfg.name);
                     true
                 }
@@ -734,7 +756,7 @@ fn run_many(cfg: Arc<Cfg>) -> Result<(), String> {
                     }
                     if round % 6 == 0 && round > 0 {
                         let one = Cfg { name: (*name).clone(), ..cfg.shallow() };
-                        if let Err(e) = c.merge_patch_quiet(&format!("/api/v1/nodes/{name}/status"), &json!({"status": one.status(&version)})) {
+                        if let Err(e) = c.merge_patch_quiet(&format!("/api/v1/nodes/{name}/status"), &json!({"status": one.status(&version, &Value::Null)})) {
                             debug!("node {name}: status: {e}");
                         }
                     }
@@ -1120,7 +1142,7 @@ fn logs(cfg: Arc<Cfg>, runner: Arc<dyn Runner>) {
             let mut first = [0u8; 1];
             let _ = s.set_read_timeout(Some(Duration::from_secs(10)));
             let is_tls = matches!(s.peek(&mut first), Ok(1)) && first[0] == 0x16;
-            let (s, trusted) = match (is_tls, tls) {
+            let (s, peer) = match (is_tls, tls) {
                 (true, Some(t)) => {
                     let Ok(mut conn) = rustls::ServerConnection::new(t) else { return };
                     let mut tcp = s;
@@ -1130,17 +1152,18 @@ fn logs(cfg: Arc<Cfg>, runner: Arc<dyn Runner>) {
                             return;
                         }
                     }
-                    // A client certificate the API server's CA signed: that is the API server.
-                    let trusted = conn.peer_certificates().is_some_and(|c| !c.is_empty());
+                    // A client certificate the API server's CA signed: whom it names. That CA signs
+                    // every node's and every user's, not the API server's alone.
+                    let peer = conn.peer_certificates().and_then(|c| crate::pki::cert_user(c.first()?.as_ref()));
                     match client::pipe(conn, tcp) {
-                        Ok(local) => (local, trusted),
+                        Ok(local) => (local, peer),
                         Err(_) => return,
                     }
                 }
                 (true, None) => return,
-                (false, _) => (s, false),
+                (false, _) => (s, None),
             };
-            if let Err(e) = serve_log(s, &cfg, &*runner, trusted) {
+            if let Err(e) = serve_log(s, &cfg, &*runner, peer) {
                 debug!("node: request: {e}");
             }
         });
@@ -1183,10 +1206,24 @@ fn subresource(path: &str) -> &'static str {
     }
 }
 
-/// Whether the API server says a bearer token's user may do this on the node: kubelet's
-/// webhook authentication and authorization, the answers kept a while.
-fn delegated(cfg: &Cfg, token: &str, method: &str, path: &str) -> bool {
-    static SEEN: Mutex<Option<HashMap<(String, String, String), (bool, Instant)>>> = Mutex::new(None);
+/// Who asks something of the node's port.
+enum Caller<'a> {
+    /// A bearer token, whose user the API server knows.
+    Token(&'a str),
+    /// The user and the groups of a client certificate its CA signed.
+    Cert(&'a str, &'a [String]),
+}
+
+/// Whether the API server says the caller may do this on the node: kubelet's webhook
+/// authentication and authorization, the answers kept a while.
+fn delegated(cfg: &Cfg, who: &Caller, method: &str, path: &str) -> bool {
+    // (who, the node, its subresource, the verb): the answer, and when it was given.
+    static SEEN: Mutex<Option<HashMap<[String; 4], (bool, Instant)>>> = Mutex::new(None);
+    // Allowed everything by every API server, before any authorizer (kib's own certificate to
+    // its nodes): not asked, so that logs are read while the API server has other troubles.
+    if matches!(who, Caller::Cert(_, groups) if groups.iter().any(|g| g == "system:masters")) {
+        return true;
+    }
     let sub = subresource(path);
     let verb = match method {
         "POST" => "create",
@@ -1195,25 +1232,41 @@ fn delegated(cfg: &Cfg, token: &str, method: &str, path: &str) -> bool {
         "DELETE" => "delete",
         _ => "get",
     };
-    let key = (client::fingerprint(token.as_bytes()), sub.to_string(), verb.to_string());
+    let caller = match who {
+        Caller::Token(t) => client::fingerprint(t.as_bytes()),
+        Caller::Cert(user, groups) => json!([user, groups]).to_string(),
+    };
+    let key = [caller, cfg.name.clone(), sub.to_string(), verb.to_string()];
     if let Some((ok, at)) = SEEN.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|m| m.get(&key)) {
         if at.elapsed() < Duration::from_secs(if *ok { 120 } else { 10 }) {
             return *ok;
         }
     }
     let mut c = cfg.api.conn();
-    let review = c.json("POST", "/apis/authentication.k8s.io/v1/tokenreviews", Some(&json!({"apiVersion": "authentication.k8s.io/v1", "kind": "TokenReview", "spec": {"token": token}})));
-    let ok = match review {
-        Ok(r) if r["status"]["authenticated"] == true => {
-            let u = &r["status"]["user"];
+    let user = match who {
+        Caller::Token(t) => {
+            let review = json!({"apiVersion": "authentication.k8s.io/v1", "kind": "TokenReview", "spec": {"token": t}});
+            match c.json("POST", "/apis/authentication.k8s.io/v1/tokenreviews", Some(&review)) {
+                Ok(r) if r["status"]["authenticated"] == true => Some(r["status"]["user"].clone()),
+                Ok(_) => None,
+                // The API server not reached: not kept, asked again next time.
+                Err(_) => return false,
+            }
+        }
+        // As kubelet takes a certificate's: anyone who shows one is authenticated too.
+        Caller::Cert(user, groups) => Some(json!({"username": user, "groups": groups.iter().map(String::as_str).chain(["system:authenticated"]).collect::<Vec<_>>()})),
+    };
+    let ok = match user {
+        Some(u) => {
             let sar = json!({"apiVersion": "authorization.k8s.io/v1", "kind": "SubjectAccessReview", "spec": {
                 "user": u["username"], "groups": u["groups"], "uid": u["uid"], "extra": u["extra"],
                 "resourceAttributes": {"verb": verb, "resource": "nodes", "subresource": sub, "name": cfg.name}}});
-            c.json("POST", "/apis/authorization.k8s.io/v1/subjectaccessreviews", Some(&sar)).is_ok_and(|a| a["status"]["allowed"] == true)
+            match c.json("POST", "/apis/authorization.k8s.io/v1/subjectaccessreviews", Some(&sar)) {
+                Ok(a) => a["status"]["allowed"] == true,
+                Err(_) => return false,
+            }
         }
-        Ok(_) => false,
-        // The API server not reached: not kept, asked again next time.
-        Err(_) => return false,
+        None => false,
     };
     let mut g = SEEN.lock().unwrap_or_else(|e| e.into_inner());
     let m = g.get_or_insert_with(HashMap::new);
@@ -1251,7 +1304,8 @@ fn begin(mut s: TcpStream, kube: Option<(String, crate::forward::Want, Vec<Strin
     Ok(mine)
 }
 
-fn serve_log(mut s: TcpStream, cfg: &Cfg, runner: &dyn Runner, trusted: bool) -> std::io::Result<()> {
+/// One request to the node's port; `peer`: whom its client certificate names, when it has one.
+fn serve_log(mut s: TcpStream, cfg: &Cfg, runner: &dyn Runner, peer: Option<(String, Vec<String>)>) -> std::io::Result<()> {
     s.set_read_timeout(Some(Duration::from_secs(30)))?;
     let mut rd = BufReader::new(s.try_clone()?);
     let mut first = String::new();
@@ -1280,20 +1334,30 @@ fn serve_log(mut s: TcpStream, cfg: &Cfg, runner: &dyn Runner, trusted: bool) ->
     };
     let target = first.split_whitespace().nth(1).unwrap_or("").to_string();
     let (path, query) = target.split_once('?').unwrap_or((&target, ""));
-    // A CA's client certificate (the API server's) or the node's token lets one in; another
-    // bearer token is asked of the API server, as kubelet does: who it is (a TokenReview),
-    // and whether it may get this node's subresource (a SubjectAccessReview).
+    // The node's token lets one in. A client certificate or another bearer token is asked of
+    // the API server, as kubelet does: who the token is (a TokenReview), and whether they may
+    // get this node's subresource (a SubjectAccessReview).
     let bearer = crate::api::bearer_of(&auth);
     let own = cfg.token.as_ref().is_some_and(|t| crate::api::same(bearer, t));
     let open = cfg.token.is_none() && cfg.ca.is_none();
     // Metrics are scraped every few seconds: trace; the rest debug.
     let level = if path.starts_with("/metrics") || path.starts_with("/stats") { crate::log::Level::Trace } else { crate::log::Level::Debug };
     crate::log_at!(level, "node: {} {path}{}", first.split_whitespace().next().unwrap_or(""), if spdy { " (SPDY)" } else { "" });
-    if !trusted && !own && !open {
+    if !own && !open {
         let method = first.split_whitespace().next().unwrap_or("GET");
-        if bearer.is_empty() || !delegated(cfg, bearer, method, path) {
-            debug!("node: {method} {path} refused: {}", if bearer.is_empty() { "no token" } else { "the API server does not allow this token" });
-            answer(&mut s, if bearer.is_empty() { 401 } else { 403 }, if bearer.is_empty() { "Unauthorized" } else { "Forbidden" });
+        let who = match &peer {
+            Some((user, groups)) => Some(Caller::Cert(user, groups)),
+            None if !bearer.is_empty() => Some(Caller::Token(bearer)),
+            None => None,
+        };
+        if !who.as_ref().is_some_and(|w| delegated(cfg, w, method, path)) {
+            debug!("node: {method} {path} refused: {}", match &who {
+                Some(Caller::Cert(user, _)) => format!("the API server does not allow {user:?}"),
+                Some(Caller::Token(_)) => "the API server does not allow this token".into(),
+                None => "no token".into(),
+            });
+            let (code, why) = if who.is_some() { (403, "Forbidden") } else { (401, "Unauthorized") };
+            answer(&mut s, code, why);
             return Ok(());
         }
     }
@@ -1562,6 +1626,105 @@ mod tests {
         // The limit's usage without cache: 50Mi left, under kubelet's 100Mi.
         assert!(memory_available(mi, Some((max, max - (50 << 20), 0))).unwrap() < 100 << 20);
         assert_eq!(memory_available("", None), None);
+    }
+
+    /// An API server of one kind of question: whether a user may; and what it was asked.
+    fn authorizer(allowed: &'static str) -> (Api, Arc<Mutex<Vec<Value>>>) {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let api = Api { base: client::Url::parse(&format!("http://127.0.0.1:{}", l.local_addr().unwrap().port())).unwrap(), token: None, tls: None };
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let seen = asked.clone();
+        std::thread::spawn(move || {
+            for mut c in l.incoming().flatten() {
+                let seen = seen.clone();
+                std::thread::spawn(move || {
+                    let mut rd = BufReader::new(c.try_clone().unwrap());
+                    loop {
+                        let (mut first, mut len) = (String::new(), 0usize);
+                        if rd.read_line(&mut first).unwrap_or(0) == 0 {
+                            return;
+                        }
+                        loop {
+                            let mut h = String::new();
+                            if rd.read_line(&mut h).unwrap_or(0) == 0 || h.trim().is_empty() {
+                                break;
+                            }
+                            if let Some(v) = h.to_ascii_lowercase().strip_prefix("content-length:") {
+                                len = v.trim().parse().unwrap();
+                            }
+                        }
+                        let mut body = vec![0u8; len];
+                        rd.read_exact(&mut body).unwrap();
+                        assert!(first.contains("/subjectaccessreviews"), "{first}");
+                        let v: Value = serde_json::from_slice(&body).unwrap();
+                        let out = json!({"status": {"allowed": v["spec"]["user"] == allowed}}).to_string();
+                        seen.lock().unwrap().push(v);
+                        let _ = write!(c, "HTTP/1.1 201 Created\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{out}", out.len());
+                    }
+                });
+            }
+        });
+        (api, asked)
+    }
+
+    fn a_node(name: &str, api: Api) -> Cfg {
+        Cfg { api, name: name.into(), dir: std::env::temp_dir(), runtime: "crun".into(), simulate: true, max_pods: 110, labels: Vec::new(), taints: Vec::new(),
+            address: "127.0.0.1".into(), port: 0, token: None, ca: Some("ca.crt".into()), pod_cidr: None, cluster_cidr: String::new(), cni: None, cluster_dns: None, workers: 1, proxy: false,
+            nodes: 1, static_pods: None, userns_range: None, device_plugins: false }
+    }
+
+    #[test]
+    fn a_condition_keeps_the_time_it_changed() {
+        let nowhere = Api { base: client::Url::parse("http://127.0.0.1:1").unwrap(), token: None, tls: None };
+        let cfg = Cfg { simulate: false, ..a_node("conditions-1", nowhere) };
+        let of = |st: &Value, t: &str| st["conditions"].as_array().unwrap().iter().find(|c| c["type"] == t).unwrap().clone();
+        let long_ago = "2026-01-01T00:00:00Z";
+        let before = json!([{"type": "Ready", "status": "True", "lastTransitionTime": long_ago}, {"type": "PIDPressure", "status": "True", "lastTransitionTime": long_ago},
+            {"type": "NetworkUnavailable", "status": "False", "lastTransitionTime": long_ago}]);
+        let st = cfg.status("crun://1", &before);
+        // Still Ready: since then, and seen now. The pressure is over: since now.
+        assert_eq!(of(&st, "Ready")["lastTransitionTime"], long_ago);
+        assert!(s(&of(&st, "Ready")["lastHeartbeatTime"]) > long_ago);
+        assert_eq!(of(&st, "PIDPressure")["lastTransitionTime"], of(&st, "PIDPressure")["lastHeartbeatTime"]);
+        // Another's condition is not this one's to send: the patch, a strategic merge, keeps it.
+        assert!(!st["conditions"].to_string().contains("NetworkUnavailable"));
+        let mut node = json!({"status": {"conditions": before}});
+        obj::merge(&mut node, &json!({"status": st}), true);
+        assert_eq!(of(&node["status"], "NetworkUnavailable")["lastTransitionTime"], long_ago);
+        assert_eq!(node["status"]["conditions"].as_array().unwrap().len(), 5);
+        // None known: since now.
+        let st = cfg.status("crun://1", &Value::Null);
+        assert_eq!(of(&st, "Ready")["lastTransitionTime"], of(&st, "Ready")["lastHeartbeatTime"]);
+    }
+
+    #[test]
+    fn a_client_certificate_is_allowed_what_its_user_is() {
+        let (api, asked) = authorizer("kube-apiserver-kubelet-client");
+        let cfg = a_node("certs-1", api);
+        let sim = Sim { up: Arc::new(Updates::new()), address: "127.0.0.1".into(), next: Mutex::new(0), base: 0 };
+        let get = |path: &str, peer: Option<(&str, &[&str])>| -> String {
+            let (mut mine, theirs) = local_pair().unwrap();
+            write!(mine, "GET {path} HTTP/1.1\r\nHost: n\r\n\r\n").unwrap();
+            serve_log(theirs, &cfg, &sim, peer.map(|(u, g)| (u.to_string(), g.iter().map(|g| g.to_string()).collect()))).unwrap();
+            let mut out = String::new();
+            let _ = mine.read_to_string(&mut out);
+            out.split_whitespace().nth(1).unwrap_or("").to_string()
+        };
+        // Another node's certificate, signed by the same CA: not let in for that alone.
+        assert_eq!(get("/metrics/probes", Some(("system:node:other", &["system:nodes"]))), "403");
+        let spec = asked.lock().unwrap()[0]["spec"].clone();
+        assert_eq!((&spec["user"], &spec["groups"]), (&json!("system:node:other"), &json!(["system:nodes", "system:authenticated"])));
+        assert_eq!(spec["resourceAttributes"], json!({"verb": "get", "resource": "nodes", "subresource": "metrics", "name": "certs-1"}));
+        // The API server's, which its RBAC allows; the answer is kept a while.
+        for _ in 0..2 {
+            assert_eq!(get("/metrics/probes", Some(("kube-apiserver-kubelet-client", &["kubeadm:cluster-admins"]))), "200");
+        }
+        assert_eq!(asked.lock().unwrap().len(), 2);
+        // system:masters is never refused by an API server: it is not asked.
+        assert_eq!(get("/metrics/probes", Some(("kib", &["system:masters"]))), "200");
+        assert_eq!(asked.lock().unwrap().len(), 2);
+        // No certificate, no token.
+        assert_eq!(get("/metrics/probes", None), "401");
     }
 
     #[test]
