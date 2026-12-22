@@ -101,8 +101,8 @@ def homelab_scene():
         n = number(v)
         bars.append((col.replace("kubelet + containerd", "kubelet+containerd"), n, v))
     foot = (f"docs/benchmarks.md: a homelab (Debian 13, kubeadm 1.35), measured on {date}, recorded at kib {ver}; "
-            "the node agent's RSS divided by its pods. Smaller is better.")
-    return ("Node agent memory per pod, kib in place of kubelet", "MiB", bars, foot)
+            "RSS of the agent and kib's inits (containerd's shims), by pod. Smaller is better.")
+    return ("Memory per pod on a real node, kib in place of kubelet", "MiB", bars, foot)
 
 
 def esc(s):
