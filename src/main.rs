@@ -64,6 +64,8 @@ mod rbac;
 mod replica;
 mod schema;
 #[cfg(target_os = "linux")]
+mod resolvconf;
+#[cfg(target_os = "linux")]
 mod rt;
 mod sa;
 #[cfg(target_os = "linux")]
@@ -168,6 +170,9 @@ kib node              a node: runs the pods the scheduler binds to it
                       the control plane promotes it (certificates, --dir...)
   --cluster-dns IP    the cluster DNS pods are given (kubelet's clusterDNS); by
                       default kib's own, or with CNI the kube-dns Service's
+  --resolv-conf FILE  the resolvers of names outside the cluster, asked by kib's DNS and
+                      given to pods of dnsPolicy Default (kubelet's resolvConf), in place of
+                      the host's: systemd-resolved's own, else those of /etc/resolv.conf
   --nodes N           with --simulate: N nodes NAME-00000..., as kwok (default 1)
   --labels k=v,...    labels of the Node
   --taints k=v:Effect,...  taints of the Node
@@ -479,6 +484,9 @@ fn node_cfg(a: &Args, dir: PathBuf, server: &str) -> node::Cfg {
         }
         t
     }).collect()).unwrap_or_default();
+    if let Some(f) = a.given("--resolv-conf").filter(|f| !f.is_empty()) {
+        resolvconf::set(&f).unwrap_or_else(|e| die(format!("--resolv-conf {e}")));
+    }
     oci::set_insecure(insecure_registries(a, std::path::Path::new(CONTAINERD_CERTS_D)));
     seccomp::set_default(a.has("--seccomp-default"));
     // CDI: where its specs are, and the runtime handlers run as crun plus CDI devices; none by

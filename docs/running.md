@@ -50,6 +50,32 @@ kib updates itself once a day (on by default; `auto-update: off` in its configur
 off) to releases signed with the release key, restarting with its pods kept and rolling back
 if the new version does not report healthy: [update.md](update.md).
 
+## Settings that depend on the place
+
+Each is an option of `kib node` or `kib server` (`kib serve` takes both), and a line of the same
+name, without its dashes, in `/etc/kib/node.toon` or `/etc/kib/kib.toon`. Left out, nothing changes.
+
+**The resolvers of other names** (`kib node`, kubelet's `resolvConf`):
+
+```
+resolv-conf: /etc/kib/resolv.conf
+```
+
+Names outside the cluster go to the node's own resolvers: those systemd-resolved asks
+(`/run/systemd/resolve/resolv.conf`), else those of `/etc/resolv.conf`, up to three, in their
+order. The file is read again as it changes. kib's DNS runs on the node, so a resolver on the
+node's loopback (dnsmasq, Docker's `127.0.0.11`) serves too, and so does one on IPv6. A pod with
+`dnsPolicy: Default` gets the first one it can reach, or kib's DNS when there is none. A node with
+no resolver at all resolves the cluster's names only: the log says so (`dns: no nameserver in`),
+and the pods are told SERVFAIL. Up to 0.5.67 such names went to `1.1.1.1` without a word, and so
+they did where the only resolver is on loopback. Resolvers that do not answer are logged too.
+
+Where systemd-resolved sends some names to a VPN's resolver, `resolv-conf: /etc/resolv.conf` asks
+systemd-resolved itself, which knows which. With the cluster's own DNS (`--cluster-dns`, or CNI
+plugins) kib's does not run, and a node whose resolvers are all on loopback has none to give
+CoreDNS, which may then not start when its pod is made again (`dns: this node has no nameserver a
+pod reaches`, as kib starts): name one here.
+
 ## Several control planes, with election and self-repair
 
 Three (or five) servers share the state by Raft ([ha.md](ha.md)): one leads and

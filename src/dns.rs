@@ -1,7 +1,8 @@
 //! Cluster DNS on a node, kib's CoreDNS: a server on the node's pod gateway (UDP and TCP
 //! port 53) that answers the names of Kubernetes' DNS specification from the Services and
-//! Endpoints it watches, and passes every other name to the node's own resolver. The
-//! kube-dns Service's address is sent to it by an iptables rule, from pods and the node.
+//! Endpoints it watches, and passes every other name to the node's own resolvers
+//! (resolvconf.rs). The kube-dns Service's address is sent to it by an iptables rule, from
+//! pods and the node.
 //!
 //!   <svc>.<ns>.svc.cluster.local              A: the ClusterIP, or a headless Service's ready addresses
 //!                                             CNAME: an ExternalName Service's name
@@ -15,8 +16,8 @@ use crate::obj::s;
 use serde_json::Value;
 use std::collections::HashMap;
 use std::io::{Read, Write};
-use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
-use std::sync::{Arc, Mutex, RwLock};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::Duration;
 
 pub const DOMAIN: &str = "cluster.local";
@@ -27,6 +28,18 @@ static SERVER: RwLock<Option<String>> = RwLock::new(None);
 
 pub fn server() -> Option<String> {
     SERVER.read().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+/// The address kib's own DNS answers pods at, when this node runs it.
+static OWN: OnceLock<String> = OnceLock::new();
+
+/// This node runs kib's DNS, on the pods' gateway: said before the first pod is made.
+pub fn runs_at(gateway: String) {
+    let _ = OWN.set(gateway);
+}
+
+pub fn own() -> Option<&'static str> {
+    OWN.get().map(String::as_str)
 }
 
 /// The cluster's own DNS (a kubeadm cluster's CoreDNS) given to pods, kib's not run: the
@@ -58,7 +71,7 @@ struct State {
 
 type Shared = Arc<Mutex<State>>;
 
-pub fn run(api: Api, gateway: String, upstream: String) {
+pub fn run(api: Api, gateway: String) {
     let st: Shared = Arc::default();
     for (path, endpoints) in [("/api/v1/services", false), ("/api/v1/endpoints", true)] {
         let (a, st, gw) = (api.clone(), st.clone(), gateway.clone());
@@ -90,14 +103,13 @@ pub fn run(api: Api, gateway: String, upstream: String) {
         Ok(a) => a,
         Err(e) => return error!("dns: {gateway}: {e}"),
     };
-    let upstream: SocketAddr = format!("{upstream}:53").parse().unwrap_or_else(|_| SocketAddr::from(([1, 1, 1, 1], 53)));
     match TcpListener::bind(addr) {
         Ok(l) => {
             let st = st.clone();
             std::thread::spawn(move || {
                 for c in l.incoming().flatten() {
                     let st = st.clone();
-                    std::thread::spawn(move || tcp(c, &st, upstream));
+                    std::thread::spawn(move || tcp(c, &st, addr.ip()));
                 }
             });
         }
@@ -107,7 +119,9 @@ pub fn run(api: Api, gateway: String, upstream: String) {
         Ok(s) => Arc::new(s),
         Err(e) => return error!("dns: cannot listen on {addr}: {e}"),
     };
-    info!("cluster DNS on {addr}, other names to {upstream}");
+    info!("cluster DNS on {addr}");
+    // Read now, for the log to say where the other names go, or that they go nowhere.
+    crate::resolvconf::upstreams();
     let mut buf = [0u8; 4096];
     loop {
         let Ok((n, from)) = sock.recv_from(&mut buf) else { continue };
@@ -121,11 +135,8 @@ pub fn run(api: Api, gateway: String, upstream: String) {
             None => {
                 let (sock, q) = (sock.clone(), q.to_vec());
                 std::thread::spawn(move || {
-                    match forward_udp(&q, upstream) {
-                        Some(r) => {
-                            let _ = sock.send_to(&r, from);
-                        }
-                        None => debug!("dns: {} for {from}: no answer from {upstream}", parse(&q).map_or_else(|| "a query".to_string(), |qn| format!("{} (type {})", qn.name, qn.qtype))),
+                    if let Some(r) = pass_on(&q, &others(addr.ip()), forward_udp) {
+                        let _ = sock.send_to(&r, from);
                     }
                 });
             }
@@ -187,7 +198,41 @@ fn restore(rules: &str) -> bool {
     }
 }
 
-fn tcp(mut c: TcpStream, st: &Shared, upstream: SocketAddr) {
+/// The resolvers of the node, but this server (`me`) and the address it has in the cluster: a
+/// node may be set to resolve the cluster's names too, and would ask itself without end.
+fn others(me: IpAddr) -> Vec<SocketAddr> {
+    let cluster: Option<IpAddr> = server().and_then(|s| s.parse().ok());
+    crate::resolvconf::upstreams().into_iter().filter(|a| a.ip() != me && Some(a.ip()) != cluster).collect()
+}
+
+/// The answer to a query of a name outside the cluster: the first of the node's resolvers to
+/// give one, asked in turn; SERVFAIL at once when it has none. No answer from any: none.
+fn pass_on(q: &[u8], to: &[SocketAddr], ask: fn(&[u8], SocketAddr) -> Option<Vec<u8>>) -> Option<Vec<u8>> {
+    if to.is_empty() {
+        return parse(q).map(|qn| {
+            let mut out = Vec::with_capacity(12 + qn.raw.len());
+            header(&mut out, qn.id, qn.flags, 2, 0, 0);
+            out[2] &= !0x04; // not this server's to say
+            out.extend_from_slice(qn.raw);
+            out
+        });
+    }
+    let r = to.iter().find_map(|u| ask(q, *u));
+    if r.is_none() {
+        let what = parse(q).map_or_else(|| "a query".to_string(), |qn| format!("{} (type {})", qn.name, qn.qtype));
+        debug!("dns: {what}: no answer from {to:?}");
+        // Once in ten minutes: resolvers that are down leave every name unanswered.
+        static TOLD: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+        let mut told = TOLD.lock().unwrap_or_else(|e| e.into_inner());
+        if told.is_none_or(|t| t.elapsed() > Duration::from_secs(600)) {
+            *told = Some(std::time::Instant::now());
+            warn!("dns: {what}: no answer from the node's resolvers, {}", to.iter().map(|a| a.ip().to_string()).collect::<Vec<_>>().join(", "));
+        }
+    }
+    r
+}
+
+fn tcp(mut c: TcpStream, st: &Shared, me: IpAddr) {
     let _ = c.set_read_timeout(Some(Duration::from_secs(10)));
     loop {
         let mut len = [0u8; 2];
@@ -199,10 +244,7 @@ fn tcp(mut c: TcpStream, st: &Shared, upstream: SocketAddr) {
             return;
         }
         let local = answer(&q, &st.lock().unwrap_or_else(|e| e.into_inner()));
-        let Some(r) = local.or_else(|| forward_tcp(&q, upstream)) else {
-            debug!("dns: {} over TCP: no answer from {upstream}", parse(&q).map_or_else(|| "a query".to_string(), |qn| format!("{} (type {})", qn.name, qn.qtype)));
-            return;
-        };
+        let Some(r) = local.or_else(|| pass_on(&q, &others(me), forward_tcp)) else { return };
         let mut out = (r.len() as u16).to_be_bytes().to_vec();
         out.extend_from_slice(&r);
         if c.write_all(&out).is_err() {
@@ -212,11 +254,13 @@ fn tcp(mut c: TcpStream, st: &Shared, upstream: SocketAddr) {
 }
 
 fn forward_udp(q: &[u8], upstream: SocketAddr) -> Option<Vec<u8>> {
-    let s = UdpSocket::bind("0.0.0.0:0").ok()?;
+    let s = UdpSocket::bind(if upstream.is_ipv6() { "[::]:0" } else { "0.0.0.0:0" }).ok()?;
     s.set_read_timeout(Some(Duration::from_secs(3))).ok()?;
-    s.send_to(q, upstream).ok()?;
+    // Connected: the answer is that resolver's, and one that does not listen is known at once.
+    s.connect(upstream).ok()?;
+    s.send(q).ok()?;
     let mut buf = [0u8; 4096];
-    let (n, _) = s.recv_from(&mut buf).ok()?;
+    let n = s.recv(&mut buf).ok()?;
     Some(buf[..n].to_vec())
 }
 
@@ -597,4 +641,37 @@ mod tests {
         assert_eq!(rcode(&answer(&query("cluster.local", A), &g).unwrap()), 0);
     }
 
+    /// A resolver on this address that answers `n` queries with themselves, as responses.
+    fn resolver(at: &str, n: usize) -> SocketAddr {
+        let s = UdpSocket::bind(at).unwrap();
+        let to = s.local_addr().unwrap();
+        std::thread::spawn(move || for _ in 0..n {
+            let mut buf = [0u8; 512];
+            let (len, from) = s.recv_from(&mut buf).unwrap();
+            buf[2] |= 0x80;
+            s.send_to(&buf[..len], from).unwrap();
+        });
+        to
+    }
+
+    #[test]
+    fn other_names_go_to_the_nodes_resolvers_only() {
+        let q = query("example.com", A);
+        let mut want = q.clone();
+        want[2] |= 0x80;
+        // One on loopback, and by IPv6 where the machine has it.
+        assert_eq!(pass_on(&q, &[resolver("127.0.0.1:0", 1)], forward_udp), Some(want.clone()));
+        if UdpSocket::bind("[::1]:0").is_ok() {
+            assert_eq!(pass_on(&q, &[resolver("[::1]:0", 1)], forward_udp), Some(want.clone()));
+        }
+        // The first does not listen: the second is asked, at once.
+        let gone = UdpSocket::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+        let t = std::time::Instant::now();
+        assert_eq!(pass_on(&q, &[gone, resolver("127.0.0.1:0", 1)], forward_udp), Some(want));
+        assert!(t.elapsed() < Duration::from_secs(2));
+        // None at all: nobody is asked, and the pod is told so without waiting.
+        let r = pass_on(&q, &[], |_, to| panic!("{to} was asked")).unwrap();
+        assert_eq!((rcode(&r), ancount(&r), r[2] & 0x84), (2, 0, 0x80));
+        assert_eq!(&r[12..], &q[12..]);
+    }
 }

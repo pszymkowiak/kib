@@ -3519,38 +3519,23 @@ fn network(octet: u8, ip: &str, gateway: &str) -> Result<(), String> {
         "link set lo up".into(), format!("route add default via {gateway}")])
 }
 
-/// The first nameserver of the node that a pod can reach (not a loopback stub).
-pub fn nameserver() -> String {
-    ["/run/systemd/resolve/resolv.conf", "/etc/resolv.conf"].iter()
-        .flat_map(|f| fs::read_to_string(f).unwrap_or_default().lines().map(String::from).collect::<Vec<_>>())
-        .filter_map(|l| l.strip_prefix("nameserver ").map(|s| s.trim().to_string()))
-        .find(|s| !s.starts_with("127.") && s != "::1")
-        .unwrap_or("1.1.1.1".into())
-}
-
-/// The node's own resolvers, all of them.
-fn host_nameservers() -> Vec<String> {
-    let all: Vec<String> = fs::read_to_string("/etc/resolv.conf").unwrap_or_default().lines()
-        .filter_map(|l| l.strip_prefix("nameserver ").map(|s| s.trim().to_string())).collect();
-    if all.is_empty() { vec![nameserver()] } else { all }
-}
-
-/// The pod's resolv.conf, from its dnsPolicy and dnsConfig.
-fn resolv(pod: &Value) -> String {
-    resolv_with(pod, crate::dns::server(), &host_searches())
-}
-
-/// The search domains of the node's own resolver.
-fn host_searches() -> Vec<String> {
-    fs::read_to_string("/etc/resolv.conf").unwrap_or_default().lines()
-        .filter_map(|l| l.strip_prefix("search ").or_else(|| l.strip_prefix("domain ")))
-        .flat_map(|l| l.split_whitespace().map(String::from).collect::<Vec<_>>()).collect()
+/// The pod's resolv.conf, from its dnsPolicy and dnsConfig. On kib's own network (`own_net`) a
+/// pod whose node has no resolver it reaches (they listen on the node's loopback) asks kib's DNS,
+/// which reaches them.
+fn resolv(pod: &Value, own_net: bool) -> String {
+    let node = || crate::resolvconf::for_pods(own_net).or_else(|| crate::dns::own().map(String::from));
+    let out = resolv_with(pod, crate::dns::server(), &node, &crate::resolvconf::searches());
+    if pod["spec"]["dnsPolicy"] != "None" && !out.starts_with("nameserver ") {
+        warn!("pod {}/{}: no nameserver in its resolv.conf: this node has none a pod reaches (one on the node's loopback is not); give a file that names one with --resolv-conf",
+            s(&pod["metadata"]["namespace"]), s(&pod["metadata"]["name"]));
+    }
+    out
 }
 
 /// As kubelet writes it: ClusterFirst (the default; Default for a host-network pod) gives the
 /// cluster DNS, the namespace's search path and ndots:5; Default the node's resolver; None
 /// only dnsConfig, which the others add to (its options replacing those of the same name).
-fn resolv_with(pod: &Value, cluster: Option<String>, host_search: &[String]) -> String {
+fn resolv_with(pod: &Value, cluster: Option<String>, node: &dyn Fn() -> Option<String>, host_search: &[String]) -> String {
     let spec = &pod["spec"];
     let cfg = &spec["dnsConfig"];
     let policy = spec["dnsPolicy"].as_str().unwrap_or("ClusterFirst");
@@ -3570,8 +3555,8 @@ fn resolv_with(pod: &Value, cluster: Option<String>, host_search: &[String]) -> 
         }
         // A host-network pod is in the node's network: the node's resolvers as they are, a
         // loopback stub included (systemd-resolved, Docker's 127.0.0.11), as kubelet copies them.
-        _ if spec["hostNetwork"] == true => (host_nameservers(), host_search.to_vec(), Vec::new()),
-        _ => (vec![nameserver()], host_search.to_vec(), Vec::new()),
+        _ if spec["hostNetwork"] == true => (crate::resolvconf::host(), host_search.to_vec(), Vec::new()),
+        _ => (node().into_iter().collect(), host_search.to_vec(), Vec::new()),
     };
     servers.extend(cfg["nameservers"].as_array().into_iter().flatten().map(|n| s(n).to_string()));
     searches.extend(cfg["searches"].as_array().into_iter().flatten().map(|n| s(n).to_string()));
@@ -5018,7 +5003,7 @@ fn run_pod(rt_arc: &Arc<Runtime>, pod: &Value, sb_arc: &Arc<Sandbox>, adopted: b
             fs::write(dir.join("kib/ip"), &ip).map_err(|e| e.to_string())?;
             fs::write(dir.join("kib/hosts"), hosts(pod, &ip)).map_err(|e| e.to_string())?;
             fs::write(dir.join("kib/hostname"), format!("{host}\n")).map_err(|e| e.to_string())?;
-            fs::write(dir.join("kib/resolv.conf"), resolv(pod)).map_err(|e| e.to_string())?;
+            fs::write(dir.join("kib/resolv.conf"), resolv(pod, rt.cni.is_none())).map_err(|e| e.to_string())?;
             ensure_ipc(dir, pod)?;
             Ok(())
         })();
@@ -6355,12 +6340,17 @@ mod tests {
             "dnsPolicy": "None", "dnsConfig": {"nameservers": ["1.1.1.1"], "searches": ["a.b"], "options": [{"name": "ndots", "value": "2"}]}}});
         let h = hosts(&pod, "10.0.0.5");
         assert!(h.contains("10.0.0.5\tp\n") && h.contains("1.2.3.4\tfoo\tbar"));
-        assert_eq!(resolv(&pod), "nameserver 1.1.1.1\nsearch a.b\noptions ndots:2\n");
+        assert_eq!(resolv(&pod, true), "nameserver 1.1.1.1\nsearch a.b\noptions ndots:2\n");
+        let none = || None;
         let plain = json!({"metadata": {"name": "p", "namespace": "ns"}, "spec": {"dnsConfig": {"options": [{"name": "ndots", "value": "2"}, {"name": "edns0"}]}}});
-        assert_eq!(resolv_with(&plain, Some("10.96.0.10".into()), &["corp.example".into()]),
+        assert_eq!(resolv_with(&plain, Some("10.96.0.10".into()), &none, &["corp.example".into()]),
             "nameserver 10.96.0.10\nsearch ns.svc.cluster.local svc.cluster.local cluster.local corp.example\noptions ndots:2 edns0\n");
         let host = json!({"metadata": {"namespace": "ns"}, "spec": {"hostNetwork": true}});
-        assert!(!resolv_with(&host, Some("10.96.0.10".into()), &[]).contains("10.96.0.10"));
+        assert!(!resolv_with(&host, Some("10.96.0.10".into()), &none, &[]).contains("10.96.0.10"));
+        // The node's resolver: the one found for pods, and no other in its place when there is none.
+        let default = json!({"metadata": {"namespace": "ns"}, "spec": {"dnsPolicy": "Default"}});
+        assert_eq!(resolv_with(&default, Some("10.96.0.10".into()), &|| Some("192.0.2.1".into()), &["lan".into()]), "nameserver 192.0.2.1\nsearch lan\n");
+        assert_eq!(resolv_with(&default, Some("10.96.0.10".into()), &none, &[]), "");
     }
 
     #[test]
