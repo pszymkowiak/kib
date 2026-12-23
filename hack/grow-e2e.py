@@ -219,7 +219,7 @@ def main():
     kc.write_text(json.dumps({"apiVersion": "v1", "kind": "Config", "current-context": "k", "contexts": [{"name": "k", "context": {"cluster": "k", "user": "k"}}],
         "users": [{"name": "k", "user": {"token": token}}], "clusters": [{"name": "k", "cluster": {"server": f"https://127.0.0.1:{S[0].port}", "certificate-authority-data": base64.b64encode(ca.encode()).decode()}}]}))
     objs = [{"apiVersion": "apps/v1", "kind": "Deployment", "metadata": {"name": "keep", "namespace": "default"}, "spec": {"replicas": 8, "selector": {"matchLabels": {"app": "keep"}}, "template": {
-                "metadata": {"labels": {"app": "keep"}}, "spec": {"containers": [{"name": "c", "image": "busybox:1.36", "command": ["sleep", "1000000"]}]}}}},
+                "metadata": {"labels": {"app": "keep"}}, "spec": {"containers": [{"name": "c", "image": "registry.k8s.io/e2e-test-images/busybox:1.36.1-1", "command": ["sleep", "1000000"]}]}}}},
             {"apiVersion": "apiextensions.k8s.io/v1", "kind": "CustomResourceDefinition", "metadata": {"name": "boxes.example.com"}, "spec": {"group": "example.com", "scope": "Namespaced", "names": {"plural": "boxes", "singular": "box", "kind": "Box"},
                 "versions": [{"name": "v1", "served": True, "storage": True, "schema": {"openAPIV3Schema": {"type": "object", "x-kubernetes-preserve-unknown-fields": True}}}]}}]
     objs += [{"apiVersion": "v1", "kind": k, "metadata": {"name": f"before-{i}", "namespace": "default"}, "data": {"k": base64.b64encode(str(i).encode()).decode()}} for i in range(OBJECTS // 2) for k in ("ConfigMap", "Secret")]

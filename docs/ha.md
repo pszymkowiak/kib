@@ -123,10 +123,18 @@ use), says what it did and what comes next, and changes nothing where it is done
   `/etc/kib/kib.toon` (the old one kept as `kib.toon.bak`) and restarts `kib-server`, alone:
   the pods belong to `kib-node`. If the server does not come up, the old configuration is put
   back.
-- **On a node**, it asks the control plane to take a new member, with the token the node has;
+- **On a node**, it asks the control plane to take a new member, with the administrator's token;
   gets what the servers share (the CA's key, the service accounts' key, the networks); makes
   the machine a certificate, `kib.toon`, `admin.kubeconfig` and the `kib-server` service; and
   waits until that server votes.
+
+The servers share the administrator's token, so a machine that becomes one holds it. A node that
+does not have it (no `token-file` in its `/etc/kib/node.toon`) is given a copy, which is kept in
+`/etc/kib/token`; without it, the command changes nothing and says so. From a server:
+
+```sh
+sudo cat /etc/kib/token | ssh NODE sudo kib promote --token-file -
+```
 
 Two servers are a step, not a goal: both are then needed for a write, so the loss of either
 stops them. Go on to three.
