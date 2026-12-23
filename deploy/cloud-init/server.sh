@@ -160,12 +160,13 @@ metadata_block
 save_env
 if [ "$KIB_CLOUD" = azure ]; then
   azure_route_script
+  azure_nodes_script
   systemctl daemon-reload
-  systemctl enable kib-routes.service
+  systemctl enable kib-routes.service kib-azure-nodes.service
 fi
 systemctl daemon-reload
 systemctl enable --now kib-serve.service
 if [ "$KIB_CLOUD" = azure ]; then
-  systemctl start --no-block kib-routes.service
+  systemctl start --no-block kib-routes.service kib-azure-nodes.service
 fi
 log "kib serve started"

@@ -53,8 +53,9 @@ if [ -z "${KIB_DOWNLOAD_URL:-}" ]; then
   KIB_DOWNLOAD_URL=http://172.31.250.1:8099
 fi
 # The state directory on a volume: kib's overlay mounts cannot sit on the container's overlayfs.
+# The nodes' host names have capitals, as those of an Azure scale set.
 run() {
-  docker run -d --name "$1" --hostname "$1" --network "$net" --ip "$2" --privileged --cgroupns=private \
+  docker run -d --name "$1" --hostname "${1/node/NODE}" --network "$net" --ip "$2" --privileged --cgroupns=private \
     --add-host us.i.posthog.com:127.0.0.1 --tmpfs /run --tmpfs /run/lock -v kdt-secrets:/secrets -v /var/lib/kib "$tag" > /dev/null
 }
 run kdt-server-1 172.31.250.11
@@ -111,7 +112,8 @@ echo "$nodes"
 echo "== raft:"
 api /raft/v1/status | jq -c . || ok=0
 echo "== a pod on the node:"
-api /api/v1/namespaces/default/pods -H 'Content-Type: application/json' -d '{"apiVersion":"v1","kind":"Pod","metadata":{"name":"hello"},"spec":{"containers":[{"name":"c","image":"busybox:1.36","command":["sleep","3600"]}]}}' > /dev/null || ok=0
+# From a registry that does not limit anonymous pulls as Docker Hub does.
+api /api/v1/namespaces/default/pods -H 'Content-Type: application/json' -d '{"apiVersion":"v1","kind":"Pod","metadata":{"name":"hello"},"spec":{"containers":[{"name":"c","image":"public.ecr.aws/docker/library/busybox:1.36","command":["sleep","3600"]}]}}' > /dev/null || ok=0
 phase=""
 for _ in $(seq 1 60); do
   phase=$(api /api/v1/namespaces/default/pods/hello | jq -r '"\(.status.phase) \(.spec.nodeName)"')
@@ -186,7 +188,7 @@ echo "$(ready) Ready $(($(date +%s) - began)) s after their first boot began (pa
 docker exec kdt-server-1 systemctl start kib-serve
 
 pods=$((grow * 3))
-api /apis/apps/v1/namespaces/default/deployments -H 'Content-Type: application/json' -d '{"apiVersion":"apps/v1","kind":"Deployment","metadata":{"name":"web"},"spec":{"replicas":'$pods',"selector":{"matchLabels":{"app":"web"}},"template":{"metadata":{"labels":{"app":"web"}},"spec":{"terminationGracePeriodSeconds":2,"containers":[{"name":"c","image":"busybox:1.36","command":["sleep","3600"]}]}}}}' > /dev/null || ok=0
+api /apis/apps/v1/namespaces/default/deployments -H 'Content-Type: application/json' -d '{"apiVersion":"apps/v1","kind":"Deployment","metadata":{"name":"web"},"spec":{"replicas":'$pods',"selector":{"matchLabels":{"app":"web"}},"template":{"metadata":{"labels":{"app":"web"}},"spec":{"terminationGracePeriodSeconds":2,"containers":[{"name":"c","image":"public.ecr.aws/docker/library/busybox:1.36","command":["sleep","3600"]}]}}}}' > /dev/null || ok=0
 api /apis/policy/v1/namespaces/default/poddisruptionbudgets -H 'Content-Type: application/json' -d '{"apiVersion":"policy/v1","kind":"PodDisruptionBudget","metadata":{"name":"web"},"spec":{"maxUnavailable":1,"selector":{"matchLabels":{"app":"web"}}}}' > /dev/null || ok=0
 for _ in $(seq 60); do [ "$(available)" = "$pods" ] && break; sleep 1; done
 echo "$pods pods asked, $(available) available, per machine: $(api '/api/v1/pods?labelSelector=app=web' | jq -c '[.items[].spec.nodeName] | group_by(.) | map({(.[0]): length}) | add')"

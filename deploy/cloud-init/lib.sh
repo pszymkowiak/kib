@@ -205,13 +205,27 @@ azure_route_script() {
   cat > /usr/local/sbin/kib-route << 'EOF'
 #!/bin/bash
 # Publishes (or with "delete", removes) this node's pod range in the Azure route table.
+# "delete RANGE" removes that of another node, whose machine is gone (kib-azure-nodes).
 set -euo pipefail
 # shellcheck source=/dev/null
 . /etc/kib/deploy.env
 token() { curl -fsS -H Metadata:true "http://169.254.169.254/metadata/identity/oauth2/token?api-version=2018-02-01&resource=https://management.azure.com/&client_id=${KIB_AZURE_CLIENT_ID}" | jq -r .access_token; }
-node=$(hostname)
-cidr=""
+# Azure answers 429 to machines that write the same route table at once, as those of a group
+# that grows or shrinks do: again after 1 to 5 s, for about two minutes.
+route() {
+  local n
+  for n in $(seq 1 40); do
+    curl -fsS --max-time 20 -X "$1" -H "Authorization: Bearer $(token)" -H 'Content-Type: application/json' "${@:2}" "$url" > /dev/null && return 0
+    sleep $((RANDOM % 5 + 1))
+  done
+  echo "kib-route: $1 $name: given up after $n tries"
+  return 1
+}
+# kib's name for it: Azure gives a scale set's machines capitals, a Node's name has none.
+node=$(hostname | tr '[:upper:]' '[:lower:]')
+cidr=${2:-}
 for i in $(seq 1 120); do
+  [ -n "$cidr" ] && break
   for s in ${KIB_SERVERS//,/ }; do
     cidr=$(curl -fsS --max-time 5 --cacert /etc/kib/ca.pem -H "Authorization: Bearer $(cat /etc/kib/token)" "https://$s:6443/api/v1/nodes/$node" | jq -r '.spec.podCIDR // empty') && break
   done
@@ -223,12 +237,10 @@ done
 name="kib-pods-${cidr//[.\/]/-}"
 url="https://management.azure.com${KIB_ROUTE_TABLE_ID}/routes/${name}?api-version=2023-09-01"
 if [ "${1:-}" = delete ]; then
-  curl -fsS -X DELETE -H "Authorization: Bearer $(token)" "$url" > /dev/null || true
-  echo "kib-route: $name removed"
+  route DELETE && echo "kib-route: $name removed"
 else
   ip=$(ip -4 route get 1.1.1.1 | awk '{for (i = 1; i < NF; i++) if ($i == "src") {print $(i + 1); exit}}')
-  jq -n --arg p "$cidr" --arg ip "$ip" '{properties: {addressPrefix: $p, nextHopType: "VirtualAppliance", nextHopIpAddress: $ip}}' |
-    curl -fsS -X PUT -H "Authorization: Bearer $(token)" -H 'Content-Type: application/json' --data-binary @- "$url" > /dev/null
+  route PUT --data-binary "$(jq -n --arg p "$cidr" --arg ip "$ip" '{properties: {addressPrefix: $p, nextHopType: "VirtualAppliance", nextHopIpAddress: $ip}}')"
   echo "kib-route: $cidr via $ip"
 fi
 EOF
@@ -244,6 +256,62 @@ Type=oneshot
 ExecStart=/usr/local/sbin/kib-route
 Restart=on-failure
 RestartSec=30
+
+[Install]
+WantedBy=multi-user.target
+EOF
+}
+
+# On the servers of an Azure cluster: a machine deleted from the scale set (scale-in, autoscale,
+# by hand) goes at once, whatever its termination notification says, and cannot drain itself. Its
+# Node would stay NotReady and its pods be replaced after 5 minutes only. As a cloud controller
+# does, this deletes the Node (kib then replaces its pods) and the route of a machine that is no
+# longer there: missing from the group's list, then answered 404 by its own name, so that a failed
+# or partial list deletes nothing.
+azure_nodes_script() {
+  cat > /usr/local/sbin/kib-azure-nodes << 'EOF'
+#!/bin/bash
+set -uo pipefail
+# shellcheck source=/dev/null
+. /etc/kib/deploy.env
+vms="https://management.azure.com${KIB_ROUTE_TABLE_ID%%/providers/*}/providers/Microsoft.Compute/virtualMachines"
+v="api-version=2024-07-01"
+token() { curl -fsS --max-time 5 -H Metadata:true "http://169.254.169.254/metadata/identity/oauth2/token?api-version=2018-02-01&resource=https://management.azure.com/&client_id=${KIB_AZURE_CLIENT_ID}" | jq -r .access_token; }
+arm() { curl -sS --max-time 20 -H "Authorization: Bearer $t" "$@"; }
+api() { curl -fsS --max-time 10 --cacert /etc/kib/ca.pem -H "Authorization: Bearer $(cat /etc/kib/token)" "$@"; }
+while sleep 10; do
+  t=$(token) || continue
+  names="" url="$vms?$v"
+  while [ -n "$url" ]; do
+    if ! page=$(arm -f "$url") || ! more=$(jq -er 'if (.value | type) == "array" then [.value[].name] | join("\n") else empty end' <<< "$page"); then
+      continue 2
+    fi
+    names="$names$more"$'\n'
+    url=$(jq -r '.nextLink // empty' <<< "$page")
+  done
+  nodes=$(api "https://127.0.0.1:6443/api/v1/nodes?labelSelector=kib.io/azure-vm" |
+    jq -r '.items[] | "\(.metadata.name) \(.metadata.labels["kib.io/azure-vm"]) \(.spec.podCIDR // "")"') || continue
+  while read -r node vm cidr; do
+    [ -n "$node" ] || continue
+    grep -qxiF "$vm" <<< "$names" && continue
+    [ "$(arm -o /dev/null -w '%{http_code}' "$vms/$vm?$v")" = 404 ] || continue
+    echo "kib-azure-nodes: the machine $vm is gone: its Node $node is deleted"
+    # Another server may have done it already.
+    api -X DELETE "https://127.0.0.1:6443/api/v1/nodes/$node" > /dev/null 2>&1
+    [ -z "$cidr" ] || /usr/local/sbin/kib-route delete "$cidr" < /dev/null &
+  done <<< "$nodes"
+done
+EOF
+  chmod 0755 /usr/local/sbin/kib-azure-nodes
+  cat > /etc/systemd/system/kib-azure-nodes.service << 'EOF'
+[Unit]
+Description=kib: delete the Nodes of machines the scale set deleted
+After=kib-serve.service
+
+[Service]
+ExecStart=/usr/local/sbin/kib-azure-nodes
+Restart=always
+RestartSec=10
 
 [Install]
 WantedBy=multi-user.target

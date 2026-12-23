@@ -264,6 +264,13 @@ resource "azurerm_role_assignment" "routes" {
   principal_id         = each.value
 }
 
+# The servers see which machines exist, to delete the Nodes of those that are gone (kib-azure-nodes).
+resource "azurerm_role_assignment" "server_reads" {
+  scope                = azurerm_resource_group.main.id
+  role_definition_name = "Reader"
+  principal_id         = azurerm_user_assigned_identity.server.principal_id
+}
+
 # The control plane: fixed private addresses (the Raft members and the nodes name them).
 resource "azurerm_network_interface" "server" {
   count                 = var.servers

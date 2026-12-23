@@ -99,6 +99,8 @@ const serverRoles = [
     role("server-node-vault", kvNode.id, "Key Vault Secrets Officer", serverId.principalId),
     role("server-cp-vault", kvCp.id, "Key Vault Secrets Officer", serverId.principalId),
     role("server-routes", routes.id, "Network Contributor", serverId.principalId),
+    // Which machines exist, to delete the Nodes of those that are gone (kib-azure-nodes).
+    role("server-reads", rg.id, "Reader", serverId.principalId),
 ];
 const nodeRoles = [
     role("node-vault", kvNode.id, "Key Vault Secrets User", nodeId.principalId),

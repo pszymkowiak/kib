@@ -17,10 +17,10 @@ deploy/
   pulumi/{aws,azure,gcp}
 ```
 
-> **These examples create billable resources.** Nothing here was applied to a real cloud
-> account by its authors: the Terraform is validated (`terraform validate`), the Pulumi
-> programs type-checked, and the boot scripts run end to end in containers
-> ([What was checked](#what-was-checked)). Try them in a sandbox account first.
+> **These examples create billable resources.** The Azure one in Terraform was applied, grown
+> and shrunk on a real account ([What was checked](#what-was-checked)). The others were not:
+> their Terraform is validated, the Pulumi programs type-checked, and the boot scripts, common
+> to all, run end to end in containers. Try them in a sandbox account first.
 
 ## How it works
 
@@ -74,7 +74,7 @@ address. Cloud networks route by destination, so each cloud needs one more step,
 | | How a node's pod range reaches it |
 |---|---|
 | AWS | All instances in one subnet; each turns off its own source/destination check at boot (`ec2:ModifyInstanceAttribute`, limited by tag to the cluster's instances). |
-| Azure | NICs with IP forwarding; each VM adds `pod range → its address` to the subnet's route table at boot (`kib-route`, ARM REST with its managed identity), and removes it when it leaves. |
+| Azure | NICs with IP forwarding; each VM adds `pod range → its address` to the subnet's route table at boot (`kib-route`, ARM REST with its managed identity); a server removes it once the VM is gone (`kib-azure-nodes`). |
 | Google Cloud | Each VM gets a /24 alias IP range of the subnet's `pods` secondary range, which the VPC routes; the node passes it as `--pod-cidr`. The guest agent is told not to make that range local to the host. |
 
 With `--cni-conf-dir` and a CNI of your own (Calico in VXLAN mode, ...) none of this is needed;
@@ -166,14 +166,15 @@ Server 1 needs a few minutes after the VM starts (packages, kib, the secrets); u
 **kib has no cluster autoscaler** integration (no cloud provider, no `providerID`, nothing
 that watches pending pods). The groups scale on their own CPU metric: AWS target tracking
 on `ASGAverageCPUUtilization`, an Azure autoscale setting on `Percentage CPU` (one more
-above the target for 5 minutes, one fewer under half of it for 10), a GCP autoscaler with a
+above the target for 5 minutes, one fewer under half of it for 10; a new, idle group loses a
+machine within a minute, down to `nodes_min`), a GCP autoscaler with a
 CPU utilization target. A pod that does not fit stays Pending until CPU load adds a node, or
 until you raise the group's size. HorizontalPodAutoscalers work inside the cluster as usual.
 
 A **node that joins** registers its Node and takes pods at once.
 
-A **node that leaves** (scale-in, instance refresh) drains itself, as kib does not notice a
-VM is gone by itself:
+A **node that leaves** (scale-in, instance refresh) drains itself on AWS and Google Cloud, as
+kib does not notice a VM is gone by itself. **On Azure it does not**: see below.
 
 - `kib-drain` cordons the Node, evicts its pods through the eviction API (PodDisruptionBudgets
   apply; DaemonSet pods and static pods stay), waits up to 90 s (60 s on GCP) for them to
@@ -181,15 +182,22 @@ VM is gone by itself:
   Deployments, ReplicaSets and StatefulSets come back on other nodes; bare pods are gone.
 - It runs from the cloud's warning: on AWS a termination lifecycle hook holds the instance
   up to 5 minutes, `kib-lifecycle` sees `Terminated` in the instance metadata, drains, then
-  completes the hook; on Azure the scale set's termination notification sends a Terminate
-  scheduled event, which `kib-azure-events` acknowledges once drained; on Google Cloud the
-  MIG shuts the VM down (about 90 s), and `kib-drain.service` drains on the way down. The
-  same unit drains on any clean shutdown or reboot (the Node registers again at boot).
+  completes the hook; on Google Cloud the MIG shuts the VM down (about 90 s), and
+  `kib-drain.service` drains on the way down. The same unit drains on any clean shutdown or
+  reboot (the Node registers again at boot).
 - A node lost **without** warning (a crash, a spot reclaim past the notice) is handled by
   kib's controllers as Kubernetes' are: NotReady and tainted `unreachable` after 40 s, its
   pods evicted after 5 minutes. Its Node object stays: delete it with
   `kubectl delete node NAME` (kib's pod garbage collector then removes what was left on it).
-  On Azure, also delete its route in the `<name>-pods` route table.
+- **On Azure, a VM of the scale set goes at once.** The termination notification is asked for,
+  and `kib-azure-events` drains on it, but in the tests of 2026-12-23 no Terminate event came:
+  not on a change of capacity, nor on the deletion of a chosen instance, nor from the rule on
+  CPU, on VMs that had asked for events for up to 15 minutes. So every server looks at the group's VMs every 10 s
+  (`kib-azure-nodes`) and, as a cloud controller does, deletes the Node and the route of a VM
+  that no longer exists: its pods are replaced within seconds instead of after 5 minutes. To
+  take a VM away without its pods being cut, drain it first:
+  `kubectl drain NODE --ignore-daemonsets`, then `az vmss delete-instances -g NAME -n
+  NAME-nodes --instance-ids VM` (the VM is the Node's label `kib.io/azure-vm`).
 
 ## Security model
 
@@ -216,7 +224,8 @@ VM is gone by itself:
 - **Node identities can change cloud networking a little**: on AWS, the source/destination
   check of the cluster's own instances (scoped by tag); on Azure, routes of the cluster's
   route table (Network Contributor on that table alone). A node broken into could misroute
-  pod traffic within the cluster.
+  pod traffic within the cluster. Azure's servers also read the resource group (Reader), to see
+  which VMs exist; that gives them no secret of a vault.
 - **SSH**: closed unless `ssh_allowed_cidrs` (AWS, GCP) is set; Azure VMs have no public
   address (use Azure Bastion or the serial console).
 
@@ -229,6 +238,10 @@ VM is gone by itself:
   (`--control-plane-size`) promotes a labelled node in its place, but it is not turned on
   here, since group nodes come and go. Replacing a lost member by hand is in `docs/ha.md`.
   With 1 server, its disk is the cluster: back it up (snapshots).
+- **The servers' disks are small** (30 GB): a write is confirmed once it is on disk, and a leader
+  that waits for its disk sends no heartbeat. On Azure, one of three such disks took up to 572 ms
+  for a write (5 ms as a rule), and the leader was lost once in some 50 minutes of tests, replaced
+  at once. Give servers that write a lot a larger, faster disk.
 - **AWS: one subnet, one availability zone** for the pod routing above. Spreading nodes
   over zones needs route table entries per node or a CNI with encapsulation.
 - **Azure: routes are written by the nodes** (up to 400 per route table, so 400 nodes).
@@ -242,7 +255,7 @@ VM is gone by itself:
 
 ## What was checked
 
-Offline only (no cloud account was used):
+Without a cloud account:
 
 - `terraform fmt -check` and `terraform init -backend=false && terraform validate` for each
   cloud, in `hashicorp/terraform`;
@@ -261,5 +274,24 @@ Offline only (no cloud account was used):
   - **nobody joins without the cluster's key**: each of the three servers refuses a machine
     with no key, with a wrong one, or with a Raft certificate of its own making.
 
-Not checked: anything that talks to a cloud (the secret stores' and metadata services'
-calls, IAM, the load balancers, the pod routing per cloud, the termination hooks).
+On Azure (2026-12-23, `terraform/azure`, kib 0.5.67, eastus; 3 servers and 1 to 10 nodes, all
+Standard_D2as_v6), on a cluster made from nothing with these files:
+
+- **made** in 5 and a half to 6 minutes (three times), most of them Azure's; the three servers
+  elect a leader, the first node joins, the secrets go through the vaults, `kubeconfig.sh` and
+  the load balancer work;
+- **1 to 10 nodes**: all Ready 66 s after `az vmss scale`, each with its route; 40 pods, 4 per
+  node, all answering from another machine;
+- **10 to 2 nodes at once**, without notice: 17 s later the 8 Nodes and their routes are gone
+  and the 40 pods are available again; 4 requests failed of those sent twice a second;
+- **the group's own rule on CPU**: under load, one node more asked for after 4 min 39 s and
+  Ready 51 s later; the load off, one fewer after 9 min 30 s. It took the older node, which held
+  all 40 pods: none for a few seconds, 40 again 12 s later, 4 requests failed. Run at least two
+  nodes (`nodes_min = 2`) and spread what must not stop.
+
+Found there and corrected, which containers had not shown: Azure gives the VMs capitals and a
+Node's name has none, it refuses (429) routes written at the same time, and it deletes VMs
+without the notice asked for.
+
+Not checked: AWS and Google Cloud themselves (their secret stores, IAM, load balancers, pod
+routing and termination hooks), and the Pulumi programs beyond their types.
