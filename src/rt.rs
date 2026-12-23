@@ -3803,27 +3803,13 @@ static HOLD_AT: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
 /// The copy of kib's binary bound into containers. Bound itself, the binary would be held by
 /// every container's mount (propagated to the node): an upgrade could not replace it (EBUSY).
 fn init_copy(bin: &Path) {
-    let copy = |name: &str, bytes: &[u8]| -> std::io::Result<PathBuf> {
-        let name = format!("{name}-{}", &crate::client::fingerprint(bytes)[..16]);
-        let path = bin.join(&name);
-        if !path.exists() {
-            let tmp = bin.join(format!(".{name}.{}", std::process::id()));
-            let made = fs::create_dir_all(bin).and_then(|_| fs::write(&tmp, bytes)).and_then(|_| fs::set_permissions(&tmp, fs::Permissions::from_mode(0o755)))
-                .and_then(|_| fs::rename(&tmp, &path));
-            if let Err(e) = made {
-                let _ = fs::remove_file(&tmp);
-                return Err(e);
-            }
-        }
-        Ok(path)
-    };
-    match copy("hold", HOLD) {
+    match kept_copy(bin, "hold", &mut std::io::Cursor::new(HOLD)) {
         Ok(path) => drop(HOLD_AT.set(path)),
         Err(e) => error!("node: {}: {e}; no container can start", bin.display()),
     }
     let Ok(exe) = std::env::current_exe() else { return };
-    let Ok(bytes) = fs::read(&exe) else { return };
-    match copy("init", &bytes) {
+    let Ok(mut own) = fs::File::open(&exe) else { return };
+    match kept_copy(bin, "init", &mut own) {
         Ok(path) => drop(INIT.set(path)),
         Err(e) => return warn!("node: {}: {e}; containers bind {} itself", bin.display(), exe.display()),
     }
@@ -3833,6 +3819,32 @@ fn init_copy(bin: &Path) {
             let _ = fs::remove_file(e.path());
         }
     }
+}
+
+/// `from` as `bin/NAME-<sha256>`, written unless it is there. Read piece by piece: whole, kib's
+/// binary would take its size of the agent's memory, which the heap then keeps.
+fn kept_copy(bin: &Path, name: &str, from: &mut (impl std::io::Read + std::io::Seek)) -> std::io::Result<PathBuf> {
+    use sha2::Digest;
+    let mut sum = sha2::Sha256::new();
+    let mut piece = [0u8; 16 << 10];
+    loop {
+        match from.read(&mut piece)? {
+            0 => break,
+            n => sum.update(&piece[..n]),
+        }
+    }
+    let name = format!("{name}-{}", &util::hex(&sum.finalize())[..16]);
+    let path = bin.join(&name);
+    if !path.exists() {
+        let tmp = bin.join(format!(".{name}.{}", std::process::id()));
+        let made = fs::create_dir_all(bin).and_then(|_| from.rewind()).and_then(|_| std::io::copy(from, &mut fs::File::create(&tmp)?))
+            .and_then(|_| fs::set_permissions(&tmp, fs::Permissions::from_mode(0o755))).and_then(|_| fs::rename(&tmp, &path));
+        if let Err(e) = made {
+            let _ = fs::remove_file(&tmp);
+            return Err(e);
+        }
+    }
+    Ok(path)
 }
 
 /// The OCI bundle of one container of a pod in `dir`.
@@ -5745,6 +5757,22 @@ pub fn routes(api: Api, me: String) {
 
 #[cfg(test)]
 mod tests {
+    /// The copy bound into containers is whole, runs, and is written once.
+    #[test]
+    fn the_binary_is_copied_whole_once() {
+        let d = std::env::temp_dir().join(format!("kib-copy-{}", util::hex(&util::random(4))));
+        let bytes: Vec<u8> = (0..100_000u32).flat_map(|i| i.to_le_bytes()).collect();
+        let copy = || kept_copy(&d, "init", &mut std::io::Cursor::new(&bytes)).unwrap();
+        let path = copy();
+        assert_eq!(path, d.join(format!("init-{}", &crate::client::fingerprint(&bytes)[..16])));
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o755);
+        let made = fs::metadata(&path).unwrap().modified().unwrap();
+        assert_eq!((copy(), fs::metadata(&path).unwrap().modified().unwrap()), (path, made));
+        assert_eq!(fs::read_dir(&d).unwrap().count(), 1);
+        fs::remove_dir_all(&d).unwrap();
+    }
+
     #[test]
     fn static_status_kept() {
         let d = std::env::temp_dir().join(format!("kib-keep-{}", std::process::id()));
