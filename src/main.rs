@@ -42,6 +42,7 @@ mod ha;
 #[cfg(target_os = "linux")]
 mod heap;
 mod hpa;
+mod k8s;
 #[cfg(target_os = "linux")]
 mod init;
 #[cfg(target_os = "linux")]

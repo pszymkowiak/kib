@@ -28,7 +28,9 @@ Against a running cluster:
   of its own, in a user namespace too, and what a command that is PID 1 keeps:
   exit codes, log, terminal, signals, kib killed and back ([pid1.md](pid1.md)).
 - `hack/join-kind.sh`: a kib node joined to a kind cluster running Calico and
-  kube-proxy, as it would join a kubeadm one.
+  kube-proxy, as it would join a kubeadm one. It ends by checking that the node says a
+  version no newer than the API server's; `KIND_IMAGE=kindest/node:v1.35.0` runs it against
+  that Kubernetes.
 - `hack/compare.sh`: kib against k3s, k0s, MicroK8s, kubeadm and kind on Azure
   VMs ([compare.md](compare.md)).
 

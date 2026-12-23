@@ -74,3 +74,55 @@
   a GPU yet.
 - **Services are a userspace proxy** on each node (an iptables DNAT to a
   listener per port), not kube-proxy's kernel rules.
+
+## What Kubernetes 1.36 and 1.37 bring that kib lacks
+
+kib's API server says it is Kubernetes 1.37 (`v1.37.0-kib.<version>`): the stable API it
+serves is that of 1.37 (compared with the OpenAPI of v1.37.3 at kib 0.5.67: every stable
+kind, among them those stable only since 1.36, MutatingAdmissionPolicy, or 1.37,
+ClusterTrustBundle, PodCertificateRequest, StorageVersionMigration, DeviceTaintRule) and it
+passes the conformance suite of v1.37.3, 24 of whose tests date from 1.36 and 1.37. That
+suite does not cover everything. What follows is missing: tried on kib beside Kubernetes 1.37.0
+(kind) or with upstream's own tests, or read in kib's code, which has nothing for it (SELinux,
+the pod-resources socket, the CSI items):
+
+**Stable in 1.36 or 1.37**
+
+- A pod's `hostnameOverride` (1.37) is taken and ignored: the pod keeps its usual hostname.
+- `securityContext.procMount: Unmasked` (1.36) is taken and ignored: `/proc` stays masked.
+- StorageVersionMigration (1.37) objects are kept, and nothing is migrated.
+- An init container cannot be resized in place (1.37), but for sidecars: the request changes nothing.
+- A node does not list its `declaredFeatures` (1.37). In a kubeadm cluster of 1.36 or later,
+  the API server and scheduler then keep off a kib node what needs one: the resize of an init
+  container or of a pod's own `resources`, and `RestartAllContainers`.
+- No pressure metrics (PSI, 1.36) in `/metrics/cadvisor` and `/stats/summary`.
+- The node's port does not serve `/healthz`, `/pods` and `/configz`, which `nodes/healthz`, `nodes/pods`
+  and `nodes/configz` give access to (1.36).
+- Dynamic resource allocation, stable since 1.34, and what 1.36 and 1.37 add to it (admin access,
+  prioritized lists, device taints, extended resources): the objects are kept, nothing
+  allocates them. A pod naming a ResourceClaim **runs without its device**.
+- No SELinux labels (`seLinuxChangePolicy`, 1.36; `SELinuxMount`, 1.37), no pod-resources
+  socket (`Get`, 1.36), no service account token for CSI drivers (in secrets, 1.36), no periodic
+  update of a CSI driver's volume limit (1.36).
+
+**On by default since 1.36 or 1.37, still beta**
+
+- `restartPolicyRules` with the action `RestartAllContainers` (1.36) are refused.
+- IP addresses and networks written loosely (`010.0.0.5`, `192.168.0.5/24`) are taken where 1.36 refuses them.
+- A custom resource's `format: int32`, `int64`, `float` or `double` does not bound its numbers (1.36).
+- No `Unused` condition on PersistentVolumeClaims (1.37), no `/statusz` and `/flagz` (1.36).
+- A CSIDriver's `preventPodSchedulingIfMissing` (1.37) is not looked at.
+
+**Older, and worth knowing beside a 1.37**
+
+- A pod's own `resources` (pod-level, beta since 1.34) are taken and ignored: **its limits do not hold**.
+  Set them on the containers.
+- An environment variable from `fileKeyRef` (beta since 1.35) is empty.
+
+What these versions removed (the `gitRepo` volume, the beta versions of APIs now stable) kib never had.
+
+A node (`kib node`) says the version of the API server it joins when that is older than
+1.37, since a kubelet must not be newer than its API server
+([version skew policy](https://kubernetes.io/releases/version-skew-policy/)): `v1.35.0-kib.<version>`
+in a 1.35 cluster, read again every minute, so it follows the control plane's upgrades.
+Beside a newer one it says 1.37: a kubelet may be up to three minor versions behind.

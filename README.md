@@ -152,9 +152,13 @@ chosen when the cluster is made ([docs/ha.md](docs/ha.md)): one does not become 
   kubeadm (kube-apiserver) cluster in place of kubelet and containerd: the cluster's CNI
   (Calico) with `--cni-conf-dir`, CSI drivers (Longhorn), and static pods with
   `--pod-manifest-path`, so a kubeadm control plane (etcd, kube-apiserver,
-  controller-manager, scheduler) runs under kib. The node reports itself as kubelet
-  `v1.35.0-kib.<version>`; kib refuses to start beside a running kubelet unless told
-  `--take-over`.
+  controller-manager, scheduler) runs under kib. kib refuses to start beside a running
+  kubelet unless told `--take-over`.
+- **The version it says.** The API server says `v1.37.0-kib.<version>`: it serves the stable
+  API of Kubernetes 1.37 and passes its conformance suite; what 1.37 has and kib does not is
+  in [docs/limits.md](docs/limits.md#what-kubernetes-136-and-137-bring-that-kib-lacks). A node
+  says the version of the API server it joins when that is older (`v1.35.0-kib.<version>` in
+  a 1.35 cluster): a kubelet must not be newer than its API server.
 - **Proven on a real cluster.** All five nodes of a homelab (Debian 13, kubeadm
   1.35, Calico, Longhorn, CloudNativePG) run `kib node`, the control plane among them
   ([figures below](#in-place-of-kubelet-on-a-homelab)).
