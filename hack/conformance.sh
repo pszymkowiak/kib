@@ -9,10 +9,11 @@
 #                                       (api-machinery|auth|cli|apps), feature-gated, alpha, beta,
 #                                       disruptive, flaky and slow ones left out; in .kib/extended/
 #
-# Settings: PROCS (parallel ginkgo processes, 4), VERSION (v1.37.3), TIMEOUT (6h).
+# Settings: PROCS (parallel ginkgo processes, 4), VERSION (that of hack/conformance-version, from
+# which kib takes the version it says: src/k8s.rs), TIMEOUT (6h).
 set -uo pipefail
 cd "$(dirname "$0")/.."
-VERSION=${VERSION:-v1.37.3}; PROCS=${PROCS:-4}; TIMEOUT=${TIMEOUT:-6h}
+VERSION=${VERSION:-$(cat hack/conformance-version)}; PROCS=${PROCS:-4}; TIMEOUT=${TIMEOUT:-6h}
 OUT=$PWD/.kib/conformance
 [ "${SUITE:-}" = extended ] && OUT=$PWD/.kib/extended
 SKIP='\[Conformance\]|\[Feature:|\[Feature\]|FeatureGate:|\[Alpha\]|\[Beta\]|\[Disruptive\]|\[Flaky\]|\[Slow\]|\[NodeFeature|\[sig-windows\]'

@@ -3297,7 +3297,7 @@ fn http_get(s: &mut (impl Read + Write), path: &str, host: &str, headers: &[(Str
     let mut head = [0u8; 12];
     let extra: String = headers.iter().map(|(k, v)| format!("{k}: {v}\r\n")).collect();
     let host = if headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("host")) { String::new() } else { format!("Host: {host}\r\n") };
-    let request = format!("GET {path} HTTP/1.1\r\n{host}User-Agent: kube-probe/1.35\r\nAccept: */*\r\n{extra}Connection: close\r\n\r\n");
+    let request = format!("GET {path} HTTP/1.1\r\n{host}User-Agent: kube-probe/1.{}\r\nAccept: */*\r\n{extra}Connection: close\r\n\r\n", crate::k8s::node_minor());
     if s.write_all(request.as_bytes()).is_err() || s.read_exact(&mut head).is_err() {
         return false;
     }
@@ -5963,6 +5963,7 @@ mod tests {
             drop(c);
             let asked = server.join().unwrap();
             assert!(asked.starts_with("GET /ready HTTP/1.1\r\n") && asked.contains("\r\nHost: internalkourier\r\n") && asked.matches("Host:").count() == 1, "{asked}");
+            assert!(asked.contains(&format!("\r\nUser-Agent: kube-probe/1.{}\r\n", crate::k8s::MINOR)), "{asked}");
             assert!(asked.contains("\r\nConnection: close\r\n"), "{asked}");
         }
     }

@@ -6,7 +6,8 @@
 Against a running cluster:
 
 - `hack/conformance.sh`: the Kubernetes conformance suite, from the official
-  image `registry.k8s.io/conformance` (v1.37.3 by default), against the cluster of
+  image `registry.k8s.io/conformance` (v1.37.3, the release of `hack/conformance-version`,
+  from which kib also takes the version it says when it is built), against the cluster of
   `hack/cluster.sh`: every `[Conformance]` test, in parallel and then the serial
   ones, none skipped, RBAC enforced. kib passed all 462 (433 parallel, 29 serial)
   on every release of 2026-12-17, 0.5.28 to 0.5.31. `SUITE=extended` runs the
@@ -24,6 +25,11 @@ Against a running cluster:
   every pod wanted is ready, addresses are unique, the service answers 20 of 20, a lost node's
   pods are out of the service, and no node keeps a container or network namespace of a pod it
   no longer has. About four minutes.
+- `hack/grow-e2e.py KIB`: a control plane grown from one server to three with `kib promote`,
+  on four machines with systemd (containers) set up by `install.sh`, while pods run and a
+  client writes: the three servers' lists of every kind the same, the first server killed, a
+  new leader with every object and every acknowledged write, the pods' containers the same,
+  that server back, then taken out and joined again. Under two minutes ([ha.md](ha.md)).
 - `hack/pid1-e2e.sh`: an s6-overlay image (linuxserver/openssh-server) in a cluster
   of its own, in a user namespace too, and what a command that is PID 1 keeps:
   exit codes, log, terminal, signals, kib killed and back ([pid1.md](pid1.md)).
@@ -36,7 +42,9 @@ Against a running cluster:
   is renewed before its end. `hack/cluster.sh`'s nodes join with a key too, so the conformance
   suite and the Helm charts run on nodes held to what a node may do.
 - `hack/join-kind.sh`: a kib node joined to a kind cluster running Calico and
-  kube-proxy, as it would join a kubeadm one.
+  kube-proxy, as it would join a kubeadm one. It ends by checking that the node says a
+  version no newer than the API server's; `KIND_IMAGE=kindest/node:v1.35.0` runs it against
+  that Kubernetes.
 - `hack/compare.sh`: kib against k3s, k0s, MicroK8s, kubeadm and kind on Azure
   VMs ([compare.md](compare.md)).
 

@@ -27,8 +27,8 @@ enum Phase {
 }
 
 /// What the controllers remember of one pod.
-#[derive(Clone)]
-#[cfg_attr(test, derive(PartialEq, Debug))]
+#[derive(Clone, PartialEq)]
+#[cfg_attr(test, derive(Debug))]
 struct Pod {
     uid: Box<str>,
     node: Option<Box<str>>,
@@ -118,6 +118,9 @@ impl Pod {
         !self.deleting && self.phase != Phase::Done
     }
 }
+
+/// An event as the loop takes it from the store: its version, what it is, its key, its object.
+type Event = (u64, Kind, Arc<str>, crate::store::O);
 
 /// An event's object as the controllers take it in: a pod as their index keeps it, made
 /// from its text in the parallel part of a round; anything else whole.
@@ -217,6 +220,9 @@ pub struct Ctl {
     st: Arc<Store>,
     cursor: u64,
     pods: HashMap<Arc<str>, Pod>,
+    /// The pods the index has as the controllers wrote them, their events still to come: the
+    /// version of each. An event older than that is of a pod as it was before (`observe_a_pod`).
+    ahead: HashMap<Arc<str>, u64>,
     /// Owner uid to the keys of its dependents, of every kind; and the owners of what is not a pod.
     deps: HashMap<Box<str>, HashSet<Arc<str>>>,
     owners_of: HashMap<Arc<str>, Vec<String>>,
@@ -963,7 +969,7 @@ fn namespace_conditions(discovery: &[String], failures: &[String], remaining: &s
 
 impl Ctl {
     fn new(st: Arc<Store>) -> Ctl {
-        Ctl { st, next_node: 0, retry_unschedulable: false, crds: crd::Seen::default(), pods_by_ns: HashMap::new(), loose: HashMap::new(), nominated: HashSet::new(), quotas_by_ns: HashMap::new(), pdbs_by_ns: HashMap::new(), recheck: HashSet::new(), rs_by_ns: HashMap::new(), cursor: 0, pods: HashMap::new(), deps: HashMap::new(), owners_of: HashMap::new(), rs_by_uid: HashMap::new(), nodes: HashMap::new(),
+        Ctl { st, next_node: 0, retry_unschedulable: false, crds: crd::Seen::default(), pods_by_ns: HashMap::new(), loose: HashMap::new(), nominated: HashSet::new(), quotas_by_ns: HashMap::new(), pdbs_by_ns: HashMap::new(), recheck: HashSet::new(), rs_by_ns: HashMap::new(), cursor: 0, pods: HashMap::new(), ahead: HashMap::new(), deps: HashMap::new(), owners_of: HashMap::new(), rs_by_uid: HashMap::new(), nodes: HashMap::new(),
             services: HashMap::new(), slice_names: HashMap::new(), own_slices: HashMap::new(), pending: VecDeque::new(), queued: HashSet::new(), unschedulable: HashSet::new(), dirty_rs: HashSet::new(),
             dirty_deploy: HashSet::new(), dirty_svc: HashSet::new(), dirty_ns: HashSet::new(), dirty_ns_later: HashSet::new(), retry_ss: HashSet::new(),
             cfg_users: HashMap::new(), cfg_index: HashMap::new(), dirty_cfg: HashSet::new(), gc: heal::Gc::default(), vols: heal::Storage::default(), groups: HashMap::new(), job_backoff: HashMap::new() }
@@ -971,7 +977,7 @@ impl Ctl {
 
     /// The next events of the store, at most 20,000, after waiting for some when there is
     /// nothing else to do; `None` when the events moved on without us.
-    fn take(&mut self, wait: bool) -> Option<Vec<(Kind, Arc<str>, crate::store::O)>> {
+    fn take(&mut self, wait: bool) -> Option<Vec<Event>> {
         let mut g = self.st.lock();
         if wait && g.durable <= self.cursor && self.pending.is_empty() && self.dirty() == 0 {
             g = self.st.changed.wait_timeout(g, Duration::from_millis(500)).unwrap_or_else(|e| e.into_inner()).0;
@@ -979,18 +985,18 @@ impl Ctl {
         let evs = g.since(self.cursor)?;
         let mut out = Vec::new();
         for e in evs.take(20_000) {
-            out.push((e.kind, e.key.clone(), e.obj.clone()));
+            out.push((e.rv, e.kind, e.key.clone(), e.obj.clone()));
             self.cursor = e.rv;
         }
         Some(out)
     }
 
     /// Takes in a batch of events: read in parallel, observed in order.
-    fn digest(&mut self, evs: Vec<(Kind, Arc<str>, crate::store::O)>) {
-        let seen = par_map(&evs, |(_, k, o)| Seen::of(k, o));
-        for ((kind, k, _), v) in evs.into_iter().zip(seen) {
+    fn digest(&mut self, evs: Vec<Event>) {
+        let seen = par_map(&evs, |(_, _, k, o)| Seen::of(k, o));
+        for ((rv, kind, k, _), v) in evs.into_iter().zip(seen) {
             match v {
-                Seen::Pod(p) => self.observe_a_pod(kind, &k, p),
+                Seen::Pod(p) => self.observe_a_pod(rv, kind, &k, p),
                 Seen::Bare(uid) => self.observe_bare(kind, &k, &uid),
                 Seen::Other(v) => self.observe(kind, &k, &v),
             }
@@ -1063,6 +1069,7 @@ impl Ctl {
         };
         let read = |chunk: &[(Arc<str>, crate::store::O)]| util::par_map(chunk, |(k, o)| Seen::of(k, o));
         self.pods.clear();
+        self.ahead.clear();
         self.loose.clear();
         self.nominated.clear();
         self.deps.clear();
@@ -1085,7 +1092,7 @@ impl Ctl {
                 let v = match v {
                     Seen::Pod(p) => {
                         uids.insert(p.uid.to_string());
-                        self.observe_a_pod(Kind::Added, k, p);
+                        self.observe_a_pod(self.cursor, Kind::Added, k, p);
                         continue;
                     }
                     Seen::Bare(uid) => {
@@ -1147,14 +1154,36 @@ impl Ctl {
         }
     }
 
-    /// Takes in one change of a pod, read as the index keeps it.
-    fn observe_a_pod(&mut self, kind: Kind, k: &Arc<str>, p: Pod) {
+    /// Takes in one change of a pod, at version `rv`, read as the index keeps it.
+    fn observe_a_pod(&mut self, rv: u64, kind: Kind, k: &Arc<str>, p: Pod) {
         self.touch_namespace(k, true);
-        if kind == Kind::Deleted {
-            self.observe_pod(k, None);
-            self.collect(&p.uid);
-        } else {
-            self.observe_pod(k, Some(p));
+        let gone = (kind == Kind::Deleted).then(|| p.uid.clone());
+        // Events come once on disk, the controllers' own writes are in the index at once: on a
+        // slow disk, the creation of a pod comes after it was put on a node. Taken in then, it
+        // had the pod without a node again, and the room it takes there given to others.
+        let own = self.ahead.get(k).copied();
+        if own.map_or(true, |own| rv >= own) {
+            if own.is_some() {
+                self.ahead.remove(k);
+            }
+            self.observe_pod(k, if gone.is_some() { None } else { Some(p) });
+        }
+        if let Some(uid) = gone {
+            self.collect(&uid);
+        }
+    }
+
+    /// Takes in a pod as the controllers just wrote it, or read it from the store, before its
+    /// event comes: as it is in `v`, deleted if not `there`.
+    fn observe_own(&mut self, k: &Arc<str>, v: &Value, there: bool) {
+        self.mark_ahead(k, s(&v["metadata"]["resourceVersion"]).parse().unwrap_or(0));
+        self.observe_pod(k, there.then(|| Pod::of(v)));
+    }
+
+    /// The index has this pod as it is at version `rv`. (One already seen has no event to come.)
+    fn mark_ahead(&mut self, k: &Arc<str>, rv: u64) {
+        if rv > self.cursor {
+            self.ahead.insert(k.clone(), rv);
         }
     }
 
@@ -1173,7 +1202,7 @@ impl Ctl {
     /// Takes in one change of the store.
     fn observe(&mut self, kind: Kind, k: &Arc<str>, v: &Value) {
         if k.starts_with("pods/") {
-            return self.observe_a_pod(kind, k, Pod::of(v));
+            return self.observe_a_pod(self.cursor, kind, k, Pod::of(v));
         }
         let gone = kind == Kind::Deleted;
         if k.starts_with("resourcequotas/") {
@@ -2054,7 +2083,7 @@ impl Ctl {
         if let Ok((v, still)) = out {
             let ka: Arc<str> = Arc::from(k);
             if res.store() == "pods" {
-                self.observe_pod(&ka, still.then(|| Pod::of(&v)));
+                self.observe_own(&ka, &v, still);
             }
         }
         refused
@@ -2252,22 +2281,17 @@ impl Ctl {
                     let mut v = pod;
                     api::bound(&mut v, &node);
                     crate::telemetry::scheduled(util::epoch(s(&v["metadata"]["creationTimestamp"])));
-                    // Counted on its node at once, so the next pods of this round see it there.
-                    let old = self.pods.remove(&k);
-                    if let Some(old) = &old {
-                        self.account(old, -1);
-                    }
-                    // As the index would read it bound: only its node is new.
+                    // Counted on its node at once, so the next pods of this round see it there;
+                    // as the index would read it bound: only its node is new. What else changed
+                    // of it since its last event is taken in too, as that event is passed over.
+                    let same = self.pods.get(&k).is_some_and(|old| *old == p);
                     let p = Pod { node: Some(node.as_str().into()), ..p };
-                    self.account(&p, 1);
-                    // The indexes follow what the pod is seen as here, before its event says so.
-                    if old.as_ref().is_some_and(|old| old.owner.is_none() != p.owner.is_none()) {
-                        self.set_loose(&k, p.owner.is_none());
+                    if same {
+                        self.account(&p, 1);
+                        self.pods.insert(k.clone(), p);
+                    } else {
+                        self.observe_pod(&k, Some(p));
                     }
-                    if old.as_ref().map_or(true, |old| old.labels != p.labels) {
-                        self.touch_services(&k, old.as_ref().map(|old| &*old.labels), Some(&p.labels));
-                    }
-                    self.pods.insert(k.clone(), p);
                     writes.push((k, o, v));
                 }
                 None => {
@@ -2469,12 +2493,15 @@ impl Ctl {
             let mut back = Vec::new();
             for (k, o, r, (ns, ev)) in readies {
                 if all {
-                    g.put_ready(&k, r);
+                    let (now, rv) = g.put_ready(&k, r);
+                    if now.node.is_some() {
+                        self.mark_ahead(&k, rv);
+                    }
                     if let Err((_, e)) = api::create(&mut g, obj::res("events"), &ns, ev) {
                         debug!("scheduler: {k}: no event: {}", e["message"]);
                     }
                 } else if let Some(v) = g.value(&k) {
-                    back.push((k, Pod::of(&v)));
+                    back.push((k, v));
                 } else {
                     drop(o);
                 }
@@ -2484,9 +2511,9 @@ impl Ctl {
             if !all {
                 debug!("scheduler: a pod of a group changed meanwhile: the group waits for its next round");
             }
-            for (k, p) in back {
+            for (k, v) in back {
                 self.unschedulable.remove(&k);
-                self.observe_pod(&k, Some(p));
+                self.observe_own(&k, &v, true);
             }
             return;
         }
@@ -2497,9 +2524,13 @@ impl Ctl {
             let mut g = st.lock();
             for (k, o, r, (ns, ev)) in readies.by_ref().take(256) {
                 // A pod that changed meanwhile is left alone: its change comes back as an
-                // event, which queues it again if it still needs a node.
+                // event, which queues it again if it still needs a node. (Later than what
+                // `ahead` has of it, as it came after: it is taken in.)
                 if g.get(&k).map_or(false, |now| Arc::ptr_eq(now, &o)) {
-                    g.put_ready(&k, r);
+                    let (now, rv) = g.put_ready(&k, r);
+                    if now.node.is_some() {
+                        self.mark_ahead(&k, rv);
+                    }
                     if let Err((_, e)) = api::create(&mut g, obj::res("events"), &ns, ev) {
                         debug!("scheduler: {k}: no event: {}", e["message"]);
                     }
@@ -2588,7 +2619,7 @@ impl Ctl {
             }).collect()
         });
         for (pk, v) in updated {
-            self.observe_pod(&pk, Some(Pod::of(&v)));
+            self.observe_own(&pk, &v, true);
         }
     }
 
@@ -2644,7 +2675,7 @@ impl Ctl {
             debug!("{kind} {ns}/{name}: {} pods created, {} wanted", made.len(), want);
             let short = made.len() < n || active.len() + made.len() < want;
             for (pk, v) in made {
-                self.observe_pod(&pk, Some(Pod::of(&v)));
+                self.observe_own(&pk, &v, true);
             }
             if short && create_error.is_none() {
                 self.dirty_rs.insert(k.to_string()); // more to make than one pass makes
@@ -3515,6 +3546,7 @@ mod tests {
             settle(&c.st);
             let evs = c.take(false).expect("the events are all there");
             if evs.is_empty() && c.pending.is_empty() && c.dirty() == 0 {
+                assert!(c.ahead.is_empty(), "every event came: {:?}", c.ahead);
                 return t;
             }
             t.rounds += 1;
@@ -4118,7 +4150,7 @@ mod tests {
         c.reconcile();
         settle(&st);
         let evs = c.take(false).unwrap();
-        assert!(evs.iter().any(|(_, k, _)| k.starts_with("endpointslices/default/web-")));
+        assert!(evs.iter().any(|(_, _, k, _)| k.starts_with("endpointslices/default/web-")));
         c.digest(evs);
         assert!(c.dirty_svc.is_empty(), "{:?}", c.dirty_svc);
         pump(&mut c);
@@ -4155,6 +4187,275 @@ mod tests {
         pump(&mut c);
         let after = slices();
         assert_eq!((after.len(), &after[0].0, &after[0].1["endpoints"], &after[0].1["ports"]), (1, &sk, &before[0].1["endpoints"], &before[0].1["ports"]));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The events up to version `rv` taken in, and no more: what the loop gets of what is
+    /// written, its own writes among it, while a slow disk is only at that version.
+    fn digest_up_to(c: &mut Ctl, rv: u64) {
+        settle(&c.st);
+        let mut evs = c.take(false).expect("the events are all there");
+        evs.truncate(evs.len() - (c.cursor - rv) as usize);
+        c.cursor = rv;
+        c.digest(evs);
+    }
+
+    /// What did not fit is queued again, as the loop does every few seconds.
+    fn queue_unschedulable(c: &mut Ctl) {
+        for k in std::mem::take(&mut c.unschedulable) {
+            if c.queued.insert(k.clone()) {
+                c.pending.push_back(k);
+            }
+        }
+    }
+
+    fn small_node(name: &str, cpu: &str) -> Value {
+        json!({"metadata": {"name": name}, "status": {"allocatable": {"cpu": cpu, "memory": "8Gi", "pods": "110"},
+            "conditions": [{"type": "Ready", "status": "True", "lastHeartbeatTime": util::now()}]}})
+    }
+
+    fn replica_set(name: &str, replicas: usize, spec: Value) -> Value {
+        json!({"metadata": {"name": name}, "spec": {"replicas": replicas, "selector": {"matchLabels": {"app": name}},
+            "template": {"metadata": {"labels": {"app": name}}, "spec": spec}}})
+    }
+
+    /// Seen on servers with a slow disk: ten pods of 850m, a node of two CPUs, four of them put
+    /// there; five of 600m, a node of one, two of them there. The events of the pods' creation
+    /// came after their placement: the index had them without a node again, and their node free
+    /// for the round that followed.
+    #[test]
+    fn the_late_events_of_new_pods_do_not_free_the_node_they_were_put_on() {
+        for (cpu, request, replicas, fit, gang) in [("2", 850, 10, 2, false), ("2", 850, 10, 2, true), ("1", 600, 5, 1, false)] {
+            let case = format!("{replicas} pods of {request}m on {cpu} CPUs, gang {gang}");
+            let (st, dir) = bench_store();
+            let mut spec = json!({"containers": [{"name": "c", "image": "i", "resources": {"requests": {"cpu": format!("{request}m")}}}]});
+            if gang {
+                spec["schedulingGroup"] = json!({"podGroupName": "g"});
+            }
+            st.write_async(|g| {
+                api::create(g, obj::res("nodes"), "", small_node("n1", cpu)).unwrap();
+                api::create(g, obj::res("podgroups"), "default", json!({"metadata": {"name": "g"}, "spec": {"schedulingPolicy": {"gang": {"minCount": 2}}}})).unwrap();
+                api::create(g, obj::res("replicasets"), "default", replica_set("web", replicas, spec)).unwrap();
+            });
+            let bound = || st.lock().list("pods/default/").filter(|(_, o)| o.node.is_some()).count();
+            let mut c = Ctl::new(st.clone());
+            c.resync();
+            // Made, and placed in the next round, before any of their events is there.
+            c.reconcile();
+            let made = st.lock().rv;
+            c.schedule();
+            assert_eq!(bound(), fit, "{case}");
+            // Then the events of their creation, not yet those of their binding.
+            digest_up_to(&mut c, made);
+            queue_unschedulable(&mut c);
+            c.schedule();
+            assert_eq!(bound(), fit, "{case}");
+            // Everything there: nothing changes, and nothing is left to wait for.
+            pump(&mut c);
+            queue_unschedulable(&mut c);
+            pump(&mut c);
+            assert_eq!((bound(), c.nodes["n1"].pods, c.nodes["n1"].cpu), (fit, fit as u64, fit as u64 * request), "{case}");
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    /// A pod that changed while it was being placed is not written: the index takes it back
+    /// from its change, whichever events were still to come, and it is placed again.
+    #[test]
+    fn a_pod_that_changed_while_it_was_placed_is_placed_again() {
+        for whole in [false, true] {
+            let (st, dir) = bench_store();
+            st.write_async(|g| {
+                api::create(g, obj::res("nodes"), "", small_node("n1", "2")).unwrap();
+                api::create(g, obj::res("replicasets"), "default", replica_set("web", 2, json!({"containers": [{"name": "c", "image": "i", "resources": {"requests": {"cpu": "850m"}}}]}))).unwrap();
+            });
+            let mut c = Ctl::new(st.clone());
+            c.resync();
+            c.reconcile();
+            let made = st.lock().rv;
+            let cands: Vec<(Cand, Plan)> = c.pending.drain(..).map(|k| {
+                let o = st.get(&k).unwrap();
+                (Cand { p: Pod::of(&o.value()), pod: o.value(), k, o }, Plan::Search)
+            }).collect();
+            c.queued.clear();
+            let changed = cands[0].0.k.clone();
+            let mut writes = Vec::new();
+            c.settle(cands, &[], &mut writes);
+            assert_eq!(c.nodes["n1"].pods, 2);
+            st.write_async(|g| {
+                let mut p = g.value(&changed).unwrap();
+                p["metadata"]["annotations"] = json!({"a": "b"});
+                g.put(&changed, p);
+            });
+            c.commit(writes, whole);
+            let bound = || st.lock().list("pods/default/").filter(|(_, o)| o.node.is_some()).count();
+            assert_eq!(bound(), if whole { 0 } else { 1 });
+            // The creations' events alone first: whatever the index then says of the pod left
+            // out, the one that was bound is counted.
+            digest_up_to(&mut c, made);
+            assert!(c.nodes["n1"].pods >= bound() as u64);
+            pump(&mut c);
+            assert_eq!((bound(), c.nodes["n1"].pods, c.nodes["n1"].cpu), (2, 2, 1700), "whole {whole}");
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    /// A pod removed and made again under its name: the late event of the first one's deletion
+    /// does not take the second one out of the index, nor is the second taken for the first.
+    #[test]
+    fn a_pod_made_again_under_its_name_is_a_new_one() {
+        let (st, dir) = bench_store();
+        st.write_async(|g| {
+            let ss = json!({"metadata": {"name": "db"}, "spec": {"replicas": 1, "serviceName": "db", "selector": {"matchLabels": {"app": "db"}},
+                "template": {"metadata": {"labels": {"app": "db"}}, "spec": {"containers": [{"name": "c", "image": "i", "resources": {"requests": {"cpu": "850m"}}}]}}}});
+            api::create(g, obj::res("statefulsets"), "default", ss).unwrap();
+        });
+        let mut c = Ctl::new(st.clone());
+        c.resync();
+        pump(&mut c);
+        let k = "pods/default/db-0";
+        let uid = || s(&st.lock().value(k).unwrap()["metadata"]["uid"]).to_string();
+        let first = uid();
+        // By the controllers: gone (it had no node), then made again, before any event.
+        c.remove(k, &DelOpts::default());
+        let gone = st.lock().rv;
+        c.reconcile();
+        let second = uid();
+        assert_ne!(first, second);
+        digest_up_to(&mut c, gone);
+        assert_eq!(c.pods.get(k).map(|p| p.uid.to_string()), Some(second.clone()));
+        c.reconcile();
+        assert!(c.retry_ss.is_empty(), "its name was not free: it was there");
+        pump(&mut c);
+        assert_eq!((uid(), c.pods[k].uid.to_string()), (second.clone(), second));
+        // By another, once placed: the third waits for a node and gets one.
+        st.write_async(|g| api::create(g, obj::res("nodes"), "", small_node("n1", "1")).unwrap());
+        pump(&mut c);
+        queue_unschedulable(&mut c);
+        c.schedule();
+        assert_eq!(c.nodes["n1"].pods, 1);
+        st.write_async(|g| {
+            let mut p = g.value(k).unwrap();
+            g.del(k);
+            p["metadata"]["uid"] = json!("third");
+            p["spec"].as_object_mut().unwrap().remove("nodeName");
+            g.put(k, p);
+        });
+        pump(&mut c);
+        let p = st.lock().value(k).unwrap();
+        assert_eq!((s(&p["metadata"]["uid"]), s(&p["spec"]["nodeName"])), ("third", "n1"));
+        assert_eq!((&*c.pods[k].uid, c.nodes["n1"].pods), ("third", 1));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A pod given an owner just before it is placed, which the controllers learn as they
+    /// place it: it goes with that owner.
+    #[test]
+    fn what_changed_of_a_pod_before_it_was_placed_is_not_lost() {
+        let (st, dir) = bench_store();
+        st.write_async(|g| {
+            api::create(g, obj::res("configmaps"), "default", json!({"metadata": {"name": "owner"}})).unwrap();
+            api::create(g, obj::res("pods"), "default", json!({"metadata": {"name": "p"}, "spec": {"containers": [{"name": "c", "image": "i"}]}})).unwrap();
+        });
+        let mut c = Ctl::new(st.clone());
+        c.resync();
+        st.write_async(|g| {
+            api::create(g, obj::res("nodes"), "", small_node("n1", "2")).unwrap();
+        });
+        let there = st.lock().rv;
+        digest_up_to(&mut c, there);
+        st.write_async(|g| {
+            let uid = g.value("configmaps/default/owner").unwrap()["metadata"]["uid"].clone();
+            let mut p = g.value("pods/default/p").unwrap();
+            p["metadata"]["ownerReferences"] = json!([{"apiVersion": "v1", "kind": "ConfigMap", "name": "owner", "uid": uid}]);
+            g.put("pods/default/p", p);
+        });
+        c.schedule();
+        pump(&mut c);
+        assert_eq!(st.lock().value("pods/default/p").unwrap()["spec"]["nodeName"], "n1");
+        st.write_async(|g| drop(g.del("configmaps/default/owner")));
+        pump(&mut c);
+        assert!(st.lock().value("pods/default/p").is_none_or(|p| !p["metadata"]["deletionTimestamp"].is_null()));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A pod's node says it is ready.
+    fn make_ready(st: &Store, k: &str) {
+        st.write_async(|g| {
+            let mut p = g.value(k).unwrap();
+            p["status"]["phase"] = json!("Running");
+            p["status"]["conditions"].as_array_mut().unwrap().push(json!({"type": "Ready", "status": "True", "lastTransitionTime": util::now()}));
+            g.put(k, p);
+        });
+    }
+
+    /// The keys of the pods of that `app` label, but for those being deleted.
+    fn staying(st: &Store, app: &str) -> Vec<String> {
+        st.lock().list("pods/default/").map(|(k, o)| (k, o.value())).filter(|(_, p)| p["metadata"]["labels"]["app"] == app && p["metadata"]["deletionTimestamp"].is_null())
+            .map(|(k, _)| k.to_string()).collect()
+    }
+
+    /// One replica fewer: the newest pod goes. It became ready just before, which the
+    /// controllers learn after: it is still going, and no other goes in its place.
+    #[test]
+    fn a_late_event_of_a_pod_let_go_does_not_have_another_go() {
+        let (st, dir) = bench_store();
+        st.write_async(|g| {
+            api::create(g, obj::res("nodes"), "", small_node("n1", "2")).unwrap();
+            api::create(g, obj::res("replicasets"), "default", replica_set("web", 3, json!({"containers": [{"name": "c", "image": "i"}]}))).unwrap();
+        });
+        let mut c = Ctl::new(st.clone());
+        c.resync();
+        pump(&mut c);
+        let mut pods = staying(&st, "web");
+        let newest = pods.pop().unwrap();
+        st.write_async(|g| {
+            let mut p = g.value(&newest).unwrap();
+            p["metadata"]["creationTimestamp"] = json!(util::stamp(util::unix() + 60));
+            g.put(&newest, p);
+            let mut rs = g.value("replicasets/default/web").unwrap();
+            rs["spec"]["replicas"] = json!(2);
+            g.put("replicasets/default/web", rs);
+        });
+        let scaled = st.lock().rv;
+        digest_up_to(&mut c, scaled);
+        make_ready(&st, &newest);
+        let ready = st.lock().rv;
+        c.reconcile();
+        assert_eq!(staying(&st, "web"), pods);
+        digest_up_to(&mut c, ready);
+        c.reconcile();
+        assert_eq!(staying(&st, "web"), pods, "another was let go");
+        pump(&mut c);
+        assert_eq!(staying(&st, "web"), pods);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A pod alone, and a replica set of one that adopts it. The pod changed just before it was
+    /// adopted, which the controllers learn after: it is still the replica, and no other is made.
+    #[test]
+    fn a_late_event_of_a_pod_adopted_does_not_have_another_made() {
+        let (st, dir) = bench_store();
+        let spec = json!({"containers": [{"name": "c", "image": "i"}]});
+        st.write_async(|g| {
+            api::create(g, obj::res("nodes"), "", small_node("n1", "2")).unwrap();
+            api::create(g, obj::res("pods"), "default", json!({"metadata": {"name": "alone", "labels": {"app": "web"}}, "spec": spec})).unwrap();
+        });
+        let mut c = Ctl::new(st.clone());
+        c.resync();
+        pump(&mut c);
+        st.write_async(|g| api::create(g, obj::res("replicasets"), "default", replica_set("web", 1, spec)).unwrap());
+        let there = st.lock().rv;
+        digest_up_to(&mut c, there);
+        make_ready(&st, "pods/default/alone");
+        let ready = st.lock().rv;
+        c.reconcile();
+        assert_eq!(st.lock().value("pods/default/alone").unwrap()["metadata"]["ownerReferences"][0]["name"], "web");
+        digest_up_to(&mut c, ready);
+        c.reconcile();
+        assert_eq!(staying(&st, "web"), ["pods/default/alone"], "another was made");
+        pump(&mut c);
+        assert_eq!(staying(&st, "web"), ["pods/default/alone"]);
         let _ = std::fs::remove_dir_all(dir);
     }
 

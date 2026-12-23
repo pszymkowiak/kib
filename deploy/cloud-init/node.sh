@@ -18,22 +18,30 @@ ip=$(private_ip)
 secret_fetch ca-crt /etc/kib/ca.pem
 secret_fetch join-key /etc/kib/join-key
 
+# Not node-role.kubernetes.io/...: a node may not give itself a role.
+labels="kib.io/group=${KIB_CLUSTER}-nodes"
+if [ "$KIB_CLOUD" = azure ]; then
+  # Which machine this is, for the servers to delete its Node once it is gone (kib-azure-nodes).
+  labels="$labels,kib.io/azure-vm=$(retry curl -fsS -H Metadata:true "http://169.254.169.254/metadata/instance/compute/name?api-version=2021-02-01&format=text")"
+fi
+
 servers=""
 for s in ${KIB_SERVERS//,/ }; do
   servers="${servers:+$servers,}https://$s:6443"
 done
 {
   echo "server: \"$servers\""
+  echo "name: $KIB_NODE_NAME"
   echo "dir: /var/lib/kib"
   echo "join-key-file: /etc/kib/join-key"
   echo "ca-file: /etc/kib/ca.pem"
   echo "address: $ip"
   echo "cluster-cidr: ${KIB_POD_NETWORK}.0.0/16"
-  # Not node-role.kubernetes.io/...: a node may not give itself a role.
-  echo "labels: \"kib.io/group=${KIB_CLUSTER}-nodes\""
+  echo "labels: \"$labels\""
   if [ -n "${KIB_POD_CIDR:-}" ]; then
     echo "pod-cidr: $KIB_POD_CIDR"
   fi
+  echo "telemetry: $KIB_TELEMETRY"
   echo "log:"
   echo "  level: info"
   echo "  color: never"
@@ -70,7 +78,7 @@ set -uo pipefail
 # shellcheck source=/dev/null
 . /etc/kib/deploy.env
 [ -e /run/kib-drained ] && exit 0
-node=$(hostname)
+node=$KIB_NODE_NAME
 deadline=$(($(date +%s) + ${KIB_DRAIN_TIMEOUT:-90}))
 api() {
   local method=$1 path=$2 s

@@ -100,3 +100,13 @@ variable "pod_network" {
   type        = string
   default     = "10.90"
 }
+
+variable "telemetry" {
+  description = "off: kib sends no usage statistics (TELEMETRY.md)."
+  type        = string
+  default     = "on"
+  validation {
+    condition     = contains(["on", "off"], var.telemetry)
+    error_message = "telemetry is on or off."
+  }
+}

@@ -32,8 +32,10 @@
 //!   start.
 //! - `snap.N`: the state at index N: `KIBRSNP1 | meta_len u32 | meta JSON | data_len u64 |
 //!   data | fnv u64` (meta: index, term, voters, learners and the address book), written as
-//!   the hard state is; the newest is kept, older ones are removed once it is in place. A
-//!   new cluster's members start from `snap.0`, the bootstrap membership with no data.
+//!   the hard state is; the newest is kept, older ones are removed once it is in place. The
+//!   members of a set made of several servers at once start from `snap.0`, the bootstrap
+//!   membership with no data. A new set of one starts from `snap.1`, with what its state
+//!   machine already held: the servers joining it find entry 1 compacted, and are sent it.
 //! - `lock`: flock'd by the one node using the directory.
 //!
 //! For the state machine's side (the store):
@@ -82,8 +84,72 @@ pub trait StateMachine: Send + Sync + 'static {
     fn snapshot(&self) -> (u64, Vec<u8>);
     /// Replace the whole state with a snapshot's (`applied()` is then `index`).
     fn restore(&self, index: u64, data: &[u8]);
+    /// Whether the state holds changes the log did not make: from before it began, or made
+    /// beside it since. `snap`: the snapshot the log follows (None: the empty one at 0);
+    /// `first`, `last`: its first and last payloads. Asked once, at start.
+    fn unlogged(&self, _snap: Option<&[u8]>, _first: Option<&[u8]>, _last: Option<&[u8]>) -> bool {
+        false
+    }
     /// This node became leader or follower; `leader_id`, the leader as far as it knows.
     fn role_changed(&self, _leader: bool, _leader_id: Option<u64>) {}
+}
+
+/// The identity of a set (`SnapMeta::set`) made of several servers at once: each of them makes
+/// its own copy of the bootstrap, so it cannot be a drawn one. 0: not known (a set made by a kib
+/// before 0.5.68, a joining server not told yet); anything else is drawn when a set of one is
+/// made. Members of two known, different sets refuse each other's messages: without that, a
+/// server whose set is one follows the leader of any other set that has its address.
+const SET_OF_SEVERAL: u64 = 1;
+
+fn new_set() -> u64 {
+    u64::from_le_bytes(crate::util::random(8).try_into().unwrap_or([5; 8])).max(SET_OF_SEVERAL + 1)
+}
+
+/// What a member's files say, read without opening them for use.
+pub struct Peek {
+    /// The members, voters or not, as of the last entry of its log.
+    pub members: BTreeSet<u64>,
+    pub snap: Option<Vec<u8>>,
+    pub first: Option<Arc<Vec<u8>>>,
+    pub last: Option<Arc<Vec<u8>>>,
+}
+
+/// Whether `dir` (`Config::dir`) holds no member yet.
+pub fn is_new(dir: &Path) -> bool {
+    snap_files(&dir.join("raft")).is_empty()
+}
+
+/// The member `dir` (`Config::dir`) holds, if any.
+pub fn peek(dir: &Path) -> io::Result<Option<Peek>> {
+    let dir = dir.join("raft");
+    let Some((_, p)) = snap_files(&dir).pop() else { return Ok(None) };
+    let (snap, data) = read_snapshot(&p)?;
+    let buf = match fs::read(dir.join("log")) {
+        Ok(b) => b,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
+        Err(e) => return Err(e),
+    };
+    let recs: Vec<Rec> = parse_log(&buf).map_err(io::Error::other)?.0.into_iter().map(|(r, _)| r).filter(|r| r.meta.index > snap.index).collect();
+    let (first, last) = ends(recs.iter());
+    let (voters, learners) = members_at(&snap, recs.iter());
+    Ok(Some(Peek { members: &voters | &learners, snap: (snap.index > 0).then_some(data), first, last }))
+}
+
+/// The first and last payloads of the callers' among these entries.
+fn ends<'a>(recs: impl DoubleEndedIterator<Item = &'a Rec> + Clone) -> (Option<Arc<Vec<u8>>>, Option<Arc<Vec<u8>>>) {
+    let own = |r: &&Rec| r.meta.kind == EntryKind::Normal && !r.internal;
+    (recs.clone().find(own).map(|r| r.payload.clone()), recs.rev().find(own).map(|r| r.payload.clone()))
+}
+
+/// The voters and learners once these entries are applied to the snapshot's.
+fn members_at<'a>(snap: &SnapMeta, recs: impl Iterator<Item = &'a Rec>) -> (BTreeSet<u64>, BTreeSet<u64>) {
+    let (mut voters, mut learners) = (snap.voters.iter().copied().collect(), snap.learners.iter().copied().collect());
+    for r in recs {
+        if let EntryKind::Conf(cc) = r.meta.kind {
+            raft::apply_to_sets(&mut voters, &mut learners, cc);
+        }
+    }
+    (voters, learners)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -178,6 +244,8 @@ pub struct Node {
     shared: Arc<Shared>,
     /// Snapshots being received, by (sender, index): the bytes so far.
     chunks: Mutex<HashMap<(u64, u64), Vec<u8>>>,
+    /// When a refusal of this sender's messages was last logged (its batches come every 200 ms).
+    refused: Mutex<HashMap<u64, Instant>>,
     driver: Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -186,6 +254,8 @@ struct Shared {
     leader: Mutex<(Option<u64>, Option<String>)>,
     stopped: AtomicBool,
     applied: AtomicU64,
+    /// The identity of its set (`SnapMeta::set`).
+    set: AtomicU64,
 }
 
 impl Node {
@@ -198,19 +268,30 @@ impl Node {
             return Err(io::Error::other("ha: the id 0 is reserved"));
         }
         let ids: BTreeSet<u64> = cfg.peers.iter().map(|p| p.id).collect();
-        let bootstrap = SnapMeta {
+        let mut bootstrap = SnapMeta {
             index: 0,
             term: 0,
             voters: if cfg.join { ids.iter().copied().filter(|i| *i != cfg.id).collect() } else { ids.iter().copied().collect() },
             learners: if cfg.join { vec![cfg.id] } else { Vec::new() },
             addrs: cfg.peers.iter().map(|p| (p.id, p.addr.clone())).collect(),
+            set: if cfg.join { 0 } else { SET_OF_SEVERAL },
         };
         if !cfg.join && !ids.contains(&cfg.id) {
             return Err(io::Error::other("ha: a new cluster's peers must include this node"));
         }
-        let (mut st, snap_data) = Storage::open(&cfg.dir.join("raft"), bootstrap)?;
+        let mut held = Vec::new();
+        if is_new(&cfg.dir) && !cfg.join && (ids.len() == 1 || cfg.force_new) {
+            // A new set of one: what its state machine holds already (a single server's store)
+            // is its first snapshot, at index 1, which every server joining it is then sent.
+            held = sm.snapshot().1;
+            bootstrap = SnapMeta { index: 1, term: 1, voters: vec![cfg.id], learners: Vec::new(), set: new_set(), ..bootstrap };
+        }
+        let (mut st, mut snap_data) = Storage::open(&cfg.dir.join("raft"), bootstrap, held)?;
         if cfg.force_new {
-            force_alone(&mut st, cfg.id)?;
+            force_alone(&mut st, cfg.id, &snap_data)?;
+        }
+        if let Some(d) = keep_unlogged(&mut st, cfg.id, &*sm, &snap_data)? {
+            snap_data = d;
         }
         if st.snap.index > sm.applied() {
             sm.restore(st.snap.index, &snap_data);
@@ -233,12 +314,13 @@ impl Node {
         let log: Vec<EntryMeta> = st.ents.iter().map(|(r, _)| r.meta).collect();
         info!("raft {}: starting{} in term {}, voters {:?}, learners {:?}, a snapshot at {}, {} entries in the log", cfg.id, if cfg.join { " (joining)" } else { "" },
             st.hard.term, st.snap.voters, st.snap.learners, st.snap.index, log.len());
-        let r = Raft::new(cfg.id, st.snap.voters.clone(), st.snap.learners.clone(), st.hard, (st.snap.index, st.snap.term), log, rcfg);
+        let mut r = Raft::new(cfg.id, st.snap.voters.clone(), st.snap.learners.clone(), st.hard, (st.snap.index, st.snap.term), log, rcfg);
+        r.campaign_alone();
         let (tx, rx) = mpsc::sync_channel(1 << 16);
-        let shared = Arc::new(Shared { is_leader: AtomicBool::new(false), leader: Mutex::new((None, None)), stopped: AtomicBool::new(false), applied: AtomicU64::new(st.snap.index) });
+        let shared = Arc::new(Shared { is_leader: AtomicBool::new(false), leader: Mutex::new((None, None)), stopped: AtomicBool::new(false), applied: AtomicU64::new(st.snap.index), set: AtomicU64::new(st.snap.set) });
         let snap_cache = if st.snap.index > 0 { Some((st.snap.index, Arc::new(snap_data))) } else { None };
         let self_addr = addrs.get(&cfg.id).cloned().unwrap_or_default();
-        let link_ctx = Arc::new(LinkCtx { from: cfg.id, from_addr: self_addr, tls: cfg.tls.clone(), events: tx.clone(), chunk: cfg.snapshot_chunk.max(1) });
+        let link_ctx = Arc::new(LinkCtx { from: cfg.id, from_addr: self_addr, tls: cfg.tls.clone(), events: tx.clone(), chunk: cfg.snapshot_chunk.max(1), shared: shared.clone() });
         let applied = st.snap.index;
         let mut d = Driver {
             id: cfg.id,
@@ -257,6 +339,7 @@ impl Node {
             links: HashMap::new(),
             staged: HashMap::new(),
             recv_snaps: HashMap::new(),
+            recv_set: 0,
             snap_cache,
             applied,
             skip_upto,
@@ -276,7 +359,7 @@ impl Node {
             dropped: 0,
         };
         let h = std::thread::Builder::new().name(format!("ha-{}", cfg.id)).spawn(move || d.run())?;
-        Ok(Arc::new(Node { id: cfg.id, tx, shared, chunks: Mutex::new(HashMap::new()), driver: Mutex::new(Some(h)) }))
+        Ok(Arc::new(Node { id: cfg.id, tx, shared, chunks: Mutex::new(HashMap::new()), refused: Mutex::new(HashMap::new()), driver: Mutex::new(Some(h)) }))
     }
 
     pub fn id(&self) -> u64 {
@@ -410,7 +493,12 @@ impl Node {
                 if code == 503 || code == 409 {
                     debug!("raft {}: messages refused: {e}", self.id);
                 } else {
-                    warn!("raft {}: messages refused ({code}): {e}", self.id);
+                    let mut said = self.refused.lock().unwrap();
+                    let from = sender.unwrap_or(0);
+                    if said.get(&from).is_none_or(|t| t.elapsed() > Duration::from_secs(60)) {
+                        said.insert(from, Instant::now());
+                        warn!("raft {}: messages refused ({code}): {e}", self.id);
+                    }
                 }
                 (code, serde_json::to_vec(&json!({ "error": e })).unwrap_or_default())
             }
@@ -424,6 +512,11 @@ impl Node {
         }
         if env.to != self.id {
             return Err((400, format!("this is member {}, not {}", self.id, env.to)));
+        }
+        let set = self.shared.set.load(Ordering::Acquire);
+        if set != 0 && env.set != 0 && env.set != set {
+            return Err((403, format!("member {} at {} is of another control plane, with a state of its own: neither follows the other (a server joins this one \
+                with --raft-join and an empty state: docs/ha.md)", env.from, env.addr)));
         }
         let mut blobs = blobs.into_iter();
         let mut snap: Option<(u64, Arc<Vec<u8>>, BTreeMap<u64, String>)> = None;
@@ -447,7 +540,7 @@ impl Node {
             }
         }
         for m in env.msgs {
-            let mut inc = Incoming { m, blobs: Vec::new(), snap: None, from_addr: env.addr.clone() };
+            let mut inc = Incoming { m, blobs: Vec::new(), snap: None, from_addr: env.addr.clone(), set: env.set };
             match &inc.m.body {
                 Body::Append { entries, .. } => {
                     for e in entries.iter().filter(|e| e.kind == EntryKind::Normal) {
@@ -627,6 +720,9 @@ struct SnapMeta {
     learners: Vec<u64>,
     #[serde(default)]
     addrs: BTreeMap<u64, String>,
+    /// Which set it is a member of: `SET_OF_SEVERAL`.
+    #[serde(default)]
+    set: u64,
 }
 
 const REC_HEAD: usize = 12;
@@ -780,21 +876,19 @@ fn snap_files(dir: &Path) -> Vec<(u64, PathBuf)> {
 /// member may have been part of; what it has is the most there is now), and every other member
 /// is removed, by membership entries appended and committed here. It then elects itself, and
 /// self-repair (`--control-plane-size`) can grow the set again from candidate nodes. The other
-/// members must not come back with their old state: their ids are no longer members.
-fn force_alone(st: &mut Storage, id: u64) -> io::Result<()> {
-    let mut voters: BTreeSet<u64> = st.snap.voters.iter().copied().collect();
-    let mut learners: BTreeSet<u64> = st.snap.learners.iter().copied().collect();
-    for (r, _) in &st.ents {
-        if let EntryKind::Conf(cc) = r.meta.kind {
-            raft::apply_to_sets(&mut voters, &mut learners, cc);
-        }
-    }
+/// members must not come back with their old state: their ids are no longer members, and this is
+/// now another set, which refuses their messages. `data`: the snapshot's.
+fn force_alone(st: &mut Storage, id: u64, data: &[u8]) -> io::Result<()> {
+    let (voters, learners) = members_at(&st.snap, st.ents.iter().map(|(r, _)| r));
     let term = st.hard.term.max(st.ents.back().map_or(st.snap.term, |(r, _)| r.meta.term));
     let mut changes = Vec::new();
     if !voters.contains(&id) {
         changes.push(ConfChange::Promote(id));
     }
     changes.extend(voters.iter().chain(learners.iter()).filter(|x| **x != id).map(|x| ConfChange::Remove(*x)));
+    if !changes.is_empty() {
+        st.join_set(new_set(), data)?;
+    }
     let first = st.last() + 1;
     let recs: Vec<Rec> = changes.iter().enumerate().map(|(i, cc)| Rec {
         meta: EntryMeta { index: first + i as u64, term, kind: EntryKind::Conf(*cc) },
@@ -809,6 +903,35 @@ fn force_alone(st: &mut Storage, id: u64) -> io::Result<()> {
     Ok(())
 }
 
+/// A set of one whose state machine holds changes its log did not make: a single server's store
+/// put under Raft by a kib before 0.5.68 (its log began empty), or a server started for a while
+/// without Raft. A snapshot of all it holds is taken before anything else, so that the servers
+/// joining get it; its data. With other members it is too late for that (they may already
+/// differ): it is said, loudly.
+fn keep_unlogged(st: &mut Storage, id: u64, sm: &dyn StateMachine, snap: &[u8]) -> io::Result<Option<Vec<u8>>> {
+    let (first, last) = ends(st.ents.iter().map(|(r, _)| r));
+    if !sm.unlogged((st.snap.index > 0).then_some(snap), first.as_ref().map(|p| p.as_slice()), last.as_ref().map(|p| p.as_slice())) {
+        return Ok(None);
+    }
+    let (voters, learners) = members_at(&st.snap, st.ents.iter().map(|(r, _)| r));
+    if voters.iter().chain(learners.iter()).any(|v| *v != id) {
+        error!("raft {id}: a server of this control plane had objects its log never held (written before it was one of several, by a kib before 0.5.68, or without \
+            --raft-peers since): the servers may hold different ones. Compare them, keep the right one with --force-new-cluster, and let the others join again with an empty state (docs/ha.md)");
+        return Ok(None);
+    }
+    // All of it: its state is the only one there is. Entries it had not applied were never
+    // acknowledged, and may bear the versions of changes made since without them.
+    let index = st.last().max(1);
+    let term = st.ents.back().map_or(st.snap.term.max(1), |(r, _)| r.meta.term);
+    let data = sm.snapshot().1;
+    let set = if st.snap.set > SET_OF_SEVERAL { st.snap.set } else { new_set() };
+    let meta = SnapMeta { index, term, voters: vec![id], learners: Vec::new(), addrs: st.snap.addrs.clone(), set };
+    st.compact(meta, &data)?;
+    st.save_hard(HardState { term: st.hard.term.max(term), vote: st.hard.vote, commit: index })?;
+    warn!("raft {id}: the state held changes its log did not (written without Raft): a snapshot of all of it taken at {index}");
+    Ok(Some(data))
+}
+
 struct Storage {
     dir: PathBuf,
     log: File,
@@ -821,9 +944,9 @@ struct Storage {
 }
 
 impl Storage {
-    /// The storage in `dir`, created with `bootstrap` as its first snapshot if new; and the
-    /// latest snapshot's data.
-    fn open(dir: &Path, bootstrap: SnapMeta) -> io::Result<(Storage, Vec<u8>)> {
+    /// The storage in `dir`, created with `bootstrap` and `held` as its first snapshot if new;
+    /// and the latest snapshot's data.
+    fn open(dir: &Path, bootstrap: SnapMeta, held: Vec<u8>) -> io::Result<(Storage, Vec<u8>)> {
         use std::os::fd::AsRawFd;
         fs::create_dir_all(dir)?;
         let lock = OpenOptions::new().create(true).truncate(false).write(true).open(dir.join("lock"))?;
@@ -845,8 +968,8 @@ impl Storage {
         let (snap, data) = match snaps.last() {
             Some((_, p)) => read_snapshot(p)?,
             None => {
-                write_snapshot(dir, &bootstrap, &[])?;
-                (bootstrap, Vec::new())
+                write_snapshot(dir, &bootstrap, &held)?;
+                (bootstrap, held)
             }
         };
         for (i, p) in &snaps {
@@ -857,7 +980,7 @@ impl Storage {
         let hard = match fs::read(dir.join("hardstate")) {
             Ok(b) if b.len() == 32 && fnv(&b[..24]) == u64_at(&b, 24) => HardState { term: u64_at(&b, 0), vote: u64_at(&b, 8), commit: u64_at(&b, 16) },
             Ok(_) => return Err(io::Error::other(format!("{}: a damaged hard state", dir.display()))),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => HardState::default(),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => HardState { term: snap.term, vote: 0, commit: snap.index },
             Err(e) => return Err(e),
         };
         let path = dir.join("log");
@@ -992,6 +1115,14 @@ impl Storage {
         Ok(())
     }
 
+    /// The set it is a member of from now on, written beside its snapshot (`data`).
+    fn join_set(&mut self, set: u64, data: &[u8]) -> io::Result<()> {
+        let meta = SnapMeta { set, ..self.snap.clone() };
+        write_snapshot(&self.dir, &meta, data)?;
+        self.snap = meta;
+        Ok(())
+    }
+
     fn snapshot_data(&self) -> io::Result<Vec<u8>> {
         Ok(read_snapshot(&self.dir.join(format!("snap.{}", self.snap.index)))?.1)
     }
@@ -1012,6 +1143,9 @@ struct Envelope {
     msgs: Vec<Message>,
     #[serde(default)]
     chunk: Option<Chunk>,
+    /// The sender's set (`SnapMeta::set`).
+    #[serde(default)]
+    set: u64,
 }
 
 /// A piece of the snapshot at `index`; the last one (offset + its length = total) comes with
@@ -1085,6 +1219,13 @@ struct LinkCtx {
     tls: Option<ClientTls>,
     events: SyncSender<Event>,
     chunk: usize,
+    shared: Arc<Shared>,
+}
+
+impl LinkCtx {
+    fn set(&self) -> u64 {
+        self.shared.set.load(Ordering::Acquire)
+    }
 }
 
 struct Link {
@@ -1099,6 +1240,8 @@ struct LinkQ {
     stop: bool,
     dropped: u64,
     failures: u64,
+    /// A refusal by the peer (not of its set) was logged.
+    told: bool,
 }
 
 const LINK_QUEUE: usize = 8192;
@@ -1106,7 +1249,7 @@ const BATCH_BYTES: usize = 8 << 20;
 
 impl Link {
     fn start(to: u64, addr: String, ctx: Arc<LinkCtx>) -> Arc<Link> {
-        let l = Arc::new(Link { to, q: Mutex::new(LinkQ { out: VecDeque::new(), addr, stop: false, dropped: 0, failures: 0 }), cv: Condvar::new() });
+        let l = Arc::new(Link { to, q: Mutex::new(LinkQ { out: VecDeque::new(), addr, stop: false, dropped: 0, failures: 0, told: false }), cv: Condvar::new() });
         let l2 = l.clone();
         let from = ctx.from;
         if let Err(e) = std::thread::Builder::new().name(format!("ha-link-{to}")).spawn(move || l2.run(&ctx)) {
@@ -1175,6 +1318,9 @@ impl Link {
                     backoff = (backoff * 2).clamp(Duration::from_millis(20), Duration::from_secs(1));
                     let mut q = self.q.lock().unwrap();
                     q.failures += 1;
+                    if e.to_string().starts_with("403 ") && !std::mem::replace(&mut q.told, true) {
+                        warn!("raft {} -> {} at {addr}: refused: {e}", ctx.from, self.to);
+                    }
                     if q.failures == 1 || q.failures % 100 == 0 {
                         debug!("raft {} -> {} at {addr}: {e} ({} failures)", ctx.from, self.to, q.failures);
                     }
@@ -1203,7 +1349,7 @@ impl Link {
                 j += 1;
             }
             let part = &msgs[i..j];
-            let env = Envelope { from: ctx.from, to: self.to, addr: ctx.from_addr.clone(), msgs: part.iter().map(|(m, _)| m.clone()).collect(), chunk: None };
+            let env = Envelope { from: ctx.from, to: self.to, addr: ctx.from_addr.clone(), msgs: part.iter().map(|(m, _)| m.clone()).collect(), chunk: None, set: ctx.set() };
             let blobs: Vec<(Option<u8>, &[u8])> = part.iter().flat_map(|(_, b)| b.iter().map(|(int, p)| (Some(u8::from(*int)), p.as_slice()))).collect();
             post(conn, addr, ctx.tls.as_ref(), &encode_batch(&env, &blobs))?;
             i = j;
@@ -1222,7 +1368,7 @@ impl Link {
             let last = end == total;
             let chunk = Chunk { index, offset: off as u64, total: total as u64, addrs: if last { addrs.take().unwrap_or_default() } else { BTreeMap::new() } };
             let msgs = if last { m.take().into_iter().collect() } else { Vec::new() };
-            let env = Envelope { from: ctx.from, to: self.to, addr: ctx.from_addr.clone(), msgs, chunk: Some(chunk) };
+            let env = Envelope { from: ctx.from, to: self.to, addr: ctx.from_addr.clone(), msgs, chunk: Some(chunk), set: ctx.set() };
             post(conn, addr, ctx.tls.as_ref(), &encode_batch(&env, &[(None, &data[off..end])]))?;
             if last {
                 return Ok(());
@@ -1324,6 +1470,7 @@ struct Incoming {
     blobs: Vec<(bool, Arc<Vec<u8>>)>,
     snap: Option<(Arc<Vec<u8>>, BTreeMap<u64, String>)>,
     from_addr: String,
+    set: u64,
 }
 
 enum Event {
@@ -1388,6 +1535,8 @@ struct Driver {
     staged: HashMap<(u64, u64), (bool, Arc<Vec<u8>>)>,
     /// Snapshots received with an InstallSnapshot, by index, until installed.
     recv_snaps: HashMap<u64, (Arc<Vec<u8>>, BTreeMap<u64, String>)>,
+    /// The set of the leader this node follows, not yet on its disk (0: nothing to write).
+    recv_set: u64,
     snap_cache: Option<(u64, Arc<Vec<u8>>)>,
     /// The last index applied (every kind of entry), and the state machine's at start.
     applied: u64,
@@ -1537,7 +1686,12 @@ impl Driver {
             }
             _ => {}
         }
+        // A joining server learns which set it is in from the leader it follows.
+        let leads = matches!(inc.m.body, Body::Append { .. } | Body::Heartbeat { .. } | Body::InstallSnapshot { .. });
         self.raft.step(inc.m);
+        if leads && inc.set != 0 && self.st.snap.set == 0 && self.raft.leader() == Some(from) {
+            self.recv_set = inc.set;
+        }
     }
 
     /// Some(req) to retry it at the next tick.
@@ -1727,11 +1881,23 @@ impl Driver {
                     keep
                 });
                 info!("raft {}: voters {voters:?}, learners {learners:?}", self.id);
+                // On disk at once, not within the second the commit index alone may take: a
+                // leader that had missed two changes at its restart could elect itself with a
+                // majority of what the members were, beside one of what they are.
+                self.st.save_hard(self.raft.hard_state())?;
+                self.hard_dirty = false;
+                self.hard_at = Instant::now();
             }
             self.raft.advance();
         }
         // A snapshot the core did not take (its log already had that point) is not kept.
         self.recv_snaps.clear();
+        if self.recv_set != 0 && self.st.snap.set == 0 {
+            let data = self.st.snapshot_data()?;
+            self.st.join_set(self.recv_set, &data)?;
+            self.shared.set.store(self.recv_set, Ordering::Release);
+        }
+        self.recv_set = 0;
         Ok(())
     }
 
@@ -1778,8 +1944,9 @@ impl Driver {
         for (i, a) in &self.addrs {
             book.entry(*i).or_insert_with(|| a.clone());
         }
-        let sm = SnapMeta { index: meta.index, term: meta.term, voters: meta.voters, learners: meta.learners, addrs: book.clone() };
+        let sm = SnapMeta { index: meta.index, term: meta.term, voters: meta.voters, learners: meta.learners, addrs: book.clone(), set: if self.recv_set != 0 { self.recv_set } else { self.st.snap.set } };
         self.st.install(sm, &data)?;
+        self.shared.set.store(self.st.snap.set, Ordering::Release);
         self.sm.restore(meta.index, &data);
         self.addrs = book;
         self.applied = meta.index;
@@ -1912,7 +2079,7 @@ impl Driver {
             return Ok(());
         }
         let m = self.raft.snapshot_meta();
-        let meta = SnapMeta { index: m.index, term: m.term, voters: m.voters, learners: m.learners, addrs: self.addrs.clone() };
+        let meta = SnapMeta { index: m.index, term: m.term, voters: m.voters, learners: m.learners, addrs: self.addrs.clone(), set: self.st.snap.set };
         self.st.compact(meta, &data)?;
         self.snap_cache = Some((idx, Arc::new(data)));
         self.snapshots_taken += 1;
@@ -2041,7 +2208,7 @@ mod tests {
         }
         fn restore(&self, index: u64, data: &[u8]) {
             let mut s: KvState = serde_json::from_slice(data).unwrap();
-            assert_eq!(s.applied, index);
+            assert!(s.applied <= index);
             s.applied = index;
             *self.st.lock().unwrap() = s;
             self.restores.fetch_add(1, Ordering::Relaxed);
@@ -2325,7 +2492,7 @@ mod tests {
         // claimed sender is not the authenticated one.
         let f = (0..3).find(|k| *k != l).unwrap();
         let me = c.nodes[f].id;
-        let env = |to| Envelope { from: 2, to, addr: String::new(), msgs: Vec::new(), chunk: None };
+        let env = |to| Envelope { from: 2, to, addr: String::new(), msgs: Vec::new(), chunk: None, set: 0 };
         assert_eq!(c.node(f).handle(b"junk").0, 400);
         assert_eq!(c.node(f).handle(&encode_batch(&env(me + 10), &[])).0, 400);
         assert_eq!(c.node(f).handle_as(Some(3), &encode_batch(&env(me), &[])).0, 403);
@@ -2540,6 +2707,20 @@ mod tests {
         let seq = c.nodes[s].sm.seq();
         assert_eq!(&seq[..want.len()], &want[..]);
         assert_eq!(c.nodes[s].sm.get("after").as_deref(), Some("1"));
+        // The lost ones back with their old state, a majority of what the set was: it follows
+        // none of them.
+        let gone: Vec<usize> = (0..3).filter(|k| *k != s).collect();
+        for k in &gone {
+            c.restart(*k);
+        }
+        wait_for("the old members to elect", T, || gone.iter().any(|k| c.node(*k).is_leader()).then_some(()));
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(c.node(s).is_leader());
+        c.node(s).propose(b"still=1".to_vec(), T).unwrap();
+        for k in &gone {
+            assert!(c.nodes[*k].sm.get("still").is_none());
+            c.kill(*k);
+        }
         // Started again without the flag, it is still the cluster of one, with the same data.
         c.kill(s);
         c.restart(s);
@@ -2558,6 +2739,35 @@ mod tests {
         wait_for("member 4 to apply", T, || (c.node(3).applied() >= i).then_some(()));
         assert_eq!(c.nodes[3].sm.get("k19").as_deref(), Some("19"));
         assert_eq!(c.nodes[3].sm.get("two").as_deref(), Some("1"));
+    }
+
+    #[test]
+    fn two_sets_with_each_others_addresses_do_not_mix() {
+        // Servers 2 and 3 started as a set of three that names server 1, which is a set of its
+        // own (a single server grown, the others started as the first servers of a new one).
+        let mut c = Cluster::new(3, "mixed", None, 0);
+        c.leader(T);
+        c.kill(0);
+        let _ = fs::remove_dir_all(&c.nodes[0].dir);
+        let other = c.leader(T);
+        c.node(other).propose(b"theirs=1".to_vec(), T).unwrap();
+        c.nodes[0].sm = Arc::new(Kv::default());
+        c.nodes[0].sm.st.lock().unwrap().map.insert("mine".into(), "1".into());
+        let l = wait_for("the port to be free", T, || TcpListener::bind(&c.nodes[0].addr).ok());
+        let mut cfg = Config::new(1, vec![Peer { id: 1, addr: c.nodes[0].addr.clone() }], c.nodes[0].dir.clone());
+        cfg.tick = Duration::from_millis(10);
+        let n1 = Node::start(cfg, c.nodes[0].sm.clone()).unwrap();
+        c.nodes[0].server = Some(n1.serve(l, None).unwrap());
+        c.nodes[0].node = Some(n1.clone());
+        wait_for("server 1 to lead alone", T, || n1.is_leader().then_some(()));
+        // Their leader's messages reach it for a while, and change nothing.
+        wait_for("a refusal", T, || (!n1.refused.lock().unwrap().is_empty()).then_some(()));
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(n1.is_leader() && n1.status()["voters"] == json!([1]));
+        n1.propose(b"more=1".to_vec(), T).unwrap();
+        let sm = &c.nodes[0].sm;
+        assert_eq!((sm.get("mine").as_deref(), sm.get("more").as_deref(), sm.get("theirs")), (Some("1"), Some("1"), None));
+        assert!(c.nodes[other].sm.get("mine").is_none() && c.nodes[other].sm.get("more").is_none());
     }
 
     #[test]
@@ -2631,11 +2841,11 @@ mod tests {
     #[test]
     fn the_log_drops_a_torn_tail_refuses_damage_and_truncates_and_compacts() {
         let d = tmpdir("storage");
-        let boot = SnapMeta { index: 0, term: 0, voters: vec![1], learners: vec![], addrs: BTreeMap::new() };
+        let boot = SnapMeta { index: 0, term: 0, voters: vec![1], learners: vec![], addrs: BTreeMap::new(), set: 0 };
         let rec = |i: u64, t: u64, p: &str| Rec { meta: EntryMeta { index: i, term: t, kind: EntryKind::Normal }, internal: false, payload: Arc::new(p.as_bytes().to_vec()) };
         {
-            let (mut s, _) = Storage::open(&d, boot.clone()).unwrap();
-            assert!(Storage::open(&d, boot.clone()).is_err(), "locked");
+            let (mut s, _) = Storage::open(&d, boot.clone(), Vec::new()).unwrap();
+            assert!(Storage::open(&d, boot.clone(), Vec::new()).is_err(), "locked");
             s.append((1..=5).map(|i| rec(i, 1, "x")).collect()).unwrap();
             s.append(vec![Rec { meta: EntryMeta { index: 6, term: 2, kind: EntryKind::Conf(ConfChange::AddLearner(9)) }, internal: false, payload: Arc::new(Vec::new()) }]).unwrap();
             s.save_hard(HardState { term: 2, vote: 1, commit: 4 }).unwrap();
@@ -2650,7 +2860,7 @@ mod tests {
         b.extend_from_slice(&more[..more.len() - 3]);
         fs::write(&log, &b).unwrap();
         {
-            let (s, _) = Storage::open(&d, boot.clone()).unwrap();
+            let (s, _) = Storage::open(&d, boot.clone(), Vec::new()).unwrap();
             assert_eq!(s.last(), 5);
             assert_eq!(s.get(5).unwrap().payload.as_slice(), b"y");
             assert_eq!(s.get(5).unwrap().meta.term, 2);
@@ -2661,15 +2871,15 @@ mod tests {
         b.extend_from_slice(&[0u8; 100]);
         fs::write(&log, &b).unwrap();
         {
-            let (mut s, _) = Storage::open(&d, boot.clone()).unwrap();
+            let (mut s, _) = Storage::open(&d, boot.clone(), Vec::new()).unwrap();
             assert_eq!(s.last(), 5);
             // Compaction: a snapshot at 3, the log keeps 4 and 5.
-            let m = SnapMeta { index: 3, term: 1, voters: vec![1], learners: vec![], addrs: BTreeMap::from([(1, "a:1".to_string())]) };
+            let m = SnapMeta { index: 3, term: 1, voters: vec![1], learners: vec![], addrs: BTreeMap::from([(1, "a:1".to_string())]), set: 7 };
             s.compact(m.clone(), b"state at 3").unwrap();
             assert!(s.get(3).is_none() && s.get(4).is_some());
         }
         {
-            let (s, data) = Storage::open(&d, boot.clone()).unwrap();
+            let (s, data) = Storage::open(&d, boot.clone(), Vec::new()).unwrap();
             assert_eq!((s.snap.index, s.snap.addrs.get(&1).map(|s| s.as_str())), (3, Some("a:1")));
             assert_eq!(data, b"state at 3");
             assert_eq!(s.ents.iter().map(|(r, _)| r.meta.index).collect::<Vec<_>>(), vec![4, 5]);
@@ -2679,14 +2889,14 @@ mod tests {
         let mut b = fs::read(&log).unwrap();
         b[REC_HEAD + 20] ^= 0xff; // in the first of the two records
         fs::write(&log, &b).unwrap();
-        assert!(Storage::open(&d, boot.clone()).is_err());
+        assert!(Storage::open(&d, boot.clone(), Vec::new()).is_err());
         let _ = fs::remove_dir_all(&d);
     }
 
     #[test]
     fn a_batch_round_trips() {
         let m = Message { from: 1, term: 3, body: Body::Append { prev_index: 4, prev_term: 2, entries: vec![EntryMeta { index: 5, term: 3, kind: EntryKind::Normal }, EntryMeta { index: 6, term: 3, kind: EntryKind::Noop }], commit: 4 } };
-        let env = Envelope { from: 1, to: 2, addr: "h:1".into(), msgs: vec![m.clone()], chunk: None };
+        let env = Envelope { from: 1, to: 2, addr: "h:1".into(), msgs: vec![m.clone()], chunk: None, set: 9 };
         let b = encode_batch(&env, &[(Some(0), b"payload")]);
         let (e, blobs) = decode_batch(&b).unwrap();
         assert_eq!(e.msgs, vec![m]);

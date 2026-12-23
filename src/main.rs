@@ -42,6 +42,7 @@ mod ha;
 #[cfg(target_os = "linux")]
 mod heap;
 mod hpa;
+mod k8s;
 #[cfg(target_os = "linux")]
 mod init;
 mod join;
@@ -54,6 +55,8 @@ mod oci;
 #[cfg(target_os = "linux")]
 mod pid1;
 mod pki;
+#[cfg(target_os = "linux")]
+mod promote;
 mod proto;
 mod quota;
 mod raft;
@@ -86,7 +89,7 @@ mod yaml;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-const USAGE: &str = "usage: kib server|node|serve|cluster|tui|apply|convert [options]
+const USAGE: &str = "usage: kib server|node|serve|promote|cluster|tui|apply|convert [options]
 
 kib pull IMAGE...     images into the node's store (--dir) ahead of time; --manifests DIR
                       adds the images of the static pods there;
@@ -127,7 +130,9 @@ kib server            the control plane: API, store, scheduler, controllers
   --token-file FILE   require this bearer token on every request
   --raft-id N, --raft-peers 1=host:port,2=...  one of several servers sharing
                       the state by Raft; the leader runs the controllers
-  --raft-join         this server joins an existing set (as a learner first)
+  --raft-join         this server joins an existing set (as a learner first), with an
+                      empty state; a single server with objects first starts alone in
+                      --raft-peers, and those who join get them (`kib promote` does it all)
   --force-new-cluster  the majority lost for good: this server alone makes a new
                       set of one from its state (once, by hand; docs/ha.md)
   --control-plane-size N  self-repair: a member lost longer than --repair-after
@@ -213,6 +218,11 @@ kib token create [KEY]  a join key, printed: a machine joins with it as a node (
   --print-join-command  prints the command that joins a machine with it instead
 kib token list        the join keys there are, without their secrets
 kib token revoke ID...  takes join keys back (the nodes that joined stay)
+kib promote           this machine becomes one of several servers sharing the state: on the
+                      server there is first, then on two nodes, as root (docs/ha.md); pods go on
+  --address IP        where the other servers reach it (default: found)
+  --token-file FILE   the administrator's token (a server's /etc/kib/token; - reads it from the
+                      standard input), for a node that does not hold it
 
 kib telemetry off|on|show  the anonymous usage report kib sends once a day (on by default;
                       TELEMETRY.md lists every field). off stops it, at once and for good: for
@@ -365,6 +375,7 @@ fn server(a: &Args, dir: &std::path::Path) -> (Arc<store::Store>, String) {
             hpa::run(st.clone());
         }
         None => {
+            replica::check_alone(&st, &dir.join("raft-state")).unwrap_or_else(|e| die(e));
             ctl::start(st.clone(), lead);
             aggr::run(st.clone());
             hpa::run(st.clone());
@@ -538,8 +549,11 @@ fn config_flags(o: &serde_json::Map<String, serde_json::Value>, prefix: &str) ->
 /// What a server's usage report says of it: whether it is replicated (and over how many
 /// servers), serves TLS, and the cluster's sizes and features, read from the store.
 fn telemetry_server(a: &Args, st: &Arc<store::Store>) {
-    let peers = a.given("--raft-peers").map_or(0, |p| p.split(',').filter(|x| !x.trim().is_empty()).count());
-    telemetry::feature("ha_servers", serde_json::json!(peers.max(1)));
+    // The servers there are now, not those of --raft-peers: a set grows (`kib promote`).
+    telemetry::source("features", Box::new(|| {
+        let n = replica::node().map_or(1, |n| replica::voters(&n.status()).len().max(1));
+        serde_json::Map::from_iter([("ha_servers".to_string(), serde_json::json!(n))])
+    }));
     telemetry::feature("tls", serde_json::json!(a.has("--tls-cert")));
     let st = st.clone();
     telemetry::source("cluster", Box::new(move || {
@@ -746,6 +760,12 @@ fn main() {
         "update-guard" => update::guard(&a.0.get(1).cloned().unwrap_or_default()),
         #[cfg(not(target_os = "linux"))]
         "update" | "update-guard" => die("kib updates itself on Linux, where its servers and nodes run; here: brew upgrade kib".into()),
+        #[cfg(target_os = "linux")]
+        "promote" => {
+            if let Err(e) = promote::main(&a.0[1..]) {
+                die(e);
+            }
+        }
         "server" => {
             let (st, listen) = server(&a, &dir);
             telemetry::start("server", &dir, tel);
@@ -777,6 +797,10 @@ fn main() {
             }
             if !cfg.simulate {
                 update::start("node", a.0.clone(), vec![update::node_check()]);
+                // The servers the control plane has besides, or gets later.
+                if cfg.api.base.tls && !a.has("--kubeconfig") {
+                    replica::follow_servers(cfg.api.clone(), dir.clone());
+                }
             }
             if let Err(e) = node::run(cfg) {
                 die(e);
@@ -879,7 +903,7 @@ fn main() {
             }
         }
         #[cfg(not(target_os = "linux"))]
-        "node" | "pull" | "serve" => die(format!("{cmd} needs Linux: run it on a Linux host or VM")),
+        "node" | "pull" | "serve" | "promote" => die(format!("{cmd} needs Linux: run it on a Linux host or VM")),
         _ => {
             // The local clusters right after the first line: what to try first.
             let (head, rest) = USAGE.split_once("\n\n").unwrap_or((USAGE, ""));

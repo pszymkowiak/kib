@@ -6,7 +6,7 @@
 use crate::client::{self, Api, Conn};
 use crate::obj::{self, s};
 use crate::pki::SERVING_ANNOTATION;
-use crate::{rt, svc, util};
+use crate::{k8s, rt, svc, util};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
@@ -329,7 +329,7 @@ impl Cfg {
             "capacity": capacity, "allocatable": allocatable, "volumesInUse": crate::volumes::in_use(),
             "daemonEndpoints": {"kubeletEndpoint": {"Port": self.port}},
             "nodeInfo": {"architecture": match std::env::consts::ARCH { "x86_64" => "amd64", "aarch64" => "arm64", a => a }, "operatingSystem": "linux",
-                "kubeletVersion": concat!("v1.35.0-kib.", env!("CARGO_PKG_VERSION")), "kubeProxyVersion": concat!("v1.35.0-kib.", env!("CARGO_PKG_VERSION")),
+                "kubeletVersion": k8s::node_version(), "kubeProxyVersion": k8s::node_version(),
                 "containerRuntimeVersion": runtime_version, "kernelVersion": kernel, "osImage": os,
                 "machineID": read("/etc/machine-id"), "systemUUID": read("/sys/class/dmi/id/product_uuid"), "bootID": read("/proc/sys/kernel/random/boot_id")},
         })
@@ -451,8 +451,29 @@ fn disk_pressure(cond: &dyn Fn(&str, &str, &str, &str) -> Value, dir: &std::path
 /// kubelet's: the conditions others keep on the Node (NetworkUnavailable, a network plugin's)
 /// stay beside these.
 fn post_status(cfg: &Cfg, c: &mut Conn, runtime_version: &str, before: &Value) -> Result<Value, client::Failure> {
+    ask_version(cfg, c);
     let mut node = c.strategic_patch(&format!("/api/v1/nodes/{}/status", cfg.name), &json!({"status": cfg.status(runtime_version, before)}))?;
     Ok(node["status"]["conditions"].take())
+}
+
+/// Reads the API server's version before the node says its own, which is never newer (k8s.rs):
+/// with every whole status, so an upgrade of the control plane is followed within a minute. Each
+/// of its servers when there are several. Thousands of simulated nodes share one answer.
+fn ask_version(cfg: &Cfg, c: &mut Conn) {
+    if cfg.simulate && k8s::server_known() {
+        return;
+    }
+    let answers = if cfg.api.several() {
+        cfg.api.ask_each("/version")
+    } else {
+        // Not answering: nor will it take the status, which says so.
+        let answer = c.json("GET", "/version", None).map_err(|e| debug!("node {}: the API server's version: {e}", cfg.name));
+        vec![(cfg.api.origin(), answer.ok())]
+    };
+    if k8s::heard(&answers) {
+        let said: Vec<&str> = answers.iter().map(|(_, v)| v.as_ref().map_or("no answer", |v| s(&v["gitVersion"]))).collect();
+        info!("node {}: the API server is {}: this node says {}", cfg.name, said.join(", "), k8s::node_version());
+    }
 }
 
 /// The node's name: the one given, else the machine's; in lower case, as kubelet makes it. The
@@ -555,6 +576,8 @@ fn heartbeat(cfg: Arc<Cfg>, runtime_version: String) {
     let (mut lease_failing, mut status_failing): (Option<Instant>, Option<Instant>) = (None, None);
     // The Node's conditions, as the API last had them.
     let mut conditions = Value::Null;
+    // The server in use when the status was last posted.
+    let mut server = client::current();
     loop {
         let body = json!({"apiVersion": "coordination.k8s.io/v1", "kind": "Lease", "metadata": {"name": cfg.name, "namespace": "kube-node-lease"},
             "spec": {"holderIdentity": cfg.name, "leaseDurationSeconds": 40, "renewTime": util::now_micro()}});
@@ -590,7 +613,9 @@ fn heartbeat(cfg: Arc<Cfg>, runtime_version: String) {
             (false, None) => lease_failing = Some(Instant::now()),
             _ => {}
         }
-        if n % 6 == 0 {
+        // On another server, at once: it may be of an older version than what the node says.
+        if n % 6 == 0 || client::current() != server {
+            server = client::current();
             if conditions.is_null() {
                 conditions = c.json("GET", &format!("/api/v1/nodes/{}", cfg.name), None).map(|mut n| n["status"]["conditions"].take()).unwrap_or_default();
             }

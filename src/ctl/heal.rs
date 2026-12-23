@@ -117,8 +117,8 @@ impl Ctl {
     /// not ended (with a DisruptionTarget condition when given), in one write, as PodGC does.
     fn force_delete(&mut self, k: &Arc<str>, fail: bool, cond: Option<(&str, &str)>) -> bool {
         let kk = k.to_string();
-        let gone = self.st.clone().write_async(|g| {
-            let Some(mut v) = g.value(&kk) else { return true };
+        let (gone, rv) = self.st.clone().write_async(|g| {
+            let Some(mut v) = g.value(&kk) else { return (true, 0) };
             if fail && !matches!(s(&v["status"]["phase"]), "Succeeded" | "Failed") {
                 v["status"]["phase"] = json!("Failed");
                 if let Some((reason, message)) = cond {
@@ -130,16 +130,17 @@ impl Ctl {
                 g.put(&kk, v);
             }
             match api::delete(g, obj::res("pods"), &kk, &DelOpts { grace: Some(0), ..Default::default() }) {
-                Ok(_) => !g.contains(&kk),
-                Err((404, _)) => true,
+                Ok(_) => (!g.contains(&kk), g.rv),
+                Err((404, _)) => (true, 0),
                 Err((_, e)) => {
                     warn!("pod gc: {kk}: not deleted: {}", e["message"]);
-                    false
+                    (false, 0)
                 }
             }
         });
         if gone {
             self.gc.orphans.remove(k);
+            self.mark_ahead(k, rv);
             self.observe_pod(k, None);
         }
         gone

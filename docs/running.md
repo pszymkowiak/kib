@@ -56,6 +56,24 @@ Three (or five) servers share the state by Raft ([ha.md](ha.md)): one leads and
 runs the controllers and the scheduler, the others serve reads and pass writes
 on to it. A write is acknowledged once most servers have it on disk.
 
+A cluster that started with one server grows to three with its data, the pods running. Set up
+by `install.sh` with `KIB_TLS=self-signed` and joined by nodes ([install.md](install.md)):
+
+```sh
+sudo kib promote      # on the server, then on a node, then on another
+```
+
+It takes about a second on each. The server restarts with all its objects as the first of a
+set of one; each node gets a server that is sent all of them, then votes; the nodes learn of the new
+servers by themselves. Measured six times, under a client that writes without a pause: that client
+waited 0.19 s at most during the growth; the three servers' objects were the same, up to
+10,492 of them; no pod restarted; the first server then killed, another led within 2.0 s with every
+object and every write acknowledged. With two servers, the loss of either stops writes: go on to
+three. How it works, by hand without systemd, and taking a server out:
+[ha.md](ha.md#growing-from-one-server-to-several).
+
+Or all three from the start, by hand:
+
 ```sh
 # on each of kib-1, kib-2, kib-3 (same CA, token and service account key):
 kib serve --listen 0.0.0.0:6443 --tls-cert server.pem --tls-key server-key.pem --token-file token \

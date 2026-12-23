@@ -47,6 +47,8 @@ locals {
     KIB_CLOUD          = "azure"
     KIB_CLUSTER        = var.name
     KIB_VERSION        = var.kib_version
+    KIB_TELEMETRY      = var.telemetry
+    KIB_SERVER_PODS    = var.server_runs_pods ? "on" : "off"
     KIB_SHA256         = var.kib_sha256
     KIB_DOWNLOAD_URL   = var.kib_download_url
     KIB_POD_NETWORK    = var.pod_network
@@ -265,6 +267,13 @@ resource "azurerm_role_assignment" "routes" {
   principal_id         = each.value
 }
 
+# The servers see which machines exist, to delete the Nodes of those that are gone (kib-azure-nodes).
+resource "azurerm_role_assignment" "server_reads" {
+  scope                = azurerm_resource_group.main.id
+  role_definition_name = "Reader"
+  principal_id         = azurerm_user_assigned_identity.server.principal_id
+}
+
 # The control plane: fixed private addresses (the Raft members and the nodes name them).
 resource "azurerm_network_interface" "server" {
   count                 = var.servers
@@ -392,8 +401,9 @@ resource "azurerm_orchestrated_virtual_machine_scale_set" "nodes" {
     sku       = local.image.sku
     version   = local.image.version
   }
-  # A VM the scale set deletes gets a Terminate scheduled event first; kib-azure-events
-  # drains the node and acknowledges it (5 minutes at most).
+  # A VM the scale set deletes should get a Terminate scheduled event first, on which
+  # kib-azure-events drains the node and acknowledges it (5 minutes at most). None came in our
+  # tests (../../README.md): kib-azure-nodes, on the servers, does without.
   termination_notification {
     enabled = true
     timeout = "PT5M"
@@ -409,8 +419,33 @@ resource "azurerm_orchestrated_virtual_machine_scale_set" "nodes" {
   ]
 }
 
-# The scale set's own scaling, on its average CPU: kib has no cluster autoscaler (pending
-# pods do not add nodes).
+# Azure adds and removes the nodes, on a metric: kib has no cluster autoscaler (pending pods do
+# not add nodes). It adds one when any "Increase" rule holds, and removes one when all the
+# "Decrease" rules do. A group without a VM has no CPU to read: with nodes_min = 0 the server's
+# brings the first node ("ExactCount": up to 1, never down to it), the group's the next ones,
+# and both have to be low for a node to go, as its pods go back to what is left.
+#
+# A burstable size (Standard_B) out of credits is held at a fifth or so of its CPU: it would read
+# as idle when it is busiest. So its credits count too: none left adds a node as a busy CPU does,
+# and none goes before there are some again.
+locals {
+  from_zero = var.nodes_min == 0
+  watched = concat(
+    [{ of = azurerm_orchestrated_virtual_machine_scale_set.nodes.id, size = var.node_size, up = "ChangeCount" }],
+    local.from_zero ? [{ of = azurerm_linux_virtual_machine.server[0].id, size = var.server_size, up = "ExactCount" }] : [],
+  )
+  scaling = flatten([for w in local.watched : concat(
+    [
+      { of = w.of, direction = "Increase", type = w.up, metric = "Percentage CPU", operator = "GreaterThan", threshold = var.cpu_target },
+      { of = w.of, direction = "Decrease", type = "ChangeCount", metric = "Percentage CPU", operator = "LessThan", threshold = floor(var.cpu_target / 2) },
+    ],
+    startswith(w.size, "Standard_B") ? [
+      { of = w.of, direction = "Increase", type = w.up, metric = "CPU Credits Remaining", operator = "LessThan", threshold = 1 },
+      { of = w.of, direction = "Decrease", type = "ChangeCount", metric = "CPU Credits Remaining", operator = "GreaterThan", threshold = 2 },
+    ] : [],
+  )])
+}
+
 resource "azurerm_monitor_autoscale_setting" "nodes" {
   name                = "${var.name}-nodes"
   resource_group_name = azurerm_resource_group.main.name
@@ -419,45 +454,37 @@ resource "azurerm_monitor_autoscale_setting" "nodes" {
   profile {
     name = "cpu"
     capacity {
-      default = var.nodes_desired
+      # What Azure goes back up to when it cannot read a metric: an empty group has none.
+      default = local.from_zero ? 0 : var.nodes_desired
       minimum = var.nodes_min
       maximum = var.nodes_max
     }
-    rule {
-      metric_trigger {
-        metric_name        = "Percentage CPU"
-        metric_resource_id = azurerm_orchestrated_virtual_machine_scale_set.nodes.id
-        time_grain         = "PT1M"
-        statistic          = "Average"
-        time_window        = "PT5M"
-        time_aggregation   = "Average"
-        operator           = "GreaterThan"
-        threshold          = var.cpu_target
-      }
-      scale_action {
-        direction = "Increase"
-        type      = "ChangeCount"
-        value     = 1
-        cooldown  = "PT5M"
+    dynamic "rule" {
+      for_each = local.scaling
+      content {
+        metric_trigger {
+          metric_name        = rule.value.metric
+          metric_resource_id = rule.value.of
+          time_grain         = "PT1M"
+          statistic          = "Average"
+          time_window        = rule.value.direction == "Increase" ? "PT5M" : "PT10M"
+          time_aggregation   = "Average"
+          operator           = rule.value.operator
+          threshold          = rule.value.threshold
+        }
+        scale_action {
+          direction = rule.value.direction
+          type      = rule.value.type
+          value     = 1
+          cooldown  = rule.value.direction == "Increase" ? "PT5M" : "PT10M"
+        }
       }
     }
-    rule {
-      metric_trigger {
-        metric_name        = "Percentage CPU"
-        metric_resource_id = azurerm_orchestrated_virtual_machine_scale_set.nodes.id
-        time_grain         = "PT1M"
-        statistic          = "Average"
-        time_window        = "PT10M"
-        time_aggregation   = "Average"
-        operator           = "LessThan"
-        threshold          = floor(var.cpu_target / 2)
-      }
-      scale_action {
-        direction = "Decrease"
-        type      = "ChangeCount"
-        value     = 1
-        cooldown  = "PT10M"
-      }
+  }
+  lifecycle {
+    precondition {
+      condition     = !local.from_zero || (var.servers == 1 && var.server_runs_pods)
+      error_message = "nodes_min = 0 needs servers = 1 and server_runs_pods = true: else no VM runs the applications, and no single CPU says when to add one."
     }
   }
 }
