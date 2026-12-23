@@ -767,7 +767,7 @@ impl<'a> Need<'a> {
 /// 512): in a busy server a pod read or written whole costs the controllers' thread tens of
 /// microseconds, not the few it does alone, and a round under load is of some hundreds.
 fn par_map<T: Sync, U: Send>(items: &[T], f: impl Fn(&T) -> U + Sync) -> Vec<U> {
-    let threads = (items.len() / 32).min(std::thread::available_parallelism().map_or(1, |n| n.get())).min(8);
+    let threads = (items.len() / 32).min(util::threads_for(items.len(), 64));
     if items.len() >= 512 || threads < 2 {
         return util::par_map(items, f);
     }
@@ -780,7 +780,7 @@ fn par_map<T: Sync, U: Send>(items: &[T], f: impl Fn(&T) -> U + Sync) -> Vec<U> 
 
 /// `par_map` taking the items, for work that consumes them.
 fn par_map_into<T: Send, U: Send>(mut items: Vec<T>, f: impl Fn(T) -> U + Sync) -> Vec<U> {
-    let threads = (items.len() / 32).min(std::thread::available_parallelism().map_or(1, |n| n.get())).min(8);
+    let threads = (items.len() / 32).min(util::threads_for(items.len(), 64));
     if items.len() >= 512 || threads < 2 {
         return util::par_map_into(items, f);
     }
@@ -2191,7 +2191,7 @@ impl Ctl {
             let mut names: Vec<&String> = self.nodes.keys().collect();
             names.sort_unstable();
             // Threads only for a round worth them: starting them costs more than a few pods.
-            let t = if cands.len() >= 256 { std::thread::available_parallelism().map_or(1, |n| n.get()).clamp(1, 8) } else { 1 };
+            let t = util::threads_for(cands.len(), 256);
             // Each pod looks at kube-scheduler's share of the nodes, whichever thread it is on.
             let want = feasible_to_find(names.len()).max(1);
             let start = self.next_node;

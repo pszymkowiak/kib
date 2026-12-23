@@ -332,11 +332,17 @@ mod tests {
     }
 }
 
+/// How many threads share `n` pieces of work: 1 below `least`, else one per CPU, 8 at most. The
+/// CPUs are asked for only when there is work for them: it reads the cgroup's files each time.
+pub fn threads_for(n: usize, least: usize) -> usize {
+    if n < least { 1 } else { std::thread::available_parallelism().map_or(1, |n| n.get()).min(8) }
+}
+
 /// `f` over `items` on a few threads when there are many, in order: for the
 /// controllers' JSON work, which would otherwise run on their one thread.
 pub fn par_map<T: Sync, U: Send>(items: &[T], f: impl Fn(&T) -> U + Sync) -> Vec<U> {
-    let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(8);
-    if items.len() < 512 || threads < 2 {
+    let threads = threads_for(items.len(), 512);
+    if threads < 2 {
         return items.iter().map(f).collect();
     }
     let size = items.len().div_ceil(threads);
@@ -348,8 +354,8 @@ pub fn par_map<T: Sync, U: Send>(items: &[T], f: impl Fn(&T) -> U + Sync) -> Vec
 
 /// `par_map` taking the items, for work that consumes them.
 pub fn par_map_into<T: Send, U: Send>(mut items: Vec<T>, f: impl Fn(T) -> U + Sync) -> Vec<U> {
-    let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(8);
-    if items.len() < 512 || threads < 2 {
+    let threads = threads_for(items.len(), 512);
+    if threads < 2 {
         return items.into_iter().map(f).collect();
     }
     let size = items.len().div_ceil(threads);
