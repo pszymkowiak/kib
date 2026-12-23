@@ -66,8 +66,8 @@ pub fn use_cluster_dns(api: Api, given: Option<String>) {
 struct State {
     /// The zone this server is the authority for.
     domain: &'static str,
-    services: HashMap<String, Value>,
-    endpoints: HashMap<String, Value>,
+    services: HashMap<String, Arc<Value>>,
+    endpoints: HashMap<String, Arc<Value>>,
 }
 
 impl Default for State {
@@ -78,34 +78,54 @@ impl Default for State {
 
 type Shared = Arc<Mutex<State>>;
 
-pub fn run(api: Api, gateway: String) {
-    let st: Shared = Arc::default();
-    for (path, endpoints) in [("/api/v1/services", false), ("/api/v1/endpoints", true)] {
-        let (a, st, gw) = (api.clone(), st.clone(), gateway.clone());
-        std::thread::spawn(move || {
-            let apply = |g: &mut State, ty: &str, v: Value| {
-                let k = format!("{}/{}", s(&v["metadata"]["namespace"]), s(&v["metadata"]["name"]));
-                let map = if endpoints { &mut g.endpoints } else { &mut g.services };
-                if ty == "DELETED" { map.remove(&k); } else { map.insert(k, v); }
-            };
-            follow(&a, path, |items| {
-                let mut g = st.lock().unwrap_or_else(|e| e.into_inner());
-                if endpoints { g.endpoints.clear() } else { g.services.clear() }
-                for (_, v) in items {
-                    apply(&mut g, "ADDED", v);
-                }
-                if !endpoints {
-                    redirect(&g, &gw);
-                }
-            }, |ty, _, v| {
-                let mut g = st.lock().unwrap_or_else(|e| e.into_inner());
-                apply(&mut g, ty, v);
-                if !endpoints {
-                    redirect(&g, &gw);
-                }
-            });
-        });
+/// What the DNS answers from, kept by the one watch of the Services and Endpoints (svc::run).
+pub struct Names {
+    st: Shared,
+    gateway: String,
+}
+
+impl Names {
+    pub fn new(gateway: String) -> Names {
+        Names { st: Arc::default(), gateway }
     }
+
+    /// Watches them itself, on a node whose service proxy is not kib's.
+    pub fn follow(self: Arc<Names>, api: &Api) {
+        use crate::svc::{key, Also};
+        for (path, endpoints) in [("/api/v1/services", false), ("/api/v1/endpoints", true)] {
+            let (api, names) = (api.clone(), self.clone());
+            std::thread::spawn(move || follow(&api, path, |items| {
+                names.listed(endpoints, &items.into_iter().map(|(_, v)| (key(&v), Arc::new(v))).collect())
+            }, |ty, _, v| names.changed(endpoints, ty, &key(&v), &Arc::new(v))));
+        }
+    }
+}
+
+impl crate::svc::Also for Names {
+    fn listed(&self, endpoints: bool, all: &HashMap<String, Arc<Value>>) {
+        let mut g = self.st.lock().unwrap_or_else(|e| e.into_inner());
+        *(if endpoints { &mut g.endpoints } else { &mut g.services }) = all.clone();
+        if !endpoints {
+            redirect(&g, &self.gateway);
+        }
+    }
+
+    fn changed(&self, endpoints: bool, ty: &str, key: &str, v: &Arc<Value>) {
+        let mut g = self.st.lock().unwrap_or_else(|e| e.into_inner());
+        let map = if endpoints { &mut g.endpoints } else { &mut g.services };
+        if ty == "DELETED" {
+            map.remove(key);
+        } else {
+            map.insert(key.to_string(), v.clone());
+        }
+        if !endpoints {
+            redirect(&g, &self.gateway);
+        }
+    }
+}
+
+pub fn run(names: &Names) {
+    let (st, gateway) = (&names.st, &names.gateway);
     let addr: SocketAddr = match format!("{gateway}:53").parse() {
         Ok(a) => a,
         Err(e) => return error!("dns: {gateway}: {e}"),
@@ -580,15 +600,40 @@ mod tests {
 
     fn state() -> State {
         let mut g = State::default();
-        g.services.insert("default/web".into(), json!({"metadata": {"name": "web", "namespace": "default"}, "spec": {"clusterIP": "10.96.0.20", "ports": [{"name": "http", "port": 80, "protocol": "TCP"}]}}));
-        g.services.insert("db/pg".into(), json!({"metadata": {"name": "pg", "namespace": "db"}, "spec": {"clusterIP": "None", "ports": [{"name": "sql", "port": 5432}]}}));
-        g.services.insert("default/ext".into(), json!({"spec": {"type": "ExternalName", "externalName": "example.com"}}));
-        g.endpoints.insert("db/pg".into(), json!({"subsets": [{"addresses": [{"ip": "10.90.1.5", "hostname": "pg-0"}, {"ip": "10.90.2.7"}], "ports": [{"name": "sql", "port": 5432}]}]}));
+        g.services.insert("default/web".into(), json!({"metadata": {"name": "web", "namespace": "default"}, "spec": {"clusterIP": "10.96.0.20", "ports": [{"name": "http", "port": 80, "protocol": "TCP"}]}}).into());
+        g.services.insert("db/pg".into(), json!({"metadata": {"name": "pg", "namespace": "db"}, "spec": {"clusterIP": "None", "ports": [{"name": "sql", "port": 5432}]}}).into());
+        g.services.insert("default/ext".into(), json!({"spec": {"type": "ExternalName", "externalName": "example.com"}}).into());
+        g.endpoints.insert("db/pg".into(), json!({"subsets": [{"addresses": [{"ip": "10.90.1.5", "hostname": "pg-0"}, {"ip": "10.90.2.7"}], "ports": [{"name": "sql", "port": 5432}]}]}).into());
         g
     }
 
     fn ancount(r: &[u8]) -> u16 { u16::from_be_bytes([r[6], r[7]]) }
     fn rcode(r: &[u8]) -> u8 { r[3] & 0x0f }
+
+    /// Told by the services' watch: a whole list replaces what was known, a change adds or removes.
+    #[test]
+    fn what_the_services_watch_says_is_answered() {
+        use crate::svc::Also;
+        let names = Names::new("10.90.0.1".into());
+        let known = |name: &str| answer(&query(name, A), &names.st.lock().unwrap()).map(|r| (rcode(&r), ancount(&r)));
+        let (web, pg) = ("web.default.svc.cluster.local", "pg.db.svc.cluster.local");
+        assert_eq!(known(web), Some((3, 0)));
+        let g = state();
+        names.listed(false, &g.services);
+        names.listed(true, &g.endpoints);
+        assert_eq!((known(web), known(pg)), (Some((0, 1)), Some((0, 2))));
+        names.changed(false, "DELETED", "default/web", &g.services["default/web"]);
+        assert_eq!(known(web), Some((3, 0)));
+        names.changed(false, "ADDED", "default/web", &g.services["default/web"]);
+        names.changed(true, "MODIFIED", "db/pg", &Arc::new(json!({"subsets": [{"addresses": [{"ip": "10.90.1.5"}]}]})));
+        assert_eq!((known(web), known(pg)), (Some((0, 1)), Some((0, 1))));
+        // In a cluster of another domain too, which a new list does not change.
+        names.st.lock().unwrap().domain = "k8s.corp";
+        names.listed(false, &g.services);
+        assert_eq!((known("web.default.svc.k8s.corp"), known(web)), (Some((0, 1)), None));
+        names.listed(false, &HashMap::new());
+        assert_eq!(known("web.default.svc.k8s.corp"), Some((3, 0)));
+    }
 
     #[test]
     fn names() {

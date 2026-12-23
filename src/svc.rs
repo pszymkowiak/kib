@@ -62,8 +62,8 @@ impl Proxy {
 
 #[derive(Default)]
 struct State {
-    services: HashMap<String, Value>,
-    endpoints: HashMap<String, Value>,
+    services: HashMap<String, Arc<Value>>,
+    endpoints: HashMap<String, Arc<Value>>,
     /// EndpointSlices by their service (namespace/service-name), then by slice name.
     slices: HashMap<String, HashMap<String, Value>>,
     /// Keyed by service key and port name or number.
@@ -73,21 +73,36 @@ struct State {
     hooked: Option<Instant>,
 }
 
-pub fn run(api: Api, gateway: String) {
+/// Another who needs the Services and the Endpoints, told of each change (DELETED or not) and of
+/// each whole list: one watch, and one copy, for both.
+pub trait Also: Send + Sync {
+    fn listed(&self, endpoints: bool, all: &HashMap<String, Arc<Value>>);
+    fn changed(&self, endpoints: bool, ty: &str, key: &str, v: &Arc<Value>);
+}
+
+pub fn run(api: Api, gateway: String, also: Option<Arc<dyn Also>>) {
     let st = Arc::new(Mutex::new(State::default()));
     let (a, s1) = (api.clone(), st.clone());
-    let gw = gateway.clone();
+    let (gw, also1) = (gateway.clone(), also.clone());
     std::thread::spawn(move || {
         follow(&a, "/api/v1/endpoints", |items| {
+            let all = items.into_iter().map(|(_, v)| (key(&v), Arc::new(v))).collect();
+            if let Some(also) = &also1 {
+                also.listed(true, &all);
+            }
             let mut g = s1.lock().unwrap_or_else(|e| e.into_inner());
-            g.endpoints = items.into_iter().map(|(_, v)| (key(&v), v)).collect();
+            g.endpoints = all;
             sync(&mut g, &gw);
         }, |ty, _, v| {
+            let (k, v) = (key(&v), Arc::new(v));
+            if let Some(also) = &also1 {
+                also.changed(true, ty, &k, &v);
+            }
             let mut g = s1.lock().unwrap_or_else(|e| e.into_inner());
             if ty == "DELETED" {
-                g.endpoints.remove(&key(&v));
+                g.endpoints.remove(&k);
             } else {
-                g.endpoints.insert(key(&v), v);
+                g.endpoints.insert(k, v);
             }
             sync(&mut g, &gw);
         });
@@ -117,21 +132,29 @@ pub fn run(api: Api, gateway: String) {
         });
     });
     follow(&api, "/api/v1/services", |items| {
+        let all = items.into_iter().map(|(_, v)| (key(&v), Arc::new(v))).collect();
+        if let Some(also) = &also {
+            also.listed(false, &all);
+        }
         let mut g = st.lock().unwrap_or_else(|e| e.into_inner());
-        g.services = items.into_iter().map(|(_, v)| (key(&v), v)).collect();
+        g.services = all;
         sync(&mut g, &gateway);
     }, |ty, _, v| {
+        let (k, v) = (key(&v), Arc::new(v));
+        if let Some(also) = &also {
+            also.changed(false, ty, &k, &v);
+        }
         let mut g = st.lock().unwrap_or_else(|e| e.into_inner());
         if ty == "DELETED" {
-            g.services.remove(&key(&v));
+            g.services.remove(&k);
         } else {
-            g.services.insert(key(&v), v);
+            g.services.insert(k, v);
         }
         sync(&mut g, &gateway);
     });
 }
 
-fn key(v: &Value) -> String {
+pub fn key(v: &Value) -> String {
     format!("{}/{}", s(&v["metadata"]["namespace"]), s(&v["metadata"]["name"]))
 }
 
@@ -203,7 +226,7 @@ fn sync(g: &mut State, gateway: &str) {
             // The service's EndpointSlices, else (none yet) its Endpoints.
             let be = match g.slices.get(k).filter(|m| !m.is_empty()) {
                 Some(m) => slice_backends(m, p, all.len() == 1),
-                None => backends(g.endpoints.get(k), p, all.len() == 1),
+                None => backends(g.endpoints.get(k).map(|e| &**e), p, all.len() == 1),
             };
             want.insert((k.clone(), id), (be, node_port, cip.clone(), p["port"].as_u64().unwrap_or(0) as u16, udp, affinity));
         }

@@ -983,16 +983,17 @@ pub fn run(cfg: Cfg) -> Result<(), String> {
             let (api, name) = (cfg.api.clone(), cfg.name.clone());
             std::thread::spawn(move || crate::volumes::watch(api, name));
         }
-        if cfg.proxy {
-            let api = cfg.api.clone();
-            let gateway = net.gateway();
-            std::thread::spawn(move || svc::run(api, gateway));
+        let names = own_dns.then(|| Arc::new(crate::dns::Names::new(net.gateway())));
+        match names.clone() {
+            Some(names) => drop(std::thread::spawn(move || crate::dns::run(&names))),
+            None => crate::dns::use_cluster_dns(cfg.api.clone(), cfg.cluster_dns.clone()),
         }
-        if own_dns {
+        // The service proxy, whose watch of the Services and Endpoints is the DNS's too.
+        if cfg.proxy {
             let (api, gateway) = (cfg.api.clone(), net.gateway());
-            std::thread::spawn(move || crate::dns::run(api, gateway));
-        } else {
-            crate::dns::use_cluster_dns(cfg.api.clone(), cfg.cluster_dns.clone());
+            std::thread::spawn(move || svc::run(api, gateway, names.map(|n| n as Arc<dyn svc::Also>)));
+        } else if let Some(names) = names {
+            names.follow(&cfg.api);
         }
         // Routes to the other nodes' pods: kib's network's own; the CNI plugins route theirs.
         if cfg.cni.is_none() {

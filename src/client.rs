@@ -549,9 +549,9 @@ impl From<io::Error> for Failure {
 /// Connections nobody uses now, the one used last at the end.
 static KEPT: Mutex<Vec<(Conn, Instant)>> = Mutex::new(Vec::new());
 
-/// How long a connection is kept without use: something on the way may drop it without a word, and
-/// each has a thread of the server's to itself.
-const KEEP: Duration = Duration::from_secs(30);
+/// How long a connection is kept without use: each has a thread of the server's to itself, and
+/// something on the way may drop it without a word. A node's heartbeat, every ten seconds, keeps one.
+const KEEP: Duration = Duration::from_secs(15);
 
 /// A connection taken for a moment, then left to the others.
 pub struct Lent(Option<Conn>);
