@@ -125,4 +125,5 @@ A node (`kib node`) says the version of the API server it joins when that is old
 1.37, since a kubelet must not be newer than its API server
 ([version skew policy](https://kubernetes.io/releases/version-skew-policy/)): `v1.35.0-kib.<version>`
 in a 1.35 cluster, read again every minute, so it follows the control plane's upgrades.
+Of several kib servers sharing the state, which update one after the other, the oldest counts.
 Beside a newer one it says 1.37: a kubelet may be up to three minor versions behind.

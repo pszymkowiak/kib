@@ -8,9 +8,12 @@
 //! A node says no more than its API server: a kubelet must not be newer than its kube-apiserver
 //! (<https://kubernetes.io/releases/version-skew-policy/>), and kib's nodes join clusters of other
 //! versions, kubeadm's and those of an older kib. So it asks /version before it posts its status,
-//! and says the older of the two; what it says follows the API server's upgrades.
+//! and says the older of the two; what it says follows the API server's upgrades. Of several
+//! servers sharing the state, updated one after the other, the oldest counts, as that policy has
+//! it: the node may be on any of them the next second.
 use serde_json::Value;
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+use std::sync::Mutex;
 
 /// The release whose conformance suite kib passes: `v1.37.3`.
 const SUITE: &str = include_str!("../hack/conformance-version");
@@ -30,8 +33,10 @@ const fn suite_minor(v: &[u8]) -> u32 {
     minor
 }
 
-/// The minor of this node's API server, as its /version last said; 0 while not known.
+/// The minor of this node's API server, the oldest if there are several; 0 while not known.
 static SERVER: AtomicU32 = AtomicU32::new(0);
+/// The minor of each server, by its origin, as its /version last said.
+static SERVERS: Mutex<Vec<(String, u32)>> = Mutex::new(Vec::new());
 
 fn git(minor: u32) -> String {
     format!("v1.{minor}.0-kib.{}", env!("CARGO_PKG_VERSION"))
@@ -61,9 +66,19 @@ pub fn server_known() -> bool {
     SERVER.load(Relaxed) != 0
 }
 
-/// Takes note of the API server's /version; true when it is not the one known.
-pub fn heard(version: &Value) -> bool {
-    minor_of(version).is_some_and(|m| SERVER.swap(m, Relaxed) != m)
+/// Takes note of what each API server answers to /version (None: nothing); true when the oldest
+/// is not of the minor known.
+pub fn heard(answers: &[(String, Option<Value>)]) -> bool {
+    let mut known = SERVERS.lock().unwrap_or_else(|e| e.into_inner());
+    *known = noted(&known, answers);
+    known.iter().map(|(_, m)| *m).min().is_some_and(|m| SERVER.swap(m, Relaxed) != m)
+}
+
+/// Each server's minor: what it answers, else what it last said (it may come back as it was). One
+/// that is not among those asked is no longer a server, and is forgotten.
+fn noted(known: &[(String, u32)], answers: &[(String, Option<Value>)]) -> Vec<(String, u32)> {
+    let last = |at: &str| known.iter().find(|(k, _)| k == at).map(|(_, m)| *m);
+    answers.iter().filter_map(|(at, v)| Some((at.clone(), v.as_ref().and_then(minor_of).or_else(|| last(at))?))).collect()
 }
 
 /// The minor of a /version answer, by its gitVersion (`v1.35.4`, `v1.36.2-gke.100`,
@@ -95,6 +110,29 @@ mod tests {
         }
         // Not known yet: its own.
         assert_eq!(beside(0), MINOR);
+    }
+
+    /// Servers updated one after the other: the oldest counts, whichever the node is on.
+    #[test]
+    fn of_several_servers_the_oldest_counts() {
+        let v = |minor: u32| Some(json!({"major": "1", "minor": minor.to_string(), "gitVersion": git(minor)}));
+        let round = |known: &[(String, u32)], a: &[(&str, Option<Value>)]| {
+            let now = noted(known, &a.iter().map(|(at, v)| (at.to_string(), v.clone())).collect::<Vec<_>>());
+            let oldest = now.iter().map(|(_, m)| *m).min();
+            (now, oldest)
+        };
+        let (k, m) = round(&[], &[("a", v(37)), ("b", v(35)), ("c", v(35))]);
+        assert_eq!(m, Some(35), "on a, which says 1.37, with two servers of 1.35");
+        let (k, m) = round(&k, &[("a", None), ("b", v(37)), ("c", None)]);
+        assert_eq!(m, Some(35), "c is down, and was 1.35");
+        let (k, m) = round(&k, &[("a", v(37)), ("b", v(37)), ("c", v(37))]);
+        assert_eq!(m, Some(37), "all updated");
+        let (k, m) = round(&k, &[("a", v(37)), ("b", v(36)), ("c", None)]);
+        assert_eq!(m, Some(36), "b went back to its former version");
+        let (k, m) = round(&k, &[("a", v(37)), ("c", v(37))]);
+        assert_eq!((k.len(), m), (2, Some(37)), "b was taken out");
+        assert_eq!(round(&[], &[("a", None)]).1, None, "nothing known yet");
+        assert_eq!(round(&k, &[("a", Some(json!({"gitVersion": "main"}))), ("c", None)]).1, Some(37), "an odd answer is no answer");
     }
 
     /// Every place that says a version says this one. The documentation too: another release in
