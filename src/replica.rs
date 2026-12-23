@@ -329,7 +329,7 @@ fn leading() -> Result<&'static Arc<crate::ha::Node>, Refused> {
 /// A server joins, reached by the others at `addr` (POST /raft/v1/members): a learner at once,
 /// a voter once it has caught up. The answer is what it starts with: its id, the members, and
 /// what the servers of a control plane share (the CA and its key, the service accounts' key,
-/// the networks). Asked again by one that did not get to start, the same id.
+/// the networks, the settings whoever leads must have). Asked again by one that did not get to start, the same id.
 pub fn join(addr: &str) -> Result<Value, Refused> {
     static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let n = leading()?;
@@ -365,7 +365,7 @@ pub fn join(addr: &str) -> Result<Value, Refused> {
     });
     let net = crate::api::net();
     Ok(json!({"id": id, "peers": peers_with(&status, id, addr), "ca": ca, "caKey": ca_key, "serviceAccountKey": crate::util::b64(sa),
-        "podNetwork": net.pods, "serviceNetwork": net.services}))
+        "podNetwork": net.pods, "serviceNetwork": net.services, "claimsDir": crate::ctl::claims_dir()}))
 }
 
 /// Takes a member out (DELETE /raft/v1/members/N): a server gone for good, or no longer wanted.

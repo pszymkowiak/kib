@@ -244,6 +244,12 @@ fn server_config(etc: &Path, dir: &str, ca: &str, token_file: &str, port: u16, j
         ("token-file", token_file.to_string()), ("root-ca-file", ca.to_string()), ("ca-file", ca.to_string()), ("cluster-signing-cert-file", ca.to_string()),
         ("cluster-signing-key-file", p("ca-key.pem")), ("pod-network", format!("\"{}\"", t("podNetwork"))), ("service-network", format!("\"{}\"", t("serviceNetwork"))),
         ("raft-id", joined["id"].to_string()), ("raft-peers", format!("\"{}\"", t("peers"))), ("raft-join", "true".into())];
+    // Those the control plane has and its default is not.
+    for (k, from) in [("claims-dir", "claimsDir")] {
+        if let Some(v) = joined[from].as_str().filter(|v| !v.is_empty()) {
+            set.push((k, format!("\"{v}\"")));
+        }
+    }
     for k in ["telemetry", "auto-update", "update-channel", "update-url", "update-token-file"] {
         match &node[k] {
             Value::Null => {}
@@ -361,13 +367,13 @@ mod tests {
 
     #[test]
     fn a_nodes_server_has_the_control_planes_settings_and_the_machines_choices() {
-        let joined = json!({"id": 3, "peers": "1=10.0.0.1:6443,2=10.0.0.2:6443,3=10.0.0.3:6443", "podNetwork": "10.90", "serviceNetwork": "10.96"});
+        let joined = json!({"id": 3, "peers": "1=10.0.0.1:6443,2=10.0.0.2:6443,3=10.0.0.3:6443", "podNetwork": "10.90", "serviceNetwork": "10.96", "claimsDir": "/data/claims"});
         let node = toon::parse("server: https://10.0.0.1:6443\ntelemetry: off\nauto-update: false\nupdate-channel: patch\n").unwrap();
         let text = server_config(Path::new("/etc/kib"), "/var/lib/kib", "/etc/kib/ca.pem", "/etc/kib/token", 6443, &joined, &node);
         let v = toon::parse(&text).unwrap_or_else(|e| panic!("{e}\n{text}"));
         let want = [("listen", "0.0.0.0:6443"), ("dir", "/var/lib/kib"), ("tls-cert", "/etc/kib/server.pem"), ("token-file", "/etc/kib/token"), ("root-ca-file", "/etc/kib/ca.pem"),
             ("cluster-signing-key-file", "/etc/kib/ca-key.pem"), ("raft-peers", "1=10.0.0.1:6443,2=10.0.0.2:6443,3=10.0.0.3:6443"), ("telemetry", "off"), ("update-channel", "patch"),
-            ("pod-network", "10.90"), ("service-network", "10.96")];
+            ("pod-network", "10.90"), ("service-network", "10.96"), ("claims-dir", "/data/claims")];
         for (k, w) in want {
             assert_eq!(v[k], w, "{k} in\n{text}");
         }

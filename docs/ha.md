@@ -170,7 +170,7 @@ echo '{"addr": "HOST2:6443"}' | kubectl create --raw /raft/v1/members -f -
 ```
 
 answers with its `id`, the `peers` and what it needs to share with them (`ca`, `caKey`,
-`serviceAccountKey` in base64, `podNetwork`, `serviceNetwork`); it is started within 10 minutes, on an empty state
+`serviceAccountKey` in base64, `podNetwork`, `serviceNetwork`, and `claimsDir` if set); it is started within 10 minutes, on an empty state
 directory, with `--raft-id ID --raft-peers PEERS --raft-join`. Since the answer holds the
 cluster's keys, only the administrator's token or a client certificate of `system:masters`
 gets it, whatever RBAC allows.

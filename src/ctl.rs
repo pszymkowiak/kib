@@ -304,8 +304,45 @@ pub fn set_root_ca(pem: String) {
     let _ = ROOT_CA.set(pem);
 }
 
+/// `--claims-dir`: where the nodes keep the volumes of the `standard` class made from now on.
+static CLAIMS_DIR: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+pub fn set_claims_dir(dir: &str) -> Result<(), String> {
+    let d = dir.trim_end_matches('/');
+    if !d.starts_with('/') || d.split('/').any(|c| c == "..") {
+        return Err(format!("{dir}: an absolute path expected, without '..', other than /"));
+    }
+    let _ = CLAIMS_DIR.set(d.to_string());
+    Ok(())
+}
+
+pub fn claims_dir() -> Option<&'static str> {
+    CLAIMS_DIR.get().map(String::as_str)
+}
+
+/// The class's parameter that says so: a node finds in it where a claim not bound yet will be.
+pub const CLAIMS_PARAM: &str = "claims-dir";
+
+/// The `standard` class says where its volumes go (`dir`), or nothing: in each node's `--dir`.
+fn claims_in(st: &Store, dir: Option<&str>) {
+    let k = key("storageclasses", "", "standard");
+    let done = st.write(|g| {
+        let Some(mut sc) = g.value(&k).filter(|c| c["provisioner"] == "kib.io/local" && c["parameters"][CLAIMS_PARAM].as_str() != dir) else { return };
+        match dir {
+            Some(d) => sc["parameters"][CLAIMS_PARAM] = json!(d),
+            None => drop(sc["parameters"].as_object_mut().and_then(|p| p.remove(CLAIMS_PARAM))),
+        }
+        g.put(&k, sc);
+        info!("storage class standard: volumes made from now on are in {} of their node", dir.unwrap_or("the --dir"));
+    });
+    if let Err(e) = done {
+        warn!("storage class standard: its {CLAIMS_PARAM} not on disk: {e}");
+    }
+}
+
 pub fn start(st: Arc<Store>, advertise: Option<(String, u16)>) {
     bootstrap(&st, advertise);
+    claims_in(&st, claims_dir());
     info!("controllers: starting");
     let st2 = st.clone();
     let spawned = std::thread::Builder::new().name("controllers".into()).spawn(move || loop {
@@ -1702,9 +1739,12 @@ impl Ctl {
         self.st.clone().write_async(|g| {
             let pvk = key("persistentvolumes", "", &pv_name);
             if !g.contains(&pvk) {
+                // Said in the volume, once for all: another --claims-dir later moves none.
+                let class = g.value(&key("storageclasses", "", "standard")).unwrap_or_default();
+                let dir = class["parameters"][CLAIMS_PARAM].as_str().unwrap_or("/var/lib/kib/claims");
                 let pv = json!({"metadata": {"name": pv_name, "annotations": {"pv.kubernetes.io/provisioned-by": "kib.io/local"}},
                     "spec": {"capacity": {"storage": if size.is_null() { json!("1Gi") } else { size }}, "accessModes": modes, "persistentVolumeReclaimPolicy": "Delete",
-                        "storageClassName": v["spec"]["storageClassName"], "local": {"path": format!("/var/lib/kib/claims/{ns}/{name}")},
+                        "storageClassName": v["spec"]["storageClassName"], "local": {"path": format!("{dir}/{ns}/{name}")},
                         "claimRef": {"apiVersion": "v1", "kind": "PersistentVolumeClaim", "namespace": ns, "name": name, "uid": uid},
                         "nodeAffinity": {"required": {"nodeSelectorTerms": [{"matchExpressions": [{"key": "kubernetes.io/os", "operator": "In", "values": ["linux"]}]}]}}}});
                 match api::create(g, obj::res("persistentvolumes"), "", pv) {
@@ -5003,6 +5043,38 @@ mod tests {
         assert!(c.dirty_cfg.is_empty());
         assert_eq!(c.cfg_index.get("configmaps/default/conf").map(|s| s.len()), Some(3));
         assert!(!c.cfg_index.contains_key("configmaps/default/other"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn volumes_go_where_claims_dir_said_when_they_were_made() {
+        let (st, dir) = bench_store();
+        let mut c = Ctl::new(st.clone());
+        c.resync();
+        let mut path = |name: &str| {
+            let claim = json!({"metadata": {"name": name}, "spec": {"accessModes": ["ReadWriteOnce"], "resources": {"requests": {"storage": "1Gi"}}}});
+            st.write_async(|g| drop(api::create(g, obj::res("persistentvolumeclaims"), "default", claim).unwrap()));
+            pump(&mut c);
+            let volume = st.get(&format!("persistentvolumeclaims/default/{name}")).unwrap().value()["spec"]["volumeName"].clone();
+            st.get(&key("persistentvolumes", "", s(&volume))).unwrap().value()["spec"]["local"]["path"].clone()
+        };
+        let class = || st.get(&key("storageclasses", "", "standard")).unwrap().value();
+        // Not set: as ever, and nothing written in the class.
+        claims_in(&st, None);
+        assert_eq!(path("a"), "/var/lib/kib/claims/default/a");
+        assert!(class()["parameters"].is_null());
+        // Set: the class says it to the nodes, the volumes made since are there; those before stay.
+        claims_in(&st, Some("/data/claims"));
+        assert_eq!(class()["parameters"][CLAIMS_PARAM], "/data/claims");
+        assert_eq!(path("b"), "/data/claims/default/b");
+        let first = st.get("persistentvolumeclaims/default/a").unwrap().value()["spec"]["volumeName"].clone();
+        assert_eq!(st.get(&key("persistentvolumes", "", s(&first))).unwrap().value()["spec"]["local"]["path"], "/var/lib/kib/claims/default/a");
+        // Taken back.
+        claims_in(&st, None);
+        assert_eq!(path("c"), "/var/lib/kib/claims/default/c");
+        for bad in ["data", "", "/", "/data/../etc"] {
+            assert!(set_claims_dir(bad).is_err(), "{bad:?}");
+        }
         let _ = std::fs::remove_dir_all(dir);
     }
 

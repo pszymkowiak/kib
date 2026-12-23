@@ -69,9 +69,13 @@ pub fn claim(get: &Get, pod: &Value, v: &Value) -> Result<Source, String> {
     // at once); any other waits to be bound, as kubelet waits, never an empty directory in place
     // of the volume (a pod given its node by nodeName reaches a node before its claim is bound).
     if pv_name.is_empty() || pvc["status"]["phase"] != "Bound" {
-        if class_provisioner(get, &pvc).as_deref() == Some("kib.io/local") {
+        if let Some(class) = class_of(get, &pvc).filter(|c| c["provisioner"] == "kib.io/local") {
             debug!("claim {ns}/{name}: not bound yet, kib's local storage");
-            return Ok(Source::Kib);
+            // Where its volume will say it is.
+            return match class["parameters"][crate::ctl::CLAIMS_PARAM].as_str() {
+                Some(dir) => local_claim(&format!("{dir}/{ns}/{name}")),
+                None => Ok(Source::Kib),
+            };
         }
         debug!("claim {ns}/{name}: waits to be bound");
         return Err(format!("persistentvolumeclaim \"{name}\" is not bound"));
@@ -79,7 +83,7 @@ pub fn claim(get: &Get, pod: &Value, v: &Value) -> Result<Source, String> {
     let pv = get(&format!("/api/v1/persistentvolumes/{}", crate::client::q(pv_name)))?.ok_or_else(|| format!("persistentvolume \"{pv_name}\" not found"))?;
     let spec = &pv["spec"];
     if pv["metadata"]["annotations"]["pv.kubernetes.io/provisioned-by"] == "kib.io/local" {
-        return Ok(Source::Kib);
+        return local_claim(s(&spec["local"]["path"]));
     }
     let read_only = v["persistentVolumeClaim"]["readOnly"] == true;
     if spec["hostPath"].is_object() {
@@ -120,6 +124,31 @@ pub fn claim(get: &Get, pod: &Value, v: &Value) -> Result<Source, String> {
     Err(format!("persistentvolume \"{pv_name}\": {kind} volumes are not supported by kib"))
 }
 
+/// kib's own storage, by the path its volume says. With the server's `--claims-dir` that is
+/// where it is: made here in a directory the node has, never beside a disk that is not mounted.
+/// Without it every volume says /var/lib/kib/claims, whatever the `--dir` of its node: it is in
+/// the node's own directory, wherever that is.
+fn local_claim(path: &str) -> Result<Source, String> {
+    let p = Path::new(path);
+    let plain = p.is_absolute() && !path.split('/').any(|c| c == "..");
+    let (Some(ns), Some(base)) = (p.parent(), p.ancestors().nth(2)) else { return Ok(Source::Kib) };
+    if !plain || p.starts_with("/var/lib/kib/claims") {
+        return Ok(Source::Kib);
+    }
+    if !base.is_dir() {
+        return Err(format!("{} does not exist on this node: the server's --claims-dir puts this volume there", base.display()));
+    }
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    let made = |d: &Path, mode: u32| match fs::DirBuilder::new().mode(mode).create(d) {
+        // The mode whatever the umask; that of one already there is its pods' business.
+        Ok(()) => fs::set_permissions(d, fs::Permissions::from_mode(mode)),
+        Err(_) if d.is_dir() => Ok(()),
+        Err(e) => Err(e),
+    };
+    made(ns, 0o700).and_then(|()| made(p, 0o777)).map_err(|e| format!("{path}: {e}"))?;
+    Ok(Source::Path(p.to_path_buf()))
+}
+
 /// A pod's volume as the claim it stands for: an ephemeral one is the claim made for it,
 /// `<pod>-<volume>`; any other is as it is.
 pub fn as_claim<'a>(pod: &Value, v: &'a Value) -> std::borrow::Cow<'a, Value> {
@@ -158,17 +187,16 @@ pub fn inline(pod: &Value, v: &Value) -> Result<PathBuf, String> {
     Err(format!("volume \"{name}\": {kind} volumes are not supported by kib"))
 }
 
-/// The provisioner of a claim's StorageClass: the one it names, else the default one; none for
+/// A claim's StorageClass: the one it names, else the default one; none for
 /// a claim asking for no class (""), or where the node may not read the classes (a kubelet's
 /// account may not): the claim then waits to be bound, as any other's.
-fn class_provisioner(get: &Get, pvc: &Value) -> Option<String> {
-    let class = match &pvc["spec"]["storageClassName"] {
-        Value::String(c) if c.is_empty() => return None,
-        Value::String(c) => get(&format!("/apis/storage.k8s.io/v1/storageclasses/{}", crate::client::q(c))).ok()??,
+fn class_of(get: &Get, pvc: &Value) -> Option<Value> {
+    match &pvc["spec"]["storageClassName"] {
+        Value::String(c) if c.is_empty() => None,
+        Value::String(c) => get(&format!("/apis/storage.k8s.io/v1/storageclasses/{}", crate::client::q(c))).ok()?,
         _ => get("/apis/storage.k8s.io/v1/storageclasses").ok()??["items"].as_array()?.iter()
-            .find(|c| c["metadata"]["annotations"]["storageclass.kubernetes.io/is-default-class"] == "true")?.clone(),
-    };
-    class["provisioner"].as_str().map(String::from)
+            .find(|c| c["metadata"]["annotations"]["storageclass.kubernetes.io/is-default-class"] == "true").cloned(),
+    }
 }
 
 /// Whether `p` is a mount point (of this mount namespace).
@@ -831,6 +859,43 @@ mod tests {
         assert_eq!(claim(&|_| Err("503 no leader".into()), &pod(), &vol("kib")), Err("503 no leader".into()));
         // A CSI volume waits for its driver.
         assert_eq!(claim(&get, &pod(), &vol("lh")), Err("driver name driver.longhorn.io not found in the list of registered CSI drivers".into()));
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn a_claim_is_where_its_volume_says() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = std::env::temp_dir().join(format!("kib-claims-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let base = tmp.join("disk");
+        let bound = |name: &str| json!({"spec": {"volumeName": name}, "status": {"phase": "Bound"}});
+        let volume = |path: &Path| json!({"metadata": {"annotations": {"pv.kubernetes.io/provisioned-by": "kib.io/local"}}, "spec": {"local": {"path": path}}});
+        let get = api(vec![
+            ("/api/v1/namespaces/db/persistentvolumeclaims/old", bound("pvc-old")),
+            ("/api/v1/persistentvolumes/pvc-old", volume(Path::new("/var/lib/kib/claims/db/old"))),
+            ("/api/v1/namespaces/db/persistentvolumeclaims/new", bound("pvc-new")),
+            ("/api/v1/persistentvolumes/pvc-new", volume(&base.join("db/new"))),
+            ("/api/v1/namespaces/db/persistentvolumeclaims/soon", json!({"spec": {"storageClassName": "standard"}, "status": {"phase": "Pending"}})),
+            ("/apis/storage.k8s.io/v1/storageclasses/standard", json!({"provisioner": "kib.io/local", "parameters": {crate::ctl::CLAIMS_PARAM: base}})),
+            ("/api/v1/namespaces/db/persistentvolumeclaims/out", bound("pvc-out")),
+            ("/api/v1/persistentvolumes/pvc-out", volume(&base.join("../db/out"))),
+        ]);
+        // The disk is not there: the pod waits, nothing is written in its place.
+        assert!(claim(&get, &pod(), &vol("new")).unwrap_err().contains("does not exist on this node"));
+        assert!(!tmp.exists());
+        fs::create_dir_all(&base).unwrap();
+        assert_eq!(claim(&get, &pod(), &vol("new")), Ok(Source::Path(base.join("db/new"))));
+        let mode = |p: &str| fs::metadata(base.join(p)).unwrap().permissions().mode() & 0o777;
+        assert_eq!((mode("db"), mode("db/new")), (0o700, 0o777));
+        // What its pod made of it is kept.
+        fs::set_permissions(base.join("db/new"), fs::Permissions::from_mode(0o750)).unwrap();
+        assert_eq!(claim(&get, &pod(), &vol("new")), Ok(Source::Path(base.join("db/new"))));
+        assert_eq!(mode("db/new"), 0o750);
+        // Not bound yet: where its volume will be, not elsewhere for its first pod.
+        assert_eq!(claim(&get, &pod(), &vol("soon")), Ok(Source::Path(base.join("db/soon"))));
+        // Volumes made without the option: in the node's own directory, as before.
+        assert_eq!(claim(&get, &pod(), &vol("old")), Ok(Source::Kib));
+        assert_eq!(claim(&get, &pod(), &vol("out")), Ok(Source::Kib));
         let _ = fs::remove_dir_all(&tmp);
     }
 

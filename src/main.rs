@@ -143,6 +143,8 @@ kib server            the control plane: API, store, scheduler, controllers
   --service-account-key-file F  the token signing key (the same on every server)
   --pod-network A.B   pods get A.B.N.0/24 per node     (default 10.90)
   --service-network A.B  service addresses, A.B.0.0/16 (default 10.96)
+  --claims-dir DIR    where the nodes keep the volumes of the `standard` class made from
+                      now on, a directory each has (default: claims in the node's --dir)
 
 kib node              a node: runs the pods the scheduler binds to it
   --server URL[,URL]  the API server, kib or Kubernetes (default http://127.0.0.1:8080);
@@ -309,6 +311,9 @@ fn server(a: &Args, dir: &std::path::Path) -> (Arc<store::Store>, String) {
     }.unwrap_or_else(|e| die(format!("service account key: {e}")));
     let pods = a.flag("--pod-network", a.given("--net").map(|n| n.rsplitn(2, '.').nth(1).unwrap_or("10.90").to_string()).as_deref().unwrap_or("10.90"));
     api::set_net(api::Net { pods, services: a.flag("--service-network", "10.96") });
+    if let Some(d) = a.given("--claims-dir").filter(|d| !d.is_empty()) {
+        ctl::set_claims_dir(&d).unwrap_or_else(|e| die(format!("--claims-dir {e}")));
+    }
     let listen = a.flag("--listen", "127.0.0.1:8080");
     // The cluster signer (CertificateSigningRequests), and the CA client certificates are
     // taken from: --client-ca-file, else the signer's.

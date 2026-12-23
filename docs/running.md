@@ -76,6 +76,21 @@ plugins) kib's does not run, and a node whose resolvers are all on loopback has 
 CoreDNS, which may then not start when its pod is made again (`dns: this node has no nameserver a
 pod reaches`, as kib starts): name one here.
 
+**Where the volumes of the `standard` class are** (`kib server`, in `kib.toon`):
+
+```
+claims-dir: /data/kib-claims
+```
+
+By default a claim's data is on its pod's node, in `claims/<namespace>/<claim>` of that node's
+`--dir`; the PersistentVolume says `/var/lib/kib/claims/...` whatever that `--dir` is. With
+`claims-dir`, a volume made from then on is in that directory of the node (another disk), and its
+PersistentVolume says so. Each node must have the directory: where it is missing the pod waits and
+says why, so that a disk not mounted is not written beside. Make it below the mount point, not the
+mount point itself. The volumes that exist stay where they are, now and if the setting changes
+again. The nodes must be of the server's release first: up to 0.5.67 a node does not read where the
+volume says it is.
+
 ## Several control planes, with election and self-repair
 
 Three (or five) servers share the state by Raft ([ha.md](ha.md)): one leads and
