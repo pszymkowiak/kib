@@ -3,8 +3,11 @@
 //! the exit code in /.kib/exit for the kib outside, even one restarted since.
 //! A command that must be PID 1 itself it only sets up, then execs (crate::pid1).
 use serde_json::Value;
+use std::io::{Read, Write};
+use std::os::fd::AsRawFd;
 use std::process::Command;
-use std::sync::atomic::{AtomicI32, Ordering::SeqCst};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering::SeqCst};
+use std::time::{Duration, Instant};
 
 static CHILD: AtomicI32 = AtomicI32::new(0);
 static STOP_SIGNAL: AtomicI32 = AtomicI32::new(libc::SIGTERM);
@@ -135,6 +138,18 @@ mod tests {
         }
     }
 
+    /// A stream relayed from `pipe` to its end, as `keep` does it.
+    fn relay_into<W: std::io::Write>(pipe: &mut dyn std::io::Read, stream: &'static str, eager: bool, open: impl Fn() -> W) {
+        let mut relay = super::Relay::new(std::fs::File::open("/dev/null").unwrap().into(), stream, eager);
+        let (mut entries, mut buf) = (super::Entries::default(), vec![0u8; super::PART]);
+        loop {
+            match pipe.read(&mut buf).unwrap() {
+                0 => break relay.end(&mut entries, open),
+                n => relay.take(&buf[..n], &mut entries, &open),
+            }
+        }
+    }
+
     /// The entries the log must get for reads of `sizes` over `data`, without their times: a
     /// line ends an entry (F); 16 KiB without one, or the stream's end, make a part (P).
     fn expected(data: &[u8], sizes: &[usize]) -> Vec<(bool, Vec<u8>)> {
@@ -165,7 +180,7 @@ mod tests {
         // A prompt without its line's end is in the log before the next read.
         let data = b"/ # ls\r\nbin  etc\r\n/ # ".to_vec();
         let (log, writes) = (std::cell::RefCell::new(Vec::new()), std::cell::Cell::new(0));
-        super::relay_into(&mut Reads(&data[..], &[4, 6, 100], 0), "stdout", true, || Shared(&log, &writes));
+        relay_into(&mut Reads(&data[..], &[4, 6, 100], 0), "stdout", true, || Shared(&log, &writes));
         let log = log.into_inner();
         let tags: Vec<(u8, Vec<u8>)> = log.split_inclusive(|b| *b == b'\n').map(|l| (l[35], l[37..l.len() - 1].to_vec())).collect();
         assert_eq!(tags, [(b'P', b"/ # ".to_vec()), (b'F', b"ls\r".to_vec()), (b'P', b"bi".to_vec()), (b'F', b"n  etc\r".to_vec()), (b'P', b"/ # ".to_vec())]);
@@ -184,7 +199,7 @@ mod tests {
         data.extend_from_slice(b"the end");
         for sizes in [&[super::PART][..], &[1], &[7, 1, 4096, 16384, 3], &[16383, 1, 16384, 2], &[5000]] {
             let (log, writes, opened) = (std::cell::RefCell::new(Vec::new()), std::cell::Cell::new(0), std::cell::Cell::new(0));
-            super::relay_into(&mut Reads(&data, sizes, 0), "stdout", false, || {
+            relay_into(&mut Reads(&data, sizes, 0), "stdout", false, || {
                 // Asked for with something to write, and let go with whole entries written.
                 assert!(log.borrow().is_empty() || log.borrow().ends_with(b"\n"));
                 opened.set(opened.get() + 1);
@@ -359,70 +374,139 @@ pub fn run() -> ! {
     let spawned = cmd.spawn();
     // The terminal's other side only in the command: its end is the end of the output.
     drop(cmd);
-    // Only now a thread of its own: the fork above runs pre_exec (setgroups, setgid, setsid)
-    // in the child, safe only while this process has no other thread that could hold a lock
-    // (malloc's) at that moment.
-    parking();
     let code = match spawned {
         Ok(mut child) => {
             CHILD.store(child.id() as i32, SeqCst);
-            let pipes: Vec<(Box<dyn std::io::Read + Send>, &str)> = match &terminal {
+            let signals = Signals::new(true);
+            let out: Vec<Relay> = match terminal {
                 Some(master) => {
-                    on_terminal(master, sizes(std::path::Path::new("/.kib")));
-                    vec![(Box::new(master.try_clone().expect("terminal")), "stdout")]
+                    on_terminal(&master, sizes(std::path::Path::new("/.kib")));
+                    vec![Relay::new(master.into(), "stdout", true)]
                 }
-                None => vec![(Box::new(child.stdout.take().expect("piped")), "stdout"), (Box::new(child.stderr.take().expect("piped")), "stderr")],
+                None => vec![Relay::new(child.stdout.take().expect("piped").into(), "stdout", false), Relay::new(child.stderr.take().expect("piped").into(), "stderr", false)],
             };
-            relays(pipes, terminal.is_some());
-            wait_for(child.id() as i32)
+            keep(&signals, child.id() as i32, out)
         }
         Err(x) => {
             eprintln!("kib-init: cannot run {argv:?}: {x}");
             127
         }
     };
-    drain();
     exit(code)
 }
 
-/// The command's output on its way to the log, a thread for each stream (to a terminal's as it
-/// comes: `eager`). Each says when it is through, and wakes the thread that called this.
-pub fn relays(pipes: Vec<(Box<dyn std::io::Read + Send>, &'static str)>, eager: bool) {
-    for (pipe, stream) in pipes {
-        let through = Through(std::thread::current());
-        RELAYS.fetch_add(1, SeqCst);
-        std::thread::spawn(move || {
-            relay(pipe, stream, eager);
-            drop(through);
+/// A child ended (SIGCHLD); kib asked to park, or to go on (park_signal).
+static ENDED: AtomicBool = AtomicBool::new(false);
+static ASKED: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn wake(sig: libc::c_int) {
+    if sig == libc::SIGCHLD { &ENDED } else { &ASKED }.store(true, SeqCst);
+}
+
+/// The signals `keep` is woken by: blocked but while it waits, so that none is missed between
+/// its look at what came and its sleep. Made once the command is started, which must not find
+/// them blocked, and before any other thread, which must.
+pub struct Signals {
+    /// What is blocked while waiting.
+    waiting: libc::sigset_t,
+}
+
+impl Signals {
+    /// `park`: kib's for a checkpoint too.
+    pub fn new(park: bool) -> Signals {
+        unsafe {
+            let (mut ours, mut waiting): (libc::sigset_t, libc::sigset_t) = (std::mem::zeroed(), std::mem::zeroed());
+            libc::sigemptyset(&mut ours);
+            for sig in [libc::SIGCHLD, park_signal()].into_iter().take(1 + park as usize) {
+                libc::sigaddset(&mut ours, sig);
+                libc::signal(sig, wake as extern "C" fn(libc::c_int) as libc::sighandler_t);
+            }
+            libc::pthread_sigmask(libc::SIG_BLOCK, &ours, &mut waiting);
+            Signals { waiting }
+        }
+    }
+
+    /// Until one of them comes, one of `fds` has something or is at its end, or `deadline`.
+    fn wait(&self, fds: &mut [libc::pollfd], deadline: Option<Instant>) {
+        let left = deadline.map(|d| d.saturating_duration_since(Instant::now()));
+        let left = left.map(|l| libc::timespec { tv_sec: l.as_secs() as _, tv_nsec: l.subsec_nanos() as _ });
+        let n = unsafe { libc::ppoll(fds.as_mut_ptr(), fds.len() as _, left.as_ref().map_or(std::ptr::null(), |t| t), &self.waiting) };
+        // Interrupted, what it says of them means nothing.
+        if n < 0 {
+            fds.iter_mut().for_each(|p| p.revents = 0);
+        }
+    }
+}
+
+/// Follows the command `main` until its end, alone in its thread: its output into the log, the
+/// orphans reaped, the log let go of and taken back when kib asks. Its exit code, or 128 and the
+/// signal that ended it.
+pub fn keep(signals: &Signals, main: i32, mut out: Vec<Relay>) -> i32 {
+    let (mut buf, mut entries) = (Vec::new(), Entries::default());
+    let mut code = None;
+    // What the command wrote last is in the log before the exit is known (a moment at most:
+    // what it left running may hold its output open).
+    let mut until = None;
+    loop {
+        // One that ended before the signal was waited for is found here too.
+        if code.is_none() {
+            code = reap(main);
+            until = code.map(|_| Instant::now() + Duration::from_millis(300));
+        }
+        if code.is_none() && ASKED.swap(false, SeqCst) {
+            code = park(signals, main);
+            until = code.map(|_| Instant::now());
+        }
+        if let Some(code) = code {
+            if out.is_empty() || until.is_some_and(|t| t <= Instant::now()) {
+                for mut o in out {
+                    o.end(&mut entries, || Log);
+                }
+                return code;
+            }
+        }
+        let mut fds: [libc::pollfd; 2] = std::array::from_fn(|i| libc::pollfd { fd: out.get(i).map_or(-1, |o| o.pipe.as_raw_fd()), events: libc::POLLIN, revents: 0 });
+        signals.wait(&mut fds, until);
+        let mut i = 0;
+        out.retain_mut(|o| {
+            let ready = fds[i].revents != 0;
+            i += 1;
+            if !ready {
+                return true;
+            }
+            if buf.is_empty() {
+                buf = vec![0u8; PART];
+            }
+            match o.pipe.read(&mut buf) {
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => true,
+                Ok(0) | Err(_) => {
+                    o.end(&mut entries, || Log);
+                    false
+                }
+                Ok(n) => {
+                    o.take(&buf[..n], &mut entries, || Log);
+                    true
+                }
+            }
         });
     }
 }
 
-/// Reaps every child until `main` ends: its exit code, or 128 and the signal that ended it.
-pub fn wait_for(main: i32) -> i32 {
+/// Reaps the children that ended: `main`'s exit code, or 128 and the signal that ended it, once
+/// it is one of them.
+fn reap(main: i32) -> Option<i32> {
+    ENDED.store(false, SeqCst);
     loop {
         let mut status = 0;
-        let pid = unsafe { libc::wait(&mut status) };
-        if pid == main {
-            return if libc::WIFEXITED(status) { libc::WEXITSTATUS(status) } else { 128 + libc::WTERMSIG(status) };
+        match unsafe { libc::waitpid(-1, &mut status, libc::WNOHANG) } {
+            0 => return None,
+            pid if pid == main => return Some(if libc::WIFEXITED(status) { libc::WEXITSTATUS(status) } else { 128 + libc::WTERMSIG(status) }),
+            pid if pid < 0 => match std::io::Error::last_os_error().raw_os_error() {
+                Some(libc::EINTR) => {}
+                _ => return Some(255), // no child at all: it is gone, how is not known
+            },
+            _ => {}
         }
-        if pid < 0 && std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
-            return 255;
-        }
-    }
-}
-
-/// Waits for the relays to be through.
-pub fn drain() {
-    // What the command wrote last is in the log before the exit is known (a moment at most:
-    // what it left running may hold its output open).
-    let until = std::time::Instant::now() + std::time::Duration::from_millis(300);
-    while RELAYS.load(SeqCst) > 0 {
-        let left = until.saturating_duration_since(std::time::Instant::now());
-        if left.is_zero() {
-            break;
-        }
-        std::thread::park_timeout(left);
     }
 }
 
@@ -435,68 +519,18 @@ pub fn park_signal() -> libc::c_int {
 /// The socket kib listens on meanwhile, in the container's /.kib.
 pub const PARK_SOCKET: &str = "ckpt.sock";
 
-/// The write end of the pipe the park signal wakes the parking thread through.
-static PARK: AtomicI32 = AtomicI32::new(-1);
-
-extern "C" fn park_asked(_: libc::c_int) {
-    let fd = PARK.load(SeqCst);
-    if fd >= 0 {
-        unsafe { libc::write(fd, b"p".as_ptr().cast(), 1) };
-    }
-}
-
-/// Whether a byte came on `fd` within `wait` (`None`: however long it takes).
-fn woken(fd: libc::c_int, wait: Option<std::time::Duration>) -> bool {
-    let deadline = wait.map(|w| std::time::Instant::now() + w);
-    loop {
-        let left = deadline.map_or(-1, |d| d.saturating_duration_since(std::time::Instant::now()).as_millis().min(i32::MAX as u128) as i32);
-        if left == 0 {
-            return false;
-        }
-        let mut p = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
-        let n = unsafe { libc::poll(&mut p, 1, left) };
-        if n > 0 {
-            let mut b = [0u8; 64];
-            return unsafe { libc::read(fd, b.as_mut_ptr().cast(), b.len()) } > 0;
-        }
-        if n < 0 && std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
-            return false;
-        }
-    }
-}
-
 /// CRIU dumps only what the container's own mounts reach, and this process's output is the
-/// node's log file, opened outside: on kib's signal the output is held (the relays wait,
-/// the command's pipes fill), stdin, stdout and stderr become the container's /dev/null,
-/// and kib, told so, checkpoints; at its second signal the log comes back over the socket
-/// (after a restore, the new container's log).
-fn parking() {
-    let mut fds = [0; 2];
-    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
-        return;
-    }
-    PARK.store(fds[1], SeqCst);
-    unsafe { libc::signal(park_signal(), park_asked as extern "C" fn(libc::c_int) as libc::sighandler_t) };
-    // Asleep in poll(2) until then: a small stack.
-    let _ = std::thread::Builder::new().stack_size(64 << 10).spawn(move || loop {
-        if !woken(fds[0], None) {
-            return;
-        }
-        park(fds[0]);
-    });
-}
-
-fn park(wake: libc::c_int) {
-    use std::io::Write;
-    use std::os::fd::AsRawFd;
+/// node's log file, opened outside: on kib's signal the output is held (nothing is read, the
+/// command's pipes fill), stdin, stdout and stderr become the container's /dev/null, and kib,
+/// told so, checkpoints; at its second signal the log comes back over the socket (after a
+/// restore, the new container's log). The command's exit code, when it ends meanwhile.
+fn park(signals: &Signals, main: i32) -> Option<i32> {
     let socket = std::path::Path::new("/.kib").join(PARK_SOCKET);
-    let _held = LOG.lock().unwrap_or_else(|e| e.into_inner());
-    let _ = std::io::stdout().lock().flush();
     // kib must be there before the log is let go: it is the one to give it back.
-    let Ok(mut told) = std::os::unix::net::UnixStream::connect(&socket) else { return };
+    let mut told = std::os::unix::net::UnixStream::connect(&socket).ok()?;
     let null = unsafe { libc::open(c"/dev/null".as_ptr(), libc::O_RDWR | libc::O_CLOEXEC) };
     if null < 0 {
-        return;
+        return None;
     }
     for fd in 0..3 {
         unsafe { libc::dup2(null, fd) };
@@ -506,47 +540,38 @@ fn park(wake: libc::c_int) {
     drop(told);
     // Until kib gives the log back; without it for 5 minutes (kib gone: a dump takes seconds),
     // the output goes on into /dev/null rather than holding the command up any longer.
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(300);
-    while woken(wake, Some(deadline.saturating_duration_since(std::time::Instant::now()))) {
-        let got = std::os::unix::net::UnixStream::connect(&socket).and_then(|s| crate::rt::recv_fd(&s));
-        if let Ok(log) = got {
-            unsafe {
-                libc::dup2(log.as_raw_fd(), 1);
-                libc::dup2(log.as_raw_fd(), 2);
+    let deadline = Instant::now() + Duration::from_secs(300);
+    while Instant::now() < deadline {
+        signals.wait(&mut [], Some(deadline));
+        if ENDED.load(SeqCst) {
+            if let code @ Some(_) = reap(main) {
+                return code;
             }
-            return;
+        }
+        if ASKED.swap(false, SeqCst) {
+            let got = std::os::unix::net::UnixStream::connect(&socket).and_then(|s| crate::rt::recv_fd(&s));
+            if let Ok(log) = got {
+                unsafe {
+                    libc::dup2(log.as_raw_fd(), 1);
+                    libc::dup2(log.as_raw_fd(), 2);
+                }
+                return None;
+            }
         }
     }
+    None
 }
 
-/// The relays of the output still at work.
-static RELAYS: AtomicI32 = AtomicI32::new(0);
+/// The log: this process's own output, unbuffered.
+struct Log;
 
-/// A relay's word that it is through, given when it ends however it ends: one fewer at
-/// work, and the thread that waits for them woken.
-struct Through(std::thread::Thread);
-
-impl Drop for Through {
-    fn drop(&mut self) {
-        RELAYS.fetch_sub(1, SeqCst);
-        self.0.unpark();
-    }
-}
-
-static LOG: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-/// The log, held by one stream's relay while it writes the entries of a read.
-struct Log {
-    out: std::io::StdoutLock<'static>,
-    _one: std::sync::MutexGuard<'static, ()>,
-}
-
-impl std::io::Write for Log {
+impl Write for Log {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.out.write(bytes)
+        let out = std::mem::ManuallyDrop::new(unsafe { <std::fs::File as std::os::fd::FromRawFd>::from_raw_fd(1) });
+        (&*out).write(bytes)
     }
     fn flush(&mut self) -> std::io::Result<()> {
-        self.out.flush()
+        Ok(())
     }
 }
 
@@ -562,7 +587,6 @@ fn terminal(cmd: &mut Command) -> std::io::Result<std::fs::File> {
         return Err(err());
     }
     let master = unsafe { std::fs::File::from_raw_fd(master) };
-    use std::os::fd::AsRawFd;
     let mut name = [0 as libc::c_char; 128];
     if unsafe { libc::grantpt(master.as_raw_fd()) != 0 || libc::unlockpt(master.as_raw_fd()) != 0 || libc::ptsname_r(master.as_raw_fd(), name.as_mut_ptr(), name.len()) != 0 } {
         return Err(err());
@@ -601,8 +625,7 @@ pub fn sizes(dir: &std::path::Path) -> Option<std::fs::File> {
 /// end is an end of input, ^D, as a terminal has it) and the sizes the node writes in
 /// `/.kib/resize` (`columns rows` a line).
 pub fn on_terminal(master: &std::fs::File, sizes: Option<std::fs::File>) {
-    use std::io::{BufRead, Read, Write};
-    use std::os::fd::AsRawFd;
+    use std::io::BufRead;
     let mut to = master.try_clone().expect("terminal");
     std::thread::spawn(move || {
         let mut st: libc::stat = unsafe { std::mem::zeroed() };
@@ -639,54 +662,57 @@ pub fn on_terminal(master: &std::fs::File, sizes: Option<std::fs::File>) {
     });
 }
 
-/// One stream of the command into the log: each line as `time stream F text`, a line longer
-/// than 16 KiB, or one the stream ends in, in parts (P); `eager` (a terminal), what is read
-/// goes at once, the line it starts in parts (a prompt shows without its line's end).
-fn relay(mut pipe: Box<dyn std::io::Read + Send>, stream: &str, eager: bool) {
-    relay_into(&mut *pipe, stream, eager, || {
-        let _one = LOG.lock().unwrap_or_else(|e| e.into_inner());
-        Log { out: std::io::stdout().lock(), _one }
-    });
-}
-
 /// The longest part of a line, and the most that is read at once.
 const PART: usize = 16 << 10;
 /// How much of the log's entries is gathered before it is written.
 const GATHER: usize = 8 << 10;
 
-/// `relay` into the log that `open` gives, asked for once per read that has entries and
-/// let go after them: the entries of a read are written together, never one stream's
-/// inside the other's (a command that writes much costs a write for many lines, not one a line).
-fn relay_into<W: std::io::Write>(pipe: &mut dyn std::io::Read, stream: &str, eager: bool, mut open: impl FnMut() -> W) {
-    let mut buf = vec![0u8; PART];
-    // The start of a line whose end has not come yet.
-    let mut pending: Vec<u8> = Vec::new();
-    let mut entries = Entries::default();
-    loop {
-        let n = match pipe.read(&mut buf) {
-            Ok(0) | Err(_) => break,
-            Ok(n) => n,
-        };
+/// One stream of the command into the log: each line as `time stream F text`, a line longer
+/// than 16 KiB, or one the stream ends in, in parts (P); `eager` (a terminal), what is read
+/// goes at once, the line it starts in parts (a prompt shows without its line's end).
+///
+/// The log is asked for (`open`) once per read that has entries, and let go after them: a
+/// command that writes much costs a write for many lines, not one a line.
+pub struct Relay {
+    pipe: std::fs::File,
+    stream: &'static str,
+    eager: bool,
+    /// The start of a line whose end has not come yet.
+    pending: Vec<u8>,
+}
+
+impl Relay {
+    pub fn new(pipe: std::os::fd::OwnedFd, stream: &'static str, eager: bool) -> Relay {
+        Relay { pipe: pipe.into(), stream, eager, pending: Vec::new() }
+    }
+
+    /// What one read gave.
+    fn take<W: Write>(&mut self, read: &[u8], entries: &mut Entries, open: impl Fn() -> W) {
         let mut log: Option<W> = None;
-        let mut rest = &buf[..n];
+        let mut rest = read;
         while let Some(i) = rest.iter().position(|b| *b == b'\n') {
-            entries.put(log.get_or_insert_with(&mut open), stream, true, &pending, &rest[..i]);
-            pending.clear();
+            entries.put(log.get_or_insert_with(&open), self.stream, true, &self.pending, &rest[..i]);
+            self.pending.clear();
             rest = &rest[i + 1..];
         }
-        pending.extend_from_slice(rest);
-        if pending.len() >= PART || (eager && !pending.is_empty()) {
-            entries.put(log.get_or_insert_with(&mut open), stream, false, &pending, b"");
-            pending.clear();
+        self.pending.extend_from_slice(rest);
+        if self.pending.len() >= PART || (self.eager && !self.pending.is_empty()) {
+            entries.put(log.get_or_insert_with(&open), self.stream, false, &self.pending, b"");
+            self.pending.clear();
         }
-        if let Some(log) = &mut log {
-            entries.flush(log);
+        if let Some(mut log) = log {
+            entries.flush(&mut log);
         }
     }
-    if !pending.is_empty() {
-        let mut log = open();
-        entries.put(&mut log, stream, false, &pending, b"");
-        entries.flush(&mut log);
+
+    /// The stream is over: the line it ended in.
+    fn end<W: Write>(&mut self, entries: &mut Entries, open: impl Fn() -> W) {
+        if !self.pending.is_empty() {
+            let mut log = open();
+            entries.put(&mut log, self.stream, false, &self.pending, b"");
+            entries.flush(&mut log);
+            self.pending.clear();
+        }
     }
 }
 
@@ -703,7 +729,6 @@ struct Entries {
 impl Entries {
     /// One entry: `time stream F|P text`, the text in two pieces.
     fn put(&mut self, log: &mut impl std::io::Write, stream: &str, full: bool, a: &[u8], b: &[u8]) {
-        use std::io::Write;
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
         if now.as_secs() != self.second || self.date.is_empty() {
             self.second = now.as_secs();

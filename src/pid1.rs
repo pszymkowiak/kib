@@ -3,9 +3,10 @@
 //! only sets the command up and execs it; its parent is `kib pid1-hold`, on the node, one per
 //! such container: it writes the log, holds the terminal, and leaves the exit code where the
 //! init would have, whatever restarts of kib meanwhile.
+use crate::init::{Relay, Signals};
 use serde_json::Value;
 use std::fs;
-use std::io::{Read, Write};
+use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::Duration;
@@ -210,19 +211,21 @@ fn run(cdir: &Path, console: &str, runtime: &str, args: &[String], ready: libc::
     };
     let mut cmd = Command::new(runtime);
     cmd.args(args);
-    let (status, pipes, terminal): (_, Vec<(Box<dyn Read + Send>, &'static str)>, bool) = if console != "-" {
+    // The signals are for later (keep), and the runtime must not find them blocked: once it is started.
+    let (status, out, signals): (_, Vec<Relay>, Signals) = if console != "-" {
         let listener = std::os::unix::net::UnixListener::bind(console).unwrap_or_else(|e| failed(format!("console socket: {e}")));
         // Made before the container can put something else at its path.
         let sizes = crate::init::sizes(&cdir.join("kib"));
         let child = cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
         let mut child = child.unwrap_or_else(|e| failed(format!("cannot run {runtime}: {e}")));
+        let signals = Signals::new(false);
         let master = crate::rt::console(&listener, &mut child);
         let _ = fs::remove_file(console);
         let status = child.wait();
         match master {
             Ok(master) => {
                 crate::init::on_terminal(&master, sizes);
-                (status, vec![(Box::new(master), "stdout")], true)
+                (status, vec![Relay::new(master.into(), "stdout", true)], signals)
             }
             // The runtime's own reason, when it gave one.
             Err(_) if status.as_ref().is_ok_and(|s| !s.success()) => std::process::exit(1),
@@ -231,16 +234,16 @@ fn run(cdir: &Path, console: &str, runtime: &str, args: &[String], ready: libc::
     } else {
         let child = cmd.stdin(Stdio::inherit()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn();
         let mut child = child.unwrap_or_else(|e| failed(format!("cannot run {runtime}: {e}")));
-        let pipes: Vec<(Box<dyn Read + Send>, _)> = vec![(Box::new(child.stdout.take().expect("piped")), "stdout"), (Box::new(child.stderr.take().expect("piped")), "stderr")];
+        let signals = Signals::new(false);
+        let out = vec![Relay::new(child.stdout.take().expect("piped").into(), "stdout", false), Relay::new(child.stderr.take().expect("piped").into(), "stderr", false)];
         // The container's stdin is the container's alone: its end is the container's.
         if let Ok(null) = fs::File::open("/dev/null") {
             unsafe { libc::dup2(std::os::fd::AsRawFd::as_raw_fd(&null), 0) };
         }
-        (child.wait(), pipes, false)
+        (child.wait(), out, signals)
     };
     let pid = fs::read_to_string(cdir.join("pid")).ok().and_then(|p| p.trim().parse::<i32>().ok());
     let (Ok(true), Some(pid)) = (status.map(|s| s.success()), pid) else { std::process::exit(1) };
-    crate::init::relays(pipes, terminal);
     unsafe {
         libc::write(ready, [0u8].as_ptr().cast(), 1);
         libc::close(ready);
@@ -248,8 +251,7 @@ fn run(cdir: &Path, console: &str, runtime: &str, args: &[String], ready: libc::
     // As containerd's shim: the last to go when the node is out of memory. Set now, for the
     // container not to have it too.
     let _ = fs::write("/proc/self/oom_score_adj", "-998");
-    let code = crate::init::wait_for(pid);
-    crate::init::drain();
+    let code = crate::init::keep(&signals, pid, out);
     // The container writes in that directory too: never through a link it left.
     let _ = crate::rt::write_fresh(&cdir.join("kib/exit"), code.to_string().as_bytes());
     std::process::exit(0)
