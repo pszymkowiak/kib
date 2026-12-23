@@ -175,6 +175,8 @@ kib node              a node: runs the pods the scheduler binds to it
   --port N            port of the log server           (default 10250)
   --pod-cidr CIDR     pod network when the server assigns none
   --cluster-cidr CIDR all pod networks, not masqueraded (default 10.90.0.0/16)
+  --mtu N             the largest packet of pods' interfaces on kib's own network (default:
+                      the node's network's, 1500 at most)
   --max-pods N        pods this node takes              (default 110)
   --cni-conf-dir DIR  pods' networks made by the cluster's CNI plugins, as
                       configured here (/etc/cni/net.d), not by kib's bridge
@@ -505,6 +507,9 @@ fn node_cfg(a: &Args, dir: PathBuf, server: &str) -> node::Cfg {
         }
         t
     }).collect()).unwrap_or_default();
+    if let Some(n) = a.given("--mtu") {
+        rt::set_mtu(&n).unwrap_or_else(|e| die(format!("--mtu {e}")));
+    }
     if let Some(d) = a.given("--root-dir").filter(|d| !d.is_empty()) {
         kubelet::set(&d).unwrap_or_else(|e| die(format!("--root-dir {e}")));
     }
@@ -968,6 +973,20 @@ mod tests {
         assert_eq!(heredoc(script, "unit_node"), include_str!("../packaging/systemd/kib-node.service"));
         assert_eq!(heredoc(script, "toon_server"), include_str!("../packaging/kib.toon"));
         assert_eq!(heredoc(script, "toon_node"), include_str!("../packaging/node.toon"));
+    }
+
+    #[test]
+    fn settings_of_the_place_are_in_the_help_the_configuration_and_the_docs() {
+        let docs = include_str!("../docs/running.md");
+        let docs = &docs[docs.find("\n## Settings that depend on the place\n").unwrap()..];
+        for name in ["resolv-conf", "cluster-domain", "service-account-issuer", "root-dir", "mtu", "claims-dir"] {
+            assert!(super::USAGE.contains(&format!("\n  --{name} ")), "--{name}: not in kib --help");
+            // The line the docs give for it, read as /etc/kib/*.toon is.
+            let line = docs.lines().find(|l| l.starts_with(&format!("{name}: "))).unwrap_or_else(|| panic!("{name}: no example in docs/running.md"));
+            let conf = super::toon::parse(line).unwrap();
+            let value = line[name.len() + 2..].trim_matches('"').to_string();
+            assert_eq!(super::config_flags(conf.as_object().unwrap(), ""), [format!("--{name}"), value]);
+        }
     }
 
     #[cfg(target_os = "linux")]

@@ -83,7 +83,8 @@ kubectl ──HTTP──▶ kib serve ──────────────
   gateway of the node's /24 (`A.B.N.0/24` of the server's `--pod-network A.B`,
   10.90 by default, or the node's `--pod-cidr`); per pod a network
   namespace and a veth pair, with a MAC fixed per address so a new pod on a
-  reused IP is reachable at once. NAT to the outside with one iptables rule.
+  reused IP is reachable at once. Their MTU is that of the node's network, 1500
+  at most, or `--mtu`. NAT to the outside with one iptables rule.
   With `--cni-conf-dir`, the cluster's CNI plugins (Calico...) make the pod's
   network instead (see [limits.md](limits.md)).
 - **IPC.** A pod's containers share one IPC namespace (System V shared memory,

@@ -29,12 +29,68 @@ const BRIDGE: &str = "kib0";
 const CAPS: [&str; 14] = ["CHOWN", "DAC_OVERRIDE", "FSETID", "FOWNER", "MKNOD", "NET_RAW", "SETGID", "SETUID", "SETFCAP", "SETPCAP",
     "NET_BIND_SERVICE", "SYS_CHROOT", "KILL", "AUDIT_WRITE"];
 
+/// What an interface is given unless told otherwise, and the most kib gives a pod's by itself.
+const ETHERNET: u32 = 1500;
+
+/// `--mtu`; none, it follows the node's interfaces.
+static MTU: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+
+pub fn set_mtu(n: &str) -> Result<(), String> {
+    let m = n.parse().ok().filter(|m| (576..=65535).contains(m)).ok_or_else(|| format!("{n}: a number from 576 to 65535 expected"))?;
+    let _ = MTU.set(m);
+    Ok(())
+}
+
+/// The largest packet the pods' interfaces are given: that of the interfaces what they send leaves
+/// by, the one the node's `address` is on (to the other nodes) and the default route's (to the
+/// rest), when less than Ethernet's: 1460 on Google Cloud, 1420 on WireGuard. A pod with more
+/// says to each peer that it takes more, and what the peer then sends is dropped before the node:
+/// it is told so by ICMP, and where that is filtered the pod waits for ever for what the node
+/// itself downloads. Not more than Ethernet's, though the interfaces take it: the way beyond may not.
+fn pod_mtu(address: &str) -> u32 {
+    let mtu = |i: String| fs::read_to_string(format!("/sys/class/net/{i}/mtu")).ok()?.trim().parse::<u32>().ok();
+    let ours = interface_of(address).filter(|i| i != "lo").and_then(mtu);
+    let out = default_interface(&fs::read_to_string("/proc/net/route").unwrap_or_default()).and_then(mtu);
+    [ours, out].into_iter().flatten().filter(|m| *m >= 576).fold(ETHERNET, u32::min)
+}
+
+/// The node's interface that has this address.
+fn interface_of(address: &str) -> Option<String> {
+    let want: std::net::Ipv4Addr = address.parse().ok()?;
+    let mut list: *mut libc::ifaddrs = std::ptr::null_mut();
+    if unsafe { libc::getifaddrs(&mut list) } != 0 {
+        return None;
+    }
+    let (mut at, mut found) = (list, None);
+    while let (Some(i), None) = (unsafe { at.as_ref() }, &found) {
+        if !i.ifa_addr.is_null() && unsafe { (*i.ifa_addr).sa_family } == libc::AF_INET as libc::sa_family_t {
+            let a = unsafe { &*(i.ifa_addr as *const libc::sockaddr_in) };
+            if u32::from_be(a.sin_addr.s_addr) == u32::from(want) {
+                found = Some(unsafe { std::ffi::CStr::from_ptr(i.ifa_name) }.to_string_lossy().into_owned());
+            }
+        }
+        at = i.ifa_next;
+    }
+    unsafe { libc::freeifaddrs(list) };
+    found
+}
+
+/// The interface of the default route, the preferred one of several, from /proc/net/route.
+fn default_interface(routes: &str) -> Option<String> {
+    routes.lines().skip(1).filter_map(|l| {
+        let f: Vec<&str> = l.split_whitespace().collect();
+        (f.len() > 7 && f[1] == "00000000" && f[7] == "00000000").then(|| (f[6].parse::<u32>().unwrap_or(u32::MAX), f[0].to_string()))
+    }).min().map(|(_, i)| i)
+}
+
 /// This node's pod network: one /24.
 #[derive(Clone)]
 pub struct Net {
     /// The first three octets: `10.90.3`.
     pub prefix: String,
     pub cluster: String,
+    /// The largest packet of the pods' interfaces and of the bridge.
+    mtu: u32,
 }
 
 impl Net {
@@ -44,7 +100,7 @@ impl Net {
             return Err(format!("kib takes a /24 pod network per node, not {cidr}"));
         }
         let prefix = ip.rsplitn(2, '.').nth(1).ok_or(format!("bad pod network {cidr}"))?.to_string();
-        Ok(Net { prefix, cluster: cluster.to_string() })
+        Ok(Net { prefix, cluster: cluster.to_string(), mtu: ETHERNET })
     }
 
     pub fn gateway(&self) -> String {
@@ -325,6 +381,9 @@ fn own_network(net: &Net) {
     let gw = net.gateway();
     let now = fs::read_to_string(format!("/sys/class/net/{BRIDGE}/address")).ok();
     sh("ip", &format!("link add {BRIDGE} type bridge"));
+        if !sh("ip", &format!("link set {BRIDGE} mtu {}", net.mtu)) {
+            warn!("the bridge {BRIDGE} does not take an MTU of {}: large packets to pods may be lost", net.mtu);
+        }
         sh("ip", &format!("link set {BRIDGE} address {}", bridge_mac(now.as_deref())));
         sh("ip", &format!("addr add {gw}/24 dev {BRIDGE}"));
         if !sh("ip", &format!("link set {BRIDGE} up")) {
@@ -364,7 +423,11 @@ impl Runtime {
         init_copy(&dir.join("bin"));
         // Containers' inits become our children once the runtime exits, so we can reap them.
         unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1) };
+        let net = Net { mtu: MTU.get().copied().unwrap_or_else(|| pod_mtu(&host_ip)), ..net };
         if cni.is_none() {
+            if net.mtu != ETHERNET {
+                info!("pod network: MTU {}, {}", net.mtu, if MTU.get().is_some() { "as --mtu says" } else { "that of the node's network" });
+            }
             own_network(&net);
         }
         if !sh(&runtime, "--version") {
@@ -2343,6 +2406,9 @@ impl Runtime {
                 Some((pod, sb)) => {
                     let key = sb.key.clone();
                     self.keep_netns(&pod, &uid, sb.octet);
+                    if self.cni.is_none() && pod["spec"]["hostNetwork"] != true {
+                        set_mtu_of(sb.octet, self.net.mtu);
+                    }
                     // Known before the sandbox is: a pod deleted at once stops them with SIGTERM.
                     *lock(&sb.pids) = pids;
                     boxes.insert(key.clone(), sb.clone());
@@ -3517,6 +3583,22 @@ fn network(octet: u8, ip: &str, gateway: &str) -> Result<(), String> {
     // A MAC fixed per address: a later pod on the same IP needs no fresh ARP from the node.
     ip_batch(Some(&ns), &[format!("link set eth0 address 06:00:0a:5a:00:{octet:02x}"), format!("addr add {ip}/24 dev eth0"), "link set eth0 up".into(),
         "link set lo up".into(), format!("route add default via {gateway}")])
+}
+
+/// Gives a pod's interface the MTU of the pods' network when it has another: one just made has
+/// Ethernet's, one that was there before kib started that of then (its connections follow). The
+/// bridge drops without a word what is too large for a neighbour's.
+fn set_mtu_of(octet: u8, mtu: u32) {
+    let ns = format!("kib{octet}");
+    let now = fs::read_to_string(format!("/sys/class/net/{ns}/mtu")).ok().and_then(|m| m.trim().parse::<u32>().ok());
+    if now.is_none_or(|m| m == mtu) {
+        return;
+    }
+    let done = ip_batch(Some(&ns), &[format!("link set eth0 mtu {mtu}")]).and_then(|()| ip_batch(None, &[format!("link set {ns} mtu {mtu}")]));
+    match done {
+        Ok(()) => debug!("{ns}: MTU {mtu}, it was {}", now.unwrap_or(0)),
+        Err(e) => warn!("{ns}: its MTU stays {}, not {mtu}: {e}", now.unwrap_or(0)),
+    }
 }
 
 /// The pod's resolv.conf, from its dnsPolicy and dnsConfig. On kib's own network (`own_net`) a
@@ -4959,7 +5041,10 @@ fn run_pod(rt_arc: &Arc<Runtime>, pod: &Value, sb_arc: &Arc<Sandbox>, adopted: b
             let net = || -> Result<(), String> {
                 if pod["spec"]["hostNetwork"] != true {
                     match &rt.cni {
-                        None => network(sb.octet, &sb.ip(), &rt.net.gateway())?,
+                        None => {
+                            network(sb.octet, &sb.ip(), &rt.net.gateway())?;
+                            set_mtu_of(sb.octet, rt.net.mtu);
+                        }
                         Some(cni) => {
                             // The cluster's network plugins make it, in a namespace kib names.
                             let ns = format!("kib{}", sb.octet);
@@ -6333,6 +6418,24 @@ mod tests {
             env.push((k.to_string(), v));
         }
         assert_eq!(env.iter().map(|(_, v)| v.as_str()).collect::<Vec<_>>(), ["bar", "bar-1", "bar-1-2"]);
+    }
+
+    #[test]
+    fn the_mtu_is_that_of_the_way_out() {
+        let head = "Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT\n";
+        let wifi = "wlan0\t00000000\t0100A8C0\t0003\t0\t0\t600\t00000000\t0\t0\t0\n";
+        let wire = "eth0\t00000000\t0100000A\t0003\t0\t0\t100\t00000000\t0\t0\t0\n";
+        let near = "eth1\t0000000A\t00000000\t0001\t0\t0\t0\t00FFFFFF\t0\t0\t0\n";
+        assert_eq!(default_interface(&format!("{head}{near}{wifi}{wire}")).as_deref(), Some("eth0"));
+        assert_eq!((default_interface(&format!("{head}{near}")), default_interface("")), (None, None));
+        assert_eq!(interface_of("127.0.0.1").as_deref(), Some("lo"));
+        // An address none of its interfaces has (a cloud's public one), or not one.
+        assert_eq!((interface_of("192.0.2.77"), interface_of("node.example")), (None, None));
+        // Loopback's 65536 is not the network's, and never more than Ethernet's.
+        assert!((576..=ETHERNET).contains(&pod_mtu("127.0.0.1")));
+        for bad in ["", "auto", "100", "70000", "-1"] {
+            assert!(set_mtu(bad).is_err(), "{bad:?}");
+        }
     }
 
     #[test]

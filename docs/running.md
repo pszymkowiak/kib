@@ -112,6 +112,21 @@ is refused. Drain the node before changing it, or the volumes mounted under the 
 mounted. The device plugins' socket stays `/var/lib/kubelet/device-plugins/kubelet.sock`, as under
 kubelet: that path is written in the plugins.
 
+**The largest packet of the pods' network** (`kib node`):
+
+```
+mtu: 1400
+```
+
+On kib's own network, the pods' interfaces and the bridge `kib0` have the MTU of the node's network
+as kib starts: the smaller of that of the interface `--address` is on and that of the default
+route's, never more than 1500. So 1460 on Google Cloud and 1420 on WireGuard, and the log says so
+(`pod network: MTU`). The pods that run are given it too, with no restart. Set `mtu` where the
+network is narrower further on than the node's interface shows (a tunnel on the router), or to use
+jumbo frames end to end. Up to 0.5.67 pods had 1500 everywhere: on a narrower network where the
+ICMP messages "fragmentation needed" are filtered, what a pod downloaded never came. With CNI
+plugins it is theirs to set (Calico's `veth_mtu`).
+
 **Where the volumes of the `standard` class are** (`kib server`, in `kib.toon`):
 
 ```
