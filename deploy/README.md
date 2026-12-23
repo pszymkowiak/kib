@@ -17,12 +17,14 @@ deploy/
   test-group-size.py     how many VMs the server asks Google Cloud for
   terraform/{aws,azure,gcp}
   pulumi/{aws,azure,gcp}
+  examples/azure-one-vm  Terraform, ready to apply: one VM and a scale set of 0 to 4
+  examples/gcp-one-vm    the same on Google Cloud
 ```
 
-> **These examples create billable resources.** The Azure one in Terraform was applied, grown
-> and shrunk on a real account ([What was checked](#what-was-checked)). The others were not:
-> their Terraform is validated, the Pulumi programs type-checked, and the boot scripts, common
-> to all, run end to end in containers. Try them in a sandbox account first.
+> **These examples create billable resources.** Those of Azure and Google Cloud in Terraform were
+> applied, grown and shrunk on real accounts ([What was checked](#what-was-checked)). The others
+> were not: AWS's Terraform is validated, the Pulumi programs type-checked, and the boot scripts,
+> common to all, run end to end in containers. Try them in a sandbox account first.
 
 ## How it works
 
@@ -149,24 +151,21 @@ Server 1 needs a few minutes after the VM starts (packages, kib, the secrets); u
 ### From one VM (Azure, Google Cloud)
 
 A cluster can be one VM that runs everything, and the cloud adds up to four more when there is
-more to do, then takes them away:
+more to do, then takes them away. Ready to apply:
 
 ```sh
+cd deploy/examples/azure-one-vm           # or gcp-one-vm
 cat > terraform.tfvars << 'EOF'
-servers           = 1
-server_runs_pods  = true                  # the server runs applications too
-nodes_min         = 0
-nodes_max         = 4
-server_size       = "Standard_D2as_v6"    # azure
-node_size         = "Standard_D2as_v6"    # azure
-nodes_desired     = 0                     # azure
-# server_type     = "e2-standard-2"       # gcp
-# node_type       = "e2-standard-2"       # gcp
+api_allowed_cidrs = ["203.0.113.4/32"]    # where your kubectl is
+ssh_public_key    = "ssh-ed25519 AAAA..." # azure
 # project         = "my-project"          # gcp
-api_allowed_cidrs = ["203.0.113.4/32"]
-ssh_public_key    = "ssh-ed25519 AAAA..."
 EOF
+terraform init && terraform apply
+eval "$(terraform output -raw kubeconfig_command)"
 ```
+
+It is `terraform/azure` (or `gcp`) with `servers = 1`, `server_runs_pods = true`,
+`nodes_min = 0` and sizes that have a CPU of their own.
 
 A group without a VM has no CPU to measure, so something else has to bring the first one:
 
@@ -191,6 +190,8 @@ generally available.)
 - **The server is not replaced**: when it is down nothing is scheduled or repaired, and its disk
   is the cluster. It also holds the CA's key and the cluster's token, beside your applications:
   run only what you trust with the cluster, set memory limits, back the disk up.
+- On Google Cloud the autoscaler shows `CUSTOM_METRIC_INVALID` at first, until some time after the
+  server's first value, a minute after its boot; it follows the metric all the same.
 - On Google Cloud the server's identity may write metrics in the project
   (`roles/monitoring.metricWriter`), and the Cloud Monitoring API has to be enabled.
 
@@ -341,7 +342,24 @@ From one VM, without a cloud account either (2026-12-23, kib 0.5.67):
   machines are shut down: drained, never under 11 of 12 pods available;
 - `deploy/test-group-size.py`: 14 cases of what the server asks Google Cloud for;
 - `terraform test` in `terraform/azure` and `terraform/gcp` (Terraform 1.7 or later): the rules
-  made, with a pretended cloud. **Google Cloud itself has not run them.**
+  made, with a pretended cloud.
+
+From one VM on Google Cloud (2026-12-23, `terraform/gcp`, kib 0.5.67, europe-west1, all
+e2-standard-2), with nothing done by hand but the load:
+
+- **made** in a minute and a half: one VM, 4 pods on it, and a group that stays at 0;
+- **up**: the same ten pods as on Azure (below). Google asks for three VMs after 57 s and for the
+  fourth 27 s later; the first is Ready 2 minutes after the load, all five, with the ten pods
+  running, after 2 min 34 s (2 min 53 s on a second cluster, loaded as soon as it was made);
+- **down**: the load off, Google waits its 10 minutes, then takes the four away within 3. Each
+  is told, drains its pods and is gone: one VM again after 14 minutes, never under 19 of the
+  application's 20 pods, and no request failed.
+
+Found there and corrected, on a first cluster: the guest agent kept the pods' addresses for
+the host, a Node had its VM's whole name, zone and project included, and the metric, made
+again by the server's last write, outlived `terraform destroy`. Found and not corrected yet:
+the four pods of 850m that the server took at once, where two fit; that is kib's scheduler,
+not these files.
 
 From one VM on Azure (2026-12-23, `terraform/azure`, kib 0.5.67, eastus, all Standard_D2as_v6),
 with nothing done by hand but the load:
@@ -373,5 +391,5 @@ Found there and corrected, which containers had not shown: Azure gives the VMs c
 Node's name has none, it refuses (429) routes written at the same time, and it deletes VMs
 without the notice asked for.
 
-Not checked: AWS and Google Cloud themselves (their secret stores, IAM, load balancers, pod
-routing and termination hooks), and the Pulumi programs beyond their types.
+Not checked: AWS itself (its secret store, IAM, load balancer, pod routing and termination hook),
+three servers and a group on its CPU on Google Cloud, and the Pulumi programs beyond their types.

@@ -32,6 +32,41 @@ Measured (hack/compare.sh, at rest): a Kubernetes worker's own components (kubel
 | Azure (AKS Standard) | 15 | 15 | 2,066 | 15 | 1,993 | 73 | 4% |
 | Azure (AKS Standard) | 50 | 50 | 6,716 | 50 | 6,643 | 73 | 1% |
 
+## The smallest cluster that grows
+
+On Azure, a cluster that is as small as it can be at rest and that a scale set makes larger under
+load. East US, on-demand, 730 hours, Azure Retail Prices API on 2026-12-23:
+
+| $ a month | kib, one VM | AKS Free, one node | AKS Standard, one node | AKS Free, two nodes of 4 vCPU |
+|---|---:|---:|---:|---:|
+| VMs | 66.28 (1 × D2as_v6) | 66.28 (1 × D2as_v6) | 66.28 (1 × D2as_v6) | 265.72 (2 × D4as_v6) |
+| Disks, 32 GiB Premium SSD (P4) | 5.28 | 5.28 | 5.28 | 10.56 |
+| Load balancer, Standard, up to 5 rules | 18.25 | 18.25 | 18.25 | 18.25 |
+| Public IPv4 address | 3.65 | 3.65 | 3.65 | 3.65 |
+| Control plane | on the VM | 0 | 73.00 | 0 |
+| **Total** | **93.46** | **93.46** | **166.46** | **298.18** |
+
+- A VM more is $71.56 for a full month (VM and disk), whichever adds it; the scale set itself is
+  free.
+- **One node or two?** Microsoft's documentation asks for at least two nodes in the system pool, of
+  4 vCPU or more, and none of the B series
+  ([system node pools](https://learn.microsoft.com/azure/aks/use-system-pools)). Azure accepts less:
+  its validation of a template passed one node of 2 vCPU, and refused one of 1 vCPU
+  (2026-12-23; nothing was created). Both are in the table.
+- **Memory left for the pods**, on 2 vCPU and 8 GiB (7,934 MiB seen by Linux). AKS sets 25% of it
+  aside, 1,983 MiB, and evicts pods under 100 MiB free
+  ([its rule](https://learn.microsoft.com/azure/aks/node-resource-reservations)); its system pods
+  come on top. kib sets nothing aside: with the control plane and five small pods on such a VM
+  (Google Cloud's e2-standard-2, kib 0.5.67), 7,330 MiB were still available, and the kib process,
+  control plane and node agent together, held 33 MiB. Nothing set aside also means that a pod
+  without a memory limit can take the control plane down: set limits.
+- **Not the same service**: AKS runs its control plane apart from your VMs, repairs and upgrades it,
+  and Standard has an SLA. With kib's one VM, that VM is the control plane: while it is down nothing
+  is scheduled, and its disk is the cluster.
+- AKS's disk is 128 GiB unless a smaller one is asked for ($19.71 instead of $5.28); the table
+  counts the smaller one. Key Vault, which kib's example uses for its secrets, is billed per
+  10,000 operations: cents.
+
 ## Read before using these figures
 
 - **kib is counted with one control plane, not three**: managed Kubernetes includes a highly
