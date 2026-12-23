@@ -254,9 +254,6 @@ pub struct Runtime {
     pull_gate: PullGate,
     /// The hostPort rules last written (iptables nat chain KIB-HOSTPORTS).
     hostports: Mutex<String>,
-    /// Connections to the API server that the reads of it (`get`) take turns on, and when
-    /// each was last used.
-    idle: Mutex<Vec<(crate::client::Conn, Instant)>>,
     /// The cluster's network plugins, when they make the pods' networks (kib's bridge otherwise).
     pub cni: Option<crate::cni::Cni>,
 }
@@ -470,7 +467,7 @@ impl Runtime {
             error!("cannot run {runtime}: pods will not start");
         }
         let rt = Arc::new(Runtime { dir, runtime, net, host_ip, up, api, boxes: Mutex::new(HashMap::new()), pods: Mutex::new(HashMap::new()), adopted: AtomicBool::new(false), finished: Default::default(), sandbox_failures: Mutex::new(HashMap::new()), pull_failures: Mutex::new(HashMap::new()),
-            pull: Mutex::new(HashMap::new()), pull_gate: PullGate::default(), hostports: Mutex::new(String::from("-")), idle: Mutex::new(Vec::new()), cni });
+            pull: Mutex::new(HashMap::new()), pull_gate: PullGate::default(), hostports: Mutex::new(String::from("-")), cni });
         Self::started(rt)
     }
 
@@ -480,12 +477,9 @@ impl Runtime {
         if EVENTS.set(Mutex::new(tx)).is_ok() {
             let api = rt.api.clone();
             std::thread::spawn(move || {
-                let mut c = api.conn();
                 for ev in rx {
                     let path = format!("/api/v1/namespaces/{}/events", s(&ev["metadata"]["namespace"]));
-                    if c.json("POST", &path, Some(&ev)).is_err() {
-                        c = api.conn(); // a fresh connection for the next one
-                    }
+                    let _ = api.lent().json("POST", &path, Some(&ev));
                 }
             });
         }
@@ -1080,24 +1074,14 @@ impl Runtime {
         self.look(path).ok().flatten()
     }
 
-    /// One read of the API, on a connection kept from an earlier one when there is one
-    /// (a new connection is a TLS handshake; the volumes alone read every ten seconds). None is
-    /// the API's own word that there is no such thing; anything else that went wrong, an error.
+    /// One read of the API. None is the API's own word that there is no such thing; anything else
+    /// that went wrong, an error.
     fn look(&self, path: &str) -> Result<Option<Value>, String> {
-        // The one used last, unless it has been quiet for so long that something on the way
-        // may have dropped it without a word.
-        let kept = lock(&self.idle).pop().filter(|(_, used)| used.elapsed() < Duration::from_secs(30));
-        let mut c = kept.map_or_else(|| self.api.conn(), |(c, _)| c);
-        let got = match c.json("GET", path, None) {
+        match self.api.lent().json("GET", path, None) {
             Ok(v) => Ok(Some(v)),
             Err(e) if e.code == 404 => Ok(None),
             Err(e) => Err(format!("{}: {e}", path.split('?').next().unwrap_or(""))),
-        };
-        let mut idle = lock(&self.idle);
-        if idle.len() < 2 {
-            idle.push((c, Instant::now()));
         }
-        got
     }
 
     /// A token for the pod's service account, from TokenRequest; the one held while it has
@@ -6744,7 +6728,7 @@ mod tests {
 
     fn test_runtime_in(dir: PathBuf, api: Api) -> Arc<Runtime> {
         Arc::new(Runtime { dir, runtime: "false".into(), net: Net::new("10.90.3.0/24", "10.90.0.0/16").unwrap(), host_ip: "192.0.2.1".into(),
-            up: Arc::new(Updates::new()), api, boxes: Mutex::new(HashMap::new()), pods: Mutex::new(HashMap::new()), adopted: AtomicBool::new(false), finished: Default::default(), sandbox_failures: Mutex::new(HashMap::new()), pull_failures: Mutex::new(HashMap::new()), pull: Mutex::new(HashMap::new()), pull_gate: PullGate::default(), hostports: Mutex::new(String::from("-")), idle: Mutex::new(Vec::new()), cni: None })
+            up: Arc::new(Updates::new()), api, boxes: Mutex::new(HashMap::new()), pods: Mutex::new(HashMap::new()), adopted: AtomicBool::new(false), finished: Default::default(), sandbox_failures: Mutex::new(HashMap::new()), pull_failures: Mutex::new(HashMap::new()), pull: Mutex::new(HashMap::new()), pull_gate: PullGate::default(), hostports: Mutex::new(String::from("-")), cni: None })
     }
 
     #[test]
@@ -6783,8 +6767,7 @@ mod tests {
         }
         assert_eq!(opened.load(SeqCst), 3);
         // One kept for long is not trusted (where the clock goes back that far).
-        if let Some(long_ago) = Instant::now().checked_sub(Duration::from_secs(60)) {
-            lock(&rt.idle)[0].1 = long_ago;
+        if crate::client::long_unused(&rt.api) {
             assert!(rt.get("/api/v1/thing/8").is_some());
             assert_eq!(opened.load(SeqCst), 4);
         }

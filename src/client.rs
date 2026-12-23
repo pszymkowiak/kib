@@ -5,8 +5,8 @@
 use serde_json::Value;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
-use std::sync::{Arc, OnceLock, RwLock};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::time::{Duration, Instant};
 
 pub trait Stream: Read + Write + Send {}
 impl<T: Read + Write + Send> Stream for T {}
@@ -308,6 +308,13 @@ fn connect_for(u: &Url, tls: Option<&Arc<rustls::ClientConfig>>, timeout: Durati
     let addr = (u.host.as_str(), u.port).to_socket_addrs()?.next().ok_or_else(|| io::Error::other(format!("{}: no address", u.host)))?;
     let tcp = TcpStream::connect_timeout(&addr, timeout)?;
     tcp.set_nodelay(true)?;
+    // A machine that vanished acknowledges nothing: what is asked on a connection kept to it fails
+    // in ten seconds, not after `silence`.
+    #[cfg(target_os = "linux")]
+    unsafe {
+        let ms: libc::c_uint = 10_000;
+        libc::setsockopt(std::os::fd::AsRawFd::as_raw_fd(&tcp), libc::IPPROTO_TCP, libc::TCP_USER_TIMEOUT, (&raw const ms).cast(), std::mem::size_of_val(&ms) as u32);
+    }
     let tcp = waiting(tcp, silence)?;
     if !u.tls {
         return Ok(Box::new(tcp));
@@ -539,6 +546,42 @@ impl From<io::Error> for Failure {
     }
 }
 
+/// Connections nobody uses now, the one used last at the end.
+static KEPT: Mutex<Vec<(Conn, Instant)>> = Mutex::new(Vec::new());
+
+/// How long a connection is kept without use: something on the way may drop it without a word, and
+/// each has a thread of the server's to itself.
+const KEEP: Duration = Duration::from_secs(30);
+
+/// A connection taken for a moment, then left to the others.
+pub struct Lent(Option<Conn>);
+
+impl std::ops::Deref for Lent {
+    type Target = Conn;
+    fn deref(&self) -> &Conn {
+        self.0.as_ref().expect("lent")
+    }
+}
+
+impl std::ops::DerefMut for Lent {
+    fn deref_mut(&mut self) -> &mut Conn {
+        self.0.as_mut().expect("lent")
+    }
+}
+
+impl Drop for Lent {
+    fn drop(&mut self) {
+        let mut kept = KEPT.lock().unwrap_or_else(|e| e.into_inner());
+        // Those of a busier moment, not needed since: closed once the others may go on.
+        let quiet = kept.iter().take_while(|(_, used)| used.elapsed() >= KEEP).count();
+        let _closed: Vec<_> = kept.drain(..quiet).collect();
+        if let Some(c) = self.0.take().filter(|c| c.rd.is_some()) {
+            kept.push((c, Instant::now()));
+        }
+        drop(kept);
+    }
+}
+
 impl Api {
     pub fn conn(&self) -> Conn {
         Conn { api: self.clone(), rd: None }
@@ -564,6 +607,21 @@ impl Api {
             let answer = connect_for(&u, self.tls.as_ref(), Duration::from_secs(2), Duration::from_secs(2)).map_err(Failure::from).and_then(|s| self.stream_on(&u, s));
             (u.origin(), answer.ok().and_then(|r| serde_json::from_reader(r).ok()))
         }).collect()
+    }
+
+    /// A connection for a request or a few: the one used last by whoever is done with it, open
+    /// already, else a new one. For the threads that have something to ask now and then.
+    pub fn lent(&self) -> Lent {
+        let same = |c: &Conn| {
+            let tls = match (&c.api.tls, &self.tls) {
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                (a, b) => a.is_none() && b.is_none(),
+            };
+            tls && c.api.token == self.token && c.api.base.origin() == self.base.origin()
+        };
+        let mut kept = KEPT.lock().unwrap_or_else(|e| e.into_inner());
+        let last = kept.iter().rposition(|(c, used)| used.elapsed() < KEEP && same(c));
+        Lent(Some(last.map_or_else(|| self.conn(), |i| kept.remove(i).0)))
     }
 
     fn open(&self, path: &str) -> io::Result<(Url, Box<dyn Stream>)> {
@@ -633,6 +691,17 @@ impl Api {
     pub fn origin(&self) -> String {
         self.base.origin()
     }
+}
+
+/// The connections kept to that server, as if unused for a minute: false where the clock does not
+/// go back that far.
+#[cfg(test)]
+pub fn long_unused(api: &Api) -> bool {
+    let Some(then) = Instant::now().checked_sub(Duration::from_secs(60)) else { return false };
+    let mut kept = KEPT.lock().unwrap_or_else(|e| e.into_inner());
+    kept.iter_mut().filter(|(c, _)| c.api.base.origin() == api.base.origin()).for_each(|(_, used)| *used = then);
+    kept.sort_by_key(|(_, used)| *used);
+    true
 }
 
 fn failure(code: u16, body: &str) -> Failure {
