@@ -3633,6 +3633,19 @@ fn chunk(s: &mut dyn Write, data: &[u8]) -> std::io::Result<()> {
     s.write_all(&b)
 }
 
+/// How often a watch looks at its client and at the time, and how far apart its bookmarks are at least.
+const LOOK: Duration = Duration::from_millis(if cfg!(test) { 200 } else { 5000 });
+const BOOKMARK: Duration = Duration::from_millis(if cfg!(test) { 300 } else { 30_000 });
+
+/// Whether a watch's client left. Nothing is due from it during a watch: anything to read says so,
+/// and so does an error, told once (one that left with something unread resets the connection).
+fn left(raw: &TcpStream) -> std::io::Result<bool> {
+    raw.set_nonblocking(true)?;
+    let got = raw.peek(&mut [0u8; 1]);
+    raw.set_nonblocking(false)?;
+    Ok(!matches!(got, Err(e) if e.kind() == std::io::ErrorKind::WouldBlock))
+}
+
 /// Streams changes under `prefix` as one JSON object per line until the client goes away or the timeout passes.
 fn watch(s: &mut dyn Write, raw: &TcpStream, st: &Store, r: &Req, res: &Res, prefix: &str, f: &Filter) -> std::io::Result<bool> {
     let _open = crate::telemetry::watching();
@@ -3786,7 +3799,28 @@ fn watch(s: &mut dyn Write, raw: &TcpStream, st: &Store, r: &Req, res: &Res, pre
     // writes a few large chunks instead of one per commit, each write being a system call.
     let batch = Duration::from_millis(std::env::var("KIB_WATCH_BATCH_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(10));
     let mut last_send: Option<Instant> = None;
+    let mut looked = Instant::now();
     loop {
+        // By this watch's own clock, not once nothing was written for a while: something always
+        // is (the leader's Leases, every two seconds). All up to `cur` is sent here.
+        if looked.elapsed() >= LOOK {
+            looked = Instant::now();
+            if deadline.map_or(false, |d| looked >= d) {
+                s.write_all(b"0\r\n\r\n")?;
+                s.flush()?;
+                return Ok(true);
+            }
+            if bookmarks && last_bookmark.elapsed() > BOOKMARK {
+                let mut b = Vec::new();
+                bookmark(&mut b, cur, false);
+                chunk(s, &b)?;
+                s.flush()?;
+                last_bookmark = Instant::now();
+            }
+            if left(raw)? {
+                return Ok(false);
+            }
+        }
         if let Some(t) = last_send {
             let since = t.elapsed();
             if since < batch {
@@ -3794,35 +3828,15 @@ fn watch(s: &mut dyn Write, raw: &TcpStream, st: &Store, r: &Req, res: &Res, pre
             }
         }
         let mut g = st.lock();
-        loop {
-            if g.durable > cur {
+        while g.durable <= cur {
+            let rest = LOOK.saturating_sub(looked.elapsed());
+            if rest.is_zero() {
                 break;
             }
-            let (ng, t) = st.changed.wait_timeout(g, Duration::from_secs(5)).unwrap_or_else(|e| e.into_inner());
-            g = ng;
-            if t.timed_out() && g.durable <= cur {
-                drop(g);
-                if deadline.map_or(false, |d| Instant::now() >= d) {
-                    s.write_all(b"0\r\n\r\n")?;
-                    s.flush()?;
-                    return Ok(true);
-                }
-                if bookmarks && last_bookmark.elapsed() > Duration::from_secs(30) {
-                    let mut b = Vec::new();
-                    bookmark(&mut b, cur, false);
-                    chunk(s, &b)?;
-                    s.flush()?;
-                    last_bookmark = Instant::now();
-                }
-                // Nothing is due from the client during a watch: anything readable means it left.
-                raw.set_nonblocking(true)?;
-                let gone = matches!(raw.peek(&mut [0u8; 1]), Ok(_));
-                raw.set_nonblocking(false)?;
-                if gone {
-                    return Ok(false);
-                }
-                g = st.lock();
-            }
+            g = st.changed.wait_timeout(g, rest).unwrap_or_else(|e| e.into_inner()).0;
+        }
+        if g.durable <= cur {
+            continue;
         }
         let Some(events) = g.since(cur) else {
             drop(g);
@@ -4618,6 +4632,123 @@ mod tests {
         expect(&mut one, "the named one's end", chunked(json_events(&changes[2..])));
         expect(&mut pb, "the changes, in protobuf", chunked(frames(&changes)));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Runs `f` on a store at rest, then on one that never is (in a cluster the leader's Leases
+    /// alone are written every two seconds), with what opens a watch of its pods: the client's
+    /// end of the connection, the answer's head read, and how the watch ended, once it has.
+    fn watching_pods(f: impl Fn(&Store, &dyn Fn(&[(&str, &str)]) -> (TcpStream, std::sync::mpsc::Receiver<bool>), &str)) {
+        for busy in [false, true] {
+            let (st, dir) = store();
+            let stop = Arc::new(std::sync::atomic::AtomicBool::new(!busy));
+            let (st2, stop2) = (st.clone(), stop.clone());
+            let writer = std::thread::spawn(move || while !stop2.load(std::sync::atomic::Ordering::Relaxed) {
+                st2.write(|g| g.put("leases/kube-system/l", json!({"metadata": {"name": "l", "namespace": "kube-system"}})).0).unwrap();
+                std::thread::sleep(Duration::from_millis(20));
+            });
+            f(&st, &|q| {
+                let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+                let mut c = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+                c.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+                let (raw, st, (tx, ended)) = (listener.accept().unwrap().0, st.clone(), std::sync::mpsc::channel());
+                let r = Req { method: "GET".into(), path: String::new(), q: q.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(), ctype: String::new(), table: false, proto: false,
+                    aggregated: None, header_if_none_match: None, raw_query: String::new(), body: Vec::new(), parsed: std::cell::RefCell::new(None) };
+                std::thread::spawn(move || {
+                    if let Ok(kept) = watch(&mut &raw, &raw, &st, &r, obj::res("pods"), "pods/", &Filter { labels: Vec::new(), fields: Vec::new() }) {
+                        let _ = tx.send(kept);
+                    }
+                });
+                let mut head = Vec::new();
+                while !head.ends_with(b"\r\n\r\n") {
+                    let mut b = [0];
+                    c.read_exact(&mut b).unwrap();
+                    head.push(b[0]);
+                }
+                (c, ended)
+            }, if busy { "while others write" } else { "at rest" });
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            writer.join().unwrap();
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_client_that_left_is_seen_at_the_first_look() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        for (unread, half) in [(false, false), (true, false), (false, true)] {
+            let c = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            let mut raw = listener.accept().unwrap().0;
+            assert!(!left(&raw).unwrap());
+            if unread {
+                raw.write_all(b"an event").unwrap();
+                c.peek(&mut [0]).unwrap();
+            }
+            // Closed with something unread, it is reset: an error at one look, an end at the next.
+            let _open = if half { c.shutdown(std::net::Shutdown::Write).map(|_| c).ok() } else { drop(c); None };
+            std::thread::sleep(Duration::from_millis(50));
+            assert!(left(&raw).unwrap(), "unread: {unread}, half closed: {half}");
+        }
+    }
+
+    #[test]
+    fn a_watch_ends_when_its_time_is_up() {
+        watching_pods(|_, open, store| {
+            let (mut c, ended) = open(&[("timeoutSeconds", "1")]);
+            // Told so, by the last chunk: the connection serves another request.
+            assert_eq!(ended.recv_timeout(Duration::from_secs(5)), Ok(true), "{store}");
+            let mut last = String::new();
+            c.read_to_string(&mut last).unwrap();
+            assert_eq!(last, "0\r\n\r\n", "{store}");
+        });
+    }
+
+    #[test]
+    fn a_watch_ends_without_its_client() {
+        watching_pods(|_, open, store| {
+            let end = |ended: std::sync::mpsc::Receiver<bool>, what: &str| assert_eq!(ended.recv_timeout(Duration::from_secs(5)), Ok(false), "{what}, {store}");
+            let (c, ended) = open(&[]);
+            drop(c);
+            end(ended, "gone");
+            let (mut c, ended) = open(&[]);
+            c.shutdown(std::net::Shutdown::Write).unwrap();
+            end(ended, "half closed");
+            assert_eq!(c.read(&mut [0; 9]).unwrap(), 0, "{store}");
+            // Nothing is due from it before the watch's end.
+            let (mut c, ended) = open(&[]);
+            c.write_all(b"GET /version HTTP/1.1\r\n\r\n").unwrap();
+            end(ended, "the next request sent already");
+        });
+    }
+
+    /// Its bookmarks come though no event does, and none is of a version past what it was sent:
+    /// a client that starts again from it would miss what lies between.
+    #[test]
+    fn a_watch_gets_its_bookmarks() {
+        watching_pods(|st, open, store| {
+            let (c, _ended) = open(&[("allowWatchBookmarks", "true")]);
+            let mut lines = BufReader::new(c).lines().map(|l| l.expect("neither event nor bookmark")).filter(|l| l.starts_with('{')).map(|l| {
+                let v: Value = serde_json::from_str(&l).unwrap();
+                (v["type"] == "BOOKMARK", v["object"]["metadata"]["resourceVersion"].as_str().unwrap().parse::<u64>().unwrap())
+            });
+            for _ in 0..2 {
+                assert!(lines.next().unwrap().0, "{store}");
+            }
+            std::thread::scope(|s| {
+                let made = s.spawn(|| (0..200).map(|i| {
+                    std::thread::sleep(Duration::from_millis(5));
+                    let pod = json!({"metadata": {"name": format!("p{i}")}, "spec": {"containers": [{"name": "c", "image": "busybox"}], "automountServiceAccountToken": false}});
+                    st.write(|g| create(g, obj::res("pods"), "", pod).unwrap()).unwrap().value()["metadata"]["resourceVersion"].as_str().unwrap().parse().unwrap()
+                }).collect::<Vec<u64>>());
+                let (mut at, mut marks, mut sent) = (0, 0, Vec::new());
+                while sent.len() < 200 || marks < 3 {
+                    let (mark, rv) = lines.next().unwrap();
+                    assert!(if mark { rv >= at } else { rv > at }, "{rv} after {at} (a bookmark: {mark}), {store}");
+                    at = rv;
+                    if mark { marks += 1 } else { sent.push(rv) }
+                }
+                assert_eq!(sent, made.join().unwrap(), "{store}");
+            });
+        });
     }
 
     #[test]
