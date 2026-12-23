@@ -456,6 +456,12 @@ fn write_request(s: &mut dyn Write, method: &str, u: &Url, headers: &[(&str, &st
     s.flush()
 }
 
+/// The buffer of a connection kept open: for heads and chunk sizes, as a larger read goes past it.
+/// A buffer is written whole at the first read, and is the connection's for as long as it lasts.
+const HEAD: usize = 8 << 10;
+/// What one read of a TLS connection gives at most: a record.
+const RECORD: usize = 16 << 10;
+
 /// One GET, following redirects (registries send blobs to a CDN): status, headers and a body reader.
 pub fn get(url: &str, headers: &[(&str, &str)]) -> io::Result<(Response, Reader)> {
     let mut u = Url::parse(url)?;
@@ -610,7 +616,7 @@ impl Api {
             hs.push(("Authorization", a));
         }
         write_request(&mut *s, "GET", u, &hs, b"")?;
-        let mut rd = BufReader::with_capacity(64 << 10, s);
+        let mut rd = BufReader::with_capacity(HEAD, s);
         let resp = head(&mut rd, "GET")?;
         let mut reader = Reader { rd, body: resp.body };
         if resp.status >= 300 {
@@ -641,7 +647,7 @@ impl Conn {
             let fresh = self.rd.is_none();
             if fresh {
                 let (_, s) = self.api.open(path)?;
-                self.rd = Some(BufReader::with_capacity(32 << 10, s));
+                self.rd = Some(BufReader::with_capacity(HEAD, s));
             }
             let rd = self.rd.as_mut().expect("connected");
             let u = Url { path: path.to_string(), ..self.api.base.clone() };
@@ -717,7 +723,7 @@ impl Conn {
 
 /// Splits a watch stream into its JSON events.
 pub fn lines(r: Reader) -> impl Iterator<Item = io::Result<Value>> {
-    BufReader::with_capacity(256 << 10, r).lines().filter(|l| l.as_ref().map_or(true, |l| !l.trim().is_empty()))
+    BufReader::with_capacity(RECORD, r).lines().filter(|l| l.as_ref().map_or(true, |l| !l.trim().is_empty()))
         .map(|l| l.and_then(|l| serde_json::from_str(&l).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))))
 }
 
