@@ -399,8 +399,9 @@ resource "azurerm_orchestrated_virtual_machine_scale_set" "nodes" {
     sku       = local.image.sku
     version   = local.image.version
   }
-  # A VM the scale set deletes gets a Terminate scheduled event first; kib-azure-events
-  # drains the node and acknowledges it (5 minutes at most).
+  # A VM the scale set deletes should get a Terminate scheduled event first, on which
+  # kib-azure-events drains the node and acknowledges it (5 minutes at most). None came in our
+  # tests (../../README.md): kib-azure-nodes, on the servers, does without.
   termination_notification {
     enabled = true
     timeout = "PT5M"

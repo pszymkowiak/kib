@@ -67,7 +67,8 @@ deploy/
 The control plane runs `kib serve` rather than `kib server`: its node agent (tainted
 `node-role.kubernetes.io/control-plane:NoSchedule`) gives it routes to the pods, so
 admission webhooks and aggregated APIs (metrics-server) work as on a kubeadm control plane.
-On Azure and Google Cloud, `server_runs_pods = true` leaves the taint out ([From one VM](#from-one-vm-azure-google-cloud)).
+On Azure and Google Cloud, `server_runs_pods = true` leaves the taint out ([From one
+VM](#from-one-vm-azure-google-cloud)).
 
 ### The pod network on each cloud
 
@@ -244,12 +245,13 @@ kib does not notice a VM is gone by itself. **On Azure it does not**: see below.
 - **On Azure, a VM of the scale set goes at once.** The termination notification is asked for,
   and `kib-azure-events` drains on it, but in the tests of 2026-12-23 no Terminate event came:
   not on a change of capacity, nor on the deletion of a chosen instance, nor from the rule on
-  CPU, on VMs that had asked for events for up to 15 minutes and had the notification set. Nor
-  was there a clean shutdown, on which `kib-drain` would run too, in the journal of a VM
-  followed to its end. Both stay in place, should they come. So every server looks at the
-  group's VMs every 10 s (`kib-azure-nodes`) and, as a cloud controller does, deletes the Node
-  and the route of a VM that no longer exists: its pods are replaced within seconds instead of
-  after 5 minutes. To take a VM away without its pods being cut, drain it first:
+  CPU. Four VMs followed to their end while that rule removed them got neither the event nor a
+  clean shutdown, on which `kib-drain` runs too. The VMs do hear from Azure: a restart asked for
+  one of them was announced to it after 35 s, 15 minutes ahead, and once accepted came as a
+  clean shutdown, drained in 11 s. Both stay in place, should they come. So every server looks
+  at the group's VMs every 10 s (`kib-azure-nodes`) and, as a cloud controller does, deletes the
+  Node and the route of a VM that no longer exists: its pods are replaced within seconds instead
+  of after 5 minutes. To take a VM away without its pods being cut, drain it first:
   `kubectl drain NODE --ignore-daemonsets`, then `az vmss delete-instances -g NAME -n
   NAME-nodes --instance-ids VM` (the VM is the Node's label `kib.io/azure-vm`).
 
@@ -340,6 +342,17 @@ From one VM, without a cloud account either (2026-12-23, kib 0.5.67):
 - `deploy/test-group-size.py`: 14 cases of what the server asks Google Cloud for;
 - `terraform test` in `terraform/azure` and `terraform/gcp` (Terraform 1.7 or later): the rules
   made, with a pretended cloud. **Google Cloud itself has not run them.**
+
+From one VM on Azure (2026-12-23, `terraform/azure`, kib 0.5.67, eastus, all Standard_D2as_v6),
+with nothing done by hand but the load:
+
+- **made** in 5 minutes: one VM, 4 pods on it, and a group that stays at 0;
+- **up**: ten pods that keep a CPU busy each, for 2 CPUs a VM. The first node is asked for after
+  6 minutes, by the server's CPU, then one every 5 and a half minutes, each Ready in under a
+  minute: five VMs and all ten pods running after 23 minutes;
+- **down**: the load off, a node goes after 10 minutes, then one every 10 and a half: one VM
+  again, with the 20 pods of the application, after 42 minutes. 6 requests failed, of two a
+  second.
 
 On Azure (2026-12-23, `terraform/azure`, kib 0.5.67, eastus; 3 servers and 1 to 10 nodes, all
 Standard_D2as_v6), on a cluster made from nothing with these files:
