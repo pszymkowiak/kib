@@ -898,13 +898,23 @@ impl Runtime {
     /// container: another thread then goes on from there.
     fn live(self: Arc<Self>, pod: Arc<Value>, sb: Arc<Sandbox>, from: From) {
         match run_pod(&self, &pod, &sb, from) {
-            Some(Started { its, at, .. }) => its.once_gone(move || self.live(pod, sb, From::Ended(at))),
+            Some(its) => self.at_rest(pod, sb, its),
             None => {
                 sb.done.store(true, SeqCst);
                 self.reconcile(&sb.key);
                 self.sync_hostports();
             }
         }
+    }
+
+    /// A pod whose container runs, without a thread until its probes are due or it is gone.
+    fn at_rest(self: Arc<Self>, pod: Arc<Value>, sb: Arc<Sandbox>, mut it: Started) {
+        let next = it.look(&self, &sb);
+        let Started { its, at, prober } = it;
+        its.once(next, move |its, gone| match gone {
+            true => self.live(pod, sb, From::Ended(at)),
+            false => self.at_rest(pod, sb, Started { its, at, prober }),
+        });
     }
 
     /// The pid of a container's init, if the runtime says it runs.
@@ -4785,18 +4795,35 @@ fn start_container(rt: &Runtime, pod: &Value, sb: &Sandbox, c: &Value, kind: Kin
         Some(_) => Duration::from_secs((util::epoch(&util::now()) - util::epoch(&started_at)).max(0) as u64),
         None => Duration::ZERO,
     };
-    Some(Started { its: Followed::new(pid), at: started_at, since })
+    let prober = (matches!(kind, Kind::Main | Kind::Sidecar) && has_probes(c)).then(|| Prober::new(sb, c, idx, kind == Kind::Sidecar, ip, since));
+    Some(Started { its: Followed::new(pid), at: started_at, prober })
 }
 
 /// A container that runs.
 struct Started {
     its: Followed,
     at: String,
-    /// How long it had run when it was found so, by a kib that takes it back over.
-    since: Duration,
+    prober: Option<Prober>,
 }
 
 impl Started {
+    /// Looks at its probes, if any and unless its pod stops: how long until the next look.
+    fn look(&mut self, rt: &Runtime, sb: &Sandbox) -> Option<Duration> {
+        let pid = self.its.pid;
+        self.prober.as_mut().filter(|_| !sb.stop.load(SeqCst)).map(|p| p.look(rt, sb, pid))
+    }
+
+    /// Follows it to its end.
+    fn follow(&mut self, rt: &Runtime, sb: &Sandbox) {
+        while !{
+            let next = self.look(rt, sb);
+            if next.is_none_or(|n| n >= Duration::from_secs(5)) {
+                crate::heap::rest();
+            }
+            self.its.gone(next)
+        } {}
+    }
+
     /// What it ended with, once it is gone.
     fn over(&self, rt: &Runtime, sb: &Sandbox, c: &Value) -> Exit {
         lock(&sb.pids).remove(s(&c["name"]));
@@ -4806,12 +4833,8 @@ impl Started {
 
 /// A container started and followed to its end, its probes looked at meanwhile.
 fn run_container(rt: &Runtime, pod: &Value, sb: &Sandbox, c: &Value, kind: Kind, idx: usize, adopted_pid: Option<u32>) -> Option<Exit> {
-    let it = start_container(rt, pod, sb, c, kind, idx, adopted_pid)?;
-    if matches!(kind, Kind::Main | Kind::Sidecar) && has_probes(c) {
-        probes(rt, sb, c, idx, kind == Kind::Sidecar, &sb.ip(), &it.its, it.since);
-    }
-    crate::heap::rest();
-    it.its.gone(None);
+    let mut it = start_container(rt, pod, sb, c, kind, idx, adopted_pid)?;
+    it.follow(rt, sb);
     Some(it.over(rt, sb, c))
 }
 
@@ -4927,130 +4950,172 @@ impl Eager {
     }
 }
 
-/// The readiness, liveness and startup probes of a container, until it is over or its pod stops.
-#[allow(clippy::too_many_arguments)]
-fn probes(rt: &Runtime, sb: &Sandbox, c: &Value, idx: usize, sidecar: bool, ip: &str, its: &Followed, since: Duration) {
-    let (name, pid) = (s(&c["name"]), its.pid);
-    let startup = probe(&c["startupProbe"], c);
-    let readiness = probe(&c["readinessProbe"], c);
-    let liveness = probe(&c["livenessProbe"], c);
-    // Counted from the container's start: `since` ago, for one taken back over.
-    let begun = Instant::now().checked_sub(since).unwrap_or_else(Instant::now);
-    let held = lock(if sidecar { &sb.init } else { &sb.main }).get(idx).map(|st| (st.ready, st.started)).unwrap_or_default();
-    let mut started = startup.is_none() || (since > Duration::ZERO && held.1);
-    let (mut next_s, mut next_r, mut next_l) = (startup.as_ref().map_or(0, |p| p.delay), readiness.as_ref().map_or(0, |p| p.delay), liveness.as_ref().map_or(0, |p| p.delay));
-    let (mut fail_s, mut fail_r, mut ok_r, mut fail_l) = (0u64, 0u64, 0u64, 0u64);
-    // What the status already says, for one taken back over: a first success changes nothing.
-    let mut ready: Option<bool> = (since > Duration::ZERO).then_some(held.0);
-    let list = if sidecar { &sb.init } else { &sb.main };
-    let set = |f: &dyn Fn(&mut CState)| {
-        if let Some(st) = lock(list).get_mut(idx) {
-            f(st);
+/// The readiness, liveness and startup probes of a container: what they found so far.
+struct Prober {
+    name: String,
+    idx: usize,
+    sidecar: bool,
+    ip: String,
+    startup: Option<Probe>,
+    readiness: Option<Probe>,
+    liveness: Option<Probe>,
+    begun: Instant,
+    started: bool,
+    ready: Option<bool>,
+    /// When each is due, in seconds from `begun`.
+    next_s: u64,
+    next_r: u64,
+    next_l: u64,
+    fail_s: u64,
+    fail_r: u64,
+    ok_r: u64,
+    fail_l: u64,
+    killed: Option<Instant>,
+    quick_s: Eager,
+    quick_r: Eager,
+}
+
+impl Prober {
+    /// Of a container that has probes, started `since` ago when it is taken back over.
+    fn new(sb: &Sandbox, c: &Value, idx: usize, sidecar: bool, ip: String, since: Duration) -> Prober {
+        let (startup, readiness, liveness) = (probe(&c["startupProbe"], c), probe(&c["readinessProbe"], c), probe(&c["livenessProbe"], c));
+        let held = lock(if sidecar { &sb.init } else { &sb.main }).get(idx).map(|st| (st.ready, st.started)).unwrap_or_default();
+        let delay = |p: &Option<Probe>| p.as_ref().map_or(0, |p| p.delay);
+        Prober {
+            name: s(&c["name"]).to_string(),
+            idx,
+            sidecar,
+            ip,
+            // Counted from the container's start: `since` ago, for one taken back over.
+            begun: Instant::now().checked_sub(since).unwrap_or_else(Instant::now),
+            started: startup.is_none() || (since > Duration::ZERO && held.1),
+            // What the status already says, for one taken back over: a first success changes nothing.
+            ready: (since > Duration::ZERO).then_some(held.0),
+            next_s: delay(&startup),
+            next_r: delay(&readiness),
+            next_l: delay(&liveness),
+            fail_s: 0,
+            fail_r: 0,
+            ok_r: 0,
+            fail_l: 0,
+            killed: None,
+            quick_s: Eager::new(startup.as_ref(), since),
+            quick_r: Eager::new(readiness.as_ref(), since),
+            startup,
+            readiness,
+            liveness,
         }
-        let pod = lock(&sb.pod).clone();
-        report(rt, sb, &pod);
-    };
-    let clist = if sidecar { "initContainers" } else { "containers" };
-    let kill = |probe: &str| {
-        let pod = lock(&sb.pod).clone();
-        killing(sb, &pod, clist, name, &format!("Container {name} failed {probe} probe, will be restarted"));
-        ask_stop(sb, name, pid);
-    };
-    // kubelet's Unhealthy event, here once per run of failures (kubelet sends one per failure,
-    // which its recorder folds into a count; kib's events are not folded).
-    let unhealthy = |probe: &str| {
-        let pod = lock(&sb.pod).clone();
-        event(&pod, Some((clist, name)), true, "Unhealthy", &format!("{probe} probe failed"));
-    };
-    let mut killed: Option<Instant> = None;
-    let (mut quick_s, mut quick_r) = (Eager::new(startup.as_ref(), since), Eager::new(readiness.as_ref(), since));
-    while !sb.stop.load(SeqCst) {
-        let now = begun.elapsed();
+    }
+
+    /// Looks at what is due, `pid` being the container's: how long until the next look.
+    fn look(&mut self, rt: &Runtime, sb: &Sandbox, pid: u32) -> Duration {
+        let name = self.name.as_str();
+        let list = if self.sidecar { &sb.init } else { &sb.main };
+        let set = |f: &dyn Fn(&mut CState)| {
+            if let Some(st) = lock(list).get_mut(self.idx) {
+                f(st);
+            }
+            let pod = lock(&sb.pod).clone();
+            report(rt, sb, &pod);
+        };
+        let clist = if self.sidecar { "initContainers" } else { "containers" };
+        let kill = |probe: &str| {
+            let pod = lock(&sb.pod).clone();
+            killing(sb, &pod, clist, name, &format!("Container {name} failed {probe} probe, will be restarted"));
+            ask_stop(sb, name, pid);
+        };
+        // kubelet's Unhealthy event, here once per run of failures (kubelet sends one per failure,
+        // which its recorder folds into a count; kib's events are not folded).
+        let unhealthy = |probe: &str| {
+            let pod = lock(&sb.pod).clone();
+            event(&pod, Some((clist, name)), true, "Unhealthy", &format!("{probe} probe failed"));
+        };
+        let now = self.begun.elapsed();
         let t = now.as_secs();
-        if let Some(when) = killed {
+        if let Some(when) = self.killed {
             if when.elapsed() > Duration::from_secs(sb.grace.load(SeqCst) as u64) {
                 unsafe { libc::kill(pid as i32, libc::SIGKILL) };
             }
-        } else if !started {
-            if let Some(p) = &startup {
-                let regular = t >= next_s;
-                if regular || quick_s.due(now) {
-                    let ok = check(rt, sb, name, ip, &p.check, p.timeout);
+        } else if !self.started {
+            if let Some(p) = &self.startup {
+                let regular = t >= self.next_s;
+                if regular || self.quick_s.due(now) {
+                    let ok = check(rt, sb, name, &self.ip, &p.check, p.timeout);
                     if !ok {
-                        quick_s.missed(begun.elapsed());
+                        self.quick_s.missed(self.begun.elapsed());
                     }
                     if regular {
-                        next_s = t + p.period;
+                        self.next_s = t + p.period;
                     }
                     if regular || ok {
                         probed(sb, name, "Startup", ok);
                     }
                     if ok {
-                        started = true;
+                        self.started = true;
                         set(&|st| st.started = true);
-                        if readiness.is_none() {
+                        if self.readiness.is_none() {
                             set(&|st| st.ready = true);
                         }
                     } else if regular {
-                        fail_s += 1;
-                        if fail_s == 1 {
+                        self.fail_s += 1;
+                        if self.fail_s == 1 {
                             unhealthy("Startup");
                         }
-                        if fail_s >= p.failures && !asks::spare(sb, name, "Startup", fail_s, p.failures) {
-                            warn!("pod {}: {name}: startup probe failed {fail_s} times, killing it", sb.key);
-                            killed = Some(Instant::now());
+                        if self.fail_s >= p.failures && !asks::spare(sb, name, "Startup", self.fail_s, p.failures) {
+                            warn!("pod {}: {name}: startup probe failed {} times, killing it", sb.key, self.fail_s);
+                            self.killed = Some(Instant::now());
                             kill("startup");
                         }
                     }
                 }
             }
         } else {
-            if let Some(p) = &readiness {
-                let regular = t >= next_r;
-                if regular || quick_r.due(now) {
-                    let ok = check(rt, sb, name, ip, &p.check, p.timeout);
+            if let Some(p) = &self.readiness {
+                let regular = t >= self.next_r;
+                if regular || self.quick_r.due(now) {
+                    let ok = check(rt, sb, name, &self.ip, &p.check, p.timeout);
                     if ok {
-                        quick_r.next = None; // ready once: the regular looks from now on
+                        self.quick_r.next = None; // ready once: the regular looks from now on
                     } else {
-                        quick_r.missed(begun.elapsed());
+                        self.quick_r.missed(self.begun.elapsed());
                     }
                     if regular || ok {
-                        next_r = t + p.period;
+                        self.next_r = t + p.period;
                         probed(sb, name, "Readiness", ok);
                     }
                     if ok {
-                        ok_r += 1;
-                        fail_r = 0;
+                        self.ok_r += 1;
+                        self.fail_r = 0;
                     } else if regular {
-                        fail_r += 1;
-                        ok_r = 0;
-                        if fail_r == 1 {
+                        self.fail_r += 1;
+                        self.ok_r = 0;
+                        if self.fail_r == 1 {
                             unhealthy("Readiness");
                         }
                     }
-                    let turned = if ok { (ok_r >= p.successes).then_some(true) } else { (fail_r >= p.failures || ready.is_none()).then_some(false) };
-                    if let Some(r) = turned.filter(|r| ready != Some(*r)) {
+                    let turned = if ok { (self.ok_r >= p.successes).then_some(true) } else { (self.fail_r >= p.failures || self.ready.is_none()).then_some(false) };
+                    if let Some(r) = turned.filter(|r| self.ready != Some(*r)) {
                         info!("pod {}: {name}: {}", sb.key, if r { "ready" } else { "not ready" });
-                        ready = Some(r);
+                        self.ready = Some(r);
                         set(&|st| st.ready = r);
                     }
                 }
             }
-            if let Some(p) = &liveness {
-                if t >= next_l {
-                    next_l = t + p.period;
-                    let ok = check(rt, sb, name, ip, &p.check, p.timeout);
+            if let Some(p) = &self.liveness {
+                if t >= self.next_l {
+                    self.next_l = t + p.period;
+                    let ok = check(rt, sb, name, &self.ip, &p.check, p.timeout);
                     probed(sb, name, "Liveness", ok);
                     if ok {
-                        fail_l = 0;
+                        self.fail_l = 0;
                     } else {
-                        fail_l += 1;
-                        if fail_l == 1 {
+                        self.fail_l += 1;
+                        if self.fail_l == 1 {
                             unhealthy("Liveness");
                         }
-                        if fail_l >= p.failures && !asks::spare(sb, name, "Liveness", fail_l, p.failures) {
-                            warn!("pod {}: {name}: liveness probe failed {fail_l} times, killing it", sb.key);
-                            killed = Some(Instant::now());
+                        if self.fail_l >= p.failures && !asks::spare(sb, name, "Liveness", self.fail_l, p.failures) {
+                            warn!("pod {}: {name}: liveness probe failed {} times, killing it", sb.key, self.fail_l);
+                            self.killed = Some(Instant::now());
                             kill("liveness");
                         }
                     }
@@ -5058,22 +5123,16 @@ fn probes(rt: &Runtime, sb: &Sandbox, c: &Value, idx: usize, sidecar: bool, ip: 
             }
         }
         // Until the next look, or the container's end.
-        let now = begun.elapsed();
+        let now = self.begun.elapsed();
         let until = |at: u64| Duration::from_secs(at).saturating_sub(now);
-        let next = match killed {
+        let next = match self.killed {
             // The grace period may be shortened meanwhile.
             Some(when) => Duration::from_secs(sb.grace.load(SeqCst) as u64).saturating_sub(when.elapsed()).clamp(Duration::from_millis(10), Duration::from_millis(500)),
-            None if !started => until(next_s),
-            None => [readiness.as_ref().map(|_| next_r), liveness.as_ref().map(|_| next_l)].into_iter().flatten().map(until).min().unwrap_or(Duration::from_secs(3600)),
+            None if !self.started => until(self.next_s),
+            None => [self.readiness.as_ref().map(|_| self.next_r), self.liveness.as_ref().map(|_| self.next_l)].into_iter().flatten().map(until).min().unwrap_or(Duration::from_secs(3600)),
         };
-        let quick = if started { &quick_r } else { &quick_s }.wait(now).filter(|_| killed.is_none());
-        let next = quick.map_or(next, |q| q.min(next));
-        if next >= Duration::from_secs(5) {
-            crate::heap::rest();
-        }
-        if its.gone(Some(next)) {
-            return;
-        }
+        let quick = if self.started { &self.quick_r } else { &self.quick_s }.wait(now).filter(|_| self.killed.is_none());
+        quick.map_or(next, |q| q.min(next))
     }
 }
 
@@ -5094,8 +5153,8 @@ enum From {
 }
 
 /// One pod's life: its sandbox, its init containers in order, then its containers side by side.
-/// A pod of one container without probes is left at rest while that runs: it is given back, for
-/// the pod's life to go on once it ended (`From::Ended`).
+/// A pod of one container is left at rest while that runs: it is given back, for the pod's life to
+/// go on once it ended (`From::Ended`).
 fn run_pod(rt_arc: &Arc<Runtime>, pod: &Value, sb_arc: &Arc<Sandbox>, from: From) -> Option<Started> {
     let (rt, sb): (&Runtime, &Sandbox) = (rt_arc, sb_arc);
     let adopted = matches!(from, From::Found);
@@ -5386,7 +5445,7 @@ fn run_pod(rt_arc: &Arc<Runtime>, pod: &Value, sb_arc: &Arc<Sandbox>, from: From
             // The container as the pod has it now (a resize changes its resources).
             let now_c = current["spec"]["containers"].get(i).filter(|x| x["name"] == c["name"]).cloned().unwrap_or_else(|| c.clone());
             let exit = match unseen.take() {
-                None if alone && !has_probes(&now_c) => {
+                None if alone => {
                     ran.store(true, SeqCst);
                     match start_container(rt, &current, sb, &now_c, Kind::Main, i, adopted_pid.take()) {
                         None => None,
@@ -7051,10 +7110,16 @@ mod tests {
     /// The life of a pod found running, to its end.
     fn live_through(rt: &Arc<Runtime>, p: &Arc<Value>, sb: &Arc<Sandbox>) {
         let mut from = From::Found;
-        while let Some(Started { its, at, .. }) = run_pod(rt, p, sb, from) {
-            its.gone(None);
-            from = From::Ended(at);
+        while let Some(mut it) = run_pod(rt, p, sb, from) {
+            it.follow(rt, sb);
+            from = From::Ended(it.at);
         }
+    }
+
+    /// The probes of a container, to its end.
+    fn probes(rt: &Runtime, sb: &Sandbox, c: &Value, its: u32, since: Duration) {
+        let prober = Some(Prober::new(sb, c, 0, false, "127.0.0.1".into(), since));
+        Started { its: Followed::new(its), at: util::now(), prober }.follow(rt, sb);
     }
 
     /// A container's process, for as long as it is not killed.
@@ -7073,11 +7138,11 @@ mod tests {
             let pod = Arc::new(json!({"metadata": {"name": "p", "namespace": "ns", "uid": "u1"}, "spec": {"containers": [c.clone()]}}));
             let sb = new_box("pods/ns/p", &pod, 7, None, PathBuf::from("/nonexistent"), Some("10.90.0.7".into()));
             let mut container = lasting();
-            let its = Followed::new(container.id());
+            let its = container.id();
             let begun = Instant::now();
             std::thread::scope(|scope| {
                 let c = &c;
-                scope.spawn(|| probes(&rt, &sb, c, 0, false, "127.0.0.1", &its, Duration::ZERO));
+                scope.spawn(|| probes(&rt, &sb, c, its, Duration::ZERO));
                 std::thread::sleep(Duration::from_millis(200));
                 assert!(!lock(&sb.main)[0].ready);
                 let server = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
@@ -7128,10 +7193,10 @@ mod tests {
         for _ in 0..10 {
             let sb = new_box("pods/ns/p", &pod(Value::Null), 7, None, PathBuf::from("/nonexistent"), Some("10.90.0.7".into()));
             let mut container = lasting();
-            let its = Followed::new(container.id());
+            let its = container.id();
             let mut t = Instant::now();
             std::thread::scope(|scope| {
-                scope.spawn(|| probes(&rt, &sb, &c, 0, false, "127.0.0.1", &its, Duration::ZERO));
+                scope.spawn(|| probes(&rt, &sb, &c, its, Duration::ZERO));
                 let begun = Instant::now();
                 while !lock(&sb.main)[0].ready && begun.elapsed() < Duration::from_secs(10) {
                     std::thread::sleep(Duration::from_millis(1));
@@ -7151,9 +7216,9 @@ mod tests {
             let sb = new_box("pods/ns/p", &pod(Value::Null), 7, None, PathBuf::from("/nonexistent"), Some("10.90.0.7".into()));
             lock(&sb.main)[0].ready = was_ready;
             let mut container = lasting();
-            let its = Followed::new(container.id());
+            let its = container.id();
             std::thread::scope(|scope| {
-                scope.spawn(|| probes(&rt, &sb, &slow, 0, false, "127.0.0.1", &its, Duration::from_secs(3600)));
+                scope.spawn(|| probes(&rt, &sb, &slow, its, Duration::from_secs(3600)));
                 let begun = Instant::now();
                 while !lock(&sb.main)[0].ready && begun.elapsed() < Duration::from_secs(5) {
                     std::thread::sleep(Duration::from_millis(1));

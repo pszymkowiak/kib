@@ -1,8 +1,9 @@
-//! The ends of many processes waited for by one thread: a container at rest, as most are most of
-//! the time, then needs none of its own.
-use std::collections::HashMap;
+//! Many waits by one thread, each for a process's end or a time: a container at rest, as most are
+//! most of the time, then needs none of its own. What there is to do then is done by a few threads
+//! that take turns, more of them only while all are at work.
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 /// A process followed to its end: itself, not one that is given its pid later. It need not be our
@@ -37,84 +38,166 @@ impl Followed {
         true
     }
 
-    /// `then` on a thread of its own once it is gone, waited for by none meanwhile.
-    pub fn once_gone(self, then: impl FnOnce() + Send + 'static) {
-        let waits = match WAITS.get_or_init(Waits::new) {
-            Some(w) if self.fd.is_some() => w,
+    /// `then` once it is gone, or `within` is over: with it, and whether it is gone. No thread waits
+    /// for it alone meanwhile.
+    pub fn once(self, within: Option<Duration>, then: impl FnOnce(Followed, bool) + Send + 'static) {
+        let Some((waits, fd)) = WAITS.get_or_init(Waits::new).as_ref().zip(self.fd.as_ref().map(|f| f.as_raw_fd())) else {
             // Gone already, or no such wait here: by the thread itself.
-            _ => return run(Box::new(move || {
-                self.gone(None);
-                then()
-            })),
+            return hand(Box::new(move || {
+                let gone = self.gone(within);
+                then(self, gone)
+            }));
         };
-        let mut all = waits.all.lock().unwrap_or_else(|e| e.into_inner());
-        let fd = self.fd.as_ref().map_or(-1, |f| f.as_raw_fd());
+        let at = within.and_then(|w| Instant::now().checked_add(w));
+        let mut list = locked(&waits.list);
         // Its descriptor names it: no other has the same while it is open, that is while it is here.
-        all.insert(fd, (self, Box::new(then)));
+        list.all.insert(fd, (self, at, Box::new(then)));
+        if let Some(at) = at {
+            list.due.insert((at, fd));
+            if list.due.first() == Some(&(at, fd)) {
+                waits.wake_at(at);
+            }
+        }
         let mut event = libc::epoll_event { events: libc::EPOLLIN as u32, u64: fd as u64 };
         if unsafe { libc::epoll_ctl(waits.poll.as_raw_fd(), libc::EPOLL_CTL_ADD, fd, &mut event) } != 0 {
-            if let Some((its, then)) = all.remove(&fd) {
-                run(Box::new(move || {
-                    its.gone(None);
-                    then()
+            if let Some((its, then)) = list.take(fd) {
+                hand(Box::new(move || {
+                    let gone = its.gone(within);
+                    then(its, gone)
                 }));
             }
         }
     }
 }
 
-type Then = Box<dyn FnOnce() + Send>;
+type Then = Box<dyn FnOnce(Followed, bool) + Send>;
 
 struct Waits {
     poll: OwnedFd,
-    all: Mutex<HashMap<i32, (Followed, Then)>>,
+    /// Rings at the first of the times.
+    timer: OwnedFd,
+    list: Mutex<List>,
 }
 
-/// None where the kernel refuses the poll: each wait has a thread then.
+#[derive(Default)]
+struct List {
+    all: HashMap<i32, (Followed, Option<Instant>, Then)>,
+    due: BTreeSet<(Instant, i32)>,
+}
+
+impl List {
+    fn take(&mut self, fd: i32) -> Option<(Followed, Then)> {
+        let (its, at, then) = self.all.remove(&fd)?;
+        if let Some(at) = at {
+            self.due.remove(&(at, fd));
+        }
+        Some((its, then))
+    }
+}
+
+/// None where the kernel refuses it: each wait has a thread then.
 static WAITS: OnceLock<Option<Waits>> = OnceLock::new();
+
+fn locked<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 impl Waits {
     fn new() -> Option<Waits> {
-        let poll = unsafe { libc::epoll_create1(libc::EPOLL_CLOEXEC) };
-        if poll < 0 {
+        let own = |fd: i32| (fd >= 0).then(|| unsafe { OwnedFd::from_raw_fd(fd) });
+        let poll = own(unsafe { libc::epoll_create1(libc::EPOLL_CLOEXEC) })?;
+        let timer = own(unsafe { libc::timerfd_create(libc::CLOCK_MONOTONIC, libc::TFD_CLOEXEC | libc::TFD_NONBLOCK) })?;
+        let mut event = libc::epoll_event { events: libc::EPOLLIN as u32, u64: timer.as_raw_fd() as u64 };
+        if unsafe { libc::epoll_ctl(poll.as_raw_fd(), libc::EPOLL_CTL_ADD, timer.as_raw_fd(), &mut event) } != 0 {
             return None;
         }
-        let waits = Waits { poll: unsafe { OwnedFd::from_raw_fd(poll) }, all: Mutex::default() };
         std::thread::Builder::new().stack_size(128 << 10).spawn(|| if let Some(w) = WAITS.wait() { w.serve() }).ok()?;
-        Some(waits)
+        Some(Waits { poll, timer, list: Mutex::default() })
+    }
+
+    fn wake_at(&self, at: Instant) {
+        // Zero would disarm it.
+        let left = at.saturating_duration_since(Instant::now()).max(Duration::from_nanos(1));
+        let mut spec: libc::itimerspec = unsafe { std::mem::zeroed() };
+        spec.it_value.tv_sec = left.as_secs().min(1 << 30) as _;
+        spec.it_value.tv_nsec = left.subsec_nanos() as _;
+        unsafe { libc::timerfd_settime(self.timer.as_raw_fd(), 0, &spec, std::ptr::null_mut()) };
     }
 
     fn serve(&self) {
         let mut events = [libc::epoll_event { events: 0, u64: 0 }; 32];
         loop {
             let n = unsafe { libc::epoll_wait(self.poll.as_raw_fd(), events.as_mut_ptr(), events.len() as i32, -1) };
+            let mut over = Vec::new();
+            let mut list = locked(&self.list);
             for e in &events[..n.max(0) as usize] {
-                let ended = self.all.lock().unwrap_or_else(|e| e.into_inner()).remove(&(e.u64 as i32));
-                if let Some((its, then)) = ended {
-                    // Reaped, and its descriptor closed, which takes it out of the poll.
-                    its.gone(Some(Duration::ZERO));
-                    drop(its);
-                    run(then);
+                let fd = e.u64 as i32;
+                if fd == self.timer.as_raw_fd() {
+                    let mut rang = 0u64;
+                    unsafe { libc::read(fd, (&raw mut rang).cast(), 8) };
+                } else if list.all.get(&fd).is_some_and(|(its, ..)| its.gone(Some(Duration::ZERO))) {
+                    over.extend(list.take(fd).map(|w| (w, true)));
                 }
+            }
+            let now = Instant::now();
+            while let Some((at, fd)) = list.due.first().copied() {
+                if at > now {
+                    self.wake_at(at);
+                    break;
+                }
+                over.extend(list.take(fd).map(|w| (w, false)));
+            }
+            for ((its, then), gone) in over {
+                if let Some(fd) = &its.fd {
+                    unsafe { libc::epoll_ctl(self.poll.as_raw_fd(), libc::EPOLL_CTL_DEL, fd.as_raw_fd(), std::ptr::null_mut()) };
+                }
+                hand(Box::new(move || then(its, gone)));
             }
         }
     }
 }
 
-/// On a thread of its own; the machine out of threads, as soon as it has one.
-fn run(what: Then) {
-    let what = std::sync::Arc::new(Mutex::new(Some(what)));
+type Task = Box<dyn FnOnce() + Send>;
+
+/// What is to be done, and how many threads wait for some.
+static HANDS: (Mutex<(VecDeque<Task>, usize)>, Condvar) = (Mutex::new((VecDeque::new(), 0)), Condvar::new());
+
+/// How long a thread waits for more to do before it ends: longer than a probe's usual period.
+const IDLE: Duration = Duration::from_secs(15);
+
+/// `what` at once, by a thread that waits for something to do, or else a new one.
+fn hand(what: Task) {
+    let mut q = locked(&HANDS.0);
+    q.0.push_back(what);
+    if q.1 >= q.0.len() {
+        return HANDS.1.notify_one();
+    }
+    drop(q);
+    // The machine out of threads: as soon as it has one, unless another took it meanwhile.
+    while std::thread::Builder::new().stack_size(512 << 10).spawn(work).is_err() {
+        std::thread::sleep(Duration::from_millis(100));
+        if locked(&HANDS.0).0.is_empty() {
+            return;
+        }
+    }
+}
+
+fn work() {
+    let mut q = locked(&HANDS.0);
     loop {
-        let its = what.clone();
-        let started = std::thread::Builder::new().stack_size(512 << 10).spawn(move || {
-            let what = its.lock().unwrap_or_else(|e| e.into_inner()).take();
-            if let Some(what) = what {
-                what()
-            }
-        });
-        match started {
-            Ok(_) => return,
-            Err(_) => std::thread::sleep(Duration::from_millis(100)),
+        if let Some(what) = q.0.pop_front() {
+            drop(q);
+            what();
+            crate::heap::rest();
+            q = locked(&HANDS.0);
+            continue;
+        }
+        q.1 += 1;
+        let (back, waited) = HANDS.1.wait_timeout(q, IDLE).unwrap_or_else(|e| e.into_inner());
+        q = back;
+        q.1 -= 1;
+        if waited.timed_out() && q.0.is_empty() {
+            return;
         }
     }
 }
@@ -133,7 +216,10 @@ mod tests {
         dead.wait().unwrap();
         for pid in all.iter().map(|c| c.id()).chain([dead.id()]) {
             let tx = tx.clone();
-            Followed::new(pid).once_gone(move || tx.send(pid).unwrap());
+            Followed::new(pid).once(None, move |its, gone| {
+                assert!(gone && its.pid == pid);
+                tx.send(pid).unwrap()
+            });
         }
         let soon = Duration::from_secs(5);
         assert_eq!(rx.recv_timeout(soon).unwrap(), dead.id());
@@ -150,5 +236,51 @@ mod tests {
         (left.sort(), told.sort());
         assert_eq!(told, left);
         assert!(rx.try_recv().is_err());
+    }
+
+    /// A time that comes first is told at that time, and the process followed on from there.
+    #[test]
+    fn a_time_may_come_before_the_end() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut c = Command::new("sleep").arg("600").spawn().unwrap();
+        fn again(its: Followed, left: u32, tx: std::sync::mpsc::Sender<(u32, bool)>) {
+            its.once((left > 0).then_some(Duration::from_millis(20)), move |its, gone| {
+                tx.send((left, gone)).unwrap();
+                if !gone {
+                    again(its, left - 1, tx);
+                }
+            });
+        }
+        // A later time, armed before, does not hide the sooner ones; nor is it told once its own is over.
+        let far = tx.clone();
+        let mut other = Command::new("sleep").arg("600").spawn().unwrap();
+        Followed::new(other.id()).once(Some(Duration::from_secs(3600)), move |_, gone| far.send((99, gone)).unwrap());
+        let begun = Instant::now();
+        again(Followed::new(c.id()), 3, tx);
+        let soon = Duration::from_secs(5);
+        for left in [3, 2, 1] {
+            assert_eq!(rx.recv_timeout(soon).unwrap(), (left, false));
+        }
+        assert!(begun.elapsed() >= Duration::from_millis(60) && begun.elapsed() < Duration::from_secs(2), "{:?}", begun.elapsed());
+        c.kill().unwrap();
+        assert_eq!(rx.recv_timeout(soon).unwrap(), (0, true));
+        other.kill().unwrap();
+        assert_eq!(rx.recv_timeout(soon).unwrap(), (99, true));
+    }
+
+    /// One that takes long holds up no other.
+    #[test]
+    fn long_work_holds_up_no_other() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        for i in 0..8 {
+            let tx = tx.clone();
+            hand(Box::new(move || {
+                if i < 7 {
+                    std::thread::sleep(Duration::from_secs(2));
+                }
+                tx.send(i).unwrap();
+            }));
+        }
+        assert_eq!(rx.recv_timeout(Duration::from_secs(1)).unwrap(), 7);
     }
 }
