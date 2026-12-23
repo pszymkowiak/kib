@@ -181,6 +181,8 @@ struct Sandbox {
     /// The latest version of the pod, for the downward API files: the one the runtime
     /// holds (`Runtime::pods`), not a copy of it.
     pod: Mutex<Arc<Value>>,
+    /// The version its containers run by: the one it was started, or taken back, with.
+    began: Mutex<Arc<Value>>,
     /// Why the node failed the pod itself (DeadlineExceeded), and how.
     failure: Mutex<Option<(String, String)>>,
     /// Who watches activeDeadlineSeconds.
@@ -550,6 +552,8 @@ impl Runtime {
             // The last error of each pod's volumes given back late: a warning when it changes.
             let mut said: HashMap<String, String> = HashMap::new();
             let mut growing: Option<(Instant, std::thread::JoinHandle<()>)> = None;
+            // The version of each running pod last seen here, and whether it is gathered.
+            let mut seen: HashMap<String, (usize, bool)> = HashMap::new();
             loop {
                 // Anything a missed event left behind; every 10 s, volumes brought up to date.
                 std::thread::sleep(Duration::from_secs(1));
@@ -633,6 +637,25 @@ impl Runtime {
                         if let Err(e) = r.volumes(&pod, &b.dir, Some(&round), &|| b.stop.load(SeqCst)) {
                             warn!("pod {}: volumes: {e}", b.key);
                         }
+                    }
+                    // What is held of the pods nothing happened to for ten seconds, put together.
+                    let mut gathered = false;
+                    seen.retain(|uid, _| known.contains(uid));
+                    for b in &boxes {
+                        let pod = lock(&b.pod).clone();
+                        let now = Arc::as_ptr(&pod) as usize;
+                        match seen.get(&b.uid) {
+                            Some((then, true)) if *then == now => {}
+                            Some((then, false)) if *then == now && b.unchanged(&pod) && r.gather(b, &pod) => {
+                                seen.insert(b.uid.clone(), (Arc::as_ptr(&lock(&b.pod)) as usize, true));
+                                gathered = true;
+                            }
+                            _ => drop(seen.insert(b.uid.clone(), (now, false))),
+                        }
+                    }
+                    if gathered {
+                        drop(round);
+                        crate::heap::rest();
                     }
                     // Claims made larger, once a minute: in a thread of its own, one at a time, as
                     // a driver may take its time.
@@ -919,15 +942,20 @@ impl Runtime {
         } else {
             info!("pod {}: starting (uid {})", sb.key, sb.uid);
         }
+        *lock(&sb.began) = pod;
         let rt = self.clone();
-        let _ = std::thread::Builder::new().stack_size(512 << 10).spawn(move || rt.live(pod, sb, if adopted { From::Found } else { From::Start }));
+        let _ = std::thread::Builder::new().stack_size(512 << 10).spawn(move || rt.live(sb, if adopted { From::Found } else { From::Start }));
     }
 
     /// A pod's life by this thread, to its end or until nothing is left to do but wait for its
     /// container: another thread then goes on from there.
-    fn live(self: Arc<Self>, pod: Arc<Value>, sb: Arc<Sandbox>, from: From) {
+    fn live(self: Arc<Self>, sb: Arc<Sandbox>, from: From) {
+        let pod = lock(&sb.began).clone();
         match run_pod(&self, &pod, &sb, from) {
-            Some(its) => self.at_rest(pod, sb, its),
+            Some(its) => {
+                drop(pod);
+                self.at_rest(sb, its)
+            }
             None => {
                 sb.done.store(true, SeqCst);
                 self.reconcile(&sb.key);
@@ -937,13 +965,45 @@ impl Runtime {
     }
 
     /// A pod whose container runs, without a thread until its probes are due or it is gone.
-    fn at_rest(self: Arc<Self>, pod: Arc<Value>, sb: Arc<Sandbox>, mut it: Started) {
+    fn at_rest(self: Arc<Self>, sb: Arc<Sandbox>, mut it: Started) {
         let next = it.look(&self, &sb);
         let Started { its, at, prober } = it;
         its.once(next, move |its, gone| match gone {
-            true => self.live(pod, sb, From::Ended(at)),
-            false => self.at_rest(pod, sb, Started { its, at, prober }),
+            true => self.live(sb, From::Ended(at)),
+            false => self.at_rest(sb, Started { its, at, prober }),
         });
+    }
+
+    /// What is held of a pod that nothing happens to any more, copied: one piece after the other,
+    /// where the pods before it are. As it started it was put together by several threads, among
+    /// what they needed for a moment only, and each small piece left kept a page (4 KiB) or more
+    /// from being given back: half of the agent's memory after a node's start, or a rollout. False
+    /// when another version came meanwhile.
+    fn gather(&self, sb: &Sandbox, pod: &Arc<Value>) -> bool {
+        let copy = Arc::new(Value::clone(pod));
+        // The one it was started with: the same, unless what it asks for changed since.
+        let began = lock(&sb.began).clone();
+        let same = |of: fn(&Value) -> &Value| of(&began) == of(pod);
+        let same = same(|p| &p["spec"]) && same(|p| &p["metadata"]["labels"]) && same(|p| &p["metadata"]["annotations"]);
+        let began = if same { copy.clone() } else { Arc::new(Value::clone(&began)) };
+        {
+            let _boxes = lock(&self.boxes); // no reconcile meanwhile
+            let mut pods = lock(&self.pods);
+            let mut held = lock(&sb.pod);
+            match pods.get_mut(&sb.key) {
+                Some(known) if Arc::ptr_eq(known, pod) && Arc::ptr_eq(&held, pod) => {
+                    *known = copy.clone();
+                    *held = copy;
+                }
+                _ => return false,
+            }
+        }
+        *lock(&sb.began) = began;
+        for list in [&sb.init, &sb.main, &sb.eph] {
+            let mut list = lock(list);
+            *list = list.clone();
+        }
+        true
     }
 
     /// The pid of a container's init, if the runtime says it runs.
@@ -2729,7 +2789,7 @@ fn new_box(key: &str, pod: &Arc<Value>, octet: u8, userns: Option<u64>, dir: Pat
     let start = pod["status"]["startTime"].as_str().map_or_else(util::now, String::from);
     Arc::new(Sandbox { key: key.to_string(), uid, octet, userns, dir, grace: AtomicU32::new(grace), stop: AtomicBool::new(false), done: AtomicBool::new(false),
         pids: Mutex::new(HashMap::new()), init: Mutex::new(fresh("initContainers")), main: Mutex::new(fresh("containers")), eph_names: Mutex::new(Vec::new()), eph: Mutex::new(Vec::new()), phase: Mutex::new("Pending".into()),
-        initialized: AtomicBool::new(false), started_at: Mutex::new(start), pod: Mutex::new(pod.clone()), failure: Mutex::new(None), deadline: Mutex::new(Watch::NotYet), reporting: Mutex::new(()), reported_ready: AtomicU8::new(0), settled: AtomicU8::new(0), sidecars_off: AtomicBool::new(false),
+        initialized: AtomicBool::new(false), started_at: Mutex::new(start), pod: Mutex::new(pod.clone()), began: Mutex::new(pod.clone()), failure: Mutex::new(None), deadline: Mutex::new(Watch::NotYet), reporting: Mutex::new(()), reported_ready: AtomicU8::new(0), settled: AtomicU8::new(0), sidecars_off: AtomicBool::new(false),
         kill_reasons: Mutex::new(HashMap::new()), ip: Mutex::new(ip), begun: Instant::now(), mains_started: Default::default() })
 }
 
@@ -7017,6 +7077,23 @@ mod tests {
         lock(&rt.pods).insert(key.into(), second.clone());
         rt.reconcile(key);
         assert!(sb.unchanged(&second));
+        // Gathered: a copy in both places, with nothing to do for it either. The version it was
+        // started with is the same one when it asks for the same, else a copy of its own.
+        let held = || (lock(&rt.pods)[key].clone(), lock(&sb.pod).clone(), lock(&sb.began).clone());
+        assert!(rt.gather(&sb, &second));
+        let (known, pod, began) = held();
+        assert!(Arc::ptr_eq(&known, &pod) && !Arc::ptr_eq(&pod, &second) && *pod == *second && sb.unchanged(&known));
+        assert_eq!((began["metadata"]["labels"]["a"].as_str(), Arc::ptr_eq(&began, &first)), (Some("1"), false));
+        *lock(&sb.began) = on.clone();
+        assert!(rt.gather(&sb, &pod));
+        let (_, pod, began) = held();
+        assert!(Arc::ptr_eq(&began, &pod));
+        // Another version came meanwhile: it stays.
+        lock(&rt.pods).insert(key.into(), on.clone());
+        assert!(!rt.gather(&sb, &pod));
+        assert!(Arc::ptr_eq(&held().0, &on) && Arc::ptr_eq(&held().1, &pod));
+        lock(&rt.pods).insert(key.into(), second.clone());
+        rt.reconcile(key);
         // The log server finds its container's log by the same pod.
         assert_eq!(rt.log("ns", "p", "c", false), Some((PathBuf::from("/nonexistent/pods/u1/c/c/log/console.log"), false)));
         assert_eq!(rt.log("ns", "p", "other", false), None);
