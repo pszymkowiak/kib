@@ -56,11 +56,16 @@ run "zero_needs_a_server_that_runs_pods" {
   expect_failures = [google_compute_region_autoscaler.nodes]
 }
 
-run "zero_needs_a_cpu_of_its_own" {
+run "types_that_share_their_cpus" {
   command = plan
   variables {
     server_runs_pods = true
+    server_type      = "e2-small"
+    node_type        = "e2-medium"
     nodes_min        = 0
   }
-  expect_failures = [google_compute_region_autoscaler.nodes]
+  assert {
+    condition     = strcontains(google_compute_instance_template.node.metadata["user-data"], "KIB_SERVER_CPUS='0.5'") && strcontains(google_compute_instance_template.node.metadata["user-data"], "KIB_NODE_CPUS='1'")
+    error_message = "the server counts what they sustain, not the 2 CPUs they show"
+  }
 }

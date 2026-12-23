@@ -27,7 +27,6 @@ module "kib" {
   nodes_min = 0
   nodes_max = var.nodes_max
 
-  # Types with a CPU of their own: not e2-micro, e2-small or e2-medium, which share theirs.
   server_type = var.type
   node_type   = var.type
 
@@ -46,9 +45,9 @@ variable "region" {
 }
 
 variable "type" {
-  description = "Machine type of every VM."
+  description = "Machine type of every VM. e2-small: 2 GiB and half a CPU, more in bursts; e2-standard-2: 8 GiB and two CPUs of its own."
   type        = string
-  default     = "e2-standard-2"
+  default     = "e2-small"
 }
 
 variable "nodes_max" {

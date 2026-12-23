@@ -17,8 +17,8 @@ variables {
 run "the_group_alone" {
   command = plan
   assert {
-    condition     = length(azurerm_monitor_autoscale_setting.nodes.profile[0].rule) == 2
-    error_message = "two rules, on the group's CPU"
+    condition     = [for r in azurerm_monitor_autoscale_setting.nodes.profile[0].rule : "${r.scale_action[0].direction} ${r.metric_trigger[0].metric_name} ${r.metric_trigger[0].operator} ${r.metric_trigger[0].threshold}"] == ["Increase Percentage CPU GreaterThan 60", "Decrease Percentage CPU LessThan 30", "Increase CPU Credits Remaining LessThan 1", "Decrease CPU Credits Remaining GreaterThan 2"]
+    error_message = "the group's CPU and, for the default size which is burstable, its credits"
   }
   assert {
     condition     = azurerm_monitor_autoscale_setting.nodes.profile[0].capacity[0].default == 2
@@ -74,13 +74,17 @@ run "zero_needs_one_server" {
   expect_failures = [azurerm_monitor_autoscale_setting.nodes]
 }
 
-run "zero_needs_a_size_that_is_not_burstable" {
+run "from_one_burstable_vm" {
   command = plan
   variables {
     server_runs_pods = true
-    node_size        = "Standard_D2as_v6"
+    server_size      = "Standard_B1ms"
+    node_size        = "Standard_B1ms"
     nodes_min        = 0
     nodes_desired    = 0
   }
-  expect_failures = [azurerm_monitor_autoscale_setting.nodes]
+  assert {
+    condition     = [for r in azurerm_monitor_autoscale_setting.nodes.profile[0].rule : "${r.scale_action[0].direction} ${r.scale_action[0].type} ${r.metric_trigger[0].metric_name}"] == ["Increase ChangeCount Percentage CPU", "Decrease ChangeCount Percentage CPU", "Increase ChangeCount CPU Credits Remaining", "Decrease ChangeCount CPU Credits Remaining", "Increase ExactCount Percentage CPU", "Decrease ChangeCount Percentage CPU", "Increase ExactCount CPU Credits Remaining", "Decrease ChangeCount CPU Credits Remaining"]
+    error_message = "CPU and credits, of the group and of the server"
+  }
 }

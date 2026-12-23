@@ -11,6 +11,7 @@
 #   KIB_SERVER_PODS    on: the servers run applications too (default off: their Nodes are tainted)
 #   KIB_GROUP_FROM_ZERO  on (gcp): the group may have no VM; the server says how many it should
 #                      have (kib-gcp-size), for a CPU under KIB_CPU_TARGET percent (default 60)
+#   KIB_SERVER_CPUS, KIB_NODE_CPUS   gcp: the CPUs a type that shares them sustains (e2-small 0.5)
 #   KIB_SHA256         optional: the tarball's SHA-256, else the release's SHA256SUMS is trusted
 #   KIB_DOWNLOAD_URL   optional: where kib-VERSION-linux-amd64.tar.gz and SHA256SUMS are
 #                      (default: the GitHub release)
@@ -40,6 +41,8 @@ KIB_TELEMETRY=${KIB_TELEMETRY:-on}
 KIB_SERVER_PODS=${KIB_SERVER_PODS:-off}
 KIB_GROUP_FROM_ZERO=${KIB_GROUP_FROM_ZERO:-off}
 KIB_CPU_TARGET=${KIB_CPU_TARGET:-60}
+KIB_SERVER_CPUS=${KIB_SERVER_CPUS:-0}
+KIB_NODE_CPUS=${KIB_NODE_CPUS:-0}
 KIB_DOWNLOAD_URL=${KIB_DOWNLOAD_URL:-https://github.com/pszymkowiak/kib/releases/download/v${KIB_VERSION}}
 export DEBIAN_FRONTEND=noninteractive
 
@@ -337,8 +340,9 @@ EOF
 # On Google Cloud, with a group that starts from nothing (KIB_GROUP_FROM_ZERO=on): the server
 # writes to Cloud Monitoring how many VMs the group should have, and the group's autoscaler
 # follows it. Google cannot scale a group from zero on a CPU, which an empty group has not.
-# The number is what is missing beside this server for the CPU and memory in use on all machines
-# together, and for the pods' requests, packed one by one: it does not move when the group does.
+# The number is what is missing beside this server for the CPU and memory its pods and the group's
+# use, and for the pods' requests, packed one by one. What a VM of the group uses for itself, its
+# system and the DaemonSets, goes with it: that is room it has not, not work for the others.
 gcp_size_script() {
   cat > /usr/local/sbin/kib-gcp-size << 'EOF'
 #!/bin/bash
@@ -356,24 +360,33 @@ while :; do
   sleep "${KIB_GROUP_SIZE_EVERY:-60}" & wait $!
   api /api/v1/nodes > "$d/nodes" || continue
   api '/api/v1/pods?fieldSelector=status.phase!=Succeeded,status.phase!=Failed' > "$d/pods" || continue
-  # What each machine's kib counts: CPU seconds since it began, with the time, and memory.
+  # What each machine's kib counts: CPU seconds since it began, with the time, and memory; of each pod too.
   for n in $(jq -r '.items[].metadata.name' "$d/nodes"); do
     api "/api/v1/nodes/$n/proxy/metrics/resource" 2> /dev/null | awk -v n="$n" -v t="$(date +%s%3N)" '
       /^node_cpu_usage_seconds_total /{c = $2; if (NF > 2) t = $3} /^node_memory_working_set_bytes /{m = $2}
-      END {if (c != "") printf "{\"%s\": {\"cpu\": %s, \"at\": %s, \"mem\": %s}}\n", n, c, t, m}'
+      /^pod_(cpu_usage_seconds_total|memory_working_set_bytes)\{/{
+        split($0, q, "\""); split(q[5], v, " "); k = q[2] "/" q[4]; seen[k]
+        if ($0 ~ /^pod_cpu/) pc[k] = v[2]; else pm[k] = v[2]}
+      END {
+        if (c == "") exit
+        printf "{\"%s\": {\"cpu\": %s, \"at\": %s, \"mem\": %s, \"pods\": {", n, c, t, m
+        for (k in seen) {printf "%s\"%s\": {\"cpu\": %s, \"mem\": %s}", sep, k, pc[k] + 0, pm[k] + 0; sep = ", "}
+        print "}}}"}'
   done | jq -s 'add // {}' > "$d/now"
   want=$(jq -n --slurpfile nodes "$d/nodes" --slurpfile pods "$d/pods" --slurpfile now "$d/now" --slurpfile before "$d/before" \
-    --argjson target "${KIB_CPU_TARGET:-60}" '
+    --argjson server_cpus "${KIB_SERVER_CPUS:-0}" --argjson node_cpus "${KIB_NODE_CPUS:-0}" --argjson target "${KIB_CPU_TARGET:-60}" '
     def q: tostring | capture("^(?<n>[0-9.]+(e[0-9]+)?)(?<u>[A-Za-z]*)$") | (.n | tonumber) *
       ({"": 1, m: 0.001, k: 1e3, M: 1e6, G: 1e9, T: 1e12, Ki: 1024, Mi: 1048576, Gi: 1073741824, Ti: 1099511627776}[.u] // 1);
     def asks($r): [(.spec.containers | map(.resources.requests[$r] // 0 | q) | add // 0),
       (.spec.initContainers // [] | map(.resources.requests[$r] // 0 | q) | max // 0)] | max;
     $now[0] as $now | $before[0] as $before
     | ($nodes[0].items | map({name: .metadata.name, server: (.metadata.labels | has("node-role.kubernetes.io/control-plane")),
-        cpu: (.status.allocatable.cpu | q), mem: (.status.allocatable.memory | q), pods: (.status.allocatable.pods // 110 | q)})) as $n
+        cpu: (.status.allocatable.cpu | q), mem: (.status.allocatable.memory | q), pods: (.status.allocatable.pods // 110 | q)})
+      # What it can go on using: less than it shows, for a type that shares its CPUs.
+      | map(.lasts = ((if .server then $server_cpus else $node_cpus end) as $c | if $c > 0 then $c else .cpu end))) as $n
     | ($n | map(select(.server))) as $servers | ($n | map(select(.server | not))) as $group
-    | (($group + $servers)[0]) as $one
-    | ($pods[0].items | map({node: .spec.nodeName, cpu: asks("cpu"), mem: asks("memory"),
+    | (($group + $servers)[0] | .lasts = (if $node_cpus > 0 then $node_cpus else .cpu end)) as $one
+    | ($pods[0].items | map({name: "\(.metadata.namespace)/\(.metadata.name)", node: .spec.nodeName, cpu: asks("cpu"), mem: asks("memory"),
         daemon: any(.metadata.ownerReferences[]?; .kind == "DaemonSet"),
         waits: any(.status.conditions[]?; .type == "PodScheduled" and .status == "False" and (.message // "" | contains("Insufficient")))})) as $all
     | ($all | map(select(.daemon)) | group_by(.node) | map({cpu: map(.cpu) | add, mem: map(.mem) | add, pods: length})
@@ -386,16 +399,27 @@ while :; do
     | ($all | map(. as $p | select(.daemon | not) | select($empty | fits($p))) | sort_by(-.cpu / $one.cpu - .mem / $one.mem)) as $p
     | (reduce $p[] as $p ($servers | map(room); ([range(length) as $i | select(.[$i] | fits($p)) | $i] | first) as $i
         | if $i == null then . + [$empty | with($p)] else .[$i] |= with($p) end) | length - ($servers | length)) as $packed
-    # What has to be offered in all for this use, less what the servers have, in VMs of the group.
-    | def vms($r; $total): ($total - ($servers | map(.[$r]) | add // 0)) / $one[$r];
+    # What each machine uses, and its pods of it, a burst counted as a full machine, not as several.
+    | ($all | map(select(.daemon) | {(.name): true}) | add // {}) as $own
+    | ($n | map(. as $m | $now[.name] // empty | . as $e | $before[$m.name] as $b
+        | ($e.pods // {} | with_entries(select($own[.key] | not))) as $p
+        | (if $b and $e.at > $b.at and $e.cpu >= $b.cpu then ($e.at - $b.at) / 1000 else null end) as $s
+        | (if $s then [($e.cpu - $b.cpu) / $s, $m.lasts] | min else 0 end) as $c
+        | {server: $m.server, lasts: $c, mem: $e.mem, pods: {
+            lasts: (if $s then [([$p | to_entries[] | [.value.cpu - ($b.pods[.key].cpu // 0), 0] | max] | add // 0) / $s, $c] | min else 0 end),
+            mem: ([([$p[].mem] | add // 0), $e.mem] | min)}})) as $use
+    # The memory a VM of the group has for pods: its system holds a quarter of a small one.
+    | ($use | map(select(.server | not) | .mem - .pods.mem) | (add // 0) / ([length, 1] | max)) as $system
+    # Missing beside the servers for no machine to go over this share, in VMs of the group.
+    | def vms($r; $share; $room): (($use | map(if .server then .[$r] else .pods[$r] end) | add // 0)
+        - ($servers | map(.[$r]) | add // 0) * $share) / $room;
     [ 0,
-      vms("cpu"; ([$now | to_entries[] | . as $e | $before[$e.key] // empty
-        | select($e.value.at > .at and $e.value.cpu >= .cpu) | ($e.value.cpu - .cpu) * 1000 / ($e.value.at - .at)] | add // 0) * 100 / $target),
-      vms("mem"; ([$now[].mem] | add // 0) / 0.8),
+      vms("lasts"; $target / 100; $one.lasts * $target / 100),
+      vms("mem"; 0.8; [$one.mem * 0.8 - $system, $one.mem * 0.4] | max),
       $packed,
       # Pods spread so that one has no place, though all would fit: a machine more.
       (if any($p[]; .waits) then ($group | length) + 1 else 0 end)
-    ] | max | ceil') || continue
+    ] | max * 1000 | round / 1000 | ceil') || continue
   mv "$d/now" "$d/before"
   [ -n "$want" ] || continue
   [ "$want" = "$said" ] || echo "kib-gcp-size: $want VMs beside the server"

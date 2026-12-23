@@ -25,16 +25,20 @@ def node(n, server=False, cpu="2", mem="8Gi"):
 def pod(cpu=None, mem=None, node="s", waits=False, ds=False, msg="0/1 nodes are available: 1 Insufficient cpu."):
     r = {k: v for k, v in (("cpu", cpu), ("memory", mem)) if v}
     return {
-        "metadata": {"ownerReferences": [{"kind": "DaemonSet" if ds else "ReplicaSet"}]},
+        "metadata": {"namespace": "default", "name": "p", "ownerReferences": [{"kind": "DaemonSet" if ds else "ReplicaSet"}]},
         "spec": {"nodeName": node, "containers": [{"resources": {"requests": r}} if r else {}]},
         "status": {"conditions": [{"type": "PodScheduled", "status": "False", "message": msg}] if waits else []},
     }
 
 
-def want(nodes, pods, used, mem=1e9, target=60):
-    now = {n["metadata"]["name"]: {"cpu": 100 + 60 * u, "at": 60000, "mem": mem} for n, u in zip(nodes, used)}
-    before = {k: {"cpu": 100, "at": 0, "mem": mem} for k in now}
-    a = ["jq", "-n", "--argjson", "target", str(target)]
+# `used` CPUs and `mem` bytes on each machine, of which `own` are its system's, the rest its pods'.
+def want(nodes, pods, used, mem=1e9, target=60, server_cpus=0, node_cpus=0, own=(0, 0)):
+    def seen(cpu, u):
+        work = {"cpu": 10 + (cpu - 100) * (u - own[0]) / u if u else 10, "mem": mem - own[1]}
+        return {"cpu": cpu, "at": (cpu > 100) * 60000, "mem": mem, "pods": {"default/work": work}}
+    now = {n["metadata"]["name"]: seen(100 + 60 * u, u) for n, u in zip(nodes, used)}
+    before = {n["metadata"]["name"]: seen(100, u) for n, u in zip(nodes, used)}
+    a = ["jq", "-n", "--argjson", "target", str(target), "--argjson", "server_cpus", str(server_cpus), "--argjson", "node_cpus", str(node_cpus)]
     for k, v in (("nodes", {"items": nodes}), ("pods", {"items": pods}), ("now", now), ("before", before)):
         with open(f"{X}/{k}.json", "w") as f:
             json.dump(v, f)
@@ -44,6 +48,9 @@ def want(nodes, pods, used, mem=1e9, target=60):
 
 
 s = node("s", True)
+small = [node("s", True, mem="1959Mi")] + [node(f"g{i}", mem="1959Mi") for i in range(1, 5)]
+micro = [node("s", True, mem="970Mi"), node("g1", mem="970Mi")]
+mib = 2**20
 g = [node(f"g{i}") for i in range(1, 5)]
 label = "0/1 nodes are available: 1 node(s) didn't match"
 bad = 0
@@ -62,6 +69,18 @@ for name, exp, got in [
     ("DaemonSet of 1 CPU leaves room for one pod of 900m", 1, want([s], [pod("1", ds=True), pod("900m"), pod("900m")], [0.1])),
     ("requests of memory", 1, want([s], [pod("10m", "5Gi"), pod("10m", "5Gi")], [0.1])),
     ("120 pods without requests", 1, want([s], [pod()] * 120, [0.1])),
+    # An e2-small shows 2 CPUs and sustains half of one.
+    ("e2-small held at what it sustains", 1, want([s], [pod()], [0.5], server_cpus=0.5, node_cpus=0.5)),
+    ("e2-small in a burst, at 2 CPUs", 1, want([s], [pod()], [2], server_cpus=0.5, node_cpus=0.5)),
+    ("same, not known to share its CPUs", 0, want([s], [pod()], [0.5])),
+    ("e2-small idle", 0, want([s], [pod()], [0.08], server_cpus=0.5, node_cpus=0.5)),
+    ("two e2-small held", 3, want([s, g[0]], [pod()] * 2, [0.5, 0.5], server_cpus=0.5, node_cpus=0.5)),
+    # What a VM's own system uses goes with it: it holds no other VM.
+    ("five idle e2-small, 480 MiB of system each", 0, want(small, [pod()], [0.05] * 5, mem=500 * mib, own=(0.04, 480 * mib), server_cpus=0.5, node_cpus=0.5)),
+    ("two idle e2-micro, 430 MiB of system each", 0, want(micro, [pod()], [0.05] * 2, mem=450 * mib, own=(0.04, 430 * mib), server_cpus=0.25, node_cpus=0.25)),
+    ("five e2-small held, their system busy too", 5, want(small, [pod()], [0.5] * 5, mem=500 * mib, own=(0.2, 480 * mib), server_cpus=0.5, node_cpus=0.5)),
+    ("the same VMs full of pods", 5, want(small, [pod()], [0.05] * 5, mem=1600 * mib, own=(0.04, 480 * mib), server_cpus=0.5, node_cpus=0.5)),
+    ("an e2-small beside a server with its own CPUs", 1, want([s], [], [1.5], node_cpus=0.5)),
 ]:
     ok = str(exp) == got
     bad += not ok

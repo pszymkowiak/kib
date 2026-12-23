@@ -165,7 +165,7 @@ eval "$(terraform output -raw kubeconfig_command)"
 ```
 
 It is `terraform/azure` (or `gcp`) with `servers = 1`, `server_runs_pods = true`,
-`nodes_min = 0` and sizes that have a CPU of their own.
+`nodes_min = 0`.
 
 A group without a VM has no CPU to measure, so something else has to bring the first one:
 
@@ -182,11 +182,16 @@ generally available.)
 - **Pods already running stay where they are.** A new node takes new pods: a
   HorizontalPodAutoscaler (with metrics-server) makes them as the load grows. Run two copies of
   what must not stop.
-- **On Azure the CPU does not see a pod that waits for memory**: it stays Pending until you raise
-  the group's size.
-- **Sizes that share a CPU are refused** (Standard_B; e2-micro, e2-small, e2-medium). Out of
-  credits a Standard_B2s, the default, is held at 20% of its CPU: that is under `cpu_target`, and
-  no node would come. The same holds for a group of such nodes that starts from 1.
+- **On Azure a pod that waits for a place brings no VM**, neither for its memory nor for the CPU it
+  requests, as long as the CPU in use is low: it stays Pending until you raise the group's size.
+  Keep requests near what the pods use.
+- **The load balancer serves the Kubernetes API**, and the VMs' way out on Azure: no port is open
+  for your applications. A public site needs a rule and a firewall opening for 80 and 443.
+- **Sizes that share a CPU** (Standard_B; e2-micro, e2-small, e2-medium) are held back once they
+  have worked for a while: a Standard_B1ms at 20% of its CPU, an e2-small at a quarter of its two.
+  They would read as idle when they are busiest. So on Azure the credits count too (none left adds
+  a node, and none goes before there are some again), and on Google Cloud the server counts what
+  the type sustains, not the two CPUs it shows.
 - **The server is not replaced**: when it is down nothing is scheduled or repaired, and its disk
   is the cluster. It also holds the CA's key and the cluster's token, beside your applications:
   run only what you trust with the cluster, set memory limits, back the disk up.
@@ -340,7 +345,7 @@ From one VM, without a cloud account either (2026-12-23, kib 0.5.67):
 - the same script, as on Google Cloud: three pods that ask for 60% of a machine each, the server
   says two machines more are needed, and all three run on them; one left, it says none, and the
   machines are shut down: drained, never under 11 of 12 pods available;
-- `deploy/test-group-size.py`: 14 cases of what the server asks Google Cloud for;
+- `deploy/test-group-size.py`: 24 cases of what the server asks Google Cloud for;
 - `terraform test` in `terraform/azure` and `terraform/gcp` (Terraform 1.7 or later): the rules
   made, with a pretended cloud.
 
@@ -361,6 +366,20 @@ again by the server's last write, outlived `terraform destroy`. Found and not co
 the four pods of 850m that the server took at once, where two fit; that is kib's scheduler,
 not these files.
 
+The same on the small type of `examples/gcp-one-vm`, e2-small (2 GiB, half a CPU sustained):
+
+- **made** as fast; with the control plane and 4 pods, 1,460 of its 1,959 MiB are left, and the
+  kib process holds 34 MiB;
+- **the CPU it shares is counted as it is**: two pods that keep it busy and ask for nothing get
+  0.49 CPU of the 2 it shows, which reads as 25%. The server asked for a VM all the same: Ready
+  2 min 31 s after the load;
+- **up**: from there, the ten pods of 850m on five VMs after 2 min 16 s; from one VM, 2 min 51 s;
+- **down**: one VM again after 13 minutes, 20 of 20 pods at every reading, and no request failed.
+
+Found there and corrected: the server counted the memory of each VM's own system as work for
+the others, which on 2 GiB kept VMs for nothing (25 minutes to be one again), and might have kept
+one for ever on 1 GiB.
+
 From one VM on Azure (2026-12-23, `terraform/azure`, kib 0.5.67, eastus, all Standard_D2as_v6),
 with nothing done by hand but the load:
 
@@ -371,6 +390,22 @@ with nothing done by hand but the load:
 - **down**: the load off, a node goes after 10 minutes, then one every 10 and a half: one VM
   again, with the 20 pods of the application, after 42 minutes. 6 requests failed, of two a
   second.
+
+The same on the small size of `examples/azure-one-vm`, Standard_B1ms (2 GiB, 20% of a CPU
+sustained, 30 credits at first):
+
+- **made** in 6 minutes; with the control plane and 4 pods, 1,374 of its 1,893 MiB are left, and
+  the kib process holds 34 MiB (77 MiB two hours later, four nodes come and gone and 20 pods);
+- **up**: five pods that keep a CPU busy each. The first node is asked for after 6 min 20 s, five
+  VMs after 24 min 29 s;
+- **out of credits**: the server, kept busy, had none left after 42 minutes. Its CPU then reads
+  19.6%, as busy as before: the CPU alone would have called it idle. No node went;
+- **down**: the first node goes 18 minutes after the load, once the server has credits again, then
+  one every 10 and a half: one VM after 49 minutes, 20 of 20 pods at every reading. 4 requests
+  failed, one for each VM that Azure deleted;
+- **the credits alone**: with the CPU rule out of the way (95%) and the server kept at 80%, its
+  credits ran out after 18 minutes; its CPU then read 19.3%, and a node was asked for 2 minutes
+  later.
 
 On Azure (2026-12-23, `terraform/azure`, kib 0.5.67, eastus; 3 servers and 1 to 10 nodes, all
 Standard_D2as_v6), on a cluster made from nothing with these files:

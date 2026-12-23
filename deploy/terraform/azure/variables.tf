@@ -76,7 +76,7 @@ variable "nodes_desired" {
 }
 
 variable "cpu_target" {
-  description = "Average CPU (percent): above it for 5 minutes, one node more; under half of it for 10 minutes, one less. With nodes_min = 0, the server's CPU brings the first node, and has to be low too for one to go."
+  description = "Average CPU (percent): above it for 5 minutes, one node more; under half of it for 10 minutes, one less. With nodes_min = 0, the server's CPU brings the first node, and has to be low too for one to go. A burstable size (Standard_B) without CPU credits counts as busy."
   type        = number
   default     = 60
 }

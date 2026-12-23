@@ -34,9 +34,6 @@ const fromZero = nodesMin === 0;
 if (fromZero && (servers !== 1 || !serverRunsPods)) {
     throw new Error("nodesMin 0 needs servers 1 and serverRunsPods true: else no VM runs the applications, and no single CPU says when to add one");
 }
-if (fromZero && [serverSize, nodeSize].some((s) => s.startsWith("Standard_B"))) {
-    throw new Error("nodesMin 0 needs a serverSize and a nodeSize that are not burstable (Standard_B): out of credits their CPU is held under cpuTarget, and no node would come");
-}
 const sshPublicKey = cfg.require("sshPublicKey");
 // Where kubectl may reach the API from; none by default.
 const apiAllowedCidrs = cfg.getObject<string[]>("apiAllowedCidrs") ?? [];
@@ -191,17 +188,24 @@ const nodes = new azure.compute.OrchestratedVirtualMachineScaleSet(`${name}-node
 // Azure adds and removes the nodes, on a metric: one more when any "Increase" rule holds, one
 // fewer when all the "Decrease" rules do. A group without a VM has no CPU to read: with nodesMin
 // 0 the server's brings the first node ("ExactCount": up to 1, never down to it), and has to be
-// low too for a node to go. See deploy/terraform/azure.
-const cpu = (of: pulumi.Input<string>, direction: "Increase" | "Decrease", type = "ChangeCount") => {
-    const up = direction === "Increase";
-    return {
+// low too for a node to go. A burstable size (Standard_B) out of credits is held at a fifth or so
+// of its CPU and would read as idle: its credits count too. See deploy/terraform/azure.
+const watch = (of: pulumi.Input<string>, size: string, type = "ChangeCount") => {
+    const rule = (up: boolean, metricName: string, operator: string, threshold: number) => ({
         metricTrigger: {
-            metricName: "Percentage CPU", metricResourceId: of, timeGrain: "PT1M", statistic: "Average",
-            timeWindow: up ? "PT5M" : "PT10M", timeAggregation: "Average",
-            operator: up ? "GreaterThan" : "LessThan", threshold: up ? cpuTarget : Math.floor(cpuTarget / 2),
+            metricName, metricResourceId: of, timeGrain: "PT1M", statistic: "Average",
+            timeWindow: up ? "PT5M" : "PT10M", timeAggregation: "Average", operator, threshold,
         },
-        scaleAction: { direction, type, value: 1, cooldown: up ? "PT5M" : "PT10M" },
-    };
+        scaleAction: { direction: up ? "Increase" : "Decrease", type: up ? type : "ChangeCount", value: 1, cooldown: up ? "PT5M" : "PT10M" },
+    });
+    return [
+        rule(true, "Percentage CPU", "GreaterThan", cpuTarget),
+        rule(false, "Percentage CPU", "LessThan", Math.floor(cpuTarget / 2)),
+        ...(size.startsWith("Standard_B") ? [
+            rule(true, "CPU Credits Remaining", "LessThan", 1),
+            rule(false, "CPU Credits Remaining", "GreaterThan", 2),
+        ] : []),
+    ];
 };
 new azure.monitoring.AutoscaleSetting(`${name}-nodes`, {
     ...rgArgs,
@@ -212,9 +216,8 @@ new azure.monitoring.AutoscaleSetting(`${name}-nodes`, {
         // The default is what Azure goes back up to when it cannot read a metric: an empty group has none.
         capacity: { default: fromZero ? 0 : nodesDesired, minimum: nodesMin, maximum: nodesMax },
         rules: [
-            cpu(nodes.id, "Increase"),
-            cpu(nodes.id, "Decrease"),
-            ...(fromZero ? [cpu(serverVms[0].id, "Increase", "ExactCount"), cpu(serverVms[0].id, "Decrease")] : []),
+            ...watch(nodes.id, nodeSize),
+            ...(fromZero ? watch(serverVms[0].id, serverSize, "ExactCount") : []),
         ],
     }],
 });

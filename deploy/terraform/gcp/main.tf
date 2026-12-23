@@ -32,6 +32,8 @@ locals {
     # The server tells Google how many VMs the group should have (kib-gcp-size).
     KIB_GROUP_FROM_ZERO = local.from_zero ? "on" : "off"
     KIB_CPU_TARGET      = tostring(var.cpu_target)
+    KIB_SERVER_CPUS     = tostring(lookup(local.shared_cpus, var.server_type, 0))
+    KIB_NODE_CPUS       = tostring(lookup(local.shared_cpus, var.node_type, 0))
     KIB_SHA256          = var.kib_sha256
     KIB_DOWNLOAD_URL    = var.kib_download_url
     KIB_POD_NETWORK     = var.pod_network
@@ -44,11 +46,12 @@ locals {
   from_zero = var.nodes_min == 0
   # The cluster's own metric: two in one project do not delete each other's.
   group_size = "custom.googleapis.com/kib/${replace(var.name, "-", "_")}/group_size"
-  # Their CPU is shared: a guest that has all it may get still sees half of it idle.
-  shared_cpu = "^(e2-(micro|small|medium)|f1-micro|g1-small)$"
-  lib        = file("${path.module}/../../cloud-init/lib.sh")
-  image      = "ubuntu-os-cloud/ubuntu-2404-lts-amd64"
-  ssh_keys   = var.ssh_public_key == "" ? {} : { ssh-keys = "ubuntu:${var.ssh_public_key}" }
+  # The CPUs a type sustains, for those that share them: they show 1 or 2, and one that has all
+  # it may get still sees half of it idle. kib-gcp-size counts these.
+  shared_cpus = { e2-micro = 0.25, e2-small = 0.5, e2-medium = 1, f1-micro = 0.2, g1-small = 0.5 }
+  lib         = file("${path.module}/../../cloud-init/lib.sh")
+  image       = "ubuntu-os-cloud/ubuntu-2404-lts-amd64"
+  ssh_keys    = var.ssh_public_key == "" ? {} : { ssh-keys = "ubuntu:${var.ssh_public_key}" }
 }
 
 # The network: each VM gets a /24 of the pods' secondary range as an alias IP range (its pod
@@ -340,10 +343,6 @@ resource "google_compute_region_autoscaler" "nodes" {
     precondition {
       condition     = !local.from_zero || (var.servers == 1 && var.server_runs_pods)
       error_message = "nodes_min = 0 needs servers = 1 and server_runs_pods = true: else no VM runs the applications."
-    }
-    precondition {
-      condition     = !local.from_zero || !can(regex(local.shared_cpu, var.server_type)) && !can(regex(local.shared_cpu, var.node_type))
-      error_message = "nodes_min = 0 needs a server_type and a node_type with a CPU of their own (not e2-micro, e2-small, e2-medium): on a shared one the CPU never reads as busy, and no node would come."
     }
   }
   depends_on = [google_monitoring_metric_descriptor.group_size]

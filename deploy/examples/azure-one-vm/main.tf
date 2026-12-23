@@ -24,7 +24,6 @@ module "kib" {
   nodes_desired = 0
   nodes_max     = var.nodes_max
 
-  # Sizes with a CPU of their own: not Standard_B, which never reads as busy once out of credits.
   server_size = var.size
   node_size   = var.size
 
@@ -39,9 +38,9 @@ variable "location" {
 }
 
 variable "size" {
-  description = "Size of every VM."
+  description = "Size of every VM. Standard_B1ms: 2 GiB and 20% of a CPU, more in bursts; Standard_D2as_v6: 8 GiB and two CPUs of its own."
   type        = string
-  default     = "Standard_D2as_v6"
+  default     = "Standard_B1ms"
 }
 
 variable "nodes_max" {

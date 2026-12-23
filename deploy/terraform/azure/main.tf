@@ -422,18 +422,26 @@ resource "azurerm_orchestrated_virtual_machine_scale_set" "nodes" {
 # "Decrease" rules do. A group without a VM has no CPU to read: with nodes_min = 0 the server's
 # brings the first node ("ExactCount": up to 1, never down to it), the group's the next ones,
 # and both have to be low for a node to go, as its pods go back to what is left.
+#
+# A burstable size (Standard_B) out of credits is held at a fifth or so of its CPU: it would read
+# as idle when it is busiest. So its credits count too: none left adds a node as a busy CPU does,
+# and none goes before there are some again.
 locals {
   from_zero = var.nodes_min == 0
-  scaling = concat(
-    [
-      { of = azurerm_orchestrated_virtual_machine_scale_set.nodes.id, direction = "Increase", type = "ChangeCount" },
-      { of = azurerm_orchestrated_virtual_machine_scale_set.nodes.id, direction = "Decrease", type = "ChangeCount" },
-    ],
-    local.from_zero ? [
-      { of = azurerm_linux_virtual_machine.server[0].id, direction = "Increase", type = "ExactCount" },
-      { of = azurerm_linux_virtual_machine.server[0].id, direction = "Decrease", type = "ChangeCount" },
-    ] : [],
+  watched = concat(
+    [{ of = azurerm_orchestrated_virtual_machine_scale_set.nodes.id, size = var.node_size, up = "ChangeCount" }],
+    local.from_zero ? [{ of = azurerm_linux_virtual_machine.server[0].id, size = var.server_size, up = "ExactCount" }] : [],
   )
+  scaling = flatten([for w in local.watched : concat(
+    [
+      { of = w.of, direction = "Increase", type = w.up, metric = "Percentage CPU", operator = "GreaterThan", threshold = var.cpu_target },
+      { of = w.of, direction = "Decrease", type = "ChangeCount", metric = "Percentage CPU", operator = "LessThan", threshold = floor(var.cpu_target / 2) },
+    ],
+    startswith(w.size, "Standard_B") ? [
+      { of = w.of, direction = "Increase", type = w.up, metric = "CPU Credits Remaining", operator = "LessThan", threshold = 1 },
+      { of = w.of, direction = "Decrease", type = "ChangeCount", metric = "CPU Credits Remaining", operator = "GreaterThan", threshold = 2 },
+    ] : [],
+  )])
 }
 
 resource "azurerm_monitor_autoscale_setting" "nodes" {
@@ -453,14 +461,14 @@ resource "azurerm_monitor_autoscale_setting" "nodes" {
       for_each = local.scaling
       content {
         metric_trigger {
-          metric_name        = "Percentage CPU"
+          metric_name        = rule.value.metric
           metric_resource_id = rule.value.of
           time_grain         = "PT1M"
           statistic          = "Average"
           time_window        = rule.value.direction == "Increase" ? "PT5M" : "PT10M"
           time_aggregation   = "Average"
-          operator           = rule.value.direction == "Increase" ? "GreaterThan" : "LessThan"
-          threshold          = rule.value.direction == "Increase" ? var.cpu_target : floor(var.cpu_target / 2)
+          operator           = rule.value.operator
+          threshold          = rule.value.threshold
         }
         scale_action {
           direction = rule.value.direction
@@ -475,10 +483,6 @@ resource "azurerm_monitor_autoscale_setting" "nodes" {
     precondition {
       condition     = !local.from_zero || (var.servers == 1 && var.server_runs_pods)
       error_message = "nodes_min = 0 needs servers = 1 and server_runs_pods = true: else no VM runs the applications, and no single CPU says when to add one."
-    }
-    precondition {
-      condition     = !local.from_zero || !(startswith(var.server_size, "Standard_B") || startswith(var.node_size, "Standard_B"))
-      error_message = "nodes_min = 0 needs a server_size and a node_size that are not burstable (Standard_B): out of credits their CPU is held under cpu_target, and no node would come."
     }
   }
 }

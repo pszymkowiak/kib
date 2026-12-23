@@ -37,28 +37,33 @@ Measured (hack/compare.sh, at rest): a Kubernetes worker's own components (kubel
 On Azure, a cluster that is as small as it can be at rest and that a scale set makes larger under
 load. East US, on-demand, 730 hours, Azure Retail Prices API on 2026-12-23:
 
-| $ a month | kib, one VM | AKS Free, one node | AKS Standard, one node | AKS Free, two nodes of 4 vCPU |
-|---|---:|---:|---:|---:|
-| VMs | 66.28 (1 × D2as_v6) | 66.28 (1 × D2as_v6) | 66.28 (1 × D2as_v6) | 265.72 (2 × D4as_v6) |
-| Disks, 32 GiB Premium SSD (P4) | 5.28 | 5.28 | 5.28 | 10.56 |
-| Load balancer, Standard, up to 5 rules | 18.25 | 18.25 | 18.25 | 18.25 |
-| Public IPv4 address | 3.65 | 3.65 | 3.65 | 3.65 |
-| Control plane | on the VM | 0 | 73.00 | 0 |
-| **Total** | **93.46** | **93.46** | **166.46** | **298.18** |
+| $ a month | kib, one VM | AKS Free, one node | AKS Standard, one node | kib or AKS Free, one VM of 8 GiB | AKS Free, two nodes of 4 vCPU |
+|---|---:|---:|---:|---:|---:|
+| VMs | 15.11 (1 × B1ms) | 30.37 (1 × B2s) | 30.37 (1 × B2s) | 66.28 (1 × D2as_v6) | 265.72 (2 × D4as_v6) |
+| Disks, 32 GiB Premium SSD (P4) | 5.28 | 5.28 | 5.28 | 5.28 | 10.56 |
+| Load balancer, Standard, up to 5 rules | 18.25 | 18.25 | 18.25 | 18.25 | 18.25 |
+| Public IPv4 address | 3.65 | 3.65 | 3.65 | 3.65 | 3.65 |
+| Control plane | on the VM | 0 | 73.00 | on the VM, or 0 | 0 |
+| **Total** | **42.29** | **57.55** | **130.55** | **93.46** | **298.18** |
 
-- A VM more is $71.56 for a full month (VM and disk), whichever adds it; the scale set itself is
-  free.
+- A VM more is $20.39 (B1ms), $35.65 (B2s) or $71.56 (D2as_v6) for a full month, VM and disk,
+  whichever adds it; the scale set itself is free.
+- **B1ms and B2s are burstable**: they sustain 20% of a CPU, and of two at 20% each, and more only
+  on credits saved while idle. For a steady load compare sizes with a CPU of their own.
 - **One node or two?** Microsoft's documentation asks for at least two nodes in the system pool, of
   4 vCPU or more, and none of the B series
   ([system node pools](https://learn.microsoft.com/azure/aks/use-system-pools)). Azure accepts less:
-  its validation of a template passed one node of 2 vCPU, and refused one of 1 vCPU
-  (2026-12-23; nothing was created). Both are in the table.
+  its validation of a template passed one node of 2 vCPU and 4 GiB (B2s), and refused those of
+  1 vCPU or of 1 to 2 GiB (`SystemPoolSkuTooLow`: B1ms, F1s, B2ats_v2, B2ts_v2). Two newer sizes of
+  2 vCPU and 4 GiB went past that check and stopped at our account's quota: with them AKS Free
+  would be $54.63 (B2als_v2), or $51.71 on ARM (B2pls_v2). 2026-12-23; nothing was created.
 - **Memory left for the pods**, on 2 vCPU and 8 GiB (7,934 MiB seen by Linux). AKS sets 25% of it
   aside, 1,983 MiB, and evicts pods under 100 MiB free
   ([its rule](https://learn.microsoft.com/azure/aks/node-resource-reservations)); its system pods
   come on top. kib sets nothing aside: with the control plane and five small pods on such a VM
   (Google Cloud's e2-standard-2, kib 0.5.67), 7,330 MiB were still available, and the kib process,
-  control plane and node agent together, held 33 MiB. Nothing set aside also means that a pod
+  control plane and node agent together, held 33 MiB. On a B1ms (1,893 MiB seen by Linux), the same
+  left 1,374 MiB and held 34 MiB. Nothing set aside also means that a pod
   without a memory limit can take the control plane down: set limits.
 - **Not the same service**: AKS runs its control plane apart from your VMs, repairs and upgrades it,
   and Standard has an SLA. With kib's one VM, that VM is the control plane: while it is down nothing

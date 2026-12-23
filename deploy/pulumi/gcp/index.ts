@@ -31,9 +31,9 @@ const fromZero = nodesMin === 0;
 if (fromZero && (servers !== 1 || !serverRunsPods)) {
     throw new Error("nodesMin 0 needs servers 1 and serverRunsPods true: else no VM runs the applications");
 }
-if (fromZero && [serverType, nodeType].some((t) => /^(e2-(micro|small|medium)|f1-micro|g1-small)$/.test(t))) {
-    throw new Error("nodesMin 0 needs a serverType and a nodeType with a CPU of their own (not e2-micro, e2-small, e2-medium): on a shared one the CPU never reads as busy, and no node would come");
-}
+// The CPUs a type sustains, for those that share them: they show 1 or 2, and one that has all it
+// may get still sees half of it idle. kib-gcp-size counts these.
+const sharedCpus: Record<string, number> = { "e2-micro": 0.25, "e2-small": 0.5, "e2-medium": 1, "f1-micro": 0.2, "g1-small": 0.5 };
 const sshPublicKey = cfg.get("sshPublicKey") ?? "";
 const sshAllowedCidrs = cfg.getObject<string[]>("sshAllowedCidrs") ?? [];
 // Where kubectl may reach the API from; none by default.
@@ -55,6 +55,8 @@ const common: Record<string, string> = {
     // The server tells Google how many VMs the group should have (kib-gcp-size).
     KIB_GROUP_FROM_ZERO: fromZero ? "on" : "off",
     KIB_CPU_TARGET: String(cpuTarget),
+    KIB_SERVER_CPUS: String(sharedCpus[serverType] ?? 0),
+    KIB_NODE_CPUS: String(sharedCpus[nodeType] ?? 0),
     KIB_SHA256: kibSha256,
     KIB_DOWNLOAD_URL: kibDownloadUrl,
     KIB_POD_NETWORK: podNetwork,
