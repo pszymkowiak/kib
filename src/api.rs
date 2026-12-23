@@ -636,9 +636,7 @@ fn route(s: &mut dyn Write, sv: &Server, raw: &TcpStream, r: &Req) -> std::io::R
                 Err((code, m)) => return reply(s, Err(fail(code, if code == 503 { "ServiceUnavailable" } else if code == 409 { "Conflict" } else { "BadRequest" }, &m))),
             }
         }
-        ["version"] => json!({"major": "1", "minor": "35", "gitVersion": concat!("v1.35.0-kib.", env!("CARGO_PKG_VERSION")),
-            "gitCommit": "", "gitTreeState": "clean", "buildDate": "", "goVersion": "", "compiler": "rustc",
-            "platform": format!("linux/{}", std::env::consts::ARCH)}),
+        ["version"] => version(),
         ["api"] | ["apis"] if r.aggregated.is_some() => {
             let v = r.aggregated.unwrap_or("v2");
             let groups: Vec<&str> = if seg == ["api"] { vec![""] } else { obj::groups() };
@@ -983,14 +981,21 @@ fn object_meta() -> Value {
             "uid": st("UID is the unique in time and space value for this object.")}})
 }
 
+/// What /version answers.
+pub fn version() -> Value {
+    json!({"major": "1", "minor": crate::k8s::MINOR.to_string(), "gitVersion": crate::k8s::server_version(),
+        "gitCommit": "", "gitTreeState": "clean", "buildDate": "", "goVersion": "", "compiler": "rustc",
+        "platform": format!("linux/{}", std::env::consts::ARCH)})
+}
+
 /// OpenAPI v2: the custom resources' definitions.
-fn openapi_v2() -> Value {
+pub fn openapi_v2() -> Value {
     let mut defs = serde_json::Map::new();
     defs.insert(OBJECT_META.into(), object_meta());
     for r in obj::custom() {
         defs.insert(definition_name(r), published_schema(r, true));
     }
-    json!({"swagger": "2.0", "info": {"title": "Kubernetes", "version": concat!("v1.35.0-kib.", env!("CARGO_PKG_VERSION"))}, "paths": {}, "definitions": defs})
+    json!({"swagger": "2.0", "info": {"title": "Kubernetes", "version": crate::k8s::server_version()}, "paths": {}, "definitions": defs})
 }
 
 fn openapi(group: &str) -> Value {

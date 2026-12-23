@@ -5,9 +5,11 @@
 # kubelet.conf), its pods' networks made by Calico's CNI plugin, Services by kube-proxy.
 #   hack/join-kind.sh up | down
 # Kubeconfig of the cluster: .kib/join-kubeconfig.
+# KIND_IMAGE=kindest/node:v1.35.0: against that Kubernetes. The kib node must say a version no newer
+# than the API server's, checked at the end. NAME and NODE: other names, beside another run.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-NAME=join; NODE=kib-w; CALICO=${CALICO:-v3.33.1}; OUT=$PWD/.kib/join
+NAME=${NAME:-join}; NODE=${NODE:-kib-w}; CALICO=${CALICO:-v3.33.1}; OUT=$PWD/.kib/join
 case "${1:-up}" in
   down)
     docker rm -f $NODE > /dev/null 2>&1 || true
@@ -26,7 +28,7 @@ nodes:
   - role: control-plane
   - role: worker
 K
-kind create cluster --name $NAME --config "$OUT/kind.yaml"
+kind create cluster --name $NAME --config "$OUT/kind.yaml" ${KIND_IMAGE:+--image "$KIND_IMAGE"}
 cp_ip=$(docker inspect $NAME-control-plane --format '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}')
 kind get kubeconfig --name $NAME | sed "s|server: https://127.0.0.1:[0-9]*|server: https://$cp_ip:6443|" > .kib/join-kubeconfig
 export KUBECONFIG=$PWD/.kib/join-kubeconfig
@@ -61,8 +63,14 @@ cp target/x86_64-unknown-linux-musl/release/kib hack/node/kib
 docker build -q -t kib-node:dev hack/node > /dev/null
 docker rm -f $NODE > /dev/null 2>&1 || true
 docker run -d --name $NODE --hostname $NODE --network kind --privileged --cgroupns=private --init --tmpfs /run --tmpfs /tmp \
-  -v "$OUT/kubelet.conf:/etc/kubernetes/kubelet.conf:ro" ${KIB_MANIFESTS:+-v "$KIB_MANIFESTS:/etc/kubernetes/manifests"} kib-node:dev \
+  -v "$OUT/kubelet.conf:/etc/kubernetes/kubelet.conf:ro" ${KIB_MANIFESTS:+-v "$KIB_MANIFESTS:/etc/kubernetes/manifests"} -e KIB_TELEMETRY=0 kib-node:dev \
   node --kubeconfig /etc/kubernetes/kubelet.conf --name $NODE --cni-conf-dir /etc/cni/net.d --cni-bin-dir /opt/cni/bin --no-proxy ${KIB_NODE_ARGS:-} > /dev/null
 for _ in $(seq 120); do kubectl get node $NODE > /dev/null 2>&1 && break; sleep 1; done
 kubectl -n kube-system rollout status daemonset/calico-node --timeout=300s
 kubectl get nodes -o wide
+# kubelet's rule (the version skew policy): never newer than the API server.
+minor() { sed -E 's/^v1\.([0-9]+).*/\1/'; }
+server=$(kubectl get --raw /version | python3 -c 'import json, sys; print(json.load(sys.stdin)["gitVersion"])')
+node=$(kubectl get node $NODE -o jsonpath='{.status.nodeInfo.kubeletVersion}')
+echo "API server $server, kib node $node"
+[ "$(minor <<< "$node")" -le "$(minor <<< "$server")" ] || { echo "FAIL: the node says it is newer than its API server"; exit 1; }

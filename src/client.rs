@@ -45,6 +45,11 @@ pub fn learn_servers(base: &Url, found: &[String]) -> bool {
     true
 }
 
+/// Which of the servers is in use: another number once a client had to go to another.
+pub fn current() -> usize {
+    CURRENT.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// The servers given, then those found (host:port, reached as the first one is), each once.
 fn with_found(given: Vec<Url>, found: &[String]) -> Vec<Url> {
     let tls = given.first().is_some_and(|u| u.tls);
@@ -265,10 +270,15 @@ fn public_tls() -> io::Result<Arc<rustls::ClientConfig>> {
 }
 
 fn connect(u: &Url, tls: Option<&Arc<rustls::ClientConfig>>, timeout: Duration) -> io::Result<Box<dyn Stream>> {
+    connect_for(u, tls, timeout, Duration::from_secs(120))
+}
+
+/// As `connect`; `silence`: how long a read waits for a server that says nothing.
+fn connect_for(u: &Url, tls: Option<&Arc<rustls::ClientConfig>>, timeout: Duration, silence: Duration) -> io::Result<Box<dyn Stream>> {
     let addr = (u.host.as_str(), u.port).to_socket_addrs()?.next().ok_or_else(|| io::Error::other(format!("{}: no address", u.host)))?;
     let tcp = TcpStream::connect_timeout(&addr, timeout)?;
     tcp.set_nodelay(true)?;
-    tcp.set_read_timeout(Some(Duration::from_secs(120)))?;
+    tcp.set_read_timeout(Some(silence))?;
     if !u.tls {
         return Ok(Box::new(tcp));
     }
@@ -498,11 +508,33 @@ impl Api {
         Conn { api: self.clone(), rd: None }
     }
 
+    /// The servers known of the control plane this one is of; itself alone when there is no other.
+    fn servers(&self) -> Vec<Url> {
+        let list = SERVERS.read().unwrap_or_else(|e| e.into_inner());
+        if list.iter().any(|u| u.host == self.base.host && u.port == self.base.port) { list.clone() } else { vec![self.base.clone()] }
+    }
+
+    /// Whether there are several, any of which may be the next one used.
+    pub fn several(&self) -> bool {
+        self.servers().len() > 1
+    }
+
+    /// What each server known answers to a GET, by its origin: None from one that does not. Each
+    /// is asked itself, on a connection of its own; one that is dead or stuck holds the caller up
+    /// for a few seconds, no more.
+    pub fn ask_each(&self, path: &str) -> Vec<(String, Option<Value>)> {
+        self.servers().into_iter().map(|u| {
+            let u = Url { path: path.to_string(), ..u };
+            let answer = connect_for(&u, self.tls.as_ref(), Duration::from_secs(2), Duration::from_secs(2)).map_err(Failure::from).and_then(|s| self.stream_on(&u, s));
+            (u.origin(), answer.ok().and_then(|r| serde_json::from_reader(r).ok()))
+        }).collect()
+    }
+
     fn open(&self, path: &str) -> io::Result<(Url, Box<dyn Stream>)> {
         // Several servers of one control plane (`--server a,b,c`): the one that answered last
         // first, then the others in turn.
-        let list = SERVERS.read().unwrap_or_else(|e| e.into_inner()).clone();
-        if list.len() > 1 && list.iter().any(|u| u.host == self.base.host && u.port == self.base.port) {
+        let list = self.servers();
+        if list.len() > 1 {
             let first = CURRENT.load(std::sync::atomic::Ordering::Relaxed).min(list.len() - 1);
             let mut last = None;
             for i in 0..list.len() {
@@ -535,13 +567,19 @@ impl Api {
 
     /// A long-running GET (a watch, a followed log): the body arrives as it is written.
     pub fn stream(&self, path: &str) -> Result<Reader, Failure> {
-        let (u, mut s) = self.open(path)?;
+        let (u, s) = self.open(path)?;
+        self.stream_on(&u, s)
+    }
+
+    /// A GET of `u` on this connection to its server.
+    fn stream_on(&self, u: &Url, mut s: Box<dyn Stream>) -> Result<Reader, Failure> {
+        let path = &u.path;
         let auth = self.auth();
         let mut hs = vec![("Accept", "application/json")];
         if let Some(a) = &auth {
             hs.push(("Authorization", a));
         }
-        write_request(&mut *s, "GET", &u, &hs, b"")?;
+        write_request(&mut *s, "GET", u, &hs, b"")?;
         let mut rd = BufReader::with_capacity(64 << 10, s);
         let resp = head(&mut rd, "GET")?;
         let mut reader = Reader { rd, body: resp.body };
@@ -669,6 +707,37 @@ mod tests {
         let all = with_found(given, &["10.0.0.1:6443".into(), "10.0.0.2:6443".into(), "[fd00::3]:6443".into(), "10.0.0.2:6443".into(), "no port?:x".into()]);
         let origins: Vec<String> = all.iter().map(Url::origin).collect();
         assert_eq!(origins, ["https://127.0.0.1:6443", "https://10.0.0.1:6443", "https://10.0.0.2:6443", "https://[fd00::3]:6443"]);
+    }
+
+    /// Each server is asked itself, whichever is in use; one that is stuck costs seconds, and
+    /// neither it nor one that is gone is given another's answer.
+    #[test]
+    fn each_server_answers_for_itself() {
+        let listen = || std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let (a, b, stuck, gone) = (listen(), listen(), listen(), listen());
+        let at = |l: &std::net::TcpListener| l.local_addr().unwrap().to_string();
+        let all = [at(&a), at(&b), at(&stuck), at(&gone)];
+        drop(gone);
+        for (l, says) in [(a, "35"), (b, "37")] {
+            std::thread::spawn(move || {
+                let (mut s, _) = l.accept().unwrap();
+                let mut asked = [0; 1024];
+                let n = s.read(&mut asked).unwrap();
+                assert!(asked[..n].starts_with(b"GET /version HTTP/1.1\r\n"));
+                let body = format!("{{\"minor\":\"{says}\"}}");
+                write!(s, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+            });
+        }
+        let api = Api { base: Url::parse(&format!("http://{}", all[0])).unwrap(), token: None, tls: None };
+        assert!(!api.several());
+        learn_servers(&api.base, &all[1..]);
+        assert!(api.several());
+        let t = std::time::Instant::now();
+        let said: Vec<_> = api.ask_each("/version").into_iter().map(|(at, v)| (at, v.map(|v| v["minor"].clone()))).collect();
+        let want = [Some("35"), Some("37"), None, None];
+        assert_eq!(said, all.iter().zip(want).map(|(a, w)| (format!("http://{a}"), w.map(Value::from))).collect::<Vec<_>>());
+        assert!(t.elapsed() < Duration::from_secs(10), "{:?}", t.elapsed());
+        drop(stuck);
     }
 
     #[test]

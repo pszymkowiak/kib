@@ -3,6 +3,7 @@
 //! its probes, and the process's own figures. Names and labels are kube-apiserver's and
 //! kubelet's, so the dashboards and alerts made for them read kib's.
 
+use crate::k8s;
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicI64, Ordering::Relaxed};
@@ -146,7 +147,7 @@ pub fn record(method: &str, path: &str, q: &dyn Fn(&str) -> Option<String>, appl
 pub fn apiserver(objects: &[(String, usize)]) -> String {
     let mut p = Page::default();
     p.family("kubernetes_build_info", "gauge", "A metric with a constant '1' value labeled by major, minor, git version, git commit, git tree state, build date, Go version, and compiler from which Kubernetes was built, and platform on which it is running.");
-    p.sample("kubernetes_build_info", &[("major", "1"), ("minor", "35"), ("git_version", concat!("v1.35.0-kib.", env!("CARGO_PKG_VERSION"))), ("compiler", "rustc"), ("platform", &format!("linux/{}", std::env::consts::ARCH))], 1.0, None);
+    p.sample("kubernetes_build_info", &[("major", "1"), ("minor", &k8s::MINOR.to_string()), ("git_version", &k8s::server_version()), ("compiler", "rustc"), ("platform", &format!("linux/{}", std::env::consts::ARCH))], 1.0, None);
     let names = ["verb", "group", "version", "resource", "subresource", "scope"];
     {
         let g = REQUESTS.lock().unwrap_or_else(|e| e.into_inner());
@@ -603,7 +604,7 @@ pub fn kubelet(node: &str, pods: usize, containers: usize) -> String {
     p.family("kubelet_running_containers", "gauge", "[ALPHA] Number of containers currently running");
     p.sample("kubelet_running_containers", &[("container_state", "running")], containers as f64, None);
     p.family("kubernetes_build_info", "gauge", "A metric with a constant '1' value labeled by major, minor, git version, git commit, git tree state, build date, Go version, and compiler from which Kubernetes was built, and platform on which it is running.");
-    p.sample("kubernetes_build_info", &[("major", "1"), ("minor", "35"), ("git_version", concat!("v1.35.0-kib.", env!("CARGO_PKG_VERSION"))), ("compiler", "rustc")], 1.0, None);
+    p.sample("kubernetes_build_info", &[("major", "1"), ("minor", &k8s::node_minor().to_string()), ("git_version", &k8s::node_version()), ("compiler", "rustc")], 1.0, None);
     process(&mut p);
     p.text()
 }
