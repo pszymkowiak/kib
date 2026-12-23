@@ -191,7 +191,7 @@ impl Ctl {
                 }).collect()
             });
             for (pk, v) in made {
-                self.observe_pod(&pk, Some(Pod::of(&v)));
+                self.observe_own(&pk, &v, true);
             }
         }
         let desired = wanted.len() as i64;
@@ -500,7 +500,7 @@ impl Ctl {
                 self.retry_ss.insert(k.to_string());
             }
             for (pk, v) in made {
-                self.observe_pod(&pk, Some(Pod::of(&v)));
+                self.observe_own(&pk, &v, true);
             }
         }
         // KEP-4650's InPlace policy: the claims of the pods there follow their templates.
