@@ -62,7 +62,7 @@ def run(*a, inp=None, ok=True):
     return p.stdout
 
 
-def on(m, cmd, ok=True): return run("docker", "exec", "-i", m, "bash", "-c", cmd, ok=ok)
+def on(m, cmd, ok=True, inp=None): return run("docker", "exec", "-i", m, "bash", "-c", cmd, ok=ok, inp=inp)
 
 
 def until(what, f, t=90, every=0.1):
@@ -236,9 +236,16 @@ def main():
     time.sleep(1)
     for i in range(3):
         t, had = time.monotonic(), len(w.acked)
-        out = on(M[i], "kib promote 2>&1")
+        # A node that joined without the administrator's token is given it, and the third is anyway.
+        cmd = "kib promote"
+        if i and not re.search("^token-file:", on(M[i], "cat /etc/kib/node.toon"), re.M):
+            check("--token-file" in on(M[i], "kib promote 2>&1", ok=False), f"kib promote on machine {i + 1} asks for the administrator's token, which it does not hold")
+            cmd += " --token-file -"
+        elif i == 2:
+            cmd += " --token-file -"
+        out = on(M[i], cmd + " 2>&1", inp=token + "\n")
         took = time.monotonic() - t
-        print("        $ sudo kib promote\n" + "\n".join("        " + l for l in out.strip().splitlines()))
+        print(f"        $ sudo {cmd}\n" + "\n".join("        " + l for l in out.strip().splitlines()))
         time.sleep(1)
         say(f"kib promote on machine {i + 1}: {took:.1f} s; the client's writes: {len(w.acked) - had} made meanwhile, the longest wait for one {w.longest(t):.2f} s")
     st = S[0].status()

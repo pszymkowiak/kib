@@ -205,6 +205,8 @@ kib serve             server and node in one process, on one host: the options o
 kib promote           this machine becomes one of several servers sharing the state: on the
                       server there is first, then on two nodes, as root (docs/ha.md); pods go on
   --address IP        where the other servers reach it (default: found)
+  --token-file FILE   the administrator's token (a server's /etc/kib/token; - reads it from the
+                      standard input), for a node that does not hold it
 
 kib telemetry off|on|show  the anonymous usage report kib sends once a day (on by default;
                       TELEMETRY.md lists every field). off stops it, at once and for good: for

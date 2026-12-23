@@ -15,12 +15,15 @@ use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-const USAGE: &str = "usage: sudo kib promote [--address IP]
+const USAGE: &str = "usage: sudo kib promote [--address IP] [--token-file FILE]
 
 Makes this machine one of the servers of a control plane that share its state: first on
 the server there is, then on a node, and on another (three survive the loss of one).
 Pods keep running. For machines set up by install.sh or the packages (docs/ha.md).
-  --address IP   where the other servers reach this one (default: found)";
+  --address IP       where the other servers reach this one (default: found)
+  --token-file FILE  on a node that does not hold the administrator's token: a copy of
+                     /etc/kib/token of a server, or - to read it from the standard input.
+                     The servers share it: it is kept in /etc/kib/token here too";
 
 const TEMPLATE: &str = include_str!("../packaging/kib.toon");
 const UNIT: &str = include_str!("../packaging/systemd/kib-server.service");
@@ -31,11 +34,12 @@ fn say(m: &str) {
 }
 
 pub fn main(args: &[String]) -> Result<(), String> {
-    let mut address = None;
+    let (mut address, mut given) = (None, None);
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
             "--address" => address = Some(it.next().ok_or("--address IP")?.clone()),
+            "--token-file" => given = Some(it.next().ok_or("--token-file FILE")?.clone()),
             "-h" | "--help" => {
                 say(USAGE);
                 return Ok(());
@@ -54,7 +58,7 @@ pub fn main(args: &[String]) -> Result<(), String> {
     if runs("kib-server") {
         server(etc, address)
     } else if etc.join("node.toon").exists() {
-        node(etc, address)
+        node(etc, address, given)
     } else {
         Err("kib is not set up here. Make this machine a node first (install.sh with KIB_ROLE=node: the first server's install printed the command), then: sudo kib promote".into())
     }
@@ -202,6 +206,29 @@ fn server(etc: &Path, address: Option<String>) -> Result<(), String> {
     Ok(())
 }
 
+/// The administrator's token a node joins the servers with, and the file it is kept in on this
+/// machine: the one given (`--token-file`), else the node's own. A node does not always have it:
+/// it may be let in by something that makes it a node and no more.
+fn admin_token(etc: &Path, cfg: &Value, given: Option<&str>, input: &mut dyn std::io::Read) -> Result<(String, PathBuf), String> {
+    let own = setting(cfg, "token-file").map(PathBuf::from);
+    let token = match (given, &own) {
+        (Some("-"), _) => {
+            let mut t = String::new();
+            input.read_to_string(&mut t).map_err(|e| format!("the token on the standard input: {e}"))?;
+            t
+        }
+        (Some(f), _) => read(Path::new(f))?,
+        (None, Some(f)) => read(f)?,
+        (None, None) => return Err("this node does not hold the administrator's token, which the servers of a control plane share. Copy /etc/kib/token of a server here, then:\n\n  \
+            sudo kib promote --token-file FILE\n\nor send it from there without a file: sudo cat /etc/kib/token | ssh THIS-MACHINE sudo kib promote --token-file -".into()),
+    };
+    let token = token.trim().to_string();
+    if token.is_empty() {
+        return Err("the administrator's token given is empty".into());
+    }
+    Ok((token, own.unwrap_or_else(|| etc.join("token"))))
+}
+
 /// Whether a server's state directory holds objects already.
 fn has_state(dir: &Path) -> bool {
     std::fs::read_dir(dir.join("state")).into_iter().flatten().flatten()
@@ -228,14 +255,15 @@ fn server_config(etc: &Path, dir: &str, ca: &str, token_file: &str, port: u16, j
 }
 
 /// A node gets a server beside its agent, which joins the control plane the node is in.
-fn node(etc: &Path, address: Option<String>) -> Result<(), String> {
+fn node(etc: &Path, address: Option<String>, given: Option<String>) -> Result<(), String> {
     let file = etc.join("node.toon");
     let (_, cfg) = config(&file)?;
     let servers = setting(&cfg, "server").ok_or(format!("{}: no server", file.display()))?;
-    let (Some(token_file), Some(ca_file), true) = (setting(&cfg, "token-file"), setting(&cfg, "ca-file"), servers.starts_with("https://")) else {
-        return Err(format!("{}: server ({servers}), token-file and ca-file must name a control plane reached with TLS and a token", file.display()));
+    let (Some(ca_file), true) = (setting(&cfg, "ca-file"), servers.starts_with("https://")) else {
+        return Err(format!("{}: server ({servers}) and ca-file must name a control plane reached with TLS", file.display()));
     };
-    let (token, ca) = (read(Path::new(token_file))?, read(Path::new(ca_file))?);
+    let (token, token_file) = admin_token(etc, &cfg, given.as_deref(), &mut std::io::stdin())?;
+    let ca = read(Path::new(ca_file))?;
     let dir = PathBuf::from(setting(&cfg, "dir").unwrap_or("/var/lib/kib"));
     if has_state(&dir) {
         return Err(format!("{}/state holds the objects of another control plane, which joining this one would replace: move it away first", dir.display()));
@@ -264,6 +292,8 @@ fn node(etc: &Path, address: Option<String>) -> Result<(), String> {
     if bare(text("ca")?) != bare(&ca) {
         return Err(format!("{ca_file} is not the CA the control plane signs with: its servers would not know each other"));
     }
+    // The token let this machine in: it is the right one.
+    write(&token_file, format!("{token}\n").as_bytes(), 0o600)?;
     write(&etc.join("ca-key.pem"), ca_key.as_bytes(), 0o600)?;
     write(&dir.join("sa.key"), &util::unb64(text("serviceAccountKey")?).ok_or("the service account key is not base64")?, 0o600)?;
     let (cert, key) = certificate(&ca, ca_key, &address, text("serviceNetwork")?)?;
@@ -273,7 +303,7 @@ fn node(etc: &Path, address: Option<String>) -> Result<(), String> {
     if file.exists() {
         std::fs::copy(&file, etc.join("kib.toon.bak")).map_err(|e| format!("{}: {e}", file.display()))?;
     }
-    write(&file, server_config(etc, &dir.to_string_lossy(), ca_file, token_file, port, &joined, &cfg).as_bytes(), 0o644)?;
+    write(&file, server_config(etc, &dir.to_string_lossy(), ca_file, &token_file.to_string_lossy(), port, &joined, &cfg).as_bytes(), 0o644)?;
     if update::systemctl(&["cat", "kib-server"]).is_err() {
         // The program kib-node's unit runs, wherever it was installed.
         let show = update::systemctl(&["show", "-p", "ExecStart", "--value", "kib-node"]).unwrap_or_default();
@@ -282,7 +312,7 @@ fn node(etc: &Path, address: Option<String>) -> Result<(), String> {
         update::systemctl(&["daemon-reload"])?;
     }
     let mut kc = json!({});
-    cluster::merge_kubeconfig(&mut kc, "kib", &format!("https://127.0.0.1:{port}"), &ca, token.trim(), true);
+    cluster::merge_kubeconfig(&mut kc, "kib", &format!("https://127.0.0.1:{port}"), &ca, &token, true);
     write(&etc.join("admin.kubeconfig"), crate::yaml::emit(&kc).as_bytes(), 0o600)?;
     update::systemctl(&["enable", "--now", "kib-server"])?;
     say(&format!("Member {id} is started; it gets the state of the others, then votes."));
@@ -353,6 +383,25 @@ mod tests {
             assert!(der.windows(6).any(|w| w[..2] == [0x87, 4] && w[2..] == ip), "{ip:?}");
         }
         assert!(der.windows(22).any(|w| w == b"kubernetes.default.svc"));
+    }
+
+    #[test]
+    fn the_token_is_the_one_given_else_the_nodes_own() {
+        let d = std::env::temp_dir().join(format!("kib-promote-{}", util::hex(&util::random(6))));
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("own"), "mine\n").unwrap();
+        std::fs::write(d.join("copy"), "copied\n").unwrap();
+        let (with, without) = (json!({"token-file": d.join("own").to_str().unwrap()}), json!({"join-key-file": "/etc/kib/join-key"}));
+        let copy = d.join("copy").display().to_string();
+        let ask = |cfg: &Value, given: Option<&str>, input: &str| admin_token(&d, cfg, given, &mut input.as_bytes());
+        assert_eq!(ask(&with, None, "").unwrap(), ("mine".into(), d.join("own")));
+        assert_eq!(ask(&with, Some(&copy), "").unwrap(), ("copied".into(), d.join("own")));
+        assert_eq!(ask(&without, Some(&copy), "").unwrap(), ("copied".into(), d.join("token")));
+        assert_eq!(ask(&without, Some("-"), "piped\n").unwrap(), ("piped".into(), d.join("token")));
+        assert!(ask(&without, Some("-"), "\n").unwrap_err().contains("empty"));
+        let e = ask(&without, None, "").unwrap_err();
+        assert!(e.contains("--token-file FILE") && e.contains("--token-file -"), "{e}");
+        std::fs::remove_dir_all(&d).unwrap();
     }
 
     #[test]
