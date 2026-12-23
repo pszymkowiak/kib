@@ -1,8 +1,9 @@
-//! The version of Kubernetes kib answers as, written here and nowhere else.
+//! The version of Kubernetes kib answers as: written nowhere in the code, taken from what is
+//! tested and from the cluster joined.
 //!
-//! The API server says MINOR: the release whose stable API it serves and whose conformance
-//! suite it passes (hack/conformance.sh runs that release's; a test below holds them together).
-//! What the release has and kib lacks is in docs/limits.md.
+//! The API server says the minor of hack/conformance-version, the release whose conformance suite
+//! hack/conformance.sh runs: one file, read by that script and, when it is built, by kib, so the
+//! two cannot differ. What the release has and kib lacks is in docs/limits.md.
 //!
 //! A node says no more than its API server: a kubelet must not be newer than its kube-apiserver
 //! (<https://kubernetes.io/releases/version-skew-policy/>), and kib's nodes join clusters of other
@@ -11,8 +12,23 @@
 use serde_json::Value;
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
-/// Kubernetes 1.MINOR.
-pub const MINOR: u32 = 37;
+/// The release whose conformance suite kib passes: `v1.37.3`.
+const SUITE: &str = include_str!("../hack/conformance-version");
+
+/// Kubernetes 1.MINOR, the suite's.
+pub const MINOR: u32 = suite_minor(SUITE.as_bytes());
+
+/// The minor of `v1.MINOR.PATCH`; anything else does not compile.
+const fn suite_minor(v: &[u8]) -> u32 {
+    assert!(v.len() > 3 && v[0] == b'v' && v[1] == b'1' && v[2] == b'.', "hack/conformance-version is not v1.MINOR.PATCH");
+    let (mut i, mut minor) = (3, 0);
+    while i < v.len() && v[i].is_ascii_digit() {
+        minor = minor * 10 + (v[i] - b'0') as u32;
+        i += 1;
+    }
+    assert!(i > 3 && i < v.len() && v[i] == b'.', "hack/conformance-version is not v1.MINOR.PATCH");
+    minor
+}
 
 /// The minor of this node's API server, as its /version last said; 0 while not known.
 static SERVER: AtomicU32 = AtomicU32::new(0);
@@ -81,8 +97,8 @@ mod tests {
         assert_eq!(beside(0), MINOR);
     }
 
-    /// Every place that says a version says this one; the documentation, and the conformance
-    /// suite the claim rests on, are of the same minor.
+    /// Every place that says a version says this one. The documentation too: another release in
+    /// hack/conformance-version fails here until the README and docs/limits.md are gone over.
     #[test]
     fn every_place_says_the_same_version() {
         let git = server_version();
@@ -95,7 +111,10 @@ mod tests {
             assert!(page.contains(&info), "{page}");
         }
         assert_eq!(node_version(), git, "no API server heard of in the tests");
-        assert!(include_str!("../README.md").contains(&format!("`v1.{MINOR}.0-kib.<version>`")), "README.md");
-        assert!(include_str!("../hack/conformance.sh").contains(&format!("VERSION:-v1.{MINOR}.")), "hack/conformance.sh");
+        let said = format!("`v1.{MINOR}.0-kib.<version>`");
+        for (file, text, wanted) in [("README.md", include_str!("../README.md"), said.as_str()), ("docs/limits.md", include_str!("../docs/limits.md"), &said),
+            ("docs/testing.md", include_str!("../docs/testing.md"), SUITE.trim()), ("hack/conformance.sh", include_str!("../hack/conformance.sh"), "VERSION=${VERSION:-$(cat hack/conformance-version)}")] {
+            assert!(text.contains(wanted), "{file} does not say {wanted}");
+        }
     }
 }

@@ -6,7 +6,8 @@
 Against a running cluster:
 
 - `hack/conformance.sh`: the Kubernetes conformance suite, from the official
-  image `registry.k8s.io/conformance` (v1.37.3 by default), against the cluster of
+  image `registry.k8s.io/conformance` (v1.37.3, the release of `hack/conformance-version`,
+  from which kib also takes the version it says when it is built), against the cluster of
   `hack/cluster.sh`: every `[Conformance]` test, in parallel and then the serial
   ones, none skipped, RBAC enforced. kib passed all 462 (433 parallel, 29 serial)
   on every release of 2026-12-17, 0.5.28 to 0.5.31. `SUITE=extended` runs the
