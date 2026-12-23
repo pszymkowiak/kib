@@ -3142,21 +3142,30 @@ fn allocate(g: &Inner, field: &str) -> Option<Value> {
 /// The next free /24 of the pod network for a new node.
 fn pod_cidr(g: &Inner) -> Option<String> {
     // Read straight from each node's text: with thousands of nodes, a parse of every one for
-    // each new node would be millions. There are 256 networks; past that, none to give.
-    let mut taken = std::collections::HashSet::new();
+    // each new node would be millions. There are 256 networks; past that, none to give. A text
+    // that says it twice is parsed: a node may write an annotation of that name.
+    const SAYS: &str = "\"podCIDR\":\"";
+    let base = &net().pods;
+    let (first, last) = crate::nodeauth::range(&format!("{base}.0.0/16"))?;
+    let (mut taken, mut free) = ([false; 256], 256);
     for (_, o) in g.list("nodes/") {
-        if let Some(i) = o.raw.find("\"podCIDR\":\"") {
-            let rest = &o.raw[i + 11..];
-            if let Some(end) = rest.find('"') {
-                taken.insert(rest[..end].to_string());
-            }
+        let mut said = o.raw.match_indices(SAYS).map(|(i, _)| i + SAYS.len());
+        let cidr = match (said.next(), said.next()) {
+            (Some(i), None) => o.raw[i..].split('"').next().and_then(crate::nodeauth::range),
+            (Some(_), Some(_)) => crate::nodeauth::range(s(&o.value()["spec"]["podCIDR"])),
+            _ => None,
+        };
+        // Every /24 it has a part of: a node may have given itself more than one, or less.
+        let Some((from, to)) = cidr.filter(|(from, to)| *from <= last && *to >= first) else { continue };
+        for t in &mut taken[((from.max(first) - first) >> 8) as usize..=((to.min(last) - first) >> 8) as usize] {
+            free -= usize::from(!*t);
+            *t = true;
         }
-        if taken.len() >= 256 {
+        if free == 0 {
             return None;
         }
     }
-    let base = &net().pods;
-    (0..=255).map(|i| format!("{base}.{i}.0/24")).find(|c| !taken.contains(c))
+    taken.iter().position(|t| !t).map(|i| format!("{base}.{i}.0/24"))
 }
 
 /// Store a new object, with the checks and defaults of the API server. Controllers use it too.
@@ -4076,6 +4085,16 @@ mod tests {
                 assert_eq!(o["metadata"]["deletionTimestamp"].is_string(), stays, "{node}");
             }
             assert_eq!(g.value("nodes//n1").unwrap()["spec"]["podCIDR"], "10.90.0.0/24");
+            // A network is given once: not one a node gave itself a part of, or several of at once,
+            // nor one it hides behind an annotation of the same name.
+            for (name, cidr) in [("n5", "10.90.3.128/25"), ("n6", "10.90.4.0/23")] {
+                create(g, obj::res("nodes"), "", json!({"metadata": {"name": name, "annotations": {"podCIDR": "10.90.200.0/24"}}, "spec": {"podCIDR": cidr}})).unwrap();
+            }
+            let given: Vec<String> = ["n7", "n8", "n9"].iter().map(|n| {
+                create(g, obj::res("nodes"), "", json!({"metadata": {"name": n}})).unwrap();
+                s(&g.value(&format!("nodes//{n}")).unwrap()["spec"]["podCIDR"]).to_string()
+            }).collect();
+            assert_eq!(given, ["10.90.2.0/24", "10.90.6.0/24", "10.90.7.0/24"]);
         }).unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
     }

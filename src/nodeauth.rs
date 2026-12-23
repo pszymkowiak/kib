@@ -235,23 +235,25 @@ fn own_node(node: &str, new: &Value, cur: &Value) -> Result<(), String> {
     Ok(())
 }
 
+/// The first and last address of an IPv4 network.
+pub fn range(cidr: &str) -> Option<(u32, u32)> {
+    let (ip, len) = cidr.split_once('/')?;
+    let (ip, len) = (u32::from(ip.parse::<std::net::Ipv4Addr>().ok()?), len.parse::<u32>().ok().filter(|l| *l <= 32)?);
+    let host = u32::MAX.checked_shr(len).unwrap_or(0);
+    Some((ip & !host, ip | host))
+}
+
 /// The pods' network a node gives itself (`--pod-cidr`), which every other node routes to it: one
 /// of the cluster's, and no other node's. Any other would bring it traffic that is not its own.
 fn pod_range(g: &Inner, node: &str, spec: &Value) -> Result<(), String> {
     let all: Vec<&str> = spec["podCIDR"].as_str().into_iter().chain(spec["podCIDRs"].as_array().into_iter().flatten().map(s)).filter(|c| !c.is_empty()).collect();
     let Some(cidr) = all.first() else { return Ok(()) };
-    let bounds = |c: &str| {
-        let (ip, len) = c.split_once('/')?;
-        let (ip, len) = (u32::from(ip.parse::<std::net::Ipv4Addr>().ok()?), len.parse::<u32>().ok().filter(|l| *l <= 32)?);
-        let host = u32::MAX.checked_shr(len).unwrap_or(0);
-        Some((ip & !host, ip | host))
-    };
     let whole = format!("{}.0.0/16", crate::api::net().pods);
-    let (Some((from, to)), Some((first, last))) = (bounds(cidr), bounds(&whole)) else { return Err(format!("spec.podCIDR {cidr}: not an IPv4 network")) };
+    let (Some((from, to)), Some((first, last))) = (range(cidr), range(&whole)) else { return Err(format!("spec.podCIDR {cidr}: not an IPv4 network")) };
     if all.iter().any(|c| c != cidr) || from < first || to > last {
         return Err(format!("node \"{node}\" can only have pods in the cluster's network, {whole} (kib server --pod-network), not {}", all.join(", ")));
     }
-    let other = g.list("nodes/").map(|(_, o)| o.value()).find(|n| n["metadata"]["name"] != node && bounds(s(&n["spec"]["podCIDR"])).is_some_and(|(a, b)| a <= to && from <= b));
+    let other = g.list("nodes/").map(|(_, o)| o.value()).find(|n| n["metadata"]["name"] != node && range(s(&n["spec"]["podCIDR"])).is_some_and(|(a, b)| a <= to && from <= b));
     other.map_or(Ok(()), |n| Err(format!("the pods' network {cidr} is that of node \"{}\"", s(&n["metadata"]["name"]))))
 }
 
