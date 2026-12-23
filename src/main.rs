@@ -143,6 +143,12 @@ kib server            the control plane: API, store, scheduler, controllers
   --service-account-key-file F  the token signing key (the same on every server)
   --pod-network A.B   pods get A.B.N.0/24 per node     (default 10.90)
   --service-network A.B  service addresses, A.B.0.0/16 (default 10.96)
+  --cluster-domain D  the cluster's DNS domain (kubelet's clusterDomain; default
+                      cluster.local): the same for every node, and for the certificates
+                      `kib promote` makes
+  --service-account-issuer URL[,URL]  the issuer of service accounts' tokens (default
+                      https://kubernetes.default.svc.cluster.local whatever the domain);
+                      the tokens of those named after the first are taken too
   --claims-dir DIR    where the nodes keep the volumes of the `standard` class made from
                       now on, a directory each has (default: claims in the node's --dir)
 
@@ -172,6 +178,8 @@ kib node              a node: runs the pods the scheduler binds to it
                       the control plane promotes it (certificates, --dir...)
   --cluster-dns IP    the cluster DNS pods are given (kubelet's clusterDNS); by
                       default kib's own, or with CNI the kube-dns Service's
+  --cluster-domain D  the cluster's DNS domain, in pods' search path and kib's DNS
+                      (kubelet's clusterDomain; default cluster.local)
   --resolv-conf FILE  the resolvers of names outside the cluster, asked by kib's DNS and
                       given to pods of dnsPolicy Default (kubelet's resolvConf), in place of
                       the host's: systemd-resolved's own, else those of /etc/resolv.conf
@@ -305,6 +313,9 @@ impl Args {
 
 fn server(a: &Args, dir: &std::path::Path) -> (Arc<store::Store>, String) {
     let _ = std::fs::create_dir_all(dir);
+    if let Some(i) = a.given("--service-account-issuer") {
+        sa::set_issuers(&i).unwrap_or_else(|e| die(format!("--service-account-issuer {e}")));
+    }
     match a.given("--service-account-key-file") {
         Some(f) => sa::init_at(std::path::Path::new(&f)),
         None => sa::init(dir),
@@ -762,6 +773,9 @@ fn main() {
     let tel = telemetry::settings(a.given("--telemetry").as_deref(), a.given("--telemetry-key").as_deref(), a.given("--telemetry-endpoint").as_deref(), &|k| std::env::var(k).ok())
         .unless(telemetry::kept_off());
     let dir = PathBuf::from(a.flag("--dir", "/var/lib/kib"));
+    if let Some(d) = a.given("--cluster-domain").filter(|d| !d.is_empty()) {
+        util::set_cluster_domain(&d).unwrap_or_else(|e| die(format!("--cluster-domain {e}")));
+    }
     if matches!(cmd.as_str(), "apply" | "convert" | "tui" | "pull" | "version") {
         telemetry::client(&cmd, telemetry::client_dir(a.given("--dir").as_deref()), tel.clone());
     }

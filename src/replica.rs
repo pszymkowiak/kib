@@ -365,7 +365,8 @@ pub fn join(addr: &str) -> Result<Value, Refused> {
     });
     let net = crate::api::net();
     Ok(json!({"id": id, "peers": peers_with(&status, id, addr), "ca": ca, "caKey": ca_key, "serviceAccountKey": crate::util::b64(sa),
-        "podNetwork": net.pods, "serviceNetwork": net.services, "claimsDir": crate::ctl::claims_dir()}))
+        "podNetwork": net.pods, "serviceNetwork": net.services, "claimsDir": crate::ctl::claims_dir(),
+        "clusterDomain": crate::util::cluster_domain(), "serviceAccountIssuer": crate::sa::given_issuers()}))
 }
 
 /// Takes a member out (DELETE /raft/v1/members/N): a server gone for good, or no longer wanted.

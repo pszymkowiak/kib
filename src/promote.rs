@@ -245,8 +245,8 @@ fn server_config(etc: &Path, dir: &str, ca: &str, token_file: &str, port: u16, j
         ("cluster-signing-key-file", p("ca-key.pem")), ("pod-network", format!("\"{}\"", t("podNetwork"))), ("service-network", format!("\"{}\"", t("serviceNetwork"))),
         ("raft-id", joined["id"].to_string()), ("raft-peers", format!("\"{}\"", t("peers"))), ("raft-join", "true".into())];
     // Those the control plane has and its default is not.
-    for (k, from) in [("claims-dir", "claimsDir")] {
-        if let Some(v) = joined[from].as_str().filter(|v| !v.is_empty()) {
+    for (k, from) in [("claims-dir", "claimsDir"), ("cluster-domain", "clusterDomain"), ("service-account-issuer", "serviceAccountIssuer")] {
+        if let Some(v) = joined[from].as_str().filter(|v| !v.is_empty() && *v != util::DOMAIN) {
             set.push((k, format!("\"{v}\"")));
         }
     }
@@ -302,7 +302,7 @@ fn node(etc: &Path, address: Option<String>, given: Option<String>) -> Result<()
     write(&token_file, format!("{token}\n").as_bytes(), 0o600)?;
     write(&etc.join("ca-key.pem"), ca_key.as_bytes(), 0o600)?;
     write(&dir.join("sa.key"), &util::unb64(text("serviceAccountKey")?).ok_or("the service account key is not base64")?, 0o600)?;
-    let (cert, key) = certificate(&ca, ca_key, &address, text("serviceNetwork")?)?;
+    let (cert, key) = certificate(&ca, ca_key, &address, text("serviceNetwork")?, joined["clusterDomain"].as_str().unwrap_or(util::DOMAIN))?;
     write(&etc.join("server.pem"), cert.as_bytes(), 0o644)?;
     write(&etc.join("server-key.pem"), key.as_bytes(), 0o600)?;
     let file = etc.join("kib.toon");
@@ -331,8 +331,9 @@ fn node(etc: &Path, address: Option<String>, given: Option<String>) -> Result<()
     Ok(())
 }
 
-/// A server certificate for this machine's addresses and names, and the `kubernetes` Service's.
-fn certificate(ca: &str, ca_key: &str, address: &str, services: &str) -> Result<(String, String), String> {
+/// A server certificate for this machine's addresses and names, and the `kubernetes` Service's
+/// (`domain`: the cluster's).
+fn certificate(ca: &str, ca_key: &str, address: &str, services: &str, domain: &str) -> Result<(String, String), String> {
     let out = |args: &[&str]| std::process::Command::new("hostname").args(args).output().ok().filter(|o| o.status.success()).map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default();
     let mut ips: Vec<std::net::IpAddr> = vec![[127, 0, 0, 1].into()];
     for a in [address, &format!("{services}.0.1")].into_iter().chain(out(&["-I"]).split_whitespace()) {
@@ -340,7 +341,7 @@ fn certificate(ca: &str, ca_key: &str, address: &str, services: &str) -> Result<
             ips.push(ip);
         }
     }
-    let mut names: Vec<String> = ["localhost", "kubernetes", "kubernetes.default", "kubernetes.default.svc", "kubernetes.default.svc.cluster.local"].map(String::from).to_vec();
+    let mut names = util::api_names(domain);
     for n in [std::fs::read_to_string("/proc/sys/kernel/hostname").unwrap_or_default().trim().to_string(), out(&["-f"]), address.to_string()] {
         if !n.is_empty() && n.parse::<std::net::IpAddr>().is_err() && !names.contains(&n) {
             names.push(n);
@@ -367,13 +368,15 @@ mod tests {
 
     #[test]
     fn a_nodes_server_has_the_control_planes_settings_and_the_machines_choices() {
-        let joined = json!({"id": 3, "peers": "1=10.0.0.1:6443,2=10.0.0.2:6443,3=10.0.0.3:6443", "podNetwork": "10.90", "serviceNetwork": "10.96", "claimsDir": "/data/claims"});
+        let joined = json!({"id": 3, "peers": "1=10.0.0.1:6443,2=10.0.0.2:6443,3=10.0.0.3:6443", "podNetwork": "10.90", "serviceNetwork": "10.96", "claimsDir": "/data/claims",
+            "clusterDomain": "k8s.corp", "serviceAccountIssuer": "https://a.example,https://b.example"});
         let node = toon::parse("server: https://10.0.0.1:6443\ntelemetry: off\nauto-update: false\nupdate-channel: patch\n").unwrap();
         let text = server_config(Path::new("/etc/kib"), "/var/lib/kib", "/etc/kib/ca.pem", "/etc/kib/token", 6443, &joined, &node);
         let v = toon::parse(&text).unwrap_or_else(|e| panic!("{e}\n{text}"));
         let want = [("listen", "0.0.0.0:6443"), ("dir", "/var/lib/kib"), ("tls-cert", "/etc/kib/server.pem"), ("token-file", "/etc/kib/token"), ("root-ca-file", "/etc/kib/ca.pem"),
             ("cluster-signing-key-file", "/etc/kib/ca-key.pem"), ("raft-peers", "1=10.0.0.1:6443,2=10.0.0.2:6443,3=10.0.0.3:6443"), ("telemetry", "off"), ("update-channel", "patch"),
-            ("pod-network", "10.90"), ("service-network", "10.96"), ("claims-dir", "/data/claims")];
+            ("pod-network", "10.90"), ("service-network", "10.96"), ("claims-dir", "/data/claims"),
+            ("cluster-domain", "k8s.corp"), ("service-account-issuer", "https://a.example,https://b.example")];
         for (k, w) in want {
             assert_eq!(v[k], w, "{k} in\n{text}");
         }
@@ -383,12 +386,14 @@ mod tests {
     #[test]
     fn a_certificate_names_this_machine_and_the_service() {
         let (ca, key) = pki::new_ca("kib-ca", 3600).unwrap();
-        let (cert, _) = certificate(&ca, &key, "10.1.2.3", "10.96").unwrap();
+        let (cert, _) = certificate(&ca, &key, "10.1.2.3", "10.96", "k8s.corp").unwrap();
         let der = util::unb64(&cert.lines().filter(|l| !l.starts_with('-')).collect::<String>()).unwrap();
         for ip in [[10u8, 1, 2, 3], [10, 96, 0, 1], [127, 0, 0, 1]] {
             assert!(der.windows(6).any(|w| w[..2] == [0x87, 4] && w[2..] == ip), "{ip:?}");
         }
-        assert!(der.windows(22).any(|w| w == b"kubernetes.default.svc"));
+        for name in ["kubernetes.default.svc", "kubernetes.default.svc.k8s.corp"] {
+            assert!(der.windows(name.len() + 2).any(|w| w[..2] == [0x82, name.len() as u8] && &w[2..] == name.as_bytes()), "{name}");
+        }
     }
 
     #[test]

@@ -104,7 +104,8 @@ kubectl ──HTTP──▶ kib serve ──────────────
   Services and Endpoints it watches, on the pods' gateway, and passes every other
   name to the node's own resolvers, in their order, one on its loopback or on
   IPv6 included; without any it answers SERVFAIL and the log says so: no public
-  resolver is asked in their place. `--resolv-conf` names others
+  resolver is asked in their place. `--resolv-conf` names others, `--cluster-domain`
+  another domain than `cluster.local`
   ([running.md](running.md#settings-that-depend-on-the-place)). `--cluster-dns`
   gives pods another server (with CNI, the kube-dns Service's by default).
 - **Probes.** `httpGet`, `tcpSocket`, `grpc` and `exec` startup, readiness and

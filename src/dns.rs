@@ -4,6 +4,7 @@
 //! (resolvconf.rs). The kube-dns Service's address is sent to it by an iptables rule, from
 //! pods and the node.
 //!
+//! (cluster.local, or what --cluster-domain gives in its place)
 //!   <svc>.<ns>.svc.cluster.local              A: the ClusterIP, or a headless Service's ready addresses
 //!                                             CNAME: an ExternalName Service's name
 //!   <host>.<svc>.<ns>.svc.cluster.local       A: an endpoint by its hostname (or dashed IP)
@@ -20,7 +21,6 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::Duration;
 
-pub const DOMAIN: &str = "cluster.local";
 const TTL: u32 = 5;
 
 /// The cluster DNS address pods are given (the kube-dns Service's), once known.
@@ -63,10 +63,17 @@ pub fn use_cluster_dns(api: Api, given: Option<String>) {
     });
 }
 
-#[derive(Default)]
 struct State {
+    /// The zone this server is the authority for.
+    domain: &'static str,
     services: HashMap<String, Value>,
     endpoints: HashMap<String, Value>,
+}
+
+impl Default for State {
+    fn default() -> State {
+        State { domain: crate::util::cluster_domain(), services: HashMap::new(), endpoints: HashMap::new() }
+    }
 }
 
 type Shared = Arc<Mutex<State>>;
@@ -382,13 +389,13 @@ fn rr(out: &mut Vec<u8>, kind: u16, data: impl FnOnce(&mut Vec<u8>)) {
     out[at..at + 2].copy_from_slice(&len.to_be_bytes());
 }
 
-fn soa(out: &mut Vec<u8>) {
+fn soa(out: &mut Vec<u8>, domain: &str) {
     rr(out, SOA, |d| {
         // ns.dns.<domain> and hostmaster.<domain>.
         labels(d, "ns.dns");
-        encode_name(d, DOMAIN);
+        encode_name(d, domain);
         labels(d, "hostmaster");
-        encode_name(d, DOMAIN);
+        encode_name(d, domain);
         for v in [1u32, 7200, 1800, 86400, TTL] {
             d.extend_from_slice(&v.to_be_bytes());
         }
@@ -429,7 +436,7 @@ fn answer(q: &[u8], g: &State) -> Option<Vec<u8>> {
         if rcode == 0 {
             trace!("dns: {} (type {}): no record of that type", qn.name, qn.qtype);
         }
-        soa(&mut out);
+        soa(&mut out, g.domain);
     } else {
         trace!("dns: {} (type {}): {an} records", qn.name, qn.qtype);
     }
@@ -470,7 +477,7 @@ fn lookup(name: &str, g: &State) -> Option<Found> {
         return reverse(rev, g);
     }
     // The zone itself, or a name under it.
-    let rel = name.strip_suffix(DOMAIN)?;
+    let rel = name.strip_suffix(g.domain)?;
     if !rel.is_empty() && !rel.ends_with('.') {
         return None;
     }
@@ -510,7 +517,7 @@ fn lookup(name: &str, g: &State) -> Option<Found> {
                     let Some(p) = sv["spec"]["ports"].as_array().into_iter().flatten()
                         .find(|p| s(&p["name"]).eq_ignore_ascii_case(port) && p["protocol"].as_str().unwrap_or("TCP") == proto) else { return Some(Found::NoName) };
                     let number = p["port"].as_u64().unwrap_or(0) as u16;
-                    let fq = format!("{svc}.{ns}.svc.{DOMAIN}");
+                    let fq = format!("{svc}.{ns}.svc.{}", g.domain);
                     if headless(sv) {
                         // Each endpoint by its name, on the port of its Endpoints of that name.
                         let target_port = g.endpoints.get(&key).and_then(|e| e["subsets"].as_array().into_iter().flatten()
@@ -544,13 +551,13 @@ fn reverse(rev: &str, g: &State) -> Option<Found> {
     for (k, v) in &g.services {
         let (ns, name) = k.split_once('/')?;
         if v["spec"]["clusterIP"].as_str() == Some(&ip) {
-            return Some(Found::Name(vec![Rec::Ptr(format!("{name}.{ns}.svc.{DOMAIN}"))]));
+            return Some(Found::Name(vec![Rec::Ptr(format!("{name}.{ns}.svc.{}", g.domain))]));
         }
         if headless(v) {
             if let Some((_, h)) = addresses(g, k).find(|(a, _)| Some(*a) == addr) {
                 return Some(Found::Name(vec![Rec::Ptr(match h {
-                    Some(h) => format!("{h}.{name}.{ns}.svc.{DOMAIN}"),
-                    None => format!("{}.{name}.{ns}.svc.{DOMAIN}", dashed(&ip)),
+                    Some(h) => format!("{h}.{name}.{ns}.svc.{}", g.domain),
+                    None => format!("{}.{name}.{ns}.svc.{}", dashed(&ip), g.domain),
                 })]));
             }
         }
@@ -604,6 +611,21 @@ mod tests {
         // Not ours: passed on.
         assert!(answer(&query("example.com", A), &g).is_none());
         assert!(answer(&query("web.default.svc.cluster.local.example.com", A), &g).is_none());
+    }
+
+    #[test]
+    fn another_domain() {
+        let mut g = state();
+        g.domain = "k8s.corp.example";
+        assert_eq!(ancount(&answer(&query("web.default.svc.k8s.corp.example", A), &g).unwrap()), 1);
+        // The rest of that company's names, and the usual domain, are not this server's.
+        for other in ["www.corp.example", "web.default.svc.cluster.local", "xk8s.corp.example"] {
+            assert!(answer(&query(other, A), &g).is_none(), "{other}");
+        }
+        let mut name = Vec::new();
+        encode_name(&mut name, "web.default.svc.k8s.corp.example");
+        assert!(answer(&query("20.0.96.10.in-addr.arpa", PTR), &g).unwrap().ends_with(&name));
+        assert!(answer(&query("_http._tcp.web.default.svc.k8s.corp.example", SRV), &g).unwrap().ends_with(&name));
     }
 
     /// The answers on the wire, byte for byte.

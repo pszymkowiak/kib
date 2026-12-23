@@ -3524,7 +3524,8 @@ fn network(octet: u8, ip: &str, gateway: &str) -> Result<(), String> {
 /// which reaches them.
 fn resolv(pod: &Value, own_net: bool) -> String {
     let node = || crate::resolvconf::for_pods(own_net).or_else(|| crate::dns::own().map(String::from));
-    let out = resolv_with(pod, crate::dns::server(), &node, &crate::resolvconf::searches());
+    let cluster = crate::dns::server().map(|ip| (ip, util::cluster_domain()));
+    let out = resolv_with(pod, cluster, &node, &crate::resolvconf::searches());
     if pod["spec"]["dnsPolicy"] != "None" && !out.starts_with("nameserver ") {
         warn!("pod {}/{}: no nameserver in its resolv.conf: this node has none a pod reaches (one on the node's loopback is not); give a file that names one with --resolv-conf",
             s(&pod["metadata"]["namespace"]), s(&pod["metadata"]["name"]));
@@ -3535,7 +3536,8 @@ fn resolv(pod: &Value, own_net: bool) -> String {
 /// As kubelet writes it: ClusterFirst (the default; Default for a host-network pod) gives the
 /// cluster DNS, the namespace's search path and ndots:5; Default the node's resolver; None
 /// only dnsConfig, which the others add to (its options replacing those of the same name).
-fn resolv_with(pod: &Value, cluster: Option<String>, node: &dyn Fn() -> Option<String>, host_search: &[String]) -> String {
+/// `cluster`: the cluster DNS's address, and its domain.
+fn resolv_with(pod: &Value, cluster: Option<(String, &str)>, node: &dyn Fn() -> Option<String>, host_search: &[String]) -> String {
     let spec = &pod["spec"];
     let cfg = &spec["dnsConfig"];
     let policy = spec["dnsPolicy"].as_str().unwrap_or("ClusterFirst");
@@ -3546,9 +3548,8 @@ fn resolv_with(pod: &Value, cluster: Option<String>, node: &dyn Fn() -> Option<S
     };
     let (mut servers, mut searches, mut options): (Vec<String>, Vec<String>, Vec<String>) = match (policy, cluster_first.then_some(cluster).flatten()) {
         ("None", _) => (Vec::new(), Vec::new(), Vec::new()),
-        (_, Some(ip)) => {
+        (_, Some((ip, d))) => {
             let ns = s(&pod["metadata"]["namespace"]);
-            let d = crate::dns::DOMAIN;
             let mut search = vec![format!("{ns}.svc.{d}"), format!("svc.{d}"), d.to_string()];
             search.extend(host_search.iter().cloned());
             (vec![ip], search, vec!["ndots:5".into()])
@@ -3579,12 +3580,12 @@ fn resolv_with(pod: &Value, cluster: Option<String>, node: &dyn Fn() -> Option<S
     out
 }
 
-/// The pod's /etc/hosts, as kubelet writes it.
-fn hosts(pod: &Value, ip: &str) -> String {
+/// The pod's /etc/hosts, as kubelet writes it in a cluster of this domain.
+fn hosts(pod: &Value, ip: &str, domain: &str) -> String {
     let name = hostname(pod);
     let mut out = String::from("# Kubernetes-managed hosts file.\n127.0.0.1\tlocalhost\n::1\tlocalhost ip6-localhost ip6-loopback\nfe00::0\tip6-localnet\nfe00::0\tip6-mcastprefix\nfe00::1\tip6-allnodes\nfe00::2\tip6-allrouters\n");
     match pod["spec"]["subdomain"].as_str().filter(|d| !d.is_empty()) {
-        Some(d) => out.push_str(&format!("{ip}\t{name}.{d}.{}.svc.cluster.local\t{name}\n", s(&pod["metadata"]["namespace"]))),
+        Some(d) => out.push_str(&format!("{ip}\t{name}.{d}.{}.svc.{domain}\t{name}\n", s(&pod["metadata"]["namespace"]))),
         None => out.push_str(&format!("{ip}\t{name}\n")),
     }
     let aliases: Vec<&Value> = pod["spec"]["hostAliases"].as_array().into_iter().flatten().collect();
@@ -5001,7 +5002,7 @@ fn run_pod(rt_arc: &Arc<Runtime>, pod: &Value, sb_arc: &Arc<Sandbox>, adopted: b
             }
             let ip = sb.ip();
             fs::write(dir.join("kib/ip"), &ip).map_err(|e| e.to_string())?;
-            fs::write(dir.join("kib/hosts"), hosts(pod, &ip)).map_err(|e| e.to_string())?;
+            fs::write(dir.join("kib/hosts"), hosts(pod, &ip, util::cluster_domain())).map_err(|e| e.to_string())?;
             fs::write(dir.join("kib/hostname"), format!("{host}\n")).map_err(|e| e.to_string())?;
             fs::write(dir.join("kib/resolv.conf"), resolv(pod, rt.cni.is_none())).map_err(|e| e.to_string())?;
             ensure_ipc(dir, pod)?;
@@ -6338,19 +6339,23 @@ mod tests {
     fn hosts_and_resolv() {
         let pod = json!({"metadata": {"name": "p", "namespace": "ns"}, "spec": {"hostAliases": [{"ip": "1.2.3.4", "hostnames": ["foo", "bar"]}],
             "dnsPolicy": "None", "dnsConfig": {"nameservers": ["1.1.1.1"], "searches": ["a.b"], "options": [{"name": "ndots", "value": "2"}]}}});
-        let h = hosts(&pod, "10.0.0.5");
+        let h = hosts(&pod, "10.0.0.5", "cluster.local");
         assert!(h.contains("10.0.0.5\tp\n") && h.contains("1.2.3.4\tfoo\tbar"));
         assert_eq!(resolv(&pod, true), "nameserver 1.1.1.1\nsearch a.b\noptions ndots:2\n");
         let none = || None;
         let plain = json!({"metadata": {"name": "p", "namespace": "ns"}, "spec": {"dnsConfig": {"options": [{"name": "ndots", "value": "2"}, {"name": "edns0"}]}}});
-        assert_eq!(resolv_with(&plain, Some("10.96.0.10".into()), &none, &["corp.example".into()]),
+        assert_eq!(resolv_with(&plain, Some(("10.96.0.10".into(), "cluster.local")), &none, &["corp.example".into()]),
             "nameserver 10.96.0.10\nsearch ns.svc.cluster.local svc.cluster.local cluster.local corp.example\noptions ndots:2 edns0\n");
         let host = json!({"metadata": {"namespace": "ns"}, "spec": {"hostNetwork": true}});
-        assert!(!resolv_with(&host, Some("10.96.0.10".into()), &none, &[]).contains("10.96.0.10"));
+        assert!(!resolv_with(&host, Some(("10.96.0.10".into(), "cluster.local")), &none, &[]).contains("10.96.0.10"));
+        // A cluster of another domain (--cluster-domain): in the search path, and in the pod's own name.
+        assert_eq!(resolv_with(&plain, Some(("10.96.0.10".into(), "k8s.corp")), &none, &[]), "nameserver 10.96.0.10\nsearch ns.svc.k8s.corp svc.k8s.corp k8s.corp\noptions ndots:2 edns0\n");
+        let named = json!({"metadata": {"name": "db-0", "namespace": "ns"}, "spec": {"subdomain": "db"}});
+        assert!(hosts(&named, "10.0.0.5", "k8s.corp").contains("10.0.0.5\tdb-0.db.ns.svc.k8s.corp\tdb-0\n"));
         // The node's resolver: the one found for pods, and no other in its place when there is none.
         let default = json!({"metadata": {"namespace": "ns"}, "spec": {"dnsPolicy": "Default"}});
-        assert_eq!(resolv_with(&default, Some("10.96.0.10".into()), &|| Some("192.0.2.1".into()), &["lan".into()]), "nameserver 192.0.2.1\nsearch lan\n");
-        assert_eq!(resolv_with(&default, Some("10.96.0.10".into()), &none, &[]), "");
+        assert_eq!(resolv_with(&default, Some(("10.96.0.10".into(), "cluster.local")), &|| Some("192.0.2.1".into()), &["lan".into()]), "nameserver 192.0.2.1\nsearch lan\n");
+        assert_eq!(resolv_with(&default, Some(("10.96.0.10".into(), "cluster.local")), &none, &[]), "");
     }
 
     #[test]

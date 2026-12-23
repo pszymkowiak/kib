@@ -235,6 +235,29 @@ pub fn local_address(host: &str, port: u16) -> String {
     })
 }
 
+/// The cluster's domain unless `--cluster-domain` (kubelet's clusterDomain) gives another.
+pub const DOMAIN: &str = "cluster.local";
+static CLUSTER_DOMAIN: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+/// The DNS domain the cluster's names are under: `<service>.<namespace>.svc.<domain>`.
+pub fn cluster_domain() -> &'static str {
+    CLUSTER_DOMAIN.get().map_or(DOMAIN, String::as_str)
+}
+
+pub fn set_cluster_domain(d: &str) -> Result<(), String> {
+    let d = d.trim_end_matches('.');
+    if !crate::obj::valid_name(d, false) || d.split('.').any(|l| l.is_empty() || l.len() > 63) {
+        return Err(format!("{d:?}: a DNS domain in lower case expected, as {DOMAIN}"));
+    }
+    let _ = CLUSTER_DOMAIN.set(d.to_string());
+    Ok(())
+}
+
+/// The names of the `kubernetes` Service, by which pods reach the API server, for its certificate.
+pub fn api_names(domain: &str) -> Vec<String> {
+    ["localhost", "kubernetes", "kubernetes.default", "kubernetes.default.svc"].iter().map(|n| n.to_string()).chain([format!("kubernetes.default.svc.{domain}")]).collect()
+}
+
 pub fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }

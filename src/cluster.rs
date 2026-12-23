@@ -287,13 +287,12 @@ fn secs(t: Instant) -> String {
 }
 
 /// The cluster's CA, its servers' certificate, token and service account key, in `pki`: what
-/// hack/cluster.sh makes with openssl.
-fn make_pki(pki_dir: &Path, names: &[String]) -> Result<(String, String), String> {
+/// hack/cluster.sh makes with openssl. The certificate has the domain `node_args` give the cluster.
+fn make_pki(pki_dir: &Path, names: &[String], node_args: &[String]) -> Result<(String, String), String> {
     fs::create_dir_all(pki_dir).map_err(|e| format!("{}: {e}", pki_dir.display()))?;
     let ten_years = 10 * 365 * 86400;
     let (ca, ca_key) = pki::new_ca("kib-ca", ten_years)?;
-    let mut all: Vec<String> = ["localhost", "kubernetes", "kubernetes.default", "kubernetes.default.svc", "kubernetes.default.svc.cluster.local"]
-        .iter().map(|s| s.to_string()).collect();
+    let mut all = util::api_names(node_args.windows(2).find(|w| w[0] == "--cluster-domain").map_or(util::DOMAIN, |w| w[1].as_str()));
     all.extend(names.iter().cloned());
     let ips: [std::net::IpAddr; 2] = ["127.0.0.1".parse().unwrap(), "10.96.0.1".parse().unwrap()];
     let (cert, key) = pki::issue_server(&ca, &ca_key, names.first().map_or("kib", |n| n.as_str()), &ips, &all, ten_years)?;
@@ -592,7 +591,7 @@ type Alive = Box<dyn FnMut() -> Result<(), String>>;
 fn create_process(o: &Opts, rec: &mut Record, dir: &Path) -> Result<(String, String, Alive), String> {
     let pki_dir = dir.join("pki");
     let node = format!("kib-{}", o.name);
-    let (ca, token) = make_pki(&pki_dir, &[node.clone()])?;
+    let (ca, token) = make_pki(&pki_dir, &[node.clone()], &o.node_args)?;
     let exe = std::env::current_exe().map_err(|e| format!("this binary: {e}"))?;
     let p = |f: &str| pki_dir.join(f).to_string_lossy().into_owned();
     let data = dir.join("data").to_string_lossy().into_owned();
@@ -796,7 +795,7 @@ fn create_containers(o: &Opts, rec: &Record, dir: &Path, rt: &str, image: &str) 
     let n = rec.nodes;
     let names: Vec<String> = (1..=n).map(|i| node_name(&o.name, i)).collect();
     let pki_dir = dir.join("pki");
-    let (ca, token) = make_pki(&pki_dir, &names)?;
+    let (ca, token) = make_pki(&pki_dir, &names, &o.node_args)?;
     if !crate::telemetry::on_here() {
         write_file(&pki_dir.join("telemetry"), b"off\n", 0o644)?;
     }

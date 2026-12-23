@@ -76,6 +76,29 @@ plugins) kib's does not run, and a node whose resolvers are all on loopback has 
 CoreDNS, which may then not start when its pod is made again (`dns: this node has no nameserver a
 pod reaches`, as kib starts): name one here.
 
+**The cluster's domain** (`kib server` and every `kib node`, kubelet's `clusterDomain`):
+
+```
+cluster-domain: k8s.example.com
+```
+
+`cluster.local` unless set. It is the domain of kib's DNS, of the pods' search path and of the name
+a pod with a `subdomain` has. A node joined to a cluster of another domain (kubeadm's
+`networking.dnsDomain`) must be told it, or its pods look their short names up in the wrong one.
+On the server it is for the certificates `kib promote` makes. Pods take it when they are made: change
+it on a new cluster, or make the pods again.
+
+**The issuer of service accounts' tokens** (`kib server`, kube-apiserver's option of that name):
+
+```
+service-account-issuer: "https://oidc.example.com,https://kubernetes.default.svc.cluster.local"
+```
+
+It stays `https://kubernetes.default.svc.cluster.local` whatever the domain, since a server refuses
+the tokens of an issuer it does not know. To change it, name the new one first and the one before
+after it: the first issues, the tokens of all are taken. Alone, the new one makes the tokens the pods
+and the clients hold refused at once, until each has a new one.
+
 **Where the volumes of the `standard` class are** (`kib server`, in `kib.toon`):
 
 ```

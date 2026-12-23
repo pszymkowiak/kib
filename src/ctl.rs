@@ -413,7 +413,7 @@ fn token_secret(g: &mut crate::store::Inner, k: &str) {
     let Some(sa) = g.value(&key("serviceaccounts", &ns, &account)) else { return };
     let (name, uid) = (s(&sec["metadata"]["name"]).to_string(), s(&sec["metadata"]["uid"]).to_string());
     let binding = crate::sa::Binding { namespace: &ns, account: &account, account_uid: s(&sa["metadata"]["uid"]), pod: None, node: None, secret: Some((&name, &uid)) };
-    let (token, _) = match crate::sa::issue(&binding, &[crate::sa::ISSUER.to_string()], 100 * 365 * 86400) {
+    let (token, _) = match crate::sa::issue(&binding, &[crate::sa::issuer().to_string()], 100 * 365 * 86400) {
         Ok(t) => t,
         Err(e) => return warn!("secret {ns}/{name}: no token for serviceaccount {account}: {e}"),
     };
