@@ -4208,21 +4208,23 @@ mod tests {
             "template": {"metadata": {"labels": {"app": name}}, "spec": spec}}})
     }
 
-    /// Seen on a server with a slow disk: ten pods of 850m, a node of two CPUs, four of them put
-    /// there. The events of the pods' creation came after their placement: the index had them
-    /// without a node again, and their node free for the round that followed.
+    /// Seen on servers with a slow disk: ten pods of 850m, a node of two CPUs, four of them put
+    /// there; five of 600m, a node of one, two of them there. The events of the pods' creation
+    /// came after their placement: the index had them without a node again, and their node free
+    /// for the round that followed.
     #[test]
     fn the_late_events_of_new_pods_do_not_free_the_node_they_were_put_on() {
-        for gang in [false, true] {
+        for (cpu, request, replicas, fit, gang) in [("2", 850, 10, 2, false), ("2", 850, 10, 2, true), ("1", 600, 5, 1, false)] {
+            let case = format!("{replicas} pods of {request}m on {cpu} CPUs, gang {gang}");
             let (st, dir) = bench_store();
-            let mut spec = json!({"containers": [{"name": "c", "image": "i", "resources": {"requests": {"cpu": "850m"}}}]});
+            let mut spec = json!({"containers": [{"name": "c", "image": "i", "resources": {"requests": {"cpu": format!("{request}m")}}}]});
             if gang {
                 spec["schedulingGroup"] = json!({"podGroupName": "g"});
             }
             st.write_async(|g| {
-                api::create(g, obj::res("nodes"), "", small_node("n1", "2")).unwrap();
+                api::create(g, obj::res("nodes"), "", small_node("n1", cpu)).unwrap();
                 api::create(g, obj::res("podgroups"), "default", json!({"metadata": {"name": "g"}, "spec": {"schedulingPolicy": {"gang": {"minCount": 2}}}})).unwrap();
-                api::create(g, obj::res("replicasets"), "default", replica_set("web", 10, spec)).unwrap();
+                api::create(g, obj::res("replicasets"), "default", replica_set("web", replicas, spec)).unwrap();
             });
             let bound = || st.lock().list("pods/default/").filter(|(_, o)| o.node.is_some()).count();
             let mut c = Ctl::new(st.clone());
@@ -4231,17 +4233,17 @@ mod tests {
             c.reconcile();
             let made = st.lock().rv;
             c.schedule();
-            assert_eq!(bound(), 2);
+            assert_eq!(bound(), fit, "{case}");
             // Then the events of their creation, not yet those of their binding.
             digest_up_to(&mut c, made);
             queue_unschedulable(&mut c);
             c.schedule();
-            assert_eq!(bound(), 2, "of 850m on two CPUs, gang {gang}");
+            assert_eq!(bound(), fit, "{case}");
             // Everything there: nothing changes, and nothing is left to wait for.
             pump(&mut c);
             queue_unschedulable(&mut c);
             pump(&mut c);
-            assert_eq!((bound(), c.nodes["n1"].pods, c.nodes["n1"].cpu), (2, 2, 1700), "gang {gang}");
+            assert_eq!((bound(), c.nodes["n1"].pods, c.nodes["n1"].cpu), (fit, fit as u64, fit as u64 * request), "{case}");
             let _ = std::fs::remove_dir_all(dir);
         }
     }
