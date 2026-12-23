@@ -9,6 +9,7 @@
 use crate::client::Api;
 use crate::node::{Runner, Updates};
 use crate::obj::{self, s};
+use crate::waits::Followed;
 use crate::{oci, util};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap};
@@ -890,12 +891,20 @@ impl Runtime {
             info!("pod {}: starting (uid {})", sb.key, sb.uid);
         }
         let rt = self.clone();
-        let _ = std::thread::Builder::new().stack_size(512 << 10).spawn(move || {
-            run_pod(&rt, &pod, &sb, adopted);
-            sb.done.store(true, SeqCst);
-            rt.reconcile(&sb.key);
-            rt.sync_hostports();
-        });
+        let _ = std::thread::Builder::new().stack_size(512 << 10).spawn(move || rt.live(pod, sb, if adopted { From::Found } else { From::Start }));
+    }
+
+    /// A pod's life by this thread, to its end or until nothing is left to do but wait for its
+    /// container: another thread then goes on from there.
+    fn live(self: Arc<Self>, pod: Arc<Value>, sb: Arc<Sandbox>, from: From) {
+        match run_pod(&self, &pod, &sb, from) {
+            Some(Started { its, at, .. }) => its.once_gone(move || self.live(pod, sb, From::Ended(at))),
+            None => {
+                sb.done.store(true, SeqCst);
+                self.reconcile(&sb.key);
+                self.sync_hostports();
+            }
+        }
     }
 
     /// The pid of a container's init, if the runtime says it runs.
@@ -4074,40 +4083,6 @@ pub fn wait_gone_within(pid: u32, within: Option<Duration>) -> bool {
     Followed::new(pid).gone(within)
 }
 
-/// A process followed to its end: itself, not one that is given its pid later.
-struct Followed {
-    pid: u32,
-    /// None when it was gone already.
-    fd: Option<std::os::fd::OwnedFd>,
-}
-
-impl Followed {
-    fn new(pid: u32) -> Followed {
-        use std::os::fd::FromRawFd;
-        let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid as libc::pid_t, 0) } as i32;
-        Followed { pid, fd: (fd >= 0).then(|| unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) }) }
-    }
-
-    /// Waits for its end, for at most `within`: whether it is gone.
-    fn gone(&self, within: Option<Duration>) -> bool {
-        use std::os::fd::AsRawFd;
-        let Some(fd) = &self.fd else { return true };
-        let deadline = within.map(|w| Instant::now() + w);
-        let mut p = libc::pollfd { fd: fd.as_raw_fd(), events: libc::POLLIN, revents: 0 };
-        loop {
-            // Rounded up: a wait of less than a millisecond is one.
-            let left = deadline.map_or(-1, |d| d.saturating_duration_since(Instant::now()).as_micros().div_ceil(1000).min(i32::MAX as u128) as i32);
-            match unsafe { libc::poll(&mut p, 1, left) } {
-                0 => return false,
-                n if n < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) => {}
-                _ => break,
-            }
-        }
-        unsafe { libc::waitpid(self.pid as libc::pid_t, std::ptr::null_mut(), libc::WNOHANG) };
-        true
-    }
-}
-
 /// Asks a container to stop: SIGTERM to its init, which passes its stop signal on, or that
 /// signal itself to a command that is PID 1.
 fn ask_stop(sb: &Sandbox, name: &str, pid: u32) {
@@ -4327,8 +4302,6 @@ enum Kind {
     Ephemeral,
 }
 
-/// Starts one container of the pod and waits for it; probes and hooks run meanwhile.
-/// Its state is kept at `idx` of the list of its kind (`sb.init`, `sb.main` or `sb.eph`).
 /// What a container gets from devices, when the node has device plugins or CDI runtime handlers:
 /// the edits of its plugins' Allocate answers (PreStartContainer first, for plugins asking for
 /// it), and those of the CDI devices named by these answers or, for a pod of a handler mapped to
@@ -4357,7 +4330,9 @@ fn container_devices(sb: &Sandbox, c: &Value, image: &Value, env: &serde_json::M
     Ok(edits)
 }
 
-fn run_container(rt: &Runtime, pod: &Value, sb: &Sandbox, c: &Value, kind: Kind, idx: usize, adopted_pid: Option<u32>) -> Option<Exit> {
+/// Starts one container of the pod, its postStart hook run, or takes back the one that runs.
+/// Its state is kept at `idx` of the list of its kind (`sb.init`, `sb.main` or `sb.eph`).
+fn start_container(rt: &Runtime, pod: &Value, sb: &Sandbox, c: &Value, kind: Kind, idx: usize, adopted_pid: Option<u32>) -> Option<Started> {
     let name = s(&c["name"]);
     let image = s(&c["image"]);
     let init = matches!(kind, Kind::Init | Kind::Ephemeral);
@@ -4804,21 +4779,40 @@ fn run_container(rt: &Runtime, pod: &Value, sb: &Sandbox, c: &Value, kind: Kind,
         killing(sb, pod, list_of(kind), name, &format!("Container {name} failed its postStart hook, will be restarted"));
         unsafe { libc::kill(pid as i32, libc::SIGKILL) };
     }
-    let its = Followed::new(pid);
-    // Its probes, looked at between two waits for its end.
-    if !init && has_probes(c) {
-        // The probes' initial delays count from the container's start, as kubelet's: one
-        // taken back over by a new kib is probed at once, not after its delay again.
-        let since = match adopted_pid {
-            Some(_) => Duration::from_secs((util::epoch(&util::now()) - util::epoch(&started_at)).max(0) as u64),
-            None => Duration::ZERO,
-        };
-        probes(rt, sb, c, idx, kind == Kind::Sidecar, &ip, &its, since);
+    // The probes' initial delays count from the container's start, as kubelet's: one taken back over
+    // by a new kib is probed at once, not after its delay again.
+    let since = match adopted_pid {
+        Some(_) => Duration::from_secs((util::epoch(&util::now()) - util::epoch(&started_at)).max(0) as u64),
+        None => Duration::ZERO,
+    };
+    Some(Started { its: Followed::new(pid), at: started_at, since })
+}
+
+/// A container that runs.
+struct Started {
+    its: Followed,
+    at: String,
+    /// How long it had run when it was found so, by a kib that takes it back over.
+    since: Duration,
+}
+
+impl Started {
+    /// What it ended with, once it is gone.
+    fn over(&self, rt: &Runtime, sb: &Sandbox, c: &Value) -> Exit {
+        lock(&sb.pids).remove(s(&c["name"]));
+        ended(rt, sb, c, &self.at, &util::now())
+    }
+}
+
+/// A container started and followed to its end, its probes looked at meanwhile.
+fn run_container(rt: &Runtime, pod: &Value, sb: &Sandbox, c: &Value, kind: Kind, idx: usize, adopted_pid: Option<u32>) -> Option<Exit> {
+    let it = start_container(rt, pod, sb, c, kind, idx, adopted_pid)?;
+    if matches!(kind, Kind::Main | Kind::Sidecar) && has_probes(c) {
+        probes(rt, sb, c, idx, kind == Kind::Sidecar, &sb.ip(), &it.its, it.since);
     }
     crate::heap::rest();
-    its.gone(None);
-    lock(&sb.pids).remove(name);
-    Some(ended(rt, sb, c, &started_at, &util::now()))
+    it.its.gone(None);
+    Some(it.over(rt, sb, c))
 }
 
 /// How a container that ended while kib was down did, for one `ended_unseen`: finished when its
@@ -5090,9 +5084,25 @@ fn quick_volumes(pod: &Value) -> bool {
         .all(|v| ["emptyDir", "configMap", "secret", "projected", "downwardAPI"].iter().any(|k| v[*k].is_object()))
 }
 
+/// Where a pod's life is taken up.
+enum From {
+    Start,
+    /// Its containers found by a new kib, running or ended meanwhile.
+    Found,
+    /// Its one container, started at this time and then left to itself, is gone.
+    Ended(String),
+}
+
 /// One pod's life: its sandbox, its init containers in order, then its containers side by side.
-fn run_pod(rt_arc: &Arc<Runtime>, pod: &Value, sb_arc: &Arc<Sandbox>, adopted: bool) {
+/// A pod of one container without probes is left at rest while that runs: it is given back, for
+/// the pod's life to go on once it ended (`From::Ended`).
+fn run_pod(rt_arc: &Arc<Runtime>, pod: &Value, sb_arc: &Arc<Sandbox>, from: From) -> Option<Started> {
     let (rt, sb): (&Runtime, &Sandbox) = (rt_arc, sb_arc);
+    let adopted = matches!(from, From::Found);
+    let rested = match from {
+        From::Ended(at) => Some(at),
+        _ => None,
+    };
     let mut sidecars: Vec<std::thread::JoinHandle<()>> = Vec::new();
     let mut follow = |i: usize, c: &Value, back: Option<u32>| {
         let (rt, sb, c) = (rt_arc.clone(), sb_arc.clone(), c.clone());
@@ -5103,7 +5113,7 @@ fn run_pod(rt_arc: &Arc<Runtime>, pod: &Value, sb_arc: &Arc<Sandbox>, adopted: b
     let dir = &sb.dir;
     let policy = policy_of(pod);
     let host = hostname(pod);
-    if !adopted {
+    if !adopted && rested.is_none() {
         // Volumes made while the network plugins work (a Calico ADD is some 200 ms).
         let mut early: Option<Result<(), String>> = None;
         report(rt, sb, pod);
@@ -5213,7 +5223,7 @@ fn run_pod(rt_arc: &Arc<Runtime>, pod: &Value, sb_arc: &Arc<Sandbox>, adopted: b
                 *n
             };
             nap(sb, (5u64 << (n - 1).min(6)).min(300));
-            return;
+            return None;
         }
         lock(&rt.sandbox_failures).remove(&sb.uid);
         info!("pod {}: sandbox ready, address {}", sb.key, sb.ip());
@@ -5233,7 +5243,7 @@ fn run_pod(rt_arc: &Arc<Runtime>, pod: &Value, sb_arc: &Arc<Sandbox>, adopted: b
                     nap(sb, 2);
                     if sb.stop.load(SeqCst) {
                         rt.teardown(dir, &sb.uid, Some(sb.octet));
-                        return;
+                        return None;
                     }
                 }
             }
@@ -5252,7 +5262,7 @@ fn run_pod(rt_arc: &Arc<Runtime>, pod: &Value, sb_arc: &Arc<Sandbox>, adopted: b
                 }
                 if sb.stop.load(SeqCst) {
                     rt.teardown(dir, &sb.uid, Some(sb.octet));
-                    return;
+                    return None;
                 }
                 continue;
             }
@@ -5267,7 +5277,7 @@ fn run_pod(rt_arc: &Arc<Runtime>, pod: &Value, sb_arc: &Arc<Sandbox>, adopted: b
                 // One that runs is waited for, even in a pod that is stopping already.
                 if sb.stop.load(SeqCst) && running.is_none() {
                     rt.teardown(dir, &sb.uid, Some(sb.octet));
-                    return;
+                    return None;
                 }
                 if running.is_none() && unseen.is_none() {
                     lock(&sb.init)[i].state = json!({"running": {"startedAt": util::now()}});
@@ -5282,7 +5292,7 @@ fn run_pod(rt_arc: &Arc<Runtime>, pod: &Value, sb_arc: &Arc<Sandbox>, adopted: b
                     Some(Exit { state, .. }) => {
                         if sb.stop.load(SeqCst) {
                             rt.teardown(dir, &sb.uid, Some(sb.octet));
-                            return;
+                            return None;
                         }
                         let back_off = back_off_of(&sb.init, i, &state);
                         {
@@ -5297,7 +5307,7 @@ fn run_pod(rt_arc: &Arc<Runtime>, pod: &Value, sb_arc: &Arc<Sandbox>, adopted: b
                             }
                             report(rt, sb, pod);
                             rt.teardown(dir, &sb.uid, Some(sb.octet));
-                            return;
+                            return None;
                         }
                         lock(&sb.init)[i].restarts += 1;
                         crate::telemetry::count("container_restarts");
@@ -5326,34 +5336,41 @@ fn run_pod(rt_arc: &Arc<Runtime>, pod: &Value, sb_arc: &Arc<Sandbox>, adopted: b
             follow(i, c, back.get(s(&c["name"])).copied());
         }
     }
-    // What the annotations asked before kib came back, or what the pod was made with (recorded).
-    asks::handle(rt, sb);
-    *lock(&sb.phase) = "Running".into();
-    for st in lock(&sb.main).iter_mut() {
-        if st.state["running"].is_null() && st.state["terminated"].is_null() {
-            st.state = json!({"waiting": {"reason": "ContainerCreating"}});
+    if rested.is_none() {
+        // What the annotations asked before kib came back, or what the pod was made with (recorded).
+        asks::handle(rt, sb);
+        *lock(&sb.phase) = "Running".into();
+        for st in lock(&sb.main).iter_mut() {
+            if st.state["running"].is_null() && st.state["terminated"].is_null() {
+                st.state = json!({"waiting": {"reason": "ContainerCreating"}});
+            }
         }
+        report(rt, sb, pod);
     }
-    report(rt, sb, pod);
     // The containers, each with its own life and restarts.
     let containers: Vec<Value> = pod["spec"]["containers"].as_array().cloned().unwrap_or_default();
     let ran = &AtomicBool::new(false);
-    {
+    if rested.is_none() {
         let mut watch = lock(&sb.deadline);
         if let Watch::NotYet = *watch {
             *watch = Watch::Unneeded;
         }
+        drop(watch);
+        watch_deadline(sb_arc);
     }
-    watch_deadline(sb_arc);
-    let life = |i: usize, c: &Value| {
+    let alone = containers.len() == 1 && sidecars.is_empty();
+    let life = |i: usize, c: &Value| -> Option<Started> {
         let mut adopted_pid = back.get(s(&c["name"])).copied();
         // On adoption, a container that is not running any more had already ended: before
         // kib stopped (its state says so), or since (its exit is still to be handled).
-        let mut unseen = None;
+        let mut unseen = rested.as_ref().map(|at| {
+            lock(&sb.pids).remove(s(&c["name"]));
+            ended(rt, sb, c, at, &util::now())
+        });
         if adopted && adopted_pid.is_none() {
             let st = lock(&sb.main)[i].clone();
             if st.state["terminated"]["exitCode"].as_i64().is_some_and(|code| !restarts_after(c, policy, code)) {
-                return;
+                return None;
             }
             if ended_unseen(&st, &sb.dir.join("c").join(s(&c["name"]))) {
                 unseen = Some(ended_before(rt, sb, c, &st));
@@ -5362,18 +5379,28 @@ fn run_pod(rt_arc: &Arc<Runtime>, pod: &Value, sb_arc: &Arc<Sandbox>, adopted: b
         loop {
             // One that runs is waited for, even in a pod that is stopping already.
             if sb.stop.load(SeqCst) && adopted_pid.is_none() {
-                return;
+                return None;
             }
             // The pod as it is now: its annotations and labels feed the environment and subPathExpr.
             let current = lock(&sb.pod).clone();
             // The container as the pod has it now (a resize changes its resources).
             let now_c = current["spec"]["containers"].get(i).filter(|x| x["name"] == c["name"]).cloned().unwrap_or_else(|| c.clone());
-            let exit = unseen.take().or_else(|| {
-                ran.store(true, SeqCst);
-                run_container(rt, &current, sb, &now_c, Kind::Main, i, adopted_pid.take())
-            });
+            let exit = match unseen.take() {
+                None if alone && !has_probes(&now_c) => {
+                    ran.store(true, SeqCst);
+                    match start_container(rt, &current, sb, &now_c, Kind::Main, i, adopted_pid.take()) {
+                        None => None,
+                        started => return started,
+                    }
+                }
+                None => {
+                    ran.store(true, SeqCst);
+                    run_container(rt, &current, sb, &now_c, Kind::Main, i, adopted_pid.take())
+                }
+                seen => seen,
+            };
             if sb.stop.load(SeqCst) {
-                return;
+                return None;
             }
             let Some(Exit { code, state }) = exit else {
                 report(rt, sb, pod);
@@ -5395,7 +5422,7 @@ fn run_pod(rt_arc: &Arc<Runtime>, pod: &Value, sb_arc: &Arc<Sandbox>, adopted: b
             };
             if !restart {
                 settle(rt, sb, pod);
-                return;
+                return None;
             }
             lock(&sb.main)[i].restarts += 1;
             crate::telemetry::count("container_restarts");
@@ -5408,19 +5435,21 @@ fn run_pod(rt_arc: &Arc<Runtime>, pod: &Value, sb_arc: &Arc<Sandbox>, adopted: b
             nap(sb, back_off);
         }
     };
-    std::thread::scope(|scope| {
+    let started = std::thread::scope(|scope| {
         // Each a thread of its own but the last, followed by this one: most pods have one container.
         let life = &life;
         let running: Vec<_> = containers.iter().enumerate().rev().skip(1).map(|(i, c)| scope.spawn(move || life(i, c))).collect();
-        if let Some(c) = containers.last() {
-            life(containers.len() - 1, c);
-        }
+        let started = containers.last().and_then(|c| life(containers.len() - 1, c));
         for container in running {
             if let Err(panic) = container.join() {
                 std::panic::resume_unwind(panic);
             }
         }
+        started
     });
+    if started.is_some() {
+        return started;
+    }
     // The containers over, the deadline's watch is told, not left to find out at its next look.
     let watch = std::mem::replace(&mut *lock(&sb.deadline), Watch::Over);
     if let Watch::By(watch) = watch {
@@ -5482,6 +5511,7 @@ fn run_pod(rt_arc: &Arc<Runtime>, pod: &Value, sb_arc: &Arc<Sandbox>, adopted: b
             let _ = fs::remove_dir_all(entry.path().join("upper"));
         }
     }
+    None
 }
 
 /// The pod's deadline followed by a thread of its own, once its containers run and if it has
@@ -6872,7 +6902,7 @@ mod tests {
         // Through a pod's life: the exit code told, the pod Failed.
         let p = Arc::new(pod("life", "Never", &[&running, &done], &[Some("7"), Some("0")]));
         let sb = restored(&p, 0, &dir.join("pods/life")); // octet 0: no pod's
-        run_pod(&rt, &p, &sb, true);
+        live_through(&rt, &p, &sb);
         let st = lock(&sb.main)[0].clone();
         let t = &st.state["terminated"];
         assert_eq!((t["exitCode"].as_i64(), s(&t["reason"]), s(&t["startedAt"])), (Some(7), "Error", began), "{}", st.state);
@@ -6970,7 +7000,7 @@ mod tests {
         let (mut side, mut main) = (sleep(), sleep());
         let sb = adopted(&p, &[("side", side.id()), ("main", main.id())]);
         std::thread::scope(|scope| {
-            let life = scope.spawn(|| run_pod(&rt, &p, &sb, true));
+            let life = scope.spawn(|| live_through(&rt, &p, &sb));
             until("followed", &|| !lock(&sb.init)[0].id.is_empty() && !lock(&sb.main)[0].id.is_empty());
             assert_eq!(lock(&sb.pids).get("side"), Some(&side.id()));
             assert!(side.try_wait().unwrap().is_none());
@@ -6994,7 +7024,7 @@ mod tests {
         let mut main = sleep();
         let sb = adopted(&p, &[("main", main.id())]);
         std::thread::scope(|scope| {
-            let life = scope.spawn(|| run_pod(&rt, &p, &sb, true));
+            let life = scope.spawn(|| live_through(&rt, &p, &sb));
             until("its end told", &|| lock(&sb.init)[0].restarts == 1);
             assert_eq!(lock(&sb.init)[0].last["terminated"]["exitCode"], 7);
             assert_eq!(lock(&sb.main)[0].restarts, 0);
@@ -7011,11 +7041,20 @@ mod tests {
         exit("over", "main", "0");
         let sb = adopted(&p, &[]);
         assert!(ended_meanwhile(&sb, &p));
-        run_pod(&rt, &p, &sb, true);
+        live_through(&rt, &p, &sb);
         let st = lock(&sb.init)[0].clone();
         assert_eq!((st.state["terminated"]["exitCode"].as_i64(), st.restarts), (Some(7), 0), "{}", st.state);
         assert_eq!(lock(&sb.phase).as_str(), "Succeeded");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The life of a pod found running, to its end.
+    fn live_through(rt: &Arc<Runtime>, p: &Arc<Value>, sb: &Arc<Sandbox>) {
+        let mut from = From::Found;
+        while let Some(Started { its, at, .. }) = run_pod(rt, p, sb, from) {
+            its.gone(None);
+            from = From::Ended(at);
+        }
     }
 
     /// A container's process, for as long as it is not killed.

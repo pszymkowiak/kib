@@ -88,6 +88,8 @@ mod update;
 mod userns;
 mod util;
 mod valid;
+#[cfg(target_os = "linux")]
+mod waits;
 mod yaml;
 
 use std::path::PathBuf;
