@@ -3631,7 +3631,10 @@ fn network(octet: u8, ip: &str, gateway: &str) -> Result<(), String> {
     let ns = format!("kib{octet}");
     // A pod in a user namespace has its network namespace already, made owned by it.
     let add = if Path::new(&crate::cni::netns_path(&ns)).exists() { vec![] } else { vec![format!("netns add {ns}")] };
-    ip_batch(None, &[add, vec![format!("link add {ns} type veth peer name eth0 netns {ns}"), format!("link set {ns} master {BRIDGE} up")]].concat())?;
+    // One queue each way, all that a veth uses unless told otherwise: not said, the kernel sets
+    // aside room for one per CPU the machine may have, at both ends.
+    let one = "numtxqueues 1 numrxqueues 1";
+    ip_batch(None, &[add, vec![format!("link add {ns} {one} type veth peer name eth0 {one} netns {ns}"), format!("link set {ns} master {BRIDGE} up")]].concat())?;
     // A MAC fixed per address: a later pod on the same IP needs no fresh ARP from the node.
     ip_batch(Some(&ns), &[format!("link set eth0 address 06:00:0a:5a:00:{octet:02x}"), format!("addr add {ip}/24 dev eth0"), "link set eth0 up".into(),
         "link set lo up".into(), format!("route add default via {gateway}")])
