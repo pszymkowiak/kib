@@ -13,14 +13,18 @@ deploy/
   cloud-init/node.sh     a node's first boot (kib node), its drain on the way out
   kubeconfig.sh          a kubeconfig from the secret store, with your own cloud credentials
   test.sh                the boot scripts in containers, no cloud (below)
+  test-one-vm.sh         the same for one VM that grows and comes back to one
+  test-group-size.py     how many VMs the server asks Google Cloud for
   terraform/{aws,azure,gcp}
   pulumi/{aws,azure,gcp}
+  examples/azure-one-vm  Terraform, ready to apply: one VM and a scale set of 0 to 4
+  examples/gcp-one-vm    the same on Google Cloud
 ```
 
-> **These examples create billable resources.** The Azure one in Terraform was applied, grown
-> and shrunk on a real account ([What was checked](#what-was-checked)). The others were not:
-> their Terraform is validated, the Pulumi programs type-checked, and the boot scripts, common
-> to all, run end to end in containers. Try them in a sandbox account first.
+> **These examples create billable resources.** Those of Azure and Google Cloud in Terraform were
+> applied, grown and shrunk on real accounts ([What was checked](#what-was-checked)). The others
+> were not: AWS's Terraform is validated, the Pulumi programs type-checked, and the boot scripts,
+> common to all, run end to end in containers. Try them in a sandbox account first.
 
 ## How it works
 
@@ -65,6 +69,8 @@ deploy/
 The control plane runs `kib serve` rather than `kib server`: its node agent (tainted
 `node-role.kubernetes.io/control-plane:NoSchedule`) gives it routes to the pods, so
 admission webhooks and aggregated APIs (metrics-server) work as on a kubeadm control plane.
+On Azure and Google Cloud, `server_runs_pods = true` leaves the taint out ([From one
+VM](#from-one-vm-azure-google-cloud)).
 
 ### The pod network on each cloud
 
@@ -142,6 +148,58 @@ Server 1 needs a few minutes after the VM starts (packages, kib, the secrets); u
 `kubeconfig.sh` says the secrets are not there yet. Each VM logs its boot to
 `/var/log/kib-boot.log`; then `journalctl -u kib-serve` or `-u kib-node`.
 
+### From one VM (Azure, Google Cloud)
+
+A cluster can be one VM that runs everything, and the cloud adds up to four more when there is
+more to do, then takes them away. Ready to apply:
+
+```sh
+cd deploy/examples/azure-one-vm           # or gcp-one-vm
+cat > terraform.tfvars << 'EOF'
+api_allowed_cidrs = ["203.0.113.4/32"]    # where your kubectl is
+ssh_public_key    = "ssh-ed25519 AAAA..." # azure
+# project         = "my-project"          # gcp
+EOF
+terraform init && terraform apply
+eval "$(terraform output -raw kubeconfig_command)"
+```
+
+It is `terraform/azure` (or `gcp`) with `servers = 1`, `server_runs_pods = true`,
+`nodes_min = 0`.
+
+A group without a VM has no CPU to measure, so something else has to bring the first one:
+
+| | Azure | Google Cloud |
+|---|---|---|
+| **Up** | the server's CPU above `cpu_target` for 5 minutes brings the first node; the group's CPU the next ones, one at a time | the server counts every minute how many VMs are needed (`kib-gcp-size`) and writes it to Cloud Monitoring, which the group's autoscaler follows |
+| Counts | CPU | CPU, memory, and the pods' requests: a pod without a place brings a VM |
+| **Down** | one node when both the server's and the group's CPU have been under half of `cpu_target` for 10 minutes | when fewer are needed, after Google's own 10 minutes |
+| A node that goes | gets no notice (below): its pods come back elsewhere within seconds (`kib-azure-nodes`) | is shut down, and drained first (`kib-drain`) |
+
+(Azure takes such a metric from an application too, but as a preview that will not become
+generally available.)
+
+- **Pods already running stay where they are.** A new node takes new pods: a
+  HorizontalPodAutoscaler (with metrics-server) makes them as the load grows. Run two copies of
+  what must not stop.
+- **On Azure a pod that waits for a place brings no VM**, neither for its memory nor for the CPU it
+  requests, as long as the CPU in use is low: it stays Pending until you raise the group's size.
+  Keep requests near what the pods use.
+- **The load balancer serves the Kubernetes API**, and the VMs' way out on Azure: no port is open
+  for your applications. A public site needs a rule and a firewall opening for 80 and 443.
+- **Sizes that share a CPU** (Standard_B; e2-micro, e2-small, e2-medium) are held back once they
+  have worked for a while: a Standard_B1ms at 20% of its CPU, an e2-small at a quarter of its two.
+  They would read as idle when they are busiest. So on Azure the credits count too (none left adds
+  a node, and none goes before there are some again), and on Google Cloud the server counts what
+  the type sustains, not the two CPUs it shows.
+- **The server is not replaced**: when it is down nothing is scheduled or repaired, and its disk
+  is the cluster. It also holds the CA's key and the cluster's token, beside your applications:
+  run only what you trust with the cluster, set memory limits, back the disk up.
+- On Google Cloud the autoscaler shows `CUSTOM_METRIC_INVALID` at first, until some time after the
+  server's first value, a minute after its boot; it follows the metric all the same.
+- On Google Cloud the server's identity may write metrics in the project
+  (`roles/monitoring.metricWriter`), and the Cloud Monitoring API has to be enabled.
+
 ### Variables
 
 | Variable | Default | |
@@ -155,6 +213,7 @@ Server 1 needs a few minutes after the VM starts (packages, kib, the secrets); u
 | `servers` | 1 | 1, 3 or 5 |
 | `server_type`, `node_type` (`_size` on Azure) | t3.medium, Standard_B2s, e2-medium | |
 | `nodes_min`, `nodes_max`, `nodes_desired` | 1, 5, 2 | |
+| `server_runs_pods` | false | Azure, Google Cloud: the servers run applications too; needed, with 1 server, for `nodes_min = 0` |
 | `cpu_target` | 60 | the group's average CPU the scaling policy aims at |
 | `ssh_public_key` | empty (required on Azure) | |
 | `ssh_allowed_cidrs` | none | AWS and GCP; Azure VMs have no public address |
@@ -192,10 +251,13 @@ kib does not notice a VM is gone by itself. **On Azure it does not**: see below.
 - **On Azure, a VM of the scale set goes at once.** The termination notification is asked for,
   and `kib-azure-events` drains on it, but in the tests of 2026-12-23 no Terminate event came:
   not on a change of capacity, nor on the deletion of a chosen instance, nor from the rule on
-  CPU, on VMs that had asked for events for up to 15 minutes. So every server looks at the group's VMs every 10 s
-  (`kib-azure-nodes`) and, as a cloud controller does, deletes the Node and the route of a VM
-  that no longer exists: its pods are replaced within seconds instead of after 5 minutes. To
-  take a VM away without its pods being cut, drain it first:
+  CPU. Four VMs followed to their end while that rule removed them got neither the event nor a
+  clean shutdown, on which `kib-drain` runs too. The VMs do hear from Azure: a restart asked for
+  one of them was announced to it after 35 s, 15 minutes ahead, and once accepted came as a
+  clean shutdown, drained in 11 s. Both stay in place, should they come. So every server looks
+  at the group's VMs every 10 s (`kib-azure-nodes`) and, as a cloud controller does, deletes the
+  Node and the route of a VM that no longer exists: its pods are replaced within seconds instead
+  of after 5 minutes. To take a VM away without its pods being cut, drain it first:
   `kubectl drain NODE --ignore-daemonsets`, then `az vmss delete-instances -g NAME -n
   NAME-nodes --instance-ids VM` (the VM is the Node's label `kib.io/azure-vm`).
 
@@ -274,6 +336,77 @@ Without a cloud account:
   - **nobody joins without the cluster's key**: each of the three servers refuses a machine
     with no key, with a wrong one, or with a Raft certificate of its own making.
 
+From one VM, without a cloud account either (2026-12-23, kib 0.5.67):
+
+- `deploy/test-one-vm.sh`, as on Azure: one server with 4 pods, four machines more, 20 pods 4 per
+  machine; then the four vanish one by one without notice, and the 20 pods are available again
+  after 2 to 11 s each time, the last on the server alone. While the pretended Azure fails, no
+  Node is deleted;
+- the same script, as on Google Cloud: three pods that ask for 60% of a machine each, the server
+  says two machines more are needed, and all three run on them; one left, it says none, and the
+  machines are shut down: drained, never under 11 of 12 pods available;
+- `deploy/test-group-size.py`: 24 cases of what the server asks Google Cloud for;
+- `terraform test` in `terraform/azure` and `terraform/gcp` (Terraform 1.7 or later): the rules
+  made, with a pretended cloud.
+
+From one VM on Google Cloud (2026-12-23, `terraform/gcp`, kib 0.5.67, europe-west1, all
+e2-standard-2), with nothing done by hand but the load:
+
+- **made** in a minute and a half: one VM, 4 pods on it, and a group that stays at 0;
+- **up**: the same ten pods as on Azure (below). Google asks for three VMs after 57 s and for the
+  fourth 27 s later; the first is Ready 2 minutes after the load, all five, with the ten pods
+  running, after 2 min 34 s (2 min 53 s on a second cluster, loaded as soon as it was made);
+- **down**: the load off, Google waits its 10 minutes, then takes the four away within 3. Each
+  is told, drains its pods and is gone: one VM again after 14 minutes, never under 19 of the
+  application's 20 pods, and no request failed.
+
+Found there and corrected, on a first cluster: the guest agent kept the pods' addresses for
+the host, a Node had its VM's whole name, zone and project included, and the metric, made
+again by the server's last write, outlived `terraform destroy`. Found and not corrected yet:
+the four pods of 850m that the server took at once, where two fit; that is kib's scheduler,
+not these files.
+
+The same on the small type of `examples/gcp-one-vm`, e2-small (2 GiB, half a CPU sustained):
+
+- **made** as fast; with the control plane and 4 pods, 1,460 of its 1,959 MiB are left, and the
+  kib process holds 34 MiB;
+- **the CPU it shares is counted as it is**: two pods that keep it busy and ask for nothing get
+  0.49 CPU of the 2 it shows, which reads as 25%. The server asked for a VM all the same: Ready
+  2 min 31 s after the load;
+- **up**: from there, the ten pods of 850m on five VMs after 2 min 16 s; from one VM, 2 min 51 s;
+- **down**: one VM again after 13 minutes, 20 of 20 pods at every reading, and no request failed.
+
+Found there and corrected: the server counted the memory of each VM's own system as work for
+the others, which on 2 GiB kept VMs for nothing (25 minutes to be one again), and might have kept
+one for ever on 1 GiB.
+
+From one VM on Azure (2026-12-23, `terraform/azure`, kib 0.5.67, eastus, all Standard_D2as_v6),
+with nothing done by hand but the load:
+
+- **made** in 5 minutes: one VM, 4 pods on it, and a group that stays at 0;
+- **up**: ten pods that keep a CPU busy each, for 2 CPUs a VM. The first node is asked for after
+  6 minutes, by the server's CPU, then one every 5 and a half minutes, each Ready in under a
+  minute: five VMs and all ten pods running after 23 minutes;
+- **down**: the load off, a node goes after 10 minutes, then one every 10 and a half: one VM
+  again, with the 20 pods of the application, after 42 minutes. 6 requests failed, of two a
+  second.
+
+The same on the small size of `examples/azure-one-vm`, Standard_B1ms (2 GiB, 20% of a CPU
+sustained, 30 credits at first):
+
+- **made** in 6 minutes; with the control plane and 4 pods, 1,374 of its 1,893 MiB are left, and
+  the kib process holds 34 MiB (77 MiB two hours later, four nodes come and gone and 20 pods);
+- **up**: five pods that keep a CPU busy each. The first node is asked for after 6 min 20 s, five
+  VMs after 24 min 29 s;
+- **out of credits**: the server, kept busy, had none left after 42 minutes. Its CPU then reads
+  19.6%, as busy as before: the CPU alone would have called it idle. No node went;
+- **down**: the first node goes 18 minutes after the load, once the server has credits again, then
+  one every 10 and a half: one VM after 49 minutes, 20 of 20 pods at every reading. 4 requests
+  failed, one for each VM that Azure deleted;
+- **the credits alone**: with the CPU rule out of the way (95%) and the server kept at 80%, its
+  credits ran out after 18 minutes; its CPU then read 19.3%, and a node was asked for 2 minutes
+  later.
+
 On Azure (2026-12-23, `terraform/azure`, kib 0.5.67, eastus; 3 servers and 1 to 10 nodes, all
 Standard_D2as_v6), on a cluster made from nothing with these files:
 
@@ -293,5 +426,5 @@ Found there and corrected, which containers had not shown: Azure gives the VMs c
 Node's name has none, it refuses (429) routes written at the same time, and it deletes VMs
 without the notice asked for.
 
-Not checked: AWS and Google Cloud themselves (their secret stores, IAM, load balancers, pod
-routing and termination hooks), and the Pulumi programs beyond their types.
+Not checked: AWS itself (its secret store, IAM, load balancer, pod routing and termination hook),
+three servers and a group on its CPU on Google Cloud, and the Pulumi programs beyond their types.

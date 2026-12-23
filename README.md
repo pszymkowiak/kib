@@ -139,6 +139,14 @@ stand for the machines): one machine with three pods, seven more Ready 14 s afte
 was run on them, the first pods never stopped, 48 pods spread over the eight, the Service
 answering on each, and all 48 Running again after one machine was taken away.
 
+In a cloud, the cloud does it: one VM that runs everything and a scale set of 0 to 4 beside it,
+filled under load and emptied after, in one Terraform file for
+[Azure](deploy/examples/azure-one-vm/main.tf) or [Google Cloud](deploy/examples/gcp-one-vm/main.tf)
+([how, and what to know first](deploy/README.md#from-one-vm-azure-google-cloud); [what it
+costs](#the-smallest-cluster-that-grows-against-aks)). With VMs of 2 GiB on a real Azure
+(2026-12-23), one became five in 24 minutes of load and was one again 49 minutes after it, 4
+requests failed of two a second; on a real Google Cloud, in 3 and 13 minutes, and none failed.
+
 The new machines run pods; the control plane stays on the first. Three control planes are
 chosen when the cluster is made ([docs/ha.md](docs/ha.md)): one does not become three yet.
 
@@ -286,6 +294,22 @@ What it costs, managed Kubernetes against kib on the same VMs, priced December 2
 on GKE, 250 on kib), the pods of 50 EKS nodes cost $8,534 a month there and $2,031 on 12 kib
 nodes (−76 %), those of 50 GKE nodes $6,242 and $2,714 on 22 kib nodes (−57 %); when memory
 is what fills the nodes, kib saves only the control plane's fee ($73 a month).
+
+#### The smallest cluster that grows, against AKS
+
+On Azure, at rest, each with a load balancer, a public address and a 32 GiB disk per VM (East US,
+list prices of December 2026, 730 hours; [how it is counted](docs/cost.md#the-smallest-cluster-that-grows)):
+
+| | VMs at rest | $ a month |
+|---|---|---:|
+| **kib**: [one VM and an empty scale set](deploy/examples/azure-one-vm/main.tf) | 1 × Standard_B1ms (1 vCPU, 2 GiB) | **42** |
+| AKS Free, on the smallest size we saw Azure accept | 1 × Standard_B2s (2 vCPU, 4 GiB) | 58 |
+| AKS Standard (with an SLA), on the same one | 1 × Standard_B2s | 131 |
+| AKS Free, with the two nodes of 4 vCPU its documentation asks for | 2 × Standard_D4as_v6 | 298 |
+
+AKS refuses a VM of 2 GiB; on such a one kib leaves 1.3 GiB to the applications, its own process
+holds 34 MiB. On the same VM both cost the same, and Microsoft runs AKS's control plane: kib's is
+on your VM, with no SLA.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/cost-pod-bound-dark.svg">

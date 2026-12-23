@@ -25,6 +25,11 @@ Against a running cluster:
   every pod wanted is ready, addresses are unique, the service answers 20 of 20, a lost node's
   pods are out of the service, and no node keeps a container or network namespace of a pod it
   no longer has. About four minutes.
+- `hack/grow-e2e.py KIB`: a control plane grown from one server to three with `kib promote`,
+  on four machines with systemd (containers) set up by `install.sh`, while pods run and a
+  client writes: the three servers' lists of every kind the same, the first server killed, a
+  new leader with every object and every acknowledged write, the pods' containers the same,
+  that server back, then taken out and joined again. Under two minutes ([ha.md](ha.md)).
 - `hack/pid1-e2e.sh`: an s6-overlay image (linuxserver/openssh-server) in a cluster
   of its own, in a user namespace too, and what a command that is PID 1 keeps:
   exit codes, log, terminal, signals, kib killed and back ([pid1.md](pid1.md)).

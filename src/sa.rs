@@ -14,6 +14,7 @@ pub const ISSUER: &str = "https://kubernetes.default.svc.cluster.local";
 struct Key {
     pair: EcdsaKeyPair,
     kid: String,
+    pkcs8: Vec<u8>,
 }
 
 static KEY: OnceLock<Key> = OnceLock::new();
@@ -40,8 +41,13 @@ pub fn init_at(path: &Path) -> Result<(), String> {
     };
     let pair = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &pkcs8, &rng).map_err(|_| format!("{}: not an ES256 key", path.display()))?;
     let kid = b64url(&crate::util::sha1(pair.public_key().as_ref()));
-    let _ = KEY.set(Key { pair, kid });
+    let _ = KEY.set(Key { pair, kid, pkcs8 });
     Ok(())
+}
+
+/// The key's file (PKCS#8 DER), for another server of the same control plane.
+pub fn key() -> Option<&'static [u8]> {
+    KEY.get().map(|k| k.pkcs8.as_slice())
 }
 
 fn b64url(b: &[u8]) -> String {

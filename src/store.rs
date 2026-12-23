@@ -318,6 +318,23 @@ fn raft_line(out: &mut impl Write, index: u64) -> io::Result<()> {
     write!(out, "{body},\"c\":\"{:016x}\"}}\n", crate::util::fnv(body.as_bytes()))
 }
 
+/// The versions of the first and last changes of a batch of the log.
+pub fn versions(batch: &[u8]) -> Option<(u64, u64)> {
+    let rv = |l: &[u8]| {
+        let l = l.strip_prefix(b"{\"rv\":")?;
+        std::str::from_utf8(&l[..l.iter().position(|b| !b.is_ascii_digit())?]).ok()?.parse::<u64>().ok()
+    };
+    let mut lines = batch.split(|b| *b == b'\n');
+    let first = lines.find_map(rv)?;
+    Some((first, lines.rev().find_map(rv).unwrap_or(first)))
+}
+
+/// The version of a snapshot (`snapshot_bytes`): that of its end marker.
+pub fn snapshot_version(bytes: &[u8]) -> Option<u64> {
+    let last = bytes.strip_suffix(b"\n")?.rsplit(|b| *b == b'\n').next()?;
+    std::str::from_utf8(last.strip_prefix(b"{\"end\":")?.strip_suffix(b"}")?).ok()?.parse().ok()
+}
+
 /// Whether a line read back is whole: its hash, when it has one, is that of what precedes it.
 fn intact(l: &str) -> bool {
     // A hashed line ends `,"c":"<16 hex>"}`; a line from before hashes ends with its object's

@@ -391,7 +391,7 @@ fn conn(raw: TcpStream, sv: &Server) -> std::io::Result<()> {
             }
         }
         if allowed && denied.is_none() && bad_body.is_none() && !crate::replica::writable() && !matches!(req.method.as_str(), "GET" | "HEAD")
-            && (req.path.starts_with("/api/") || req.path.starts_with("/apis/")) {
+            && (req.path.starts_with("/api/") || req.path.starts_with("/apis/") || req.path.starts_with("/raft/v1/members")) {
             let keep = forward_to_leader(s, &req, &target)?;
             trace!("{} {} forwarded to the leader {}ms", req.method, req.path, began.elapsed().as_millis());
             if !keep || close {
@@ -615,6 +615,27 @@ fn route(s: &mut dyn Write, sv: &Server, raw: &TcpStream, r: &Req) -> std::io::R
         ["openid", "v1", "jwks"] => return send(s, 200, "application/jwk-set+json", crate::sa::jwks().to_string().as_bytes()),
         // The replicated control plane: term, leader, members and their progress.
         ["raft", "v1", "status"] => crate::replica::node().map(|n| n.status()).unwrap_or_else(|| json!({"members": 1, "replicated": false})),
+        // A server joins the control plane, or is taken out of it. Its answer holds the keys the
+        // servers share: for the administrator (the token, or a certificate of system:masters)
+        // alone, whatever a role allows.
+        ["raft", "v1", "members", rest @ ..] if matches!(r.method.as_str(), "POST" | "DELETE") => {
+            let user = who();
+            if sv.token.is_none() || !(user.is_null() || crate::rbac::masters(&user)) {
+                return reply(s, Err(fail(403, "Forbidden", "only the cluster's administrator (its token, or a client certificate of system:masters) changes the servers of the control plane")));
+            }
+            let done = match (r.method.as_str(), rest) {
+                ("POST", []) => {
+                    let body: Value = serde_json::from_slice(&r.body).unwrap_or_default();
+                    crate::replica::join(body["addr"].as_str().unwrap_or(""))
+                }
+                ("DELETE", [id]) => crate::replica::remove(id.parse().unwrap_or(0)),
+                _ => return reply(s, Err(not_found_path())),
+            };
+            match done {
+                Ok(v) => v,
+                Err((code, m)) => return reply(s, Err(fail(code, if code == 503 { "ServiceUnavailable" } else if code == 409 { "Conflict" } else { "BadRequest" }, &m))),
+            }
+        }
         ["version"] => version(),
         ["api"] | ["apis"] if r.aggregated.is_some() => {
             let v = r.aggregated.unwrap_or("v2");
