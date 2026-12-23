@@ -13,7 +13,9 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 /// Where kubelet keeps the archives.
-pub const DIR: &str = "/var/lib/kubelet/checkpoints";
+pub fn dir() -> PathBuf {
+    crate::kubelet::path("checkpoints")
+}
 
 /// What a checkpoint is made of: the container's runtime and id, its bundle directory
 /// (config.json, the overlay's `upper`), and what config.dump says of it.
@@ -232,8 +234,8 @@ pub fn unpack(archive: &Path, cache: &Path) -> Result<PathBuf, String> {
     use std::os::unix::fs::MetadataExt;
     // Only the node's own archives: a pod must not restore any file of the node as a process.
     let real = fs::canonicalize(archive).map_err(|e| format!("checkpoint {}: {e}", archive.display()))?;
-    if !real.starts_with(DIR) {
-        return Err(format!("{} is not a checkpoint archive in {DIR}", archive.display()));
+    if !real.starts_with(dir()) {
+        return Err(format!("{} is not a checkpoint archive in {}", archive.display(), dir().display()));
     }
     let md = fs::metadata(archive).map_err(|e| format!("checkpoint {}: {e}", archive.display()))?;
     let key = format!("{}\0{}\0{}", archive.display(), md.len(), md.mtime());

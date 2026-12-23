@@ -21,7 +21,8 @@
   with csi-driver-host-path, and with Longhorn on a real node that kib took over
   from kubelet (Debian 13, Calico): a volume attached over iSCSI, mounted ext4
   with its fsGroup, then detached (in a container, as with kind, Longhorn's
-  iSCSI attach cannot work). Install Longhorn with `csi.kubeletRootDir=/var/lib/kubelet`.
+  iSCSI attach cannot work). Install Longhorn with `csi.kubeletRootDir=/var/lib/kubelet`
+  (or the node's `--root-dir`).
   Block-mode volumes are not supported yet. No NetworkPolicy enforcement of kib's own.
 - **Terminals and streams**: `kubectl exec -it` gets a terminal from the
   runtime (`--console-socket`; resizes, Ctrl-C, a hang-up when the client goes);

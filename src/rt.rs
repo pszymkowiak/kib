@@ -2259,7 +2259,7 @@ impl Runner for Arc<Runtime> {
         let pid = lock(&sb.pids).get(container).copied().ok_or_else(not_here)?;
         let log = logdir(&cdir).join("console.log");
         let t = crate::checkpoint::Target { runtime: &self.runtime, id: &id, ns, pod: name, container, image: &image, image_id: &image_id, cdir: &cdir, pid, log: &log };
-        let made = crate::checkpoint::checkpoint(&t, Path::new(crate::checkpoint::DIR));
+        let made = crate::checkpoint::checkpoint(&t, &crate::checkpoint::dir());
         if made.is_ok() {
             crate::telemetry::count("checkpoints");
         }
@@ -4416,7 +4416,7 @@ fn run_container(rt: &Runtime, pod: &Value, sb: &Sandbox, c: &Value, kind: Kind,
                 // Seccomp, for the capabilities it ends up with (containerd's default profile allows
                 // mount with CAP_SYS_ADMIN, chroot with CAP_SYS_CHROOT...).
                 let caps: Vec<String> = b["process"]["capabilities"]["bounding"].as_array().into_iter().flatten().filter_map(|c| c.as_str()).map(String::from).collect();
-                if let Some(p) = crate::seccomp::profile(pod, c, &caps, Path::new(crate::seccomp::ROOT)).map_err(std::io::Error::other)? {
+                if let Some(p) = crate::seccomp::profile(pod, c, &caps, &crate::seccomp::root()).map_err(std::io::Error::other)? {
                     b["linux"]["seccomp"] = p;
                 }
                 let mut full: Vec<String> = vec!["PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".into()];

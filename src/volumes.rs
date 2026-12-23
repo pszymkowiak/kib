@@ -5,16 +5,13 @@
 //! What is mounted is told by kubelet's own records (vol_data.json), so that kib takes over
 //! what kubelet left, and kubelet what kib left.
 use crate::client::Api;
-use crate::csi;
+use crate::{csi, kubelet};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Duration;
-
-/// kubelet's directory, where CSI drivers find what they mount.
-pub const KUBELET: &str = "/var/lib/kubelet";
 
 /// The CSI drivers registered with this node: name, socket.
 static DRIVERS: Mutex<BTreeMap<String, PathBuf>> = Mutex::new(BTreeMap::new());
@@ -217,7 +214,7 @@ fn run(cmd: &mut std::process::Command) -> Result<(), String> {
 
 /// An NFS volume, mounted by the node's mount(8) (its nfs-common) at kubelet's path for it.
 fn nfs(uid: &str, pv: &str, spec: &Value, read_only: bool) -> Result<PathBuf, String> {
-    let target = PathBuf::from(format!("{KUBELET}/pods/{uid}/volumes/kubernetes.io~nfs/{pv}"));
+    let target = kubelet::path(format!("pods/{uid}/volumes/kubernetes.io~nfs/{pv}"));
     if mounted(&target) {
         trace!("nfs volume {pv}: already mounted at {}", target.display());
         return Ok(target);
@@ -264,7 +261,7 @@ fn strings(v: &Value) -> BTreeMap<String, String> {
 
 /// kubelet's record of a published CSI volume, beside its mount: what to give back, even by another kubelet.
 fn record_path(uid: &str, pv: &str) -> PathBuf {
-    PathBuf::from(format!("{KUBELET}/pods/{uid}/volumes/kubernetes.io~csi/{pv}/vol_data.json"))
+    kubelet::path(format!("pods/{uid}/volumes/kubernetes.io~csi/{pv}/vol_data.json"))
 }
 
 /// A CSI volume of the pod: attached (when its driver wants it), staged, published at kubelet's
@@ -506,7 +503,7 @@ pub fn releasing(uid: &str) -> bool {
 /// no other pod of the node has them), its NFS volumes unmounted, detached lazily when busy
 /// or unanswered (what was, in the list returned). What fails stays, for later.
 pub fn release(uid: &str) -> Result<Vec<String>, String> {
-    let base = PathBuf::from(format!("{KUBELET}/pods/{uid}/volumes"));
+    let base = kubelet::path(format!("pods/{uid}/volumes"));
     if !base.exists() {
         return Ok(Vec::new());
     }
@@ -601,7 +598,7 @@ fn published_elsewhere(driver: &str, handle: &str) -> bool {
 /// The CSI volumes the node's pods have published: (pod uid, driver, handle).
 fn published() -> Vec<(String, String, String)> {
     let mut out = Vec::new();
-    for p in fs::read_dir(format!("{KUBELET}/pods")).into_iter().flatten().flatten() {
+    for p in fs::read_dir(kubelet::path("pods")).into_iter().flatten().flatten() {
         for v in fs::read_dir(p.path().join("volumes/kubernetes.io~csi")).into_iter().flatten().flatten() {
             if let Ok(rec) = fs::read(v.path().join("vol_data.json")).map_err(drop).and_then(|b| serde_json::from_slice::<Value>(&b).map_err(drop)) {
                 out.push((p.file_name().to_string_lossy().into_owned(), s(&rec["driverName"]).to_string(), s(&rec["volumeHandle"]).to_string()));
@@ -613,7 +610,7 @@ fn published() -> Vec<(String, String, String)> {
 
 /// The pods kubelet's directory holds volumes for.
 pub fn pods_with_volumes() -> Vec<String> {
-    fs::read_dir(format!("{KUBELET}/pods")).into_iter().flatten().flatten()
+    fs::read_dir(kubelet::path("pods")).into_iter().flatten().flatten()
         .filter(|p| p.path().join("volumes").exists()).map(|p| p.file_name().to_string_lossy().into_owned()).collect()
 }
 
@@ -629,10 +626,11 @@ pub fn watch(api: Api, node: String) {
             inuse.insert(format!("kubernetes.io/csi/{d}^{h}"));
         }
     }
-    if let Err(e) = fs::create_dir_all(csi::REGISTRY_DIR) {
-        warn!("csi: {}: {e}", csi::REGISTRY_DIR);
+    let registry = kubelet::path("plugins_registry");
+    if let Err(e) = fs::create_dir_all(&registry) {
+        warn!("csi: {}: {e}", registry.display());
     }
-    let _ = fs::create_dir_all(format!("{KUBELET}/pods"));
+    let _ = fs::create_dir_all(kubelet::path("pods"));
     // Mounts a driver makes under /var/lib/kubelet (Bidirectional) reach the node only through
     // shared mounts: the node's root shared, as systemd has it (a node in a container may not).
     if unsafe { libc::mount(std::ptr::null(), c"/".as_ptr(), std::ptr::null(), libc::MS_REC | libc::MS_SHARED, std::ptr::null()) } != 0 {
@@ -645,7 +643,7 @@ pub fn watch(api: Api, node: String) {
     let mut known: BTreeMap<PathBuf, (u64, Option<String>)> = BTreeMap::new();
     loop {
         use std::os::unix::fs::MetadataExt;
-        let now: BTreeMap<PathBuf, u64> = fs::read_dir(csi::REGISTRY_DIR).into_iter().flatten().flatten()
+        let now: BTreeMap<PathBuf, u64> = fs::read_dir(&registry).into_iter().flatten().flatten()
             .filter(|e| e.file_type().is_ok_and(|t| { use std::os::unix::fs::FileTypeExt; t.is_socket() }))
             .filter_map(|e| Some((e.path(), e.metadata().ok()?.ino()))).collect();
         for (path, (_, name)) in known.clone() {

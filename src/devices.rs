@@ -20,7 +20,8 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 pub const VERSION: &str = "v1beta1";
-/// Where kubelet serves its registration and plugins their sockets.
+/// Where kubelet serves its registration and plugins their sockets: the plugin API's own address,
+/// written in the plugins too (its DevicePluginPath), so kubelet's --root-dir does not move it.
 pub const DIR: &str = "/var/lib/kubelet/device-plugins";
 pub const KUBELET_SOCKET: &str = "kubelet.sock";
 /// How long a resource whose plugin went away keeps its capacity (kubelet's endpointStopGracePeriod).

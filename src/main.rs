@@ -44,6 +44,8 @@ mod heap;
 mod hpa;
 mod k8s;
 #[cfg(target_os = "linux")]
+mod kubelet;
+#[cfg(target_os = "linux")]
 mod init;
 mod join;
 #[cfg(target_os = "linux")]
@@ -165,6 +167,9 @@ kib node              a node: runs the pods the scheduler binds to it
   --ca-file FILE      CA bundle of the API server's certificate
   --name NAME         name of the node, lower case     (default the hostname)
   --dir DIR           images and pod files             (default /var/lib/kib)
+  --root-dir DIR      kubelet's directory (default /var/lib/kubelet), where storage drivers
+                      register and mount, and seccomp profiles and checkpoints are; the
+                      device plugins' socket does not move with it, as kubelet's
   --runtime FILE      the OCI runtime                  (default crun)
   --address IP        address the cluster reaches this node at (default: found)
   --port N            port of the log server           (default 10250)
@@ -500,6 +505,9 @@ fn node_cfg(a: &Args, dir: PathBuf, server: &str) -> node::Cfg {
         }
         t
     }).collect()).unwrap_or_default();
+    if let Some(d) = a.given("--root-dir").filter(|d| !d.is_empty()) {
+        kubelet::set(&d).unwrap_or_else(|e| die(format!("--root-dir {e}")));
+    }
     if let Some(f) = a.given("--resolv-conf").filter(|f| !f.is_empty()) {
         resolvconf::set(&f).unwrap_or_else(|e| die(format!("--resolv-conf {e}")));
     }

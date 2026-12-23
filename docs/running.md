@@ -99,6 +99,19 @@ the tokens of an issuer it does not know. To change it, name the new one first a
 after it: the first issues, the tokens of all are taken. Alone, the new one makes the tokens the pods
 and the clients hold refused at once, until each has a new one.
 
+**kubelet's directory** (`kib node`, kubelet's `--root-dir`):
+
+```
+root-dir: /var/lib/k0s/kubelet
+```
+
+`/var/lib/kubelet` unless set. In it storage drivers register and find what they mount, Localhost
+seccomp profiles are (`seccomp/`), and checkpoints go (`checkpoints/`). Give the drivers the same
+directory (Longhorn's `csi.kubeletRootDir`), by its real path: one that goes through a symbolic link
+is refused. Drain the node before changing it, or the volumes mounted under the one before stay
+mounted. The device plugins' socket stays `/var/lib/kubelet/device-plugins/kubelet.sock`, as under
+kubelet: that path is written in the plugins.
+
 **Where the volumes of the `standard` class are** (`kib server`, in `kib.toon`):
 
 ```

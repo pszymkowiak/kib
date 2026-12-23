@@ -4,6 +4,7 @@
 //! k8s.io/kubelet/pkg/apis/pluginregistration/v1), with the field numbers
 //! of their .proto files, and the paths kubelet mounts volumes at.
 #![allow(dead_code)]
+use crate::kubelet;
 use crate::grpc::pb::{self, Enc};
 use crate::grpc::{self, GrpcError};
 use sha2::{Digest, Sha256};
@@ -16,9 +17,6 @@ const INFO_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long a call that mounts or unmounts may take (kubelet's csiTimeout).
 pub const MOUNT_TIMEOUT: Duration = Duration::from_secs(120);
 
-/// Where node-driver-registrar (and device plugins) put their registration
-/// sockets for kubelet to find.
-pub const REGISTRY_DIR: &str = "/var/lib/kubelet/plugins_registry";
 /// The plugin type a CSI driver registers with.
 pub const CSI_PLUGIN: &str = "CSIPlugin";
 
@@ -441,7 +439,7 @@ pub fn node_get_volume_stats(sock: &Path, volume_id: &str, volume_path: &str, st
 pub fn staging_path(driver: &str, volume_handle: &str) -> PathBuf {
     let sha = Sha256::digest(volume_handle.as_bytes());
     let hex: String = sha.iter().map(|b| format!("{b:02x}")).collect();
-    PathBuf::from(format!("/var/lib/kubelet/plugins/kubernetes.io/csi/{driver}/{hex}/globalmount"))
+    kubelet::path(format!("plugins/kubernetes.io/csi/{driver}/{hex}/globalmount"))
 }
 
 /// Where kubelet publishes volume `volume` (the PV's name, or the pod's
@@ -449,13 +447,13 @@ pub fn staging_path(driver: &str, volume_handle: &str) -> PathBuf {
 /// target_path): /var/lib/kubelet/pods/<uid>/volumes/kubernetes.io~csi/<volume>/mount.
 /// kubelet makes the parent (with a vol_data.json in it); the driver makes `mount`.
 pub fn target_path(pod_uid: &str, volume: &str) -> PathBuf {
-    PathBuf::from(format!("/var/lib/kubelet/pods/{pod_uid}/volumes/kubernetes.io~csi/{volume}/mount"))
+    kubelet::path(format!("pods/{pod_uid}/volumes/kubernetes.io~csi/{volume}/mount"))
 }
 
 /// The CSI socket kubelet expects a driver at when registration gives no
 /// endpoint: /var/lib/kubelet/plugins/<driver>/csi.sock.
 pub fn driver_socket(driver: &str) -> PathBuf {
-    PathBuf::from(format!("/var/lib/kubelet/plugins/{driver}/csi.sock"))
+    kubelet::path(format!("plugins/{driver}/csi.sock"))
 }
 
 #[cfg(test)]
