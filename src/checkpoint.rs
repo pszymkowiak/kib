@@ -150,6 +150,17 @@ fn catches(status: &str, sig: libc::c_int) -> bool {
 }
 
 const OLD_INIT: &str = "the container's init does not let go of its log for a checkpoint: it predates checkpoints in kib (restart the container)";
+const GONE_INIT: &str = "kib was updated since the container started, and the init it has is no longer on the node: a checkpoint could not be restored (restart the container)";
+
+/// Whether what kib binds into the container (`/.kib/init`, `/.kib/hold`) is gone from the node,
+/// from the container's mountinfo: an update removes the earlier kib's. CRIU may dump it all the
+/// same, and refuses to restore it.
+fn outlived(mountinfo: &str) -> bool {
+    mountinfo.lines().any(|l| {
+        let mut f = l.split(' ').skip(3);
+        matches!((f.next(), f.next()), (Some(from), Some(at)) if from.ends_with("//deleted") && at.starts_with("/.kib/"))
+    })
+}
 
 fn signal_init(pid: u32) -> io::Result<()> {
     let sig = crate::init::park_signal();
@@ -168,6 +179,9 @@ fn park<'a>(t: &'a Target) -> Result<Parked<'a>, String> {
     let status = fs::read_to_string(format!("/proc/{}/status", t.pid)).map_err(|e| format!("the container's init: {e}"))?;
     if !catches(&status, crate::init::park_signal()) {
         return Err(OLD_INIT.into());
+    }
+    if outlived(&fs::read_to_string(format!("/proc/{}/mountinfo", t.pid)).map_err(|e| format!("the container's mounts: {e}"))?) {
+        return Err(GONE_INIT.into());
     }
     let socket = t.cdir.join("kib").join(crate::init::PARK_SOCKET);
     let _ = fs::remove_file(&socket);
@@ -415,6 +429,15 @@ mod tests {
         // An older init: SIGTERM, SIGINT, SIGHUP, SIGQUIT, SIGUSR1, SIGUSR2, not this one.
         assert!(!catches(&status(0x4a07), sig));
         assert!(!catches("Name:\tinit\n", sig));
+    }
+
+    #[test]
+    fn an_init_gone_from_the_node_is_seen() {
+        let mounts = |init: &str| format!("801 780 0:59 / / rw,relatime - overlay overlay rw,lowerdir=/a//deleted\n\
+            812 801 8:48 /var/lib/kib/bin/{init} /.kib/init ro,relatime - ext4 /dev/sda1 rw\n\
+            813 801 8:48 /var/lib/kib/pods/u/volumes/c//deleted /etc/hosts rw,relatime - ext4 /dev/sda1 rw\n");
+        assert!(!outlived(&mounts("init-a005b47c528a4fed")));
+        assert!(outlived(&mounts("init-a005b47c528a4fed//deleted")));
     }
 
     #[test]

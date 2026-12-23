@@ -3789,35 +3789,50 @@ fn subpath_problem(base: &Path, sub: &str) -> Option<String> {
     None
 }
 
-/// The OCI bundle of one container of a pod in `dir`.
-/// What containers run as their init (`/.kib/init`): a copy of kib's binary, by its SHA-256.
+/// The program that stays in a container while its command runs (src/hold), compiled by build.rs.
+pub const HOLD: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/hold"));
+
+/// What containers run as their init (`/.kib/init`): a copy of kib's binary, by its SHA-256; and
+/// what then takes its place (`/.kib/hold`).
 static INIT: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+static HOLD_AT: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
 
 /// The copy of kib's binary bound into containers. Bound itself, the binary would be held by
 /// every container's mount (propagated to the node): an upgrade could not replace it (EBUSY).
 fn init_copy(bin: &Path) {
+    let copy = |name: &str, bytes: &[u8]| -> std::io::Result<PathBuf> {
+        let name = format!("{name}-{}", &crate::client::fingerprint(bytes)[..16]);
+        let path = bin.join(&name);
+        if !path.exists() {
+            let tmp = bin.join(format!(".{name}.{}", std::process::id()));
+            let made = fs::create_dir_all(bin).and_then(|_| fs::write(&tmp, bytes)).and_then(|_| fs::set_permissions(&tmp, fs::Permissions::from_mode(0o755)))
+                .and_then(|_| fs::rename(&tmp, &path));
+            if let Err(e) = made {
+                let _ = fs::remove_file(&tmp);
+                return Err(e);
+            }
+        }
+        Ok(path)
+    };
+    match copy("hold", HOLD) {
+        Ok(path) => drop(HOLD_AT.set(path)),
+        Err(e) => error!("node: {}: {e}; no container can start", bin.display()),
+    }
     let Ok(exe) = std::env::current_exe() else { return };
     let Ok(bytes) = fs::read(&exe) else { return };
-    let name = format!("init-{}", &crate::client::fingerprint(&bytes)[..16]);
-    let path = bin.join(&name);
-    if !path.exists() {
-        let tmp = bin.join(format!(".{name}.{}", std::process::id()));
-        let made = fs::create_dir_all(bin).and_then(|_| fs::write(&tmp, &bytes)).and_then(|_| fs::set_permissions(&tmp, fs::Permissions::from_mode(0o755)))
-            .and_then(|_| fs::rename(&tmp, &path));
-        if let Err(e) = made {
-            let _ = fs::remove_file(&tmp);
-            return warn!("node: {}: {e}; containers bind {} itself", path.display(), exe.display());
-        }
+    match copy("init", &bytes) {
+        Ok(path) => drop(INIT.set(path)),
+        Err(e) => return warn!("node: {}: {e}; containers bind {} itself", bin.display(), exe.display()),
     }
     // Removed when no mount holds them (EBUSY otherwise); one still bound lives on in its mounts.
     for e in fs::read_dir(bin).into_iter().flatten().flatten() {
-        if e.file_name() != name.as_str() {
+        if ![&INIT, &HOLD_AT].iter().any(|kept| kept.get().is_some_and(|k| *k == e.path())) {
             let _ = fs::remove_file(e.path());
         }
     }
-    let _ = INIT.set(path);
 }
 
+/// The OCI bundle of one container of a pod in `dir`.
 fn bundle(dir: &Path, pod: &Value, c: &Value, octet: u8) -> Value {
     let name = s(&c["name"]);
     let cdir = dir.join("c").join(name);
@@ -3839,6 +3854,7 @@ fn bundle(dir: &Path, pod: &Value, c: &Value, octet: u8) -> Value {
     let mut resources = cgroup_resources(&c["resources"], false);
     asks::tune(&mut resources, pod, &c["resources"], dir, false);
     let kib = INIT.get().cloned().or_else(|| std::env::current_exe().ok()).unwrap_or_else(|| PathBuf::from("/proc/self/exe"));
+    let hold = HOLD_AT.get().cloned().unwrap_or_default();
     let bind = |dst: &str, src: &str, ro: bool| json!({"destination": dst, "type": "bind", "source": src, "options": ["rbind", if ro { "ro" } else { "rw" }]});
     let kernel = |dst: &str, kind: &str, opts: &[&str]| json!({"destination": dst, "type": kind, "source": kind, "options": opts});
     let shared = |f: &str| dir.join("kib").join(f).to_string_lossy().into_owned();
@@ -3859,6 +3875,7 @@ fn bundle(dir: &Path, pod: &Value, c: &Value, octet: u8) -> Value {
         json!({"destination": "/sys/fs/cgroup", "type": "cgroup", "source": "cgroup", "options": ["nosuid", "noexec", "nodev", "relatime", "ro"]}),
         bind("/.kib", &cdir.join("kib").to_string_lossy(), false),
         bind("/.kib/init", &kib.to_string_lossy(), true),
+        bind(crate::init::HOLD, &hold.to_string_lossy(), true),
         // A host-network pod sees the node's /etc/hosts, as kubelet leaves it.
         if pod["spec"]["hostNetwork"] == true { bind("/etc/hosts", "/etc/hosts", true) } else { bind("/etc/hosts", &shared("hosts"), false) },
         bind("/etc/hostname", &shared("hostname"), false),
@@ -4588,8 +4605,9 @@ fn run_container(rt: &Runtime, pod: &Value, sb: &Sandbox, c: &Value, kind: Kind,
                 if let Some(from) = &restore {
                     crate::checkpoint::apply_diff(from, &cdir.join("upper"))?;
                     // CRIU mounts on the mount points it finds, not making them as the runtime's
-                    // run does: /.kib/init's, in the /.kib bind mount.
+                    // run does: /.kib/init's and /.kib/hold's, in the /.kib bind mount.
                     fs::write(cdir.join("kib/init"), "")?;
+                    fs::write(cdir.join("kib/hold"), "")?;
                     // A terminal's init held the FIFO of its sizes, which CRIU opens again by its path.
                     if c["tty"].as_bool() == Some(true) {
                         let fifo = std::ffi::CString::new(cdir.join("kib/resize").as_os_str().as_encoded_bytes()).map_err(std::io::Error::other)?;
@@ -4657,7 +4675,8 @@ fn run_container(rt: &Runtime, pod: &Value, sb: &Sandbox, c: &Value, kind: Kind,
                 false => Command::new(&rt.runtime),
                 true => {
                     let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("/proc/self/exe"));
-                    crate::pid1::held(&exe, &cdir, crate::sig::stop_signal(&spec), console.as_deref(), &rt.runtime)
+                    let hold = HOLD_AT.get().cloned().unwrap_or_default();
+                    crate::pid1::held(&exe, &cdir, crate::sig::stop_signal(&spec), &hold, console.as_deref(), &rt.runtime)
                 }
             };
             run.arg(format!("--log=file:{}", cdir.join("runtime.log").display()));
