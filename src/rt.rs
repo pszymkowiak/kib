@@ -4069,34 +4069,43 @@ fn host_devices(dir: &Path) -> Vec<Value> {
     out
 }
 
-/// Blocks until `pid` is gone, and reaps it when it is our child. Works for one that is not.
-fn wait_gone(pid: u32) {
-    wait_gone_within(pid, None);
+/// Waits for the end of `pid`, for at most `within`: whether it is gone. It need not be our child; one is reaped.
+pub fn wait_gone_within(pid: u32, within: Option<Duration>) -> bool {
+    Followed::new(pid).gone(within)
 }
 
-/// `wait_gone` for at most `within`: whether it is gone.
-pub fn wait_gone_within(pid: u32, within: Option<Duration>) -> bool {
-    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid as libc::pid_t, 0) } as i32;
-    if fd < 0 {
-        return true; // already gone
+/// A process followed to its end: itself, not one that is given its pid later.
+struct Followed {
+    pid: u32,
+    /// None when it was gone already.
+    fd: Option<std::os::fd::OwnedFd>,
+}
+
+impl Followed {
+    fn new(pid: u32) -> Followed {
+        use std::os::fd::FromRawFd;
+        let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid as libc::pid_t, 0) } as i32;
+        Followed { pid, fd: (fd >= 0).then(|| unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) }) }
     }
-    let deadline = within.map(|w| Instant::now() + w);
-    let mut p = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
-    let gone = loop {
-        let left = deadline.map_or(-1, |d| d.saturating_duration_since(Instant::now()).as_millis() as i32);
-        match unsafe { libc::poll(&mut p, 1, left) } {
-            0 => break false,
-            n if n < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) => {}
-            _ => break true,
+
+    /// Waits for its end, for at most `within`: whether it is gone.
+    fn gone(&self, within: Option<Duration>) -> bool {
+        use std::os::fd::AsRawFd;
+        let Some(fd) = &self.fd else { return true };
+        let deadline = within.map(|w| Instant::now() + w);
+        let mut p = libc::pollfd { fd: fd.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+        loop {
+            // Rounded up: a wait of less than a millisecond is one.
+            let left = deadline.map_or(-1, |d| d.saturating_duration_since(Instant::now()).as_micros().div_ceil(1000).min(i32::MAX as u128) as i32);
+            match unsafe { libc::poll(&mut p, 1, left) } {
+                0 => return false,
+                n if n < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) => {}
+                _ => break,
+            }
         }
-    };
-    unsafe {
-        if gone {
-            libc::waitpid(pid as libc::pid_t, std::ptr::null_mut(), libc::WNOHANG);
-        }
-        libc::close(fd);
+        unsafe { libc::waitpid(self.pid as libc::pid_t, std::ptr::null_mut(), libc::WNOHANG) };
+        true
     }
-    gone
 }
 
 /// Asks a container to stop: SIGTERM to its init, which passes its stop signal on, or that
@@ -4795,28 +4804,19 @@ fn run_container(rt: &Runtime, pod: &Value, sb: &Sandbox, c: &Value, kind: Kind,
         killing(sb, pod, list_of(kind), name, &format!("Container {name} failed its postStart hook, will be restarted"));
         unsafe { libc::kill(pid as i32, libc::SIGKILL) };
     }
-    let over = AtomicBool::new(false);
-    std::thread::scope(|scope| {
-        // A container without probes has no thread looking after them.
-        let prober = (!init && has_probes(c)).then(|| {
-            let (over, ip) = (&over, &ip);
-            let sidecar = kind == Kind::Sidecar;
-            // The probes' initial delays count from the container's start, as kubelet's: one
-            // taken back over by a new kib is probed at once, not after its delay again.
-            let since = match adopted_pid {
-                Some(_) => Duration::from_secs((util::epoch(&util::now()) - util::epoch(&started_at)).max(0) as u64),
-                None => Duration::ZERO,
-            };
-            scope.spawn(move || probes(rt, sb, c, idx, sidecar, ip, pid, over, since))
-        });
-        crate::heap::rest();
-        wait_gone(pid);
-        over.store(true, SeqCst);
-        // The probes are told that it is over, not left to find out at their next look.
-        if let Some(p) = &prober {
-            p.thread().unpark();
-        }
-    });
+    let its = Followed::new(pid);
+    // Its probes, looked at between two waits for its end.
+    if !init && has_probes(c) {
+        // The probes' initial delays count from the container's start, as kubelet's: one
+        // taken back over by a new kib is probed at once, not after its delay again.
+        let since = match adopted_pid {
+            Some(_) => Duration::from_secs((util::epoch(&util::now()) - util::epoch(&started_at)).max(0) as u64),
+            None => Duration::ZERO,
+        };
+        probes(rt, sb, c, idx, kind == Kind::Sidecar, &ip, &its, since);
+    }
+    crate::heap::rest();
+    its.gone(None);
     lock(&sb.pids).remove(name);
     Some(ended(rt, sb, c, &started_at, &util::now()))
 }
@@ -4933,10 +4933,10 @@ impl Eager {
     }
 }
 
-/// The readiness, liveness and startup probes of a container, until it is over.
+/// The readiness, liveness and startup probes of a container, until it is over or its pod stops.
 #[allow(clippy::too_many_arguments)]
-fn probes(rt: &Runtime, sb: &Sandbox, c: &Value, idx: usize, sidecar: bool, ip: &str, pid: u32, over: &AtomicBool, since: Duration) {
-    let name = s(&c["name"]);
+fn probes(rt: &Runtime, sb: &Sandbox, c: &Value, idx: usize, sidecar: bool, ip: &str, its: &Followed, since: Duration) {
+    let (name, pid) = (s(&c["name"]), its.pid);
     let startup = probe(&c["startupProbe"], c);
     let readiness = probe(&c["readinessProbe"], c);
     let liveness = probe(&c["livenessProbe"], c);
@@ -4970,7 +4970,7 @@ fn probes(rt: &Runtime, sb: &Sandbox, c: &Value, idx: usize, sidecar: bool, ip: 
     };
     let mut killed: Option<Instant> = None;
     let (mut quick_s, mut quick_r) = (Eager::new(startup.as_ref(), since), Eager::new(readiness.as_ref(), since));
-    while !over.load(SeqCst) && !sb.stop.load(SeqCst) {
+    while !sb.stop.load(SeqCst) {
         let now = begun.elapsed();
         let t = now.as_secs();
         if let Some(when) = killed {
@@ -5063,7 +5063,7 @@ fn probes(rt: &Runtime, sb: &Sandbox, c: &Value, idx: usize, sidecar: bool, ip: 
                 }
             }
         }
-        // Until the next look, or the container's end (run_container wakes us).
+        // Until the next look, or the container's end.
         let now = begun.elapsed();
         let until = |at: u64| Duration::from_secs(at).saturating_sub(now);
         let next = match killed {
@@ -5073,7 +5073,13 @@ fn probes(rt: &Runtime, sb: &Sandbox, c: &Value, idx: usize, sidecar: bool, ip: 
             None => [readiness.as_ref().map(|_| next_r), liveness.as_ref().map(|_| next_l)].into_iter().flatten().map(until).min().unwrap_or(Duration::from_secs(3600)),
         };
         let quick = if started { &quick_r } else { &quick_s }.wait(now).filter(|_| killed.is_none());
-        std::thread::park_timeout(quick.map_or(next, |q| q.min(next)));
+        let next = quick.map_or(next, |q| q.min(next));
+        if next >= Duration::from_secs(5) {
+            crate::heap::rest();
+        }
+        if its.gone(Some(next)) {
+            return;
+        }
     }
 }
 
@@ -7012,6 +7018,11 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// A container's process, for as long as it is not killed.
+    fn lasting() -> std::process::Child {
+        Command::new("sleep").arg("600").spawn().unwrap()
+    }
+
     #[test]
     fn a_server_soon_up_is_ready_soon() {
         let rt = test_runtime(Api { base: crate::client::Url::parse("http://127.0.0.1:1").unwrap(), token: None, tls: None });
@@ -7022,19 +7033,19 @@ mod tests {
             c[kind] = json!({"tcpSocket": {"port": port}, "periodSeconds": 10, "failureThreshold": 2}); // the quick looks' misses do not count
             let pod = Arc::new(json!({"metadata": {"name": "p", "namespace": "ns", "uid": "u1"}, "spec": {"containers": [c.clone()]}}));
             let sb = new_box("pods/ns/p", &pod, 7, None, PathBuf::from("/nonexistent"), Some("10.90.0.7".into()));
-            let over = AtomicBool::new(false);
+            let mut container = lasting();
+            let its = Followed::new(container.id());
             let begun = Instant::now();
             std::thread::scope(|scope| {
                 let c = &c;
-                let prober = scope.spawn(|| probes(&rt, &sb, c, 0, false, "127.0.0.1", 0x7fff_fff0, &over, Duration::ZERO));
+                scope.spawn(|| probes(&rt, &sb, c, 0, false, "127.0.0.1", &its, Duration::ZERO));
                 std::thread::sleep(Duration::from_millis(200));
                 assert!(!lock(&sb.main)[0].ready);
                 let server = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
                 while !lock(&sb.main)[0].ready && begun.elapsed() < Duration::from_secs(9) {
                     std::thread::sleep(Duration::from_millis(1));
                 }
-                over.store(true, SeqCst);
-                prober.thread().unpark();
+                container.kill().unwrap();
                 drop(server);
             });
             assert!(lock(&sb.main)[0].ready && begun.elapsed() < Duration::from_secs(2), "{kind}: {:?}", begun.elapsed());
@@ -7077,20 +7088,19 @@ mod tests {
         let mut waited = Duration::ZERO;
         for _ in 0..10 {
             let sb = new_box("pods/ns/p", &pod(Value::Null), 7, None, PathBuf::from("/nonexistent"), Some("10.90.0.7".into()));
-            let over = AtomicBool::new(false);
+            let mut container = lasting();
+            let its = Followed::new(container.id());
             let mut t = Instant::now();
             std::thread::scope(|scope| {
-                // A pid that is nobody's: probes only signal a container that fails them.
-                let prober = scope.spawn(|| probes(&rt, &sb, &c, 0, false, "127.0.0.1", 0x7fff_fff0, &over, Duration::ZERO));
+                scope.spawn(|| probes(&rt, &sb, &c, 0, false, "127.0.0.1", &its, Duration::ZERO));
                 let begun = Instant::now();
                 while !lock(&sb.main)[0].ready && begun.elapsed() < Duration::from_secs(10) {
                     std::thread::sleep(Duration::from_millis(1));
                 }
                 assert!(lock(&sb.main)[0].ready);
                 std::thread::sleep(Duration::from_millis(30));
-                over.store(true, SeqCst);
                 t = Instant::now();
-                prober.thread().unpark();
+                container.kill().unwrap();
             });
             waited += t.elapsed();
         }
@@ -7101,16 +7111,16 @@ mod tests {
         for was_ready in [false, true] {
             let sb = new_box("pods/ns/p", &pod(Value::Null), 7, None, PathBuf::from("/nonexistent"), Some("10.90.0.7".into()));
             lock(&sb.main)[0].ready = was_ready;
-            let over = AtomicBool::new(false);
+            let mut container = lasting();
+            let its = Followed::new(container.id());
             std::thread::scope(|scope| {
-                let prober = scope.spawn(|| probes(&rt, &sb, &slow, 0, false, "127.0.0.1", 0x7fff_fff0, &over, Duration::from_secs(3600)));
+                scope.spawn(|| probes(&rt, &sb, &slow, 0, false, "127.0.0.1", &its, Duration::from_secs(3600)));
                 let begun = Instant::now();
                 while !lock(&sb.main)[0].ready && begun.elapsed() < Duration::from_secs(5) {
                     std::thread::sleep(Duration::from_millis(1));
                 }
                 assert!(lock(&sb.main)[0].ready, "probed at once, not after its delay");
-                over.store(true, SeqCst);
-                prober.thread().unpark();
+                container.kill().unwrap();
             });
         }
         // The deadline's watch of a pod that is done, likewise.
