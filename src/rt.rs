@@ -1525,8 +1525,18 @@ fn pem(label: &str, der: &[u8]) -> String {
 /// Children that kib waits for by polling: the reaper leaves them alone.
 static WAITED: Mutex<Vec<i32>> = Mutex::new(Vec::new());
 
+/// Whether a child has ended and nobody waited for it yet: asked, not reaped.
+fn a_child_ended() -> bool {
+    let mut ended: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    let r = unsafe { libc::waitid(libc::P_ALL, 0, &mut ended, libc::WEXITED | libc::WNOHANG | libc::WNOWAIT) };
+    r == 0 && unsafe { ended.si_pid() } != 0
+}
+
 /// Reaps this process's zombie children that have been so for a while (see Runtime::new).
 fn reap_zombies() {
+    if !a_child_ended() {
+        return;
+    }
     let me = std::process::id();
     let ticks = unsafe { libc::sysconf(libc::_SC_CLK_TCK) }.max(1) as u64;
     let uptime = fs::read_to_string("/proc/uptime").ok().and_then(|u| u.split_whitespace().next()?.parse::<f64>().ok()).unwrap_or(0.0);
@@ -2164,10 +2174,8 @@ fn atomic_write_as(dir: &Path, files: &[(String, Vec<u8>, u32)], uid: Option<u32
     let _one = lock(&WRITING);
     // Nothing to do when the content is what is there.
     let current = dir.join("..data");
-    let same = fs::read_link(&current).is_ok() && files.iter().all(|(p, data, mode)| {
-        let f = current.join(p);
-        fs::read(&f).ok().as_deref() == Some(&data[..]) && fs::metadata(&f).map_or(false, |m| m.permissions().mode() & 0o7777 == *mode & 0o777)
-    }) && count_files(&current) == files.len();
+    let same = fs::read_link(&current).is_ok() && files.iter().all(|(p, data, mode)| holds(&current.join(p), data, *mode & 0o777))
+        && count_files(&current) == files.len();
     if same {
         return Ok(());
     }
@@ -2219,15 +2227,22 @@ fn atomic_write_as(dir: &Path, files: &[(String, Vec<u8>, u32)], uid: Option<u32
     Ok(())
 }
 
+/// Whether the file has this content and this mode: its size and mode asked first, then read
+/// once, a piece at a time.
+fn holds(file: &Path, data: &[u8], mode: u32) -> bool {
+    use std::io::Read;
+    let Ok(mut f) = fs::File::open(file) else { return false };
+    if !f.metadata().is_ok_and(|m| m.is_file() && m.len() == data.len() as u64 && m.permissions().mode() & 0o7777 == mode) {
+        return false;
+    }
+    let mut piece = [0u8; 4096];
+    data.chunks(piece.len()).all(|want| f.read_exact(&mut piece[..want.len()]).is_ok() && piece[..want.len()] == *want)
+}
+
 fn count_files(dir: &Path) -> usize {
     let mut n = 0;
     for e in fs::read_dir(dir).into_iter().flatten().flatten() {
-        let p = e.path();
-        if p.is_dir() {
-            n += count_files(&p);
-        } else {
-            n += 1;
-        }
+        n += if e.file_type().is_ok_and(|t| t.is_dir()) { count_files(&e.path()) } else { 1 };
     }
     n
 }
@@ -3082,23 +3097,30 @@ fn kill_cgroups(root: &Path, id: &str) -> usize {
 /// The pod uids of the containers' cgroups on the node (`kib-<uid>-<name>`, and `kib-<uid>`
 /// of pods from before sandboxes), with each cgroup's name.
 fn pod_cgroups(root: &Path) -> Vec<(String, String)> {
-    let mut out = Vec::new();
-    let mut look = |dir: &Path| {
-        for e in fs::read_dir(dir).into_iter().flatten().flatten() {
-            let name = e.file_name().to_string_lossy().into_owned();
-            let Some(rest) = name.strip_prefix("kib-") else { continue };
-            // A uid from the API (36 characters with dashes), or a static pod's (32 hex digits).
-            let len = if rest.as_bytes().get(8) == Some(&b'-') { 36 } else { 32 };
-            let uid = rest.get(..len).unwrap_or("");
-            let shaped = uid.len() == len && uid.bytes().enumerate().all(|(i, b)| if len == 36 && matches!(i, 8 | 13 | 18 | 23) { b == b'-' } else { b.is_ascii_hexdigit() });
-            if shaped && (rest.len() == len || rest.as_bytes()[len] == b'-') && !out.iter().any(|(_, n)| *n == name) {
-                out.push((uid.to_string(), name));
-            }
-        }
+    let uid_of = |name: &str| {
+        let rest = name.strip_prefix("kib-")?;
+        // A uid from the API (36 characters with dashes), or a static pod's (32 hex digits).
+        let len = if rest.as_bytes().get(8) == Some(&b'-') { 36 } else { 32 };
+        let uid = rest.get(..len)?;
+        let shaped = uid.bytes().enumerate().all(|(i, b)| if len == 36 && matches!(i, 8 | 13 | 18 | 23) { b == b'-' } else { b.is_ascii_hexdigit() });
+        (shaped && (rest.len() == len || rest.as_bytes()[len] == b'-')).then(|| uid.to_string())
     };
-    look(root);
+    let mut out: Vec<(String, String)> = Vec::new();
+    let mut others = Vec::new();
     for e in fs::read_dir(root).into_iter().flatten().flatten().filter(|e| e.file_type().is_ok_and(|t| t.is_dir())) {
-        look(&e.path());
+        let name = e.file_name().to_string_lossy().into_owned();
+        match uid_of(&name) {
+            Some(uid) => out.push((uid, name)),
+            None => others.push(e.path()),
+        }
+    }
+    // Inside a hierarchy of v1; never inside a container's own cgroup, whose content is its
+    // (a kib that runs in a pod has its pods' there).
+    for e in others.iter().flat_map(|d| fs::read_dir(d).into_iter().flatten().flatten()) {
+        let name = e.file_name().to_string_lossy().into_owned();
+        if let Some(uid) = uid_of(&name).filter(|_| !out.iter().any(|(_, n)| *n == name)) {
+            out.push((uid, name));
+        }
     }
     out
 }
@@ -5947,6 +5969,8 @@ mod tests {
         std::fs::write(root.join(format!("kib-{uid}")).join("cgroup.procs"), "").unwrap();
         std::fs::create_dir_all(root.join("kib-node.service")).unwrap();
         std::fs::create_dir_all(root.join("kib-e34190c22c1e6c9eca795ed865ec9519-web")).unwrap();
+        // A kib in that pod: its own pods' cgroups are not this node's.
+        std::fs::create_dir_all(root.join("kib-e34190c22c1e6c9eca795ed865ec9519-web/kib-11111111-3c1f-4a43-9b8e-1d2f3a4b5c6d-inner")).unwrap();
         let mut found = super::pod_cgroups(&root);
         found.sort();
         assert_eq!(found, vec![(uid.to_string(), format!("kib-{uid}")), (uid.to_string(), id.clone()),
@@ -6558,7 +6582,37 @@ mod tests {
         atomic_write(&dir, &[("a".into(), b"3".to_vec(), 0o644)], None).unwrap();
         assert_eq!(fs::read(dir.join("a")).unwrap(), b"3");
         assert!(fs::symlink_metadata(dir.join("sub")).is_err());
+        // The same again: left alone. Anything of it changed (content, mode, a file more): written anew.
+        let big = vec![7u8; 10_000];
+        let files = [("a".to_string(), b"3".to_vec(), 0o644), ("big".to_string(), big.clone(), 0o644)];
+        atomic_write(&dir, &files, None).unwrap();
+        let at = || fs::read_link(dir.join("..data")).unwrap();
+        let before = at();
+        atomic_write(&dir, &files, None).unwrap();
+        assert_eq!(at(), before);
+        let mut other = big.clone();
+        other[9_999] = 8;
+        let changes: [&dyn Fn(); 4] = [&|| fs::write(dir.join("..data/big"), &other).unwrap(), &|| fs::write(dir.join("..data/a"), b"33").unwrap(),
+            &|| fs::set_permissions(dir.join("..data/a"), fs::Permissions::from_mode(0o600)).unwrap(), &|| fs::write(dir.join("..data/more"), b"").unwrap()];
+        for change in changes {
+            let before = at();
+            change();
+            atomic_write(&dir, &files, None).unwrap();
+            assert_ne!(at(), before);
+            assert_eq!((fs::read(dir.join("a")).unwrap(), fs::read(dir.join("big")).unwrap()), (b"3".to_vec(), big.clone()));
+        }
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_child_that_ended_is_seen_and_left_to_its_waiter() {
+        let mut child = Command::new("true").spawn().unwrap();
+        let end = Instant::now() + Duration::from_secs(10);
+        while !a_child_ended() {
+            assert!(Instant::now() < end);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(child.wait().unwrap().success());
     }
 
     #[test]
