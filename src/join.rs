@@ -714,6 +714,12 @@ mod tests {
             assert_eq!(code(&holder, "GET", path, Value::Null), 403, "{path}");
         }
         assert_eq!(code(&holder, "POST", "/api/v1/nodes", json!({"metadata": {"name": "n1"}})), 403);
+        // Nor a server let into the control plane, which is given the keys the servers share.
+        let no_server = |api: &Api| {
+            assert_eq!(code(api, "POST", "/raft/v1/members", json!({"addr": "127.0.0.1:1"})), 403);
+            assert_eq!(code(api, "DELETE", "/raft/v1/members/1", Value::Null), 403);
+        };
+        no_server(&holder);
         let ask_for = |cn: &str, orgs: &[&str], signer: &str, usage: &str| {
             let request = util::b64(pki::certificate_request(cn, orgs, &pki::private_key().unwrap()).unwrap().as_bytes());
             json!({"metadata": {"generateName": "x-"}, "spec": {"request": request, "signerName": signer, "usages": [usage]}})
@@ -747,6 +753,7 @@ mod tests {
         for path in ["/api/v1/secrets", "/api/v1/namespaces/kube-system/secrets/bootstrap-token-abcdef", "/api/v1/pods"] {
             assert_eq!(code(&n1, "GET", path, Value::Null), 403, "{path}");
         }
+        no_server(&n1);
         // It renews by itself, for another key each time.
         let before = std::fs::read_to_string(Identity::file(&d1)).unwrap();
         one.ask(&n1).unwrap();

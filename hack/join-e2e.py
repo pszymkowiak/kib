@@ -276,14 +276,16 @@ def main():
         ("403", "a Deployment", "POST", "/apis/apps/v1/namespaces/app/deployments", {"metadata": {"name": "x"}}),
         ("403", "a namespace deleted", "DELETE", "/api/v1/namespaces/app", None),
         ("403", "a join key made", "POST", "/api/v1/namespaces/kube-system/secrets", {"metadata": {"name": "bootstrap-token-aaaaaa"}, "type": "bootstrap.kubernetes.io/token"}),
-        ("403", "the Raft members changed", "POST", "/raft/v1/members", {}),
+        ("403", "a server let into the control plane, with the keys they share", "POST", "/raft/v1/members", {"addr": "127.0.0.1:1"}),
+        ("403", "a server taken out of it", "DELETE", "/raft/v1/members/1", None),
     ]
     for want, what, method, path, body in cases:
         got = as_node(method, path, body)
         check(got == want, f"the node's certificate, {what}: {got}" + ("" if got == want else f", not {want}"))
     bearer = f"-H 'Authorization: Bearer {key}'"
     got = [as_node("GET", p, who=bearer) for p in ("/apis/certificates.k8s.io/v1/certificatesigningrequests", "/api/v1/secrets", "/api/v1/nodes", "/api/v1/pods", "/apis/apps/v1/deployments")]
-    check(got == ["200", "403", "403", "403", "403"], f"the join key itself reads the requests, and no Secret, Node, pod or Deployment: {' '.join(got)}")
+    got.append(as_node("POST", "/raft/v1/members", {"addr": "127.0.0.1:1"}, who=bearer))
+    check(got == ["200"] + ["403"] * 5, f"the join key itself reads the requests, and no Secret, Node, pod or Deployment, and lets no server in: {' '.join(got)}")
 
     # 4. Those who may not come in. Each a second node agent, run for a while beside the machine's own.
     def tries(name, key, seconds=6):

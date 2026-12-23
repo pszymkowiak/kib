@@ -518,7 +518,7 @@ mod tests {
             ("GET", "/apis/storage.k8s.io/v1/volumeattachments/a2"), ("PUT", "/apis/storage.k8s.io/v1/csinodes/n2"), ("PATCH", "/apis/coordination.k8s.io/v1/namespaces/kube-node-lease/leases/n2"),
             ("PATCH", "/apis/coordination.k8s.io/v1/namespaces/kube-system/leases/n1"),
             ("POST", "/apis/apps/v1/namespaces/app/deployments"), ("GET", "/apis/apps/v1/deployments"), ("POST", "/apis/rbac.authorization.k8s.io/v1/clusterrolebindings"), ("GET", "/api/v1/namespaces"),
-            ("PUT", "/apis/certificates.k8s.io/v1/certificatesigningrequests/x/approval"), ("POST", "/raft/v1/members"), ("GET", "/metrics"),
+            ("PUT", "/apis/certificates.k8s.io/v1/certificatesigningrequests/x/approval"), ("POST", "/raft/v1/members"), ("DELETE", "/raft/v1/members/1"), ("GET", "/metrics"),
         ] {
             assert!(!may(method, path), "{method} {path} allowed");
         }

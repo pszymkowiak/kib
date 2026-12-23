@@ -83,6 +83,12 @@ Where kib differs from Kubernetes:
   use a taint;
 - ResourceClaims and ResourceSlices are not open to nodes: kib's agent does not use them.
 
+A server of the control plane holds the administrator's token and the cluster's keys, the CA's
+among them. So neither a join key nor a node's certificate lets a machine become one: both are
+refused (403) `/raft/v1/members`. A node that joined with a key is promoted with the token given to
+it by whoever does it: `sudo cat /etc/kib/token | ssh NODE sudo kib promote --token-file -`, from a
+server ([ha.md](ha.md)).
+
 A node may not give itself a role, so `--labels node-role.kubernetes.io/worker=` is left out with a
 warning: `kubectl label node <name> node-role.kubernetes.io/worker=` does it. The same goes for
 `node-role.kubernetes.io/control-plane-candidate`, which lets a node be promoted to the control plane
