@@ -37,7 +37,8 @@ Against a running cluster:
   install.sh: one joins with the key the server's install printed, runs pods with Secrets,
   ConfigMaps, a volume and service account tokens, serves logs, exec and metrics; its certificate
   and the key are refused (403) everything that is not that node's; a second machine under its
-  name, an expired and a revoked key are refused; a node moves from the administrator's token to
+  name, an expired and a revoked key are refused; with a cloud group's key, a machine takes the name
+  of a node that is lost, and not of one that lives; a node moves from the administrator's token to
   a key with its containers kept. 25 seconds; with `RENEW=1`, a certificate good for ten minutes
   is renewed before its end. `hack/cluster.sh`'s nodes join with a key too, so the conformance
   suite and the Helm charts run on nodes held to what a node may do.

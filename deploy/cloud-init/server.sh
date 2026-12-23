@@ -179,7 +179,7 @@ ConditionPathExists=/etc/kib/join-key
 
 [Service]
 Type=oneshot
-ExecStart=/bin/sh -c 'exec /usr/local/bin/kib token create "$$(cat /etc/kib/join-key)" --ttl 0 --description "the cloud recipe" > /dev/null'
+ExecStart=/bin/sh -c 'exec /usr/local/bin/kib token create "$$(cat /etc/kib/join-key)" --ttl 0 --replace-lost --description "the cloud recipe" > /dev/null'
 ExecStartPost=/bin/rm -f /etc/kib/join-key
 Restart=on-failure
 RestartSec=5

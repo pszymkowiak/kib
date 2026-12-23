@@ -18,7 +18,7 @@ On a server, as root (it reads `/etc/kib/kib.toon` for the address and the admin
 ```sh
 sudo kib token create                       # prints a key, good for 24 hours
 sudo kib token create --ttl 7d --description "rack 4"
-sudo kib token create --ttl 0               # one that does not expire (an autoscaling group's)
+sudo kib token create --ttl 0 --replace-lost  # an autoscaling group's: it does not expire (below)
 sudo kib token create --print-join-command  # the whole line to run on the machine
 sudo kib token list
 sudo kib token revoke abcdef                # by its first six characters, its id
@@ -53,6 +53,15 @@ request with the key of the serving certificate the Node was registered with
 (`/var/lib/kib/serving.key`). So a machine that lost `node.pem` but not its directory joins again
 with a key, and one reinstalled under the same name has to wait for `kubectl delete node <name>`.
 The refusal is in both logs, and in `kubectl describe csr`.
+
+**In a cloud's group, machines take each other's names**: a repaired one keeps its name, and AWS names
+them after addresses, which it gives again. A name there is one machine's at a time, by the cloud's
+doing, and nobody is around to delete the Node of one that died without a word. So the group's key is
+made with `--replace-lost`: once nothing has been heard of a node for 5 minutes, which is when its
+pods are given up too, a machine that asks for its name with such a key has it. The old Node is
+deleted, and the machine registers as a new one. Until then it is refused as any other, and asks
+again every minute. Do not use such a key for machines you name yourself: one of them switched off
+for a while would lose its name to a second one called the same.
 
 The server needs the CA's key to sign with (`cluster-signing-cert-file` and
 `cluster-signing-key-file`): install.sh with `KIB_TLS=self-signed` and the cloud recipes write
@@ -126,11 +135,16 @@ its log what that token is. To take it away, once servers and nodes run 0.5.68 o
   for good, stop it, or change the CA.
 - **Who holds a join key can add a node**, on which the scheduler puts pods, with their Secrets.
   Keep keys short-lived where machines are added by hand. In an autoscaling group the key does not
-  expire and any machine of the group can read it.
+  expire (a group may be empty for weeks before its first machine) and any machine of the group can
+  read it.
 - **With the same key, a machine may take the name of a node that was deleted**: a name is kept only
   while its Node, or the request that gave it out (an hour), is there.
 - The servers' own agents (`kib serve`, or install.sh's `serve` role) use the administrator's token:
-  that machine holds the cluster's state and its CA anyway.
+  that machine holds the cluster's state and its CA anyway. Where servers run applications too
+  (`server_runs_pods` in the cloud recipes, or a cluster of one machine), these run beside that token
+  and those keys: a pod that breaks out of its container there has the cluster.
+- **A node lost with the pods' network its cloud gave it** (`--pod-cidr`, Google Cloud's alias ranges)
+  keeps it: a machine of another name given the same range is refused until that Node is deleted.
 - `--nodes N` (many simulated nodes in one agent) and a plain `http://` server need the token, or
   nothing: a certificate is one node's, and is shown over TLS.
 - A node older than 0.5.51 gets no `kubectl logs` or `exec` through a server that has a CA: such

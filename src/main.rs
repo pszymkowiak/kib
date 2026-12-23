@@ -215,6 +215,8 @@ kib token create [KEY]  a join key, printed: a machine joins with it as a node (
                       --token-file and --ca-file (docs/join-keys.md)
   --ttl D             how long it is good for: 30m, 24h (default), 7d, or 0 for ever
   --description TEXT  what it is for, shown by list
+  --replace-lost      for a cloud's group, whose machines take each other's names: a machine
+                      may have that of a node not heard of for 5 minutes, whose Node is deleted
   --print-join-command  prints the command that joins a machine with it instead
 kib token list        the join keys there are, without their secrets
 kib token revoke ID...  takes join keys back (the nodes that joined stay)

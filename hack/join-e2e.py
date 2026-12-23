@@ -9,6 +9,7 @@ as init, kib put there by install.sh itself (its downloads answered from a local
   3. that machine's certificate reads its pods' Secrets, and is refused (403) the other's, another
      Node's status and what an administrator does; the key itself is refused all but asking;
   4. a second machine that says it is the first one, an expired key and a revoked key are refused;
+     with a cloud group's key, a machine takes the name of a node that is lost, not of one that lives;
   5. the third machine moves from the token to a join key, its pods' containers the same;
   6. with RENEW=1 (about ten minutes): the node renews its certificate before it expires.
 
@@ -288,8 +289,8 @@ def main():
     check(got == ["200"] + ["403"] * 5, f"the join key itself reads the requests, and no Secret, Node, pod or Deployment, and lets no server in: {' '.join(got)}")
 
     # 4. Those who may not come in. Each a second node agent, run for a while beside the machine's own.
-    def tries(name, key, seconds=6):
-        d = f"/tmp/{name}-{key[:6]}"
+    def tries(name, key, seconds=6, machine=""):
+        d = f"/tmp/{name}-{key[:6]}{machine}"
         return on(TOKENED, f"mkdir -p {d} && echo {key} > {d}/key && KIB_AUTO_UPDATE=0 DO_NOT_TRACK=1 timeout {seconds} kib node --server {server} --ca-file /etc/kib/ca.pem --join-key-file {d}/key --name {name} --dir {d} --port 10299 --simulate 2>&1; ls {d}", ok=False)
     def token(*a): return on(SERVER, "kib token " + " ".join(a) + " 2>&1", ok=False)
     short = on(SERVER, "kib token create --ttl 1s 2> /dev/null").strip()
@@ -303,6 +304,19 @@ def main():
     check("join key is refused" in expired and "node.pem" not in expired, "an expired key is refused")
     check("join key is refused" in revoked and "node.pem" not in revoked, "a revoked key is refused")
     check(ready() == 3 and len(k("get", "nodes", "--no-headers").splitlines()) == 3, "the cluster has its three nodes, all Ready")
+    # A cloud's group: a machine is made anew under the name of one that died.
+    group = on(SERVER, "kib token create --ttl 0 --replace-lost --description a-group 2> /dev/null").strip()
+    check(re.search(rf"^{group[:6]} +never +a-group \(replaces lost nodes\)$", token("list"), re.M), "a group's key does not expire, and the list says what else it does")
+    uid = lambda: k("get", "node", "vm", "-o", "jsonpath={.metadata.uid}", ok=False)
+    check("node.pem" in tries("vm", group, 4), "a machine of the group joins")
+    first = uid()
+    check("once nothing has been heard of it for 300 s" in tries("vm", group, 4, "-again") and uid() == first, "another under its name is refused while the first was there a moment ago")
+    long_ago = time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(time.time() - 600))
+    k("patch", "node", "vm", "--subresource=status", "-p", json.dumps({"status": {"conditions": [{"type": "Ready", "status": "Unknown", "lastTransitionTime": long_ago + "Z"}]}}))
+    k("patch", "lease", "-n", "kube-node-lease", "vm", "--type=merge", "-p", json.dumps({"spec": {"renewTime": long_ago + ".000000Z"}}))
+    check("is in the cluster already" in tries("vm", key, 4, "-by-hand") and uid() == first, "the first one lost for ten minutes: refused with another key")
+    check("node.pem" in tries("vm", group, 6, "-new") and uid() not in ("", first), "and let in with the group's, as a new Node")
+    k("delete", "node", "vm")
 
     # 5. From the administrator's token to a join key, while a pod runs.
     def container(): return k("get", "pod", "-n", "app", "other", "-o", "jsonpath={.metadata.uid} {.status.containerStatuses[0].containerID} {.status.containerStatuses[0].restartCount}")

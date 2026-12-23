@@ -23,6 +23,12 @@ pub const SIGNER: &str = "kubernetes.io/kube-apiserver-client-kubelet";
 /// On a request: the certificate of the node's server and its signature of the request, which
 /// prove that the machine is the one a Node of that name already names.
 const PROOF: &str = "kib.io/serving-proof";
+/// On a key whose machines take each other's place under the same name, as those of a cloud's
+/// group do (`kib token create --replace-lost`): this group besides `GROUP`. Such a machine may
+/// have the name of a node that has not been heard of for `LOST` seconds, which is when its pods
+/// are given up too.
+const REPLACES: &str = "system:bootstrappers:kib:replaces-lost";
+const LOST: i64 = 300;
 /// The longest a node's certificate lasts, and what a node asks for: a year, as kubeadm's.
 pub const YEAR: i64 = 365 * 86400;
 
@@ -135,7 +141,7 @@ fn verdict(g: &Inner, k: &str, csr: &Value) -> Option<Result<(), String>> {
     if !may("nodeclient") {
         return None;
     }
-    match free(g, k, &name, csr) {
+    match free(g, k, &name, csr, util::unix()) {
         Err(_) if !user["groups"].as_array().into_iter().flatten().any(|x| x == GROUP) => None,
         answer => Some(answer),
     }
@@ -144,24 +150,47 @@ fn verdict(g: &Inner, k: &str, csr: &Value) -> Option<Result<(), String>> {
 /// Whether the machine that made this request may be the node `name`: nobody is, or it is that
 /// node already (it holds the key of the server certificate its Node names). A key that joins
 /// must not take the place of a node, whose pods' Secrets it would then read.
-fn free(g: &Inner, k: &str, name: &str, csr: &Value) -> Result<(), String> {
+fn free(g: &Inner, k: &str, name: &str, csr: &Value, now: i64) -> Result<(), String> {
     if let Some(node) = g.value(&key("nodes", "", name)) {
         let wants = s(&node["metadata"]["annotations"][crate::pki::SERVING_ANNOTATION]).to_string();
         if proven(csr, &wants) {
             return Ok(());
+        }
+        if replaces(csr) {
+            return Err(format!("a node named {name} is in the cluster already, and this machine is not it (its serving certificate is another): \
+                it takes that one's place once nothing has been heard of it for {LOST} s, or once its Node is deleted (kubectl delete node {name})"));
         }
         return Err(format!("a node named {name} is in the cluster already, and this machine is not it (its serving certificate is another): \
             if it takes that one's place, delete the Node first (kubectl delete node {name}); if not, give it another name (--name)"));
     }
     let key_of = |c: &Value| public_key(&c["spec"]);
     let mine = key_of(csr);
+    // One that asked and never came: no longer waited for by the machine in its place.
+    let waited = |c: &Value| !replaces(csr) || now - util::epoch(s(&c["metadata"]["creationTimestamp"])) < LOST;
     let other = g.list("certificatesigningrequests/").filter(|(ok, o)| &***ok != k && o.raw.contains(SIGNER)).map(|(_, o)| o.value())
-        .find(|c| has(c, "Approved") && !has(c, "Denied") && node_of(&c["spec"]).is_ok_and(|n| n == name) && key_of(c) != mine);
+        .find(|c| has(c, "Approved") && !has(c, "Denied") && waited(c) && node_of(&c["spec"]).is_ok_and(|n| n == name) && key_of(c) != mine);
     match other {
         Some(c) => Err(format!("another machine asked for the name {name} first (certificatesigningrequest {0}), and is not registered yet: \
             give this one another name (--name); if it is the same machine, set up anew, delete that request first (kubectl delete csr {0})", s(&c["metadata"]["name"]))),
         None => Ok(()),
     }
+}
+
+/// Whether a request was made with a key that replaces lost nodes. Its groups are the server's
+/// word, not the machine's.
+fn replaces(csr: &Value) -> bool {
+    csr["spec"]["groups"].as_array().into_iter().flatten().any(|x| x == REPLACES)
+}
+
+/// Whether nothing has been heard of a node for `LOST` seconds: it is not Ready, and neither that
+/// nor its Lease has changed since.
+fn lost(g: &Inner, node: &Value, now: i64) -> bool {
+    let ready = node["status"]["conditions"].as_array().into_iter().flatten().find(|c| c["type"] == "Ready");
+    let lease = g.value(&key("leases", "kube-node-lease", s(&node["metadata"]["name"])));
+    // A Node that never said since when it is as it is: since it was made.
+    let changed = ready.map(|c| &c["lastTransitionTime"]).filter(|t| t.is_string()).unwrap_or(&node["metadata"]["creationTimestamp"]);
+    let last = util::epoch(s(changed)).max(lease.map_or(0, |l| util::epoch(s(&l["spec"]["renewTime"]))));
+    ready.is_none_or(|c| c["status"] != "True") && now - last >= LOST
 }
 
 /// The public key a request is for (SubjectPublicKeyInfo, DER).
@@ -196,6 +225,16 @@ pub fn approve(st: &Arc<Store>, k: &str, csr: &Value) {
         let Some(mut c) = g.value(&k) else { return };
         let Some(answer) = verdict(g, &k, &c) else { return };
         let (name, by) = (s(&c["metadata"]["name"]).to_string(), s(&c["spec"]["username"]).to_string());
+        if answer.is_err() && replaces(&c) {
+            let node = node_of(&c["spec"]).unwrap_or_default();
+            let nk = key("nodes", "", &node);
+            if g.value(&nk).is_some_and(|n| lost(g, &n, util::unix())) {
+                // Answered once the Node is gone, with all that goes with it: `forget`.
+                warn!("node {node}: not heard of for {LOST} s, and a machine joins in its place (certificatesigningrequest {name}, asked by {by}): the Node is deleted");
+                g.del(&nk);
+                return;
+            }
+        }
         let (condition, reason, message) = match answer {
             Ok(()) => {
                 info!("certificatesigningrequest {name}: a node's, asked by {by}: approved");
@@ -211,16 +250,22 @@ pub fn approve(st: &Arc<Store>, k: &str, csr: &Value) {
     });
 }
 
-/// A Node deleted: the requests that gave its name out go too, so that another machine may have it.
+/// A Node deleted: the requests that gave its name out, or were refused it, go too, so that another
+/// machine may have it; one still waiting for an answer has it now.
 pub fn forget(st: &Arc<Store>, node: &str) {
     let node = node.to_string();
-    st.write_async(move |g| {
-        let gone: Vec<String> = g.list("certificatesigningrequests/").filter(|(_, o)| o.raw.contains(SIGNER))
-            .filter(|(_, o)| node_of(&o.value()["spec"]).is_ok_and(|n| n == node)).map(|(k, _)| k.to_string()).collect();
-        for k in gone {
+    let waiting = st.write_async(move |g| {
+        let its: Vec<(String, Value)> = g.list("certificatesigningrequests/").filter(|(_, o)| o.raw.contains(SIGNER)).map(|(k, o)| (k.to_string(), o.value()))
+            .filter(|(_, c)| node_of(&c["spec"]).is_ok_and(|n| n == node)).collect();
+        let (answered, waiting): (Vec<_>, Vec<_>) = its.into_iter().partition(|(_, c)| c["status"]["conditions"].as_array().is_some_and(|c| !c.is_empty()));
+        for (k, _) in answered {
             g.del(&k);
         }
+        waiting
     });
+    for (k, c) in waiting {
+        approve(st, &k, &c);
+    }
 }
 
 /// What time removes: the join keys past their expiration (kube-controller-manager's token
@@ -263,7 +308,7 @@ pub fn cli(api: &Api, args: &[String], join: &dyn Fn(&str) -> Result<String, Str
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.strip_prefix("--") {
-            Some("print-join-command") => {}
+            Some("print-join-command" | "replace-lost") => {}
             Some(_) => drop(it.next()),
             None => words.push(a.as_str()),
         }
@@ -279,7 +324,10 @@ pub fn cli(api: &Api, args: &[String], join: &dyn Fn(&str) -> Result<String, Str
             let ttl = given("--ttl").unwrap_or_else(|| "24h".into());
             let secs = seconds(&ttl).ok_or_else(|| format!("--ttl {ttl}: 30m, 24h, 7d, or 0 for a key that does not expire"))?;
             let expires = (secs > 0).then(|| util::unix() + secs);
-            let o = secret(id, secret_part, expires, &given("--description").unwrap_or_default());
+            let mut o = secret(id, secret_part, expires, &given("--description").unwrap_or_default());
+            if args.iter().any(|a| a == "--replace-lost") {
+                o["data"]["auth-extra-groups"] = json!(util::b64(REPLACES.as_bytes()));
+            }
             let path = format!("{base}/{NAMED}{id}");
             match c.json("POST", base, Some(&o)) {
                 Ok(_) => {}
@@ -310,7 +358,8 @@ pub fn cli(api: &Api, args: &[String], join: &dyn Fn(&str) -> Result<String, Str
                     (_, true) => "expired".to_string(),
                     _ => data(v, "expiration"),
                 };
-                println!("{:<8} {until:<22} {}", data(v, "token-id"), data(v, "description"));
+                let replaces = if data(v, "auth-extra-groups").split(',').any(|x| x.trim() == REPLACES) { " (replaces lost nodes)" } else { "" };
+                println!("{:<8} {until:<22} {}{replaces}", data(v, "token-id"), data(v, "description"));
             }
         }
         ["revoke" | "delete", ids @ ..] if !ids.is_empty() => {
@@ -324,7 +373,7 @@ pub fn cli(api: &Api, args: &[String], join: &dyn Fn(&str) -> Result<String, Str
                 }
             }
         }
-        _ => return Err("kib token create [KEY] [--ttl 24h] [--description TEXT] [--print-join-command] | list | revoke ID...".into()),
+        _ => return Err("kib token create [KEY] [--ttl 24h] [--description TEXT] [--replace-lost] [--print-join-command] | list | revoke ID...".into()),
     }
     Ok(())
 }
@@ -498,7 +547,7 @@ mod node {
                 let file = self.key_file.as_ref().map_or(String::new(), |f| format!(", in {}", f.display()));
                 error!("node {}: cannot join {}{file}: {why}; again in {wait} s", self.name, self.bare.origin());
                 std::thread::sleep(Duration::from_secs(wait));
-                wait = (wait * 2).min(300);
+                wait = (wait * 2).min(60);
             }
         }
 
@@ -759,6 +808,9 @@ mod tests {
         one.ask(&n1).unwrap();
         assert_ne!(before, std::fs::read_to_string(Identity::file(&d1)).unwrap());
         assert_eq!(code(&n1, "GET", "/api/v1/nodes/n1", Value::Null), 200);
+        // So does all it asks the servers one by one, and their list.
+        assert_eq!(n1.ask_each("/api/v1/nodes/n1")[0].1.as_ref().map(|v| s(&v["metadata"]["name"])), Some("n1"));
+        assert_eq!(code(&n1, "GET", "/raft/v1/status", Value::Null), 200);
 
         // Another machine that says it is n1 is not; the same one, its certificate lost, is.
         let (d2, _) = machine(&dir, "machine-2");
@@ -780,6 +832,45 @@ mod tests {
         std::fs::remove_file(d1.join("node.pem")).unwrap();
         let why = one.ask(&holding(&one)).unwrap_err();
         assert!(why.contains("another machine asked for the name n1 first"), "{why}");
+
+        // A machine of a cloud's group in the place of another, under its name: once that one has
+        // not been heard of for a while, and with the group's key only.
+        kib_token("create groupk.0123456789abcdef --ttl 0 --replace-lost --description a-group").unwrap();
+        let with = |i: &Identity, key: &str| Api { token: Some(key.into()), ..i.bare.clone() };
+        let (d4, _) = machine(&dir, "machine-4");
+        let four = identity(&d4, "n4");
+        let was = |ready: &str, since: i64, renewed: i64| {
+            let ago = |t: i64| util::stamp(util::unix() - t);
+            st.write(|g| {
+                g.put("nodes//n4", json!({"apiVersion": "v1", "kind": "Node", "metadata": {"name": "n4", "uid": "the-first", "creationTimestamp": ago(60), "annotations": {pki::SERVING_ANNOTATION: "another"}},
+                    "status": {"conditions": [{"type": "Ready", "status": ready, "lastTransitionTime": ago(since)}]}}));
+                g.put("leases/kube-node-lease/n4", json!({"apiVersion": "coordination.k8s.io/v1", "kind": "Lease", "metadata": {"name": "n4", "namespace": "kube-node-lease"}, "spec": {"renewTime": ago(renewed)}}));
+            }).unwrap();
+        };
+        for (what, key, ready, since, renewed) in [("a node that lives", "groupk", "True", 8000, 2), ("one that lives, its server just back", "groupk", "True", 8000, 8000), ("one lost a moment ago", "groupk", "Unknown", 200, 240),
+            ("one not Ready that still says so", "groupk", "False", 8000, 2), ("one lost, with a key of another kind", "abcdef", "Unknown", 8000, 8000)] {
+            was(ready, since, renewed);
+            let why = four.ask(&with(&four, &format!("{key}.0123456789abcdef"))).unwrap_err();
+            assert!(why.contains("a node named n4 is in the cluster already"), "{what}: {why}");
+            assert_eq!(st.get("nodes//n4").unwrap().value()["metadata"]["uid"], "the-first", "{what}");
+        }
+        was("Unknown", 301, 341);
+        four.ask(&with(&four, "groupk.0123456789abcdef")).unwrap();
+        assert!(st.get("nodes//n4").is_none(), "the lost node's Node stays");
+        // Nor does it wait for one that was let in and never came.
+        let (d5, _) = machine(&dir, "machine-5");
+        let five = identity(&d5, "n4");
+        let why = five.ask(&with(&five, "groupk.0123456789abcdef")).unwrap_err();
+        assert!(why.contains("another machine asked for the name n4 first"), "{why}");
+        st.write(|g| {
+            let all: Vec<(String, Value)> = g.list("certificatesigningrequests/").map(|(k, o)| (k.to_string(), o.value())).collect();
+            for (k, mut c) in all {
+                c["metadata"]["creationTimestamp"] = json!(util::stamp(util::unix() - LOST));
+                g.put(&k, c);
+            }
+        }).unwrap();
+        assert!(five.ask(&with(&five, "abcdef.0123456789abcdef")).unwrap_err().contains("asked for the name n4 first"));
+        five.ask(&with(&five, "groupk.0123456789abcdef")).unwrap();
 
         // Revoked, the key lets nobody in; the node that joined stays.
         kib_token("list").unwrap();

@@ -251,6 +251,11 @@ kib does not notice a VM is gone by itself. **On Azure it does not**: see below.
   kib's controllers as Kubernetes' are: NotReady and tainted `unreachable` after 40 s, its
   pods evicted after 5 minutes. Its Node object stays: delete it with
   `kubectl delete node NAME` (kib's pod garbage collector then removes what was left on it).
+  On Azure `kib-azure-nodes` does it, below.
+- **A new VM under the name of a lost one** (a repaired VM of a Google Cloud group keeps its name;
+  AWS names instances after addresses, which it gives again) is let in once nothing has been heard of
+  that node for 5 minutes, or as soon as its Node is deleted: the group's join key replaces lost nodes
+  ([join-keys.md](../docs/join-keys.md)). Until then it is refused, and asks again every minute.
 - **On Azure, a VM of the scale set goes at once.** The termination notification is asked for,
   and `kib-azure-events` drains on it, but in the tests of 2026-12-23 no Terminate event came:
   not on a change of capacity, nor on the deletion of a chosen instance, nor from the rule on
@@ -270,13 +275,16 @@ kib does not notice a VM is gone by itself. **On Azure it does not**: see below.
   addresses in `api_allowed_cidrs`. Even then it takes TLS (the cluster's own CA) and a
   credential: kib refuses to listen beyond loopback without both.
 - **One bearer token** has full rights (kib's `--token-file`): kubectl uses it, and the servers
-  hold it. No node does.
+  hold it. No node of the group does. With `server_runs_pods`, applications run on the server beside
+  it and the CA's key: a pod that breaks out of its container there has the cluster, whatever the
+  join keys. Run only what you trust so, or keep servers and applications apart (the default).
 - **Nodes join with a join key** (`docs/join-keys.md`), which only lets a machine become a node.
   Each node then has its own certificate, limited as Kubernetes' Node authorizer does: a node
   broken into gives the pods it runs and their Secrets, not the other nodes' nor the cluster.
   It can still read the join key in the secret store, so add a node, on which pods would be put:
-  the group's identity is what lets a machine in. To change the key: `kib token create` with
-  `--ttl 0` on a server, its value in place of the secret `join-key`, `kib token revoke` the old one.
+  the group's identity is what lets a machine in. The key does not expire, as a group may be empty
+  for weeks before its first VM. To change it: `kib token create --ttl 0 --replace-lost` on a
+  server, its value in place of the secret `join-key`, `kib token revoke` the old one.
 - **Secrets are made on the VM** and never pass through Terraform or Pulumi: their state
   holds only the empty secret containers. The CA's key and the service-account key are
   readable by the servers' identity only, and so is the administrator's token; nodes can read

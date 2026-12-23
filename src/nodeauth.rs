@@ -254,7 +254,7 @@ fn pod_range(g: &Inner, node: &str, spec: &Value) -> Result<(), String> {
         return Err(format!("node \"{node}\" can only have pods in the cluster's network, {whole} (kib server --pod-network), not {}", all.join(", ")));
     }
     let other = g.list("nodes/").map(|(_, o)| o.value()).find(|n| n["metadata"]["name"] != node && range(s(&n["spec"]["podCIDR"])).is_some_and(|(a, b)| a <= to && from <= b));
-    other.map_or(Ok(()), |n| Err(format!("the pods' network {cidr} is that of node \"{}\"", s(&n["metadata"]["name"]))))
+    other.map_or(Ok(()), |n| Err(format!("the pods' network {cidr} is that of node \"{0}\": if its machine is gone, delete it (kubectl delete node {0})", s(&n["metadata"]["name"]))))
 }
 
 /// An object a node makes, before anything is filled in: its own Node, Lease and CSINode, a
