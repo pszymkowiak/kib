@@ -179,7 +179,7 @@ pub fn until_next(now: i64, minute: u32) -> i64 {
     if at > now { at - now } else { at + 86400 - now }
 }
 
-fn write_atomic(path: &Path, data: &[u8], mode: u32) -> std::io::Result<()> {
+pub fn write_atomic(path: &Path, data: &[u8], mode: u32) -> std::io::Result<()> {
     use std::os::unix::fs::OpenOptionsExt;
     if let Some(d) = path.parent() {
         std::fs::create_dir_all(d)?;
@@ -537,7 +537,7 @@ pub fn replace_program(text: &str, old: &str, new: &str) -> Option<String> {
     found.then_some(out)
 }
 
-fn systemctl(args: &[&str]) -> Result<String, String> {
+pub fn systemctl(args: &[&str]) -> Result<String, String> {
     let out = std::process::Command::new("systemctl").args(args).output().map_err(|e| format!("systemctl: {e}"))?;
     if !out.status.success() {
         return Err(format!("systemctl {}: {}", args.join(" "), String::from_utf8_lossy(&out.stderr).trim()));

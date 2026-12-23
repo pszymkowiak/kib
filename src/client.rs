@@ -5,15 +5,17 @@
 use serde_json::Value;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, RwLock};
 use std::time::Duration;
 
 pub trait Stream: Read + Write + Send {}
 impl<T: Read + Write + Send> Stream for T {}
 
-/// The servers of a replicated control plane a client may use (`--server a,b,c`), and which
-/// answered last.
-static SERVERS: OnceLock<Vec<Url>> = OnceLock::new();
+/// The servers of a replicated control plane a client may use (`--server a,b,c`, and those it
+/// learnt of since), and which answered last.
+static SERVERS: RwLock<Vec<Url>> = RwLock::new(Vec::new());
+/// Those it was given.
+static GIVEN: OnceLock<Vec<Url>> = OnceLock::new();
 static CURRENT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// `--server a,b,c`: the first is the client's base; the others are where it goes when one
@@ -21,8 +23,39 @@ static CURRENT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize:
 pub fn set_servers(list: &str) -> io::Result<Url> {
     let urls: Vec<Url> = list.split(',').filter(|x| !x.trim().is_empty()).map(|x| Url::parse(x.trim())).collect::<io::Result<_>>()?;
     let first = urls.first().cloned().ok_or_else(|| io::Error::other("no server"))?;
-    let _ = SERVERS.set(urls);
+    let _ = GIVEN.set(urls.clone());
+    *SERVERS.write().unwrap_or_else(|e| e.into_inner()) = urls;
     Ok(first)
+}
+
+/// The servers a control plane has now (host:port), known besides those given (`base`, or
+/// `--server a,b,c`), in place of those learnt before. Whether that changed anything.
+pub fn learn_servers(base: &Url, found: &[String]) -> bool {
+    let given = GIVEN.get().cloned().unwrap_or_else(|| vec![base.clone()]);
+    let mut list = SERVERS.write().unwrap_or_else(|e| e.into_inner());
+    let new = with_found(given, found);
+    let same = |a: &Url, b: &Url| a.host == b.host && a.port == b.port;
+    if new.len() == list.len().max(1) && list.iter().zip(&new).all(|(a, b)| same(a, b)) {
+        return false;
+    }
+    // The one in use stays the one in use, wherever it is in the new list.
+    let at = list.get(CURRENT.load(std::sync::atomic::Ordering::Relaxed)).and_then(|u| new.iter().position(|n| same(n, u))).unwrap_or(0);
+    CURRENT.store(at, std::sync::atomic::Ordering::Relaxed);
+    *list = new;
+    true
+}
+
+/// The servers given, then those found (host:port, reached as the first one is), each once.
+fn with_found(given: Vec<Url>, found: &[String]) -> Vec<Url> {
+    let tls = given.first().is_some_and(|u| u.tls);
+    let mut all = given;
+    for f in found {
+        let Ok(u) = Url::parse(&format!("{}://{f}", if tls { "https" } else { "http" })) else { continue };
+        if !all.iter().any(|a| a.host == u.host && a.port == u.port) {
+            all.push(u);
+        }
+    }
+    all
 }
 
 /// `https://host:port/path` taken apart.
@@ -468,8 +501,9 @@ impl Api {
     fn open(&self, path: &str) -> io::Result<(Url, Box<dyn Stream>)> {
         // Several servers of one control plane (`--server a,b,c`): the one that answered last
         // first, then the others in turn.
-        if let Some(list) = SERVERS.get().filter(|l| l.len() > 1 && l.iter().any(|u| u.host == self.base.host && u.port == self.base.port)) {
-            let first = CURRENT.load(std::sync::atomic::Ordering::Relaxed);
+        let list = SERVERS.read().unwrap_or_else(|e| e.into_inner()).clone();
+        if list.len() > 1 && list.iter().any(|u| u.host == self.base.host && u.port == self.base.port) {
+            let first = CURRENT.load(std::sync::atomic::Ordering::Relaxed).min(list.len() - 1);
             let mut last = None;
             for i in 0..list.len() {
                 let at = (first + i) % list.len();
@@ -628,6 +662,14 @@ pub fn q(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn servers_found_follow_those_given_each_once() {
+        let given = vec![Url::parse("https://127.0.0.1:6443").unwrap(), Url::parse("https://10.0.0.1:6443").unwrap()];
+        let all = with_found(given, &["10.0.0.1:6443".into(), "10.0.0.2:6443".into(), "[fd00::3]:6443".into(), "10.0.0.2:6443".into(), "no port?:x".into()]);
+        let origins: Vec<String> = all.iter().map(Url::origin).collect();
+        assert_eq!(origins, ["https://127.0.0.1:6443", "https://10.0.0.1:6443", "https://10.0.0.2:6443", "https://[fd00::3]:6443"]);
+    }
 
     #[test]
     fn urls() {
