@@ -43,7 +43,7 @@ locals {
   raft_peers  = var.servers > 1 ? join(",", [for i, ip in local.server_ips : "${i + 1}=${ip}:6443"]) : ""
   asg_name    = "${var.name}-nodes"
   hook_name   = "${var.name}-drain"
-  secrets     = ["ca-crt", "token", "ca-key", "sa-key"]
+  secrets     = ["ca-crt", "token", "ca-key", "sa-key", "join-key"]
   common = {
     KIB_CLOUD         = "aws"
     KIB_CLUSTER       = var.name
@@ -171,8 +171,8 @@ resource "aws_secretsmanager_secret" "kib" {
   tags                    = local.tags
 }
 
-# Identities: servers read and write the four secrets; nodes read the CA certificate and
-# the token only. Both turn off their own source/destination check (pod traffic).
+# Identities: servers read and write the secrets; nodes read the CA certificate and the
+# join key only. Both turn off their own source/destination check (pod traffic).
 data "aws_iam_policy_document" "assume_ec2" {
   statement {
     actions = ["sts:AssumeRole"]
@@ -202,7 +202,7 @@ data "aws_iam_policy_document" "server" {
 data "aws_iam_policy_document" "node" {
   statement {
     actions   = ["secretsmanager:GetSecretValue"]
-    resources = [aws_secretsmanager_secret.kib["ca-crt"].arn, aws_secretsmanager_secret.kib["token"].arn]
+    resources = [aws_secretsmanager_secret.kib["ca-crt"].arn, aws_secretsmanager_secret.kib["join-key"].arn]
   }
   statement {
     actions   = ["ec2:ModifyInstanceAttribute"]

@@ -17,7 +17,7 @@ variable "name" {
 variable "kib_version" {
   description = "kib release installed from GitHub (without the v)."
   type        = string
-  default     = "0.5.67"
+  default     = "0.5.68"
 }
 
 variable "kib_sha256" {

@@ -1047,6 +1047,7 @@ impl Ctl {
         self.pod_gc(util::unix());
         self.storage(util::unix());
         self.jobs_due();
+        crate::join::sweep(&self.st, util::unix());
         // (Only those whose text has the field are read: every namespace was, under the lock.)
         let terminating: Vec<String> = self.st.lock().list("namespaces/").filter(|(_, o)| o.raw.contains("\"deletionTimestamp\"")).map(|(_, o)| o.value())
             .filter(|n| !n["metadata"]["deletionTimestamp"].is_null()).map(|n| s(&n["metadata"]["name"]).to_string()).collect();
@@ -1313,7 +1314,10 @@ impl Ctl {
                 self.touch_owners(&owner_uids(v));
             }
             "persistentvolumeclaims" if !gone && v["status"]["phase"] != "Bound" => self.bind_claim(k, v),
-            "certificatesigningrequests" if !gone => self.sign_csr(k, v),
+            "certificatesigningrequests" if !gone => {
+                crate::join::approve(&self.st, k, v);
+                self.sign_csr(k, v);
+            }
             "validatingadmissionpolicies" if !gone && v["status"]["observedGeneration"] != v["metadata"]["generation"] => self.type_check(k, v),
             // A new volume no claim holds is Available, as the PV controller makes it.
             "persistentvolumes" if !gone && v["status"]["phase"] == "Pending" && v["spec"]["claimRef"].is_null() => {
@@ -1339,7 +1343,12 @@ impl Ctl {
                 }
             }
             "deployments" => drop(self.dirty_deploy.insert(k.to_string())),
-            "nodes" => self.observe_node(v, gone),
+            "nodes" => {
+                self.observe_node(v, gone);
+                if gone {
+                    crate::join::forget(&self.st, s(&v["metadata"]["name"]));
+                }
+            }
             "leases" if k.starts_with("leases/kube-node-lease/") => {
                 let renew = util::epoch(s(&v["spec"]["renewTime"]));
                 if let Some(n) = self.nodes.get_mut(s(&v["metadata"]["name"])) {
@@ -1516,6 +1525,8 @@ impl Ctl {
         let usages: Vec<String> = v["spec"]["usages"].as_array().into_iter().flatten().filter_map(|u| u.as_str().map(String::from)).collect();
         // The kubelet signers sign nodes only: CN system:node:<name>, the one group system:nodes.
         let kubelet = matches!(signer, "kubernetes.io/kube-apiserver-client-kubelet" | "kubernetes.io/kubelet-serving");
+        // For a year at most, as kube-controller-manager's --cluster-signing-duration.
+        let seconds = if kubelet { seconds.min(crate::join::YEAR) } else { seconds };
         let (cn, orgs) = crate::pki::requested(&v["spec"]).unwrap_or_default();
         let node = cn.starts_with("system:node:") && cn.len() > "system:node:".len() && orgs == ["system:nodes"];
         let signed = if let Some(why) = crate::pki::never_signed(signer, &cn, &orgs) {

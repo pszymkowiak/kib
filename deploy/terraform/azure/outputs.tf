@@ -12,6 +12,6 @@ output "node_vault" {
 }
 
 output "kubeconfig_command" {
-  description = "Writes ./kubeconfig from the node Key Vault (with your az login), once server 1 has made the secrets."
+  description = "Writes ./kubeconfig from the Key Vaults (with your az login), once server 1 has made the secrets."
   value       = "../../kubeconfig.sh azure ${local.vault_node} https://${azurerm_public_ip.lb.ip_address}:6443 > kubeconfig && KUBECONFIG=$PWD/kubeconfig kubectl get nodes"
 }

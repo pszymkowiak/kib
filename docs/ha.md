@@ -85,7 +85,8 @@ it again). The kube-scheduler and kube-controller-manager Leases
      (5 min by default) is to be replaced; a set short of N voters (after
      `--force-new-cluster`) is grown, one member at a time.
   2. A node is chosen: labelled `node-role.kubernetes.io/control-plane-candidate`
-     (no other node is ever chosen), Ready, its kubelet Lease renewed in the
+     (no other node is ever chosen, and a node that joined with a
+     [join key](join-keys.md) cannot label itself: an administrator does), Ready, its kubelet Lease renewed in the
      last 30 s (Ready stays True for 40 s after a node dies), not a member and
      never asked before.
   3. Its kib agent is asked (the `kib.io/raft-join` annotation on its Node) to

@@ -12,7 +12,7 @@
 #   KEEP=1, GROW=4            as for deploy/test.sh
 set -euo pipefail
 cd "$(dirname "$0")"
-version=${KIB_VERSION:-0.5.67}
+version=${KIB_VERSION:-0.5.68}
 grow=${GROW:-4}
 tag=kib-one-vm-test:local
 net=kib-one-vm-test

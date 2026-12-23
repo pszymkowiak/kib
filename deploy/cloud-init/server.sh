@@ -13,8 +13,9 @@
 #
 # Server 1 makes the cluster's secrets once, with openssl, and stores them in the cloud's
 # secret store through its VM identity: the CA (ECDSA P-256: kib's signer of
-# CertificateSigningRequests and of the Raft members' client certificates), the bearer token,
-# and the service-account signing key. The others wait for them. Each server then makes its
+# CertificateSigningRequests and of the Raft members' client certificates), the administrator's
+# bearer token, the service-account signing key, and the join key, the only one nodes are given
+# (docs/join-keys.md). The others wait for them. Each server then makes its
 # own serving certificate, signed by that CA, for its private address and the load balancer.
 
 install_kib
@@ -23,6 +24,12 @@ ip=$(private_ip)
 id=${KIB_RAFT_ID:-1}
 log "server $id at $ip"
 
+# What nodes join with: a key that makes a machine a node, and nothing else.
+if [ "$id" = 1 ] && ! secret_get join-key > /dev/null; then
+  log "making the join key"
+  (umask 077 && echo "$(openssl rand -hex 3).$(openssl rand -hex 8)" > /etc/kib/join-key)
+  retry secret_put join-key /etc/kib/join-key
+fi
 # The cluster's secrets, made once by server 1. ca-crt is written last: it marks them complete.
 if [ "$id" = 1 ] && ! secret_get ca-crt > /dev/null; then
   log "making the cluster's CA, token and service-account key"
@@ -160,6 +167,28 @@ TimeoutStopSec=30
 WantedBy=multi-user.target
 EOF
 
+# The cluster takes the join key once its servers have a leader, which is after they all booted.
+# Server 1 gives it, once: an administrator who revokes it finds it revoked after a reboot too.
+if [ "$id" = 1 ]; then
+  secret_fetch join-key /etc/kib/join-key
+  cat > /etc/systemd/system/kib-join-key.service << 'EOF'
+[Unit]
+Description=kib: the key nodes join this cluster with
+After=kib-serve.service
+ConditionPathExists=/etc/kib/join-key
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sh -c 'exec /usr/local/bin/kib token create "$$(cat /etc/kib/join-key)" --ttl 0 --replace-lost --description "the cloud recipe" > /dev/null'
+ExecStartPost=/bin/rm -f /etc/kib/join-key
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+EOF
+fi
+
 metadata_block
 save_env
 if [ "$KIB_CLOUD" = azure ]; then
@@ -170,6 +199,10 @@ if [ "$KIB_CLOUD" = azure ]; then
 fi
 systemctl daemon-reload
 systemctl enable --now kib-serve.service
+if [ "$id" = 1 ]; then
+  systemctl enable kib-join-key.service
+  systemctl start --no-block kib-join-key.service
+fi
 if [ "$KIB_CLOUD" = azure ]; then
   systemctl start --no-block kib-routes.service kib-azure-nodes.service
 fi

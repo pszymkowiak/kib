@@ -3,7 +3,7 @@
 # token read from the cloud's secret store with your own credentials (aws, az or gcloud).
 #
 #   kubeconfig.sh aws REGION PREFIX URL       (PREFIX: the cluster's name and a slash, kib/)
-#   kubeconfig.sh azure VAULT URL             (VAULT: the node vault, kib-nd-...)
+#   kubeconfig.sh azure VAULT URL             (VAULT: either of the cluster's, kib-nd-... or kib-cp-...)
 #   kubeconfig.sh gcp PROJECT PREFIX URL      (PREFIX: the cluster's name and a dash, kib-)
 #
 #   kubeconfig.sh aws eu-west-1 kib/ https://kib-api-123.elb.eu-west-1.amazonaws.com:6443 > kubeconfig
@@ -29,8 +29,10 @@ case "$cloud" in
   azure)
     [ $# -eq 2 ] || usage
     get() { az keyvault secret show --vault-name "$1" --name "$2" --query value -o tsv; }
-    ca=$(get "$1" ca-crt)
-    token=$(get "$1" token)
+    # The CA is in the vault nodes read, the token in the servers' (a cluster made before the
+    # join key has it in the nodes' too).
+    ca=$(get "${1/-cp-/-nd-}" ca-crt)
+    token=$(get "${1/-nd-/-cp-}" token || get "${1/-cp-/-nd-}" token)
     url=$2
     ;;
   gcp)

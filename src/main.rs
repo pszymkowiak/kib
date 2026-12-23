@@ -45,8 +45,10 @@ mod hpa;
 mod k8s;
 #[cfg(target_os = "linux")]
 mod init;
+mod join;
 #[cfg(target_os = "linux")]
 mod node;
+mod nodeauth;
 mod obj;
 #[cfg(target_os = "linux")]
 mod oci;
@@ -145,7 +147,11 @@ kib node              a node: runs the pods the scheduler binds to it
                       several: the servers of a replicated control plane, in turn
   --kubeconfig FILE   or the server, CA and credentials of this kubeconfig (a
                       kubeadm cluster's /etc/kubernetes/kubelet.conf)
-  --token-file FILE   bearer token for the API server, also asked of log readers
+  --join-key-file F   a join key (kib token create), with which the node asks for a
+                      certificate of its own, kept in --dir and renewed: it may then do
+                      what a node does, and no more (docs/join-keys.md)
+  --token-file FILE   or a bearer token for the API server, also asked of log readers;
+                      the administrator's gives this machine the whole cluster
   --ca-file FILE      CA bundle of the API server's certificate
   --name NAME         name of the node, lower case     (default the hostname)
   --dir DIR           images and pod files             (default /var/lib/kib)
@@ -203,6 +209,17 @@ kib node              a node: runs the pods the scheduler binds to it
 
 kib serve             server and node in one process, on one host: the options of both
 
+kib token create [KEY]  a join key, printed: a machine joins with it as a node (kib node
+                      --join-key-file) and can do nothing else. On a server, with its
+                      /etc/kib/kib.toon; elsewhere with --kubeconfig, or --server,
+                      --token-file and --ca-file (docs/join-keys.md)
+  --ttl D             how long it is good for: 30m, 24h (default), 7d, or 0 for ever
+  --description TEXT  what it is for, shown by list
+  --replace-lost      for a cloud's group, whose machines take each other's names: a machine
+                      may have that of a node not heard of for 5 minutes, whose Node is deleted
+  --print-join-command  prints the command that joins a machine with it instead
+kib token list        the join keys there are, without their secrets
+kib token revoke ID...  takes join keys back (the nodes that joined stay)
 kib promote           this machine becomes one of several servers sharing the state: on the
                       server there is first, then on two nodes, as root (docs/ha.md); pods go on
   --address IP        where the other servers reach it (default: found)
@@ -410,6 +427,9 @@ fn pull_images(mut args: impl Iterator<Item = String>) -> Vec<String> {
 fn node_cfg(a: &Args, dir: PathBuf, server: &str) -> node::Cfg {
     // A kubeconfig (kubelet.conf, to join a kubeadm cluster): its server, CA and client
     // certificate; the CA kept beside the node, whose server takes its client certificates.
+    let name = node::name_of(a.given("--name").as_deref(), &std::fs::read_to_string("/proc/sys/kernel/hostname").unwrap_or_default()).unwrap_or_else(|e| die(e));
+    let simulate = a.has("--simulate");
+    let mut identity = None;
     let (api, ca, token) = match a.given("--kubeconfig") {
         Some(k) => {
             let (api, ca_pem) = client::from_kubeconfig(&k).unwrap_or_else(|e| die(e));
@@ -421,18 +441,34 @@ fn node_cfg(a: &Args, dir: PathBuf, server: &str) -> node::Cfg {
             });
             (api, ca, a.token())
         }
-        None => {
+        None => 'api: {
             // `--server a,b,c`: the servers of a replicated control plane, each tried in turn.
             let base = if server.contains(',') { client::set_servers(server) } else { client::Url::parse(server) }.unwrap_or_else(|e| die(e.to_string()));
             let ca = a.given("--ca-file");
+            // A join key, or the certificate one gave before: the node is itself, not whoever
+            // --token-file is.
+            let key_file = a.given("--join-key-file").map(PathBuf::from);
+            if key_file.is_some() || base.tls && !a.has("--token-file") && join::Identity::file(&dir).exists() {
+                if !base.tls {
+                    die(format!("--join-key-file needs a --server over https (it is {server}): a node shows it a certificate"));
+                }
+                if simulate && a.given("--nodes").is_some_and(|n| n != "1") {
+                    die("--join-key-file: a certificate is one node's; --nodes N simulated ones need --token-file".into());
+                }
+                if a.has("--token-file") {
+                    warn!("--token-file is not used with --join-key-file: remove it, and the file if nothing else reads it");
+                }
+                let i = join::Identity::new(&name, &dir, key_file, base, ca.as_deref()).unwrap_or_else(|e| die(e));
+                let api = i.api();
+                identity = Some(Arc::new(i));
+                break 'api (api, ca, None);
+            }
             let tls = if base.tls { Some(client::tls_config(ca.as_deref()).unwrap_or_else(|e| die(format!("TLS: {e}")))) } else { None };
             let token = a.token();
             (client::Api { base, token: token.clone(), tls }, ca, token)
         }
     };
     let base = api.base.clone();
-    let hostname = std::fs::read_to_string("/proc/sys/kernel/hostname").unwrap_or_default();
-    let simulate = a.has("--simulate");
     let address = a.given("--address").unwrap_or_else(|| util::local_address(&base.host, base.port));
     let taints = a.given("--taints").map(|t| t.split(',').filter(|x| !x.is_empty()).map(|item| {
         let (kv, effect) = item.rsplit_once(':').unwrap_or((item, "NoSchedule"));
@@ -460,7 +496,7 @@ fn node_cfg(a: &Args, dir: PathBuf, server: &str) -> node::Cfg {
     rt::set_crashloop_max_backoff(a.given("--crashloop-max-backoff").map(|n| n.parse().unwrap_or(0))).unwrap_or_else(|e| die(e));
     node::Cfg {
         api,
-        name: node::name_of(a.given("--name").as_deref(), &hostname).unwrap_or_else(|e| die(e)),
+        name,
         dir,
         runtime: a.flag("--runtime", "crun"),
         simulate,
@@ -471,6 +507,7 @@ fn node_cfg(a: &Args, dir: PathBuf, server: &str) -> node::Cfg {
         address,
         port: a.given("--port").and_then(|p| p.parse().ok()).unwrap_or(10250),
         token,
+        identity,
         ca: ca.clone(),
         pod_cidr: a.given("--pod-cidr").or_else(|| a.given("--net").map(|n| format!("{n}.0/24"))),
         cluster_cidr: a.flag("--cluster-cidr", "10.90.0.0/16"),
@@ -601,6 +638,45 @@ fn telemetry_command(a: &Args, tel: &telemetry::Settings) {
     }
 }
 
+/// The server's configuration as the installer writes it, which `kib token` reads.
+const SERVER_CONFIG: &str = "/etc/kib/kib.toon";
+
+/// `kib token create|list|revoke`: with --server, --token-file and --ca-file, or --kubeconfig;
+/// on a server, where its configuration says (`main` read it).
+fn token_command(a: &Args) -> Result<(), String> {
+    let (listen, ca) = (a.given("--listen"), a.given("--ca-file").or_else(|| a.given("--root-ca-file")));
+    let local = listen.as_ref().map(|l| (if a.has("--tls-cert") { "https" } else { "http" }, l.rsplit(':').next().unwrap_or("6443").to_string()));
+    let server = a.given("--server").or_else(|| local.as_ref().map(|(scheme, port)| format!("{scheme}://127.0.0.1:{port}")));
+    if let (Some((scheme, _)), None) = (&local, a.given("--server")) {
+        if *scheme == "http" || !a.has("--cluster-signing-cert-file") {
+            eprintln!("kib: this server signs no certificates, so no node can join with a key: it needs tls-cert, token-file, cluster-signing-cert-file and \
+                cluster-signing-key-file in its configuration (install.sh writes them with KIB_TLS=self-signed)");
+        }
+    }
+    let token = match a.given("--token-file") {
+        Some(f) => Some(std::fs::read_to_string(&f).map_err(|e| format!("{f}: {e}{}", if e.kind() == std::io::ErrorKind::PermissionDenied { " (sudo kib token ...)" } else { "" }))?.trim().to_string()),
+        None => None,
+    };
+    let api = apply::connect(server.clone(), token, ca.clone(), a.given("--kubeconfig"))?;
+    let join = |key: &str| {
+        // Where the other machines reach this server, and the CA of its certificate.
+        let url = match &local {
+            Some((scheme, port)) if a.given("--server").is_none() => {
+                let host = a.given("--advertise-address").unwrap_or_else(|| util::local_address("1.1.1.1", 53));
+                format!("{scheme}://{}:{port}", if host.contains(':') { format!("[{host}]") } else { host })
+            }
+            _ => api.origin(),
+        };
+        let ca = match &ca {
+            Some(f) => format!(" KIB_CA={}", util::b64(&std::fs::read(f).map_err(|e| format!("{f}: {e}"))?)),
+            None => String::new(),
+        };
+        Ok(format!("curl -fsSL https://raw.githubusercontent.com/pszymkowiak/kib/main/install.sh | sudo KIB_ROLE=node KIB_SERVER={url} KIB_JOIN_KEY={key}{ca} sh"))
+    };
+    let words: Vec<String> = std::env::args().skip(2).collect();
+    join::cli(&api, &words, &join)
+}
+
 fn main() {
     // mimalloc's mi_option_e, 2.x's and 3.x's: arena_eager_commit is 4, purge_delay 15. Commit
     // arenas past the first (heap.rs) as they fill, not all at once; give freed memory back
@@ -651,7 +727,9 @@ fn main() {
     let mut log_cfg = None;
     let cmd = a.0.first().cloned().unwrap_or_default();
     // `kib telemetry` reads the packaged configuration when given none: the daemons' setting.
-    let config = a.given("--config").or_else(|| (cmd == "telemetry").then(|| telemetry::CONFIGS.iter().find(|f| std::path::Path::new(f).exists()).map(|f| f.to_string())).flatten());
+    let config = a.given("--config").or_else(|| (cmd == "telemetry").then(|| telemetry::CONFIGS.iter().find(|f| std::path::Path::new(f).exists()).map(|f| f.to_string())).flatten())
+        // And `kib token` the server's, on a server, when not told where the cluster is.
+        .or_else(|| (cmd == "token" && !a.has("--server") && !a.has("--kubeconfig") && std::path::Path::new(SERVER_CONFIG).exists()).then(|| SERVER_CONFIG.to_string()));
     // The configuration's format, for the usage report: TOON unless named otherwise.
     let config_format = config.as_deref().map_or("flags", |f| formats::Format::of_path(std::path::Path::new(f)).map_or("toon", telemetry::format_label));
     telemetry::feature("config_format", serde_json::json!(config_format));
@@ -677,6 +755,7 @@ fn main() {
     match cmd.as_str() {
         "version" | "--version" => println!("kib {}", env!("CARGO_PKG_VERSION")),
         "telemetry" => telemetry_command(&a, &tel),
+        "token" => token_command(&a).unwrap_or_else(|e| die(e)),
         #[cfg(target_os = "linux")]
         "update" => std::process::exit(update::cli(&a.0)),
         #[cfg(target_os = "linux")]

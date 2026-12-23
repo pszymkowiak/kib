@@ -71,7 +71,8 @@ All are environment variables, all optional. With `curl … | sudo sh`, put them
 | `KIB_TLS` | | `self-signed`: listen on `0.0.0.0:6443` with TLS and a token (server, serve) |
 | `KIB_SANS` | | more names or addresses for the server certificate, comma-separated |
 | `KIB_SERVER` | | node: the control plane's URL, required |
-| `KIB_TOKEN`, `KIB_TOKEN_FILE` | | node: the server's token (its `/etc/kib/token`) |
+| `KIB_JOIN_KEY`, `KIB_JOIN_KEY_FILE` | | node: a join key, which lets a machine in as a node and nothing more ([join-keys.md](join-keys.md)): `sudo kib token create` on the server |
+| `KIB_TOKEN`, `KIB_TOKEN_FILE` | | node: instead, the administrator's token (the server's `/etc/kib/token`): whoever takes the machine then has the whole cluster |
 | `KIB_CA`, `KIB_CA_FILE` | | node: the CA of the server's certificate, PEM or its base64 |
 | `KIB_NODE_NAME` | the hostname | node name |
 | `KIB_NODE_ADDRESS` | this host's address toward the server | the address the node reports |
@@ -89,13 +90,20 @@ the host's names and addresses plus `KIB_SANS`, and a token. On the first machin
 curl -fsSL https://raw.githubusercontent.com/pszymkowiak/kib/main/install.sh | sudo KIB_TLS=self-signed sh
 ```
 
-It ends with the exact command a node joins with (it holds the token: keep it secret):
+It ends with the exact command a machine joins with as a node. It holds a **join key**, good for
+24 hours, with which a machine can become a node and nothing else ([join-keys.md](join-keys.md));
+`sudo kib token create --print-join-command` on the server makes another:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/pszymkowiak/kib/main/install.sh | sudo KIB_ROLE=node KIB_SERVER=https://192.168.1.10:6443 KIB_TOKEN=… KIB_CA=… KIB_VERSION=0.5.67 sh
+curl -fsSL https://raw.githubusercontent.com/pszymkowiak/kib/main/install.sh | sudo KIB_ROLE=node KIB_SERVER=https://192.168.1.10:6443 KIB_JOIN_KEY=… KIB_CA=… KIB_VERSION=0.5.68 sh
 ```
 
-A node without `KIB_SERVER` is refused; with an `https://` server it needs the token. Without
+The node gets a certificate of its own (`/var/lib/kib/node.pem`), renews it by itself, and the
+script then deletes the key from the machine. A node installed with `KIB_TOKEN` before 0.5.68 keeps
+working; [join-keys.md](join-keys.md#moving-a-cluster-made-before) takes the administrator's token
+off it.
+
+A node without `KIB_SERVER` is refused; with an `https://` server it needs a key. Without
 a CA it checks the server's certificate against the system's CAs (a certificate of your own,
 from a public CA).
 

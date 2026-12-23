@@ -22,7 +22,7 @@ locals {
   server_ips = [for i in range(var.servers) : cidrhost(var.subnet_cidr, 10 + i)]
   raft_peers = var.servers > 1 ? join(",", [for i, ip in local.server_ips : "${i + 1}=${ip}:6443"]) : ""
   pod_cidr   = "${var.pod_network}.0.0/16"
-  secrets    = ["ca-crt", "token", "ca-key", "sa-key"]
+  secrets    = ["ca-crt", "token", "ca-key", "sa-key", "join-key"]
   common = {
     KIB_CLOUD       = "gcp"
     KIB_CLUSTER     = var.name
@@ -130,8 +130,8 @@ resource "google_secret_manager_secret" "kib" {
   }
 }
 
-# Identities: servers read and add to the four secrets; nodes read the CA certificate and the
-# token only.
+# Identities: servers read and add to the secrets; nodes read the CA certificate and the
+# join key only.
 resource "google_service_account" "server" {
   account_id   = "${var.name}-server"
   display_name = "kib control plane"
@@ -173,7 +173,7 @@ resource "google_monitoring_metric_descriptor" "group_size" {
 }
 
 resource "google_secret_manager_secret_iam_member" "node" {
-  for_each  = toset(["ca-crt", "token"])
+  for_each  = toset(["ca-crt", "join-key"])
   secret_id = google_secret_manager_secret.kib[each.value].id
   role      = "roles/secretmanager.secretAccessor"
   member    = "serviceAccount:${google_service_account.node.email}"

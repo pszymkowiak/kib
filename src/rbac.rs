@@ -1,7 +1,8 @@
 //! RBAC: what a user may do, decided by the Roles, ClusterRoles and their bindings of
 //! rbac.authorization.k8s.io, as kube-apiserver's RBAC authorizer decides it, with its
 //! bootstrap policy (cluster-admin for system:masters, discovery for everyone, the
-//! aggregated admin, edit and view roles...). Members of system:masters may do all.
+//! aggregated admin, edit and view roles...). Members of system:masters may do all. A node is
+//! first asked of the Node authorizer (nodeauth.rs), then of RBAC as anyone.
 
 use crate::obj;
 use crate::store::Inner;
@@ -18,6 +19,8 @@ pub struct Attrs {
     pub ns: String,
     /// The path of a non-resource request (discovery, /healthz, /version...).
     pub path: Option<String>,
+    /// The node a list or a watch of pods is limited to (`fieldSelector=spec.nodeName=...`).
+    pub on: String,
 }
 
 /// The attributes of a request, as kube-apiserver's RequestInfoFactory reads them.
@@ -63,8 +66,12 @@ pub fn attrs(method: &str, path: &str, q: &dyn Fn(&str) -> Option<String>) -> At
     .into();
     // A list or watch of one object by name, through a field selector, is about that name.
     if a.name.is_empty() && matches!(a.verb.as_str(), "list" | "watch") {
-        if let Some(n) = q("fieldSelector").and_then(|f| obj::parse_fields(&f).into_iter().find(|(k, _, eq)| k == "metadata.name" && *eq).map(|(_, v, _)| v)) {
-            a.name = n;
+        for (k, v, eq) in q("fieldSelector").map(|f| obj::parse_fields(&f)).unwrap_or_default() {
+            match k.as_str() {
+                "metadata.name" if eq && a.name.is_empty() => a.name = v,
+                "spec.nodeName" if eq && a.on.is_empty() => a.on = v,
+                _ => {}
+            }
         }
     }
     a
@@ -189,7 +196,7 @@ pub fn rules_of(g: &Inner, u: &User, ns: &str, mut each: impl FnMut(&Value, &dyn
 
 /// Whether the user may do it: Ok with the reason, or Err.
 pub fn authorize(g: &Inner, user: &Value, a: &Attrs) -> Result<String, ()> {
-    if masters(user) {
+    if masters(user) || crate::nodeauth::name(user).is_some_and(|node| crate::nodeauth::allows(g, node, a)) {
         return Ok(String::new());
     }
     let u = User::of(user);
@@ -240,7 +247,7 @@ pub fn rules_review(g: &Inner, user: &Value, ns: &str) -> Value {
 pub fn access_review(g: &Inner, spec: &Value, user: &Value) -> Value {
     let a = if let Some(r) = spec["resourceAttributes"].as_object() {
         let f = |k: &str| r.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string();
-        Attrs { verb: f("verb"), group: f("group"), resource: f("resource"), sub: f("subresource"), name: f("name"), ns: f("namespace"), path: None }
+        Attrs { verb: f("verb"), group: f("group"), resource: f("resource"), sub: f("subresource"), name: f("name"), ns: f("namespace"), ..Attrs::default() }
     } else {
         let r = &spec["nonResourceAttributes"];
         Attrs { verb: r["verb"].as_str().unwrap_or("").into(), path: Some(r["path"].as_str().unwrap_or("").into()), ..Attrs::default() }
@@ -283,7 +290,7 @@ pub fn covers(g: &Inner, user: &Value, ns: &str, rules: &Value) -> Result<(), St
                 for res in list(&r["resources"]) {
                     let (resource, sub) = res.split_once('/').map_or((res.clone(), String::new()), |(a, b)| (a.into(), b.into()));
                     for name in &names {
-                        let a = Attrs { verb: verb.clone(), group: group.clone(), resource: resource.clone(), sub: sub.clone(), name: name.clone(), ns: ns.into(), path: None };
+                        let a = Attrs { verb: verb.clone(), group: group.clone(), resource: resource.clone(), sub: sub.clone(), name: name.clone(), ns: ns.into(), ..Attrs::default() };
                         let wide = |h: &Value| {
                             // A wildcard asked for needs a wildcard held.
                             (verb != "*" || has(&h["verbs"], "*")) && (group != "*" || has(&h["apiGroups"], "*")) && (resource != "*" || has(&h["resources"], "*"))
@@ -380,6 +387,10 @@ fn bootstrap_roles() -> (Vec<(String, Value)>, Vec<(&'static str, &'static str, 
         ("system:public-info-viewer".into(), json!({"rules": [urls(&["/healthz", "/livez", "/readyz", "/version", "/version/"], &["get"])]})),
         ("system:basic-user".into(), json!({"rules": [rule(&["authorization.k8s.io"], &["selfsubjectaccessreviews", "selfsubjectrulesreviews"], &["create"]),
             rule(&["authentication.k8s.io"], &["selfsubjectreviews"], &["create"])]})),
+        // A join key's, and which certificates are approved by themselves (src/join.rs).
+        ("system:node-bootstrapper".into(), json!({"rules": [rule(&["certificates.k8s.io"], &["certificatesigningrequests"], &["create", "get", "list", "watch"])]})),
+        ("system:certificates.k8s.io:certificatesigningrequests:nodeclient".into(), json!({"rules": [rule(&["certificates.k8s.io"], &["certificatesigningrequests/nodeclient"], &["create"])]})),
+        ("system:certificates.k8s.io:certificatesigningrequests:selfnodeclient".into(), json!({"rules": [rule(&["certificates.k8s.io"], &["certificatesigningrequests/selfnodeclient"], &["create"])]})),
         ("system:service-account-issuer-discovery".into(), json!({"rules": [urls(&["/.well-known/openid-configuration", "/.well-known/openid-configuration/", "/openid/v1/jwks", "/openid/v1/jwks/"], &["get"])]})),
         ("system:monitoring".into(), json!({"rules": [urls(&["/healthz", "/healthz/*", "/livez", "/livez/*", "/metrics", "/metrics/slis", "/readyz", "/readyz/*"], &["get"])]})),
         ("system:auth-delegator".into(), json!({"rules": [rule(&["authentication.k8s.io"], &["tokenreviews"], &["create"]), rule(&["authorization.k8s.io"], &["subjectaccessreviews"], &["create"])]})),
@@ -403,6 +414,11 @@ fn bootstrap_roles() -> (Vec<(String, Value)>, Vec<(&'static str, &'static str, 
         ("system:public-info-viewer", "system:public-info-viewer", vec![g("system:authenticated"), g("system:unauthenticated")]),
         ("system:service-account-issuer-discovery", "system:service-account-issuer-discovery", vec![g("system:serviceaccounts")]),
         ("system:monitoring", "system:monitoring", vec![g("system:monitoring")]),
+        // Joining, as kubeadm binds it: a join key asks for a node's certificate, which is
+        // approved for it, and for the node itself when it renews it (join.rs).
+        ("kib:node-bootstrapper", "system:node-bootstrapper", vec![g(crate::join::GROUP)]),
+        ("kib:node-autoapprove-bootstrap", "system:certificates.k8s.io:certificatesigningrequests:nodeclient", vec![g(crate::join::GROUP)]),
+        ("kib:node-autoapprove-certificate-rotation", "system:certificates.k8s.io:certificatesigningrequests:selfnodeclient", vec![g(crate::nodeauth::GROUP)]),
     ];
     (roles, bindings)
 }
@@ -524,7 +540,7 @@ mod tests {
         let ops = json!({"username": "system:serviceaccount:kube-system:ops", "groups": ["system:serviceaccounts", "system:authenticated"]});
         let jane = json!({"username": "jane", "groups": ["devs", "system:authenticated"]});
         let admin = json!({"username": "kib-admin", "groups": ["system:masters", "system:authenticated"]});
-        let at = |verb: &str, group: &str, resource: &str, sub: &str, name: &str, ns: &str| Attrs { verb: verb.into(), group: group.into(), resource: resource.into(), sub: sub.into(), name: name.into(), ns: ns.into(), path: None };
+        let at = |verb: &str, group: &str, resource: &str, sub: &str, name: &str, ns: &str| Attrs { verb: verb.into(), group: group.into(), resource: resource.into(), sub: sub.into(), name: name.into(), ns: ns.into(), ..Attrs::default() };
         let path = |p: &str| Attrs { verb: "get".into(), path: Some(p.into()), ..Attrs::default() };
         let g = st.lock();
         assert_eq!(authorize(&g, &admin, &at("delete", "", "nodes", "", "n", "")), Ok(String::new()));

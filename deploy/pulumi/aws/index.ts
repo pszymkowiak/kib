@@ -8,7 +8,7 @@ import { raftPeers, serverIps, userData } from "../userdata";
 const cfg = new pulumi.Config();
 const region = aws.config.region ?? "eu-west-1";
 const name = cfg.get("name") ?? "kib";
-const kibVersion = cfg.get("kibVersion") ?? "0.5.67";
+const kibVersion = cfg.get("kibVersion") ?? "0.5.68";
 // "off": kib sends no usage statistics (TELEMETRY.md).
 const telemetry = cfg.get("telemetry") ?? "on";
 const kibSha256 = cfg.get("kibSha256") ?? "";
@@ -37,7 +37,7 @@ const subnetCidr = vpcCidr.replace(/^(\d+)\.(\d+)\..*$/, "$1.$2.1.0/24");
 const ips = serverIps(subnetCidr, servers);
 const asgName = `${name}-nodes`;
 const hookName = `${name}-drain`;
-const secretNames = ["ca-crt", "token", "ca-key", "sa-key"];
+const secretNames = ["ca-crt", "token", "ca-key", "sa-key", "join-key"];
 const common: Record<string, string> = {
     KIB_CLOUD: "aws",
     KIB_CLUSTER: name,
@@ -128,7 +128,7 @@ const nodePolicy = new aws.iam.RolePolicy(`${name}-node`, {
     policy: pulumi.jsonStringify({
         Version: "2012-10-17",
         Statement: [
-            { Effect: "Allow", Action: "secretsmanager:GetSecretValue", Resource: [secrets["ca-crt"].arn, secrets["token"].arn] },
+            { Effect: "Allow", Action: "secretsmanager:GetSecretValue", Resource: [secrets["ca-crt"].arn, secrets["join-key"].arn] },
             modifySelf,
             {
                 Effect: "Allow",

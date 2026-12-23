@@ -11,7 +11,7 @@ const project = gcp.config.project ?? cfg.require("project");
 const region = gcp.config.region ?? "europe-west1";
 const zone = cfg.get("zone") ?? `${region}-b`;
 const name = cfg.get("name") ?? "kib";
-const kibVersion = cfg.get("kibVersion") ?? "0.5.67";
+const kibVersion = cfg.get("kibVersion") ?? "0.5.68";
 // "off": kib sends no usage statistics (TELEMETRY.md).
 const telemetry = cfg.get("telemetry") ?? "on";
 const kibSha256 = cfg.get("kibSha256") ?? "";
@@ -43,7 +43,7 @@ const subnetCidr = cfg.get("subnetCidr") ?? "10.0.1.0/24";
 
 const podCidr = `${podNetwork}.0.0/16`;
 const ips = serverIps(subnetCidr, servers);
-const secretNames = ["ca-crt", "token", "ca-key", "sa-key"];
+const secretNames = ["ca-crt", "token", "ca-key", "sa-key", "join-key"];
 const image = "ubuntu-os-cloud/ubuntu-2404-lts-amd64";
 const sshKeys: Record<string, string> = sshPublicKey ? { "ssh-keys": `ubuntu:${sshPublicKey}` } : {};
 const common: Record<string, string> = {
@@ -96,7 +96,7 @@ for (const s of secretNames) {
     secrets[s] = new gcp.secretmanager.Secret(`${name}-${s}`, { secretId: `${name}-${s}`, replication: { auto: {} } });
 }
 
-// Identities: servers read and add to the four secrets; nodes read the CA certificate and token.
+// Identities: servers read and add to the secrets; nodes read the CA certificate and the join key.
 const serverSa = new gcp.serviceaccount.Account(`${name}-server`, { accountId: `${name}-server`, displayName: "kib control plane" });
 const nodeSa = new gcp.serviceaccount.Account(`${name}-node`, { accountId: `${name}-node`, displayName: "kib node" });
 const serverIam = secretNames.flatMap((s) => ["roles/secretmanager.secretAccessor", "roles/secretmanager.secretVersionAdder"].map((r) =>
@@ -122,7 +122,7 @@ if (fromZero) {
         project, role: "roles/monitoring.metricWriter", member: pulumi.interpolate`serviceAccount:${serverSa.email}`,
     });
 }
-const nodeIam = ["ca-crt", "token"].map((s) => new gcp.secretmanager.SecretIamMember(`${name}-node-${s}`, {
+const nodeIam = ["ca-crt", "join-key"].map((s) => new gcp.secretmanager.SecretIamMember(`${name}-node-${s}`, {
     secretId: secrets[s].id, role: "roles/secretmanager.secretAccessor", member: pulumi.interpolate`serviceAccount:${nodeSa.email}`,
 }));
 

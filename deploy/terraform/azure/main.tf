@@ -203,7 +203,8 @@ resource "azurerm_lb_outbound_rule" "all" {
 }
 
 # Identities and vaults: servers write both vaults; nodes read the node vault only (the CA
-# certificate and the token), so a node cannot read the CA's key.
+# certificate and the join key), so a node reads neither the administrator's token nor the
+# CA's key.
 resource "azurerm_user_assigned_identity" "server" {
   name                = "${var.name}-server"
   resource_group_name = azurerm_resource_group.main.name
@@ -251,9 +252,10 @@ resource "azurerm_role_assignment" "node_vault" {
   principal_id         = azurerm_user_assigned_identity.node.principal_id
 }
 
-# You, to read the token and CA for kubectl (kubeconfig.sh).
+# You, to read the CA (node vault) and the token (server vault) for kubectl (kubeconfig.sh).
 resource "azurerm_role_assignment" "me_vault" {
-  scope                = azurerm_key_vault.node.id
+  for_each             = { node = azurerm_key_vault.node.id, cp = azurerm_key_vault.cp.id }
+  scope                = each.value
   role_definition_name = "Key Vault Secrets User"
   principal_id         = data.azurerm_client_config.me.object_id
 }

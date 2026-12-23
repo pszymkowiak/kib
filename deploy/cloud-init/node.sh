@@ -1,7 +1,7 @@
 #!/bin/bash
 # shellcheck shell=bash disable=SC2154
 # A group node's first boot (after lib.sh and the group's variables): kib from the release,
-# the CA and token from the cloud's secret store, then `kib node` against every server
+# the CA and the join key from the cloud's secret store, then `kib node` against every server
 # (kib nodes move to the next one on failure: no load balancer between nodes and servers).
 #
 # Variables of its own:
@@ -16,9 +16,10 @@ install_kib
 cloud_prepare
 ip=$(private_ip)
 secret_fetch ca-crt /etc/kib/ca.pem
-secret_fetch token /etc/kib/token
+secret_fetch join-key /etc/kib/join-key
 
-labels="node-role.kubernetes.io/worker=,kib.io/group=${KIB_CLUSTER}-nodes"
+# Not node-role.kubernetes.io/...: a node may not give itself a role.
+labels="kib.io/group=${KIB_CLUSTER}-nodes"
 if [ "$KIB_CLOUD" = azure ]; then
   # Which machine this is, for the servers to delete its Node once it is gone (kib-azure-nodes).
   labels="$labels,kib.io/azure-vm=$(retry curl -fsS -H Metadata:true "http://169.254.169.254/metadata/instance/compute/name?api-version=2021-02-01&format=text")"
@@ -32,7 +33,7 @@ done
   echo "server: \"$servers\""
   echo "name: $KIB_NODE_NAME"
   echo "dir: /var/lib/kib"
-  echo "token-file: /etc/kib/token"
+  echo "join-key-file: /etc/kib/join-key"
   echo "ca-file: /etc/kib/ca.pem"
   echo "address: $ip"
   echo "cluster-cidr: ${KIB_POD_NETWORK}.0.0/16"
@@ -83,7 +84,8 @@ api() {
   local method=$1 path=$2 s
   shift 2
   for s in ${KIB_SERVERS//,/ }; do
-    curl -fsS --max-time 10 --cacert /etc/kib/ca.pem -H "Authorization: Bearer $(cat /etc/kib/token)" \
+    # As the node itself: its certificate reaches its Node and its pods, nothing more.
+    curl -fsS --max-time 10 --cacert /etc/kib/ca.pem --cert /var/lib/kib/node.pem \
       -X "$method" "https://$s:6443$path" "$@" && return 0
   done
   return 1
@@ -218,3 +220,12 @@ systemctl enable $units
 # shellcheck disable=SC2086
 systemctl start --no-block $units
 log "kib node started, servers $servers"
+# The key has served once the node has its certificate, which it renews by itself.
+for _ in $(seq 1 360); do
+  if [ -s /var/lib/kib/node.pem ]; then
+    rm -f /etc/kib/join-key
+    log "this node has its own certificate"
+    break
+  fi
+  sleep 5
+done

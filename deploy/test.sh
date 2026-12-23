@@ -2,19 +2,20 @@
 # Runs the boot scripts of deploy/cloud-init in containers, with no cloud: three control-plane
 # "VMs" (Raft) and one node, booted by systemd in Ubuntu 24.04, sharing a directory as the
 # secret store (KIB_CLOUD=local). Checks that server 1 makes the secrets, the others and
-# the node take them, the three servers elect a leader, the node joins, and kib-drain
-# deletes its Node. Then the group grows and shrinks: machines join at once with one server
-# stopped, a Deployment spreads on them, two leave together and it stays available. A machine
-# without the cluster's key, with a wrong one, or with a Raft certificate of its own making,
-# is refused by every server. Needs docker; kib comes from KIB_DOWNLOAD_URL, else the GitHub
-# release (KIB_VERSION) fetched with gh and served to the containers from this host.
+# the node take them, the three servers elect a leader, the node joins with the join key and
+# holds neither it nor the administrator's token afterwards, and kib-drain deletes its Node.
+# Then the group grows and shrinks: machines join at once with one server stopped, a Deployment
+# spreads on them, two leave together and it stays available. A machine without the cluster's
+# key, with a wrong one, or with a Raft certificate of its own making, is refused by every
+# server. Needs docker; kib comes from KIB_DOWNLOAD_URL, else the GitHub release (KIB_VERSION)
+# fetched with gh and served to the containers from this host.
 #
 #   deploy/test.sh            run, then remove the containers, network and image
 #   KEEP=1 deploy/test.sh     leave them running to look around
 #   GROW=3 deploy/test.sh     how many machines the group grows by
 set -euo pipefail
 cd "$(dirname "$0")"
-version=${KIB_VERSION:-0.5.67}
+version=${KIB_VERSION:-0.5.68}
 grow=${GROW:-3}
 tag=kib-deploy-test:local
 net=kib-deploy-test
@@ -111,6 +112,17 @@ echo "$nodes"
 [ "$(grep -c ' True ' <<< "$nodes")" = 4 ] || ok=0
 echo "== raft:"
 api /raft/v1/status | jq -c . || ok=0
+echo "== the node is itself, through each server (its Node, every Secret, a server's Node):"
+as_node() { docker exec kdt-node-1 curl -s -m 10 -o /dev/null -w '%{http_code}' --cacert /etc/kib/ca.pem --cert /var/lib/kib/node.pem "$@" || true; }
+for i in 11 12 13; do
+  u=https://172.31.250.$i:6443/api/v1
+  got="$(as_node "$u/nodes/kdt-node-1") $(as_node "$u/secrets") $(as_node -X PATCH -H 'Content-Type: application/merge-patch+json' -d '{"status":{}}' "$u/nodes/kdt-server-1/status")"
+  echo "172.31.250.$i: $got"
+  [ "$got" = "200 403 403" ] || ok=0
+done
+left=$(docker exec kdt-node-1 ls /etc/kib)
+echo "left in its /etc/kib: $(tr '\n' ' ' <<< "$left")"
+if grep -qE '^(token|join-key)$' <<< "$left"; then ok=0; fi
 echo "== a pod on the node:"
 # From a registry that does not limit anonymous pulls as Docker Hub does.
 api /api/v1/namespaces/default/pods -H 'Content-Type: application/json' -d '{"apiVersion":"v1","kind":"Pod","metadata":{"name":"hello"},"spec":{"containers":[{"name":"c","image":"public.ecr.aws/docker/library/busybox:1.36","command":["sleep","3600"]}]}}' > /dev/null || ok=0
