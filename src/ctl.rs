@@ -1040,11 +1040,17 @@ impl Ctl {
         }
     }
 
+    /// The rounds, for ever.
     fn run(&mut self) {
+        /// After so many events there is memory worth giving back.
+        const BURST: usize = 1000;
         self.resync();
         let mut tick = Instant::now();
         let mut retried = Instant::now();
         let mut busy = false;
+        // The events taken in since this thread last gave back what it had free, and since the
+        // last tick; the first list is as many.
+        let (mut since, mut lately) = (BURST, 0);
         loop {
             // Under load, a few milliseconds more make a round of many pods instead of many
             // rounds of a few: the parallel parts of a round cost a start of their own.
@@ -1053,6 +1059,7 @@ impl Ctl {
             }
             let batch = self.take(true);
             busy = batch.as_ref().map_or(false, |e| e.len() >= 64);
+            lately += batch.as_ref().map_or(BURST, Vec::len);
             match batch {
                 None => self.resync(),
                 Some(evs) => self.digest(evs),
@@ -1071,6 +1078,11 @@ impl Ctl {
             if tick.elapsed() >= Duration::from_secs(2) {
                 tick = Instant::now();
                 self.tick();
+                since += std::mem::take(&mut lately);
+                if since >= BURST && !busy {
+                    since = 0;
+                    crate::client::rest();
+                }
             }
         }
     }
