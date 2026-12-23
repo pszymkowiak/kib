@@ -61,8 +61,14 @@ variable "node_type" {
   default     = "e2-medium"
 }
 
+variable "server_runs_pods" {
+  description = "The servers run applications too. With servers = 1 and nodes_min = 0, the cluster is one VM until there is more to do."
+  type        = bool
+  default     = false
+}
+
 variable "nodes_min" {
-  description = "Nodes at creation and at least (the autoscaler starts from it)."
+  description = "Nodes at creation and at least (the autoscaler starts from it). 0 needs servers = 1 and server_runs_pods = true."
   type        = number
   default     = 1
 }

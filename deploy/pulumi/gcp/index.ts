@@ -22,9 +22,18 @@ if (![1, 3, 5].includes(servers)) {
 }
 const serverType = cfg.get("serverType") ?? "e2-medium";
 const nodeType = cfg.get("nodeType") ?? "e2-medium";
+// The server runs applications too: with nodesMin 0, the cluster is one VM until there is more to do.
+const serverRunsPods = cfg.getBoolean("serverRunsPods") ?? false;
 const nodesMin = cfg.getNumber("nodesMin") ?? 1;
 const nodesMax = cfg.getNumber("nodesMax") ?? 5;
 const cpuTarget = cfg.getNumber("cpuTarget") ?? 60;
+const fromZero = nodesMin === 0;
+if (fromZero && (servers !== 1 || !serverRunsPods)) {
+    throw new Error("nodesMin 0 needs servers 1 and serverRunsPods true: else no VM runs the applications");
+}
+// The CPUs a type sustains, for those that share them: they show 1 or 2, and one that has all it
+// may get still sees half of it idle. kib-gcp-size counts these.
+const sharedCpus: Record<string, number> = { "e2-micro": 0.25, "e2-small": 0.5, "e2-medium": 1, "f1-micro": 0.2, "g1-small": 0.5 };
 const sshPublicKey = cfg.get("sshPublicKey") ?? "";
 const sshAllowedCidrs = cfg.getObject<string[]>("sshAllowedCidrs") ?? [];
 // Where kubectl may reach the API from; none by default.
@@ -42,6 +51,12 @@ const common: Record<string, string> = {
     KIB_CLUSTER: name,
     KIB_VERSION: kibVersion,
     KIB_TELEMETRY: telemetry,
+    KIB_SERVER_PODS: serverRunsPods ? "on" : "off",
+    // The server tells Google how many VMs the group should have (kib-gcp-size).
+    KIB_GROUP_FROM_ZERO: fromZero ? "on" : "off",
+    KIB_CPU_TARGET: String(cpuTarget),
+    KIB_SERVER_CPUS: String(sharedCpus[serverType] ?? 0),
+    KIB_NODE_CPUS: String(sharedCpus[nodeType] ?? 0),
     KIB_SHA256: kibSha256,
     KIB_DOWNLOAD_URL: kibDownloadUrl,
     KIB_POD_NETWORK: podNetwork,
@@ -88,6 +103,25 @@ const serverIam = secretNames.flatMap((s) => ["roles/secretmanager.secretAccesso
     new gcp.secretmanager.SecretIamMember(`${name}-server-${s}-${r.split(".")[1]}`, {
         secretId: secrets[s].id, role: r, member: pulumi.interpolate`serviceAccount:${serverSa.email}`,
     })));
+// With a group that starts from nothing, the server writes the metric its autoscaler follows.
+// The cluster's own metric: two in one project do not delete each other's.
+const groupSizeMetric = `custom.googleapis.com/kib/${name.replace(/-/g, "_")}/group_size`;
+const groupSize: pulumi.Resource[] = [];
+if (fromZero) {
+    // The first value would make it: declared here to be deleted with the rest, after the server,
+    // whose next value would make it again. The autoscaler says CUSTOM_METRIC_INVALID until some
+    // time after the first value, a minute after the server's boot, and follows it all the same.
+    groupSize.push(new gcp.monitoring.MetricDescriptor(`${name}-group-size`, {
+        type: groupSizeMetric,
+        displayName: "kib: VMs needed beside the server",
+        description: "Written every minute by the server of a kib cluster whose group may be empty; label group_name.",
+        metricKind: "GAUGE", valueType: "INT64",
+        labels: [{ key: "group_name" }],
+    }));
+    new gcp.projects.IAMMember(`${name}-server-metrics`, {
+        project, role: "roles/monitoring.metricWriter", member: pulumi.interpolate`serviceAccount:${serverSa.email}`,
+    });
+}
 const nodeIam = ["ca-crt", "token"].map((s) => new gcp.secretmanager.SecretIamMember(`${name}-node-${s}`, {
     secretId: secrets[s].id, role: "roles/secretmanager.secretAccessor", member: pulumi.interpolate`serviceAccount:${nodeSa.email}`,
 }));
@@ -111,7 +145,7 @@ const serverVms = ips.map((ip, i) => new gcp.compute.Instance(`${name}-server-${
         ...sshKeys,
         "user-data": userData("server", { ...common, KIB_RAFT_ID: String(i + 1), KIB_RAFT_PEERS: raftPeers(ips), KIB_API_HOST: host }),
     })),
-}, { ignoreChanges: ["metadata", "bootDisk"], dependsOn: [...serverIam, nat] }));
+}, { ignoreChanges: ["metadata", "bootDisk"], dependsOn: [...serverIam, nat, ...groupSize] }));
 
 const group = new gcp.compute.InstanceGroup(`${name}-servers`, {
     name: `${name}-servers`, zone, instances: serverVms.map((vm) => vm.selfLink),
@@ -144,15 +178,23 @@ const mig = new gcp.compute.RegionInstanceGroupManager(`${name}-nodes`, {
     versions: [{ instanceTemplate: template.id }],
 }, { dependsOn: [...serverVms, ...nodeIam] });
 
-// The group's own scaling on its average CPU: kib has no cluster autoscaler.
+// Google adds and removes the nodes, on a metric: the group's average CPU, or, for a group that
+// may be empty and has none, how many VMs the server says are needed (kib-gcp-size).
 new gcp.compute.RegionAutoscaler(`${name}-nodes`, {
     name: `${name}-nodes`,
     region,
     target: mig.id,
     autoscalingPolicy: {
-        minReplicas: nodesMin, maxReplicas: nodesMax, cooldownPeriod: 180, cpuUtilization: { target: cpuTarget / 100 },
+        minReplicas: nodesMin, maxReplicas: nodesMax, cooldownPeriod: 180,
+        ...(fromZero ? {
+            metrics: [{
+                name: groupSizeMetric,
+                filter: `metric.labels.group_name = "${name}-nodes" AND resource.type = "global"`,
+                singleInstanceAssignment: 1,
+            }],
+        } : { cpuUtilization: { target: cpuTarget / 100 } }),
     },
-});
+}, { dependsOn: groupSize });
 
 export const apiUrl = pulumi.interpolate`https://${address.address}:6443`;
 export const serverPrivateIps = ips;

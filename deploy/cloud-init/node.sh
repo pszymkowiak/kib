@@ -30,6 +30,7 @@ for s in ${KIB_SERVERS//,/ }; do
 done
 {
   echo "server: \"$servers\""
+  echo "name: $KIB_NODE_NAME"
   echo "dir: /var/lib/kib"
   echo "token-file: /etc/kib/token"
   echo "ca-file: /etc/kib/ca.pem"
@@ -76,8 +77,7 @@ set -uo pipefail
 # shellcheck source=/dev/null
 . /etc/kib/deploy.env
 [ -e /run/kib-drained ] && exit 0
-# kib's name for it: Azure gives a scale set's machines capitals, a Node's name has none.
-node=$(hostname | tr '[:upper:]' '[:lower:]')
+node=$KIB_NODE_NAME
 deadline=$(($(date +%s) + ${KIB_DRAIN_TIMEOUT:-90}))
 api() {
   local method=$1 path=$2 s
