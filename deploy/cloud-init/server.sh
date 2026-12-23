@@ -172,4 +172,9 @@ systemctl enable --now kib-serve.service
 if [ "$KIB_CLOUD" = azure ]; then
   systemctl start --no-block kib-routes.service kib-azure-nodes.service
 fi
+if [ "$KIB_CLOUD" = gcp ] && [ "$KIB_GROUP_FROM_ZERO" = on ]; then
+  gcp_size_script
+  systemctl daemon-reload
+  systemctl enable --now kib-gcp-size.service
+fi
 log "kib serve started"

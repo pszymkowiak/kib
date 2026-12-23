@@ -14,6 +14,7 @@ deploy/
   kubeconfig.sh          a kubeconfig from the secret store, with your own cloud credentials
   test.sh                the boot scripts in containers, no cloud (below)
   test-one-vm.sh         the same for one VM that grows and comes back to one
+  test-group-size.py     how many VMs the server asks Google Cloud for
   terraform/{aws,azure,gcp}
   pulumi/{aws,azure,gcp}
 ```
@@ -66,7 +67,7 @@ deploy/
 The control plane runs `kib serve` rather than `kib server`: its node agent (tainted
 `node-role.kubernetes.io/control-plane:NoSchedule`) gives it routes to the pods, so
 admission webhooks and aggregated APIs (metrics-server) work as on a kubeadm control plane.
-On Azure, `server_runs_pods = true` leaves the taint out ([From one VM](#from-one-vm-azure)).
+On Azure and Google Cloud, `server_runs_pods = true` leaves the taint out ([From one VM](#from-one-vm-azure-google-cloud)).
 
 ### The pod network on each cloud
 
@@ -144,38 +145,53 @@ Server 1 needs a few minutes after the VM starts (packages, kib, the secrets); u
 `kubeconfig.sh` says the secrets are not there yet. Each VM logs its boot to
 `/var/log/kib-boot.log`; then `journalctl -u kib-serve` or `-u kib-node`.
 
-### From one VM (Azure)
+### From one VM (Azure, Google Cloud)
 
-A cluster can be one VM that runs everything, and Azure adds up to four more when it is busy:
+A cluster can be one VM that runs everything, and the cloud adds up to four more when there is
+more to do, then takes them away:
 
 ```sh
 cat > terraform.tfvars << 'EOF'
 servers           = 1
 server_runs_pods  = true                  # the server runs applications too
-server_size       = "Standard_D2as_v6"    # not a burstable size (B): see below
-node_size         = "Standard_D2as_v6"
 nodes_min         = 0
-nodes_desired     = 0
 nodes_max         = 4
+server_size       = "Standard_D2as_v6"    # azure
+node_size         = "Standard_D2as_v6"    # azure
+nodes_desired     = 0                     # azure
+# server_type     = "e2-standard-2"       # gcp
+# node_type       = "e2-standard-2"       # gcp
+# project         = "my-project"          # gcp
 api_allowed_cidrs = ["203.0.113.4/32"]
 ssh_public_key    = "ssh-ed25519 AAAA..."
 EOF
 ```
 
-- **Up**: the server's CPU above `cpu_target` for 5 minutes brings the first node; the group's
-  CPU brings the next ones, one at a time.
-- **Down**: one node goes when both the server's and the group's CPU have been under half of
-  `cpu_target` for 10 minutes. Azure gives no notice: its pods come back on the other VMs
-  within seconds (`kib-azure-nodes`). Run two copies of what must not stop.
+A group without a VM has no CPU to measure, so something else has to bring the first one:
+
+| | Azure | Google Cloud |
+|---|---|---|
+| **Up** | the server's CPU above `cpu_target` for 5 minutes brings the first node; the group's CPU the next ones, one at a time | the server counts every minute how many VMs are needed (`kib-gcp-size`) and writes it to Cloud Monitoring, which the group's autoscaler follows |
+| Counts | CPU | CPU, memory, and the pods' requests: a pod without a place brings a VM |
+| **Down** | one node when both the server's and the group's CPU have been under half of `cpu_target` for 10 minutes | when fewer are needed, after Google's own 10 minutes |
+| A node that goes | gets no notice (below): its pods come back elsewhere within seconds (`kib-azure-nodes`) | is shut down, and drained first (`kib-drain`) |
+
+(Azure takes such a metric from an application too, but as a preview that will not become
+generally available.)
+
 - **Pods already running stay where they are.** A new node takes new pods: a
-  HorizontalPodAutoscaler (with metrics-server) makes them as the load grows. The CPU does not
-  see a pod that waits for memory: it stays Pending until you raise the group's size.
-- **Not on a burstable size** (Standard_B, refused here): out of credits, its CPU is held at a
-  base level, 20% for the default Standard_B2s. That is under `cpu_target`: no node would come.
-  The same holds for a group of such nodes that starts from 1.
+  HorizontalPodAutoscaler (with metrics-server) makes them as the load grows. Run two copies of
+  what must not stop.
+- **On Azure the CPU does not see a pod that waits for memory**: it stays Pending until you raise
+  the group's size.
+- **Sizes that share a CPU are refused** (Standard_B; e2-micro, e2-small, e2-medium). Out of
+  credits a Standard_B2s, the default, is held at 20% of its CPU: that is under `cpu_target`, and
+  no node would come. The same holds for a group of such nodes that starts from 1.
 - **The server is not replaced**: when it is down nothing is scheduled or repaired, and its disk
   is the cluster. It also holds the CA's key and the cluster's token, beside your applications:
   run only what you trust with the cluster, set memory limits, back the disk up.
+- On Google Cloud the server's identity may write metrics in the project
+  (`roles/monitoring.metricWriter`), and the Cloud Monitoring API has to be enabled.
 
 ### Variables
 
@@ -190,7 +206,7 @@ EOF
 | `servers` | 1 | 1, 3 or 5 |
 | `server_type`, `node_type` (`_size` on Azure) | t3.medium, Standard_B2s, e2-medium | |
 | `nodes_min`, `nodes_max`, `nodes_desired` | 1, 5, 2 | |
-| `server_runs_pods` | false | Azure: the servers run applications too; needed, with 1 server, for `nodes_min = 0` |
+| `server_runs_pods` | false | Azure, Google Cloud: the servers run applications too; needed, with 1 server, for `nodes_min = 0` |
 | `cpu_target` | 60 | the group's average CPU the scaling policy aims at |
 | `ssh_public_key` | empty (required on Azure) | |
 | `ssh_allowed_cidrs` | none | AWS and GCP; Azure VMs have no public address |
@@ -314,13 +330,16 @@ Without a cloud account:
 
 From one VM, without a cloud account either (2026-12-23, kib 0.5.67):
 
-- `deploy/test-one-vm.sh`: one server with 4 pods, four machines more, 20 pods 4 per machine;
-  then the four vanish one by one without notice, and the 20 pods are available again after 5
-  to 11 s each time, the last on the server alone. While the pretended Azure fails, no Node is
-  deleted;
-- `terraform test` in `terraform/azure` (Terraform 1.7 or later): the rules made, with a
-  pretended Azure. **Azure itself has not run these rules yet**: that the server's CPU brings
-  the first node of an empty group is what its documentation says.
+- `deploy/test-one-vm.sh`, as on Azure: one server with 4 pods, four machines more, 20 pods 4 per
+  machine; then the four vanish one by one without notice, and the 20 pods are available again
+  after 2 to 11 s each time, the last on the server alone. While the pretended Azure fails, no
+  Node is deleted;
+- the same script, as on Google Cloud: three pods that ask for 60% of a machine each, the server
+  says two machines more are needed, and all three run on them; one left, it says none, and the
+  machines are shut down: drained, never under 11 of 12 pods available;
+- `deploy/test-group-size.py`: 14 cases of what the server asks Google Cloud for;
+- `terraform test` in `terraform/azure` and `terraform/gcp` (Terraform 1.7 or later): the rules
+  made, with a pretended cloud. **Google Cloud itself has not run them.**
 
 On Azure (2026-12-23, `terraform/azure`, kib 0.5.67, eastus; 3 servers and 1 to 10 nodes, all
 Standard_D2as_v6), on a cluster made from nothing with these files:

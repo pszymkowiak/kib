@@ -1,0 +1,61 @@
+# `terraform test`: what the group's scaling is made of, with a pretended Google Cloud (no
+# account, no cost).
+mock_provider "google" {}
+
+variables {
+  project = "test"
+}
+
+run "the_group_alone" {
+  command = plan
+  assert {
+    condition     = google_compute_region_autoscaler.nodes.autoscaling_policy[0].cpu_utilization[0].target == 0.6 && length(google_compute_region_autoscaler.nodes.autoscaling_policy[0].metric) == 0
+    error_message = "the group's own CPU, nothing else"
+  }
+  assert {
+    condition     = length(google_project_iam_member.server_writes_metrics) == 0
+    error_message = "no right to write metrics that nobody reads"
+  }
+}
+
+run "from_one_vm" {
+  command = plan
+  variables {
+    server_runs_pods = true
+    server_type      = "e2-standard-2"
+    node_type        = "e2-standard-2"
+    nodes_min        = 0
+    nodes_max        = 4
+  }
+  assert {
+    condition     = google_compute_region_autoscaler.nodes.autoscaling_policy[0].min_replicas == 0 && google_compute_region_autoscaler.nodes.autoscaling_policy[0].max_replicas == 4
+    error_message = "none to four"
+  }
+  assert {
+    condition     = length(google_compute_region_autoscaler.nodes.autoscaling_policy[0].cpu_utilization) == 0 && google_compute_region_autoscaler.nodes.autoscaling_policy[0].metric[0].single_instance_assignment == 1
+    error_message = "the server's number alone: with a CPU rule Google keeps one VM"
+  }
+  assert {
+    condition     = google_compute_region_autoscaler.nodes.autoscaling_policy[0].metric[0].filter == "metric.labels.group_name = \"kib-nodes\" AND resource.type = \"global\""
+    error_message = "the series kib-gcp-size writes"
+  }
+}
+
+run "zero_needs_a_server_that_runs_pods" {
+  command = plan
+  variables {
+    server_type = "e2-standard-2"
+    node_type   = "e2-standard-2"
+    nodes_min   = 0
+  }
+  expect_failures = [google_compute_region_autoscaler.nodes]
+}
+
+run "zero_needs_a_cpu_of_its_own" {
+  command = plan
+  variables {
+    server_runs_pods = true
+    nodes_min        = 0
+  }
+  expect_failures = [google_compute_region_autoscaler.nodes]
+}

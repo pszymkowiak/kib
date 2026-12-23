@@ -2,8 +2,11 @@
 # One VM that grows and comes back to one, in containers, with no cloud: a server that runs
 # applications (KIB_SERVER_PODS=on), then machines that join as Azure's rule on CPU adds them,
 # then machines that vanish without a word, as Azure removes them. kib-azure-nodes runs as on
-# Azure, on a pretended one (a curl that answers for it from a list of machines). Azure's own
-# part, when to add or remove, is in deploy/terraform/azure/tests. Needs what deploy/test.sh does.
+# Azure, on a pretended one (a curl that answers for it from a list of machines). Then the same
+# as Google Cloud does it: kib-gcp-size writes how many machines are needed, this script adds
+# them as the group's autoscaler would, and shuts them down cleanly, which drains them.
+# The clouds' own part, when to add or remove, is in deploy/terraform/{azure,gcp}/tests, and
+# the numbers of kib-gcp-size in deploy/test-group-size.py. Needs what deploy/test.sh does.
 #
 #   deploy/test-one-vm.sh     run, then remove the containers, network and image
 #   KEEP=1, GROW=4            as for deploy/test.sh
@@ -45,7 +48,7 @@ if [ -z "${KIB_DOWNLOAD_URL:-}" ]; then
   KIB_DOWNLOAD_URL=http://172.31.251.1:8098
 fi
 run() {
-  docker run -d --name "$1" --hostname "${1/node/NODE}" --network "$net" --ip "$2" --privileged --cgroupns=private \
+  docker run -d --stop-signal SIGRTMIN+3 --name "$1" --hostname "${1/node/NODE}" --network "$net" --ip "$2" --privileged --cgroupns=private \
     --add-host us.i.posthog.com:127.0.0.1 --tmpfs /run --tmpfs /run/lock -v kd1-secrets:/secrets -v /var/lib/kib "$tag" > /dev/null
   sleep 2
   [ "$(docker inspect -f '{{.State.Running}}' "$1")" = true ] || {
@@ -94,7 +97,10 @@ echo "$(nodes) Ready, $(available) of 4 pods available: $(where)"
 docker exec -i kd1-server bash -c 'touch /azure-vms; cat > /usr/local/bin/curl; chmod +x /usr/local/bin/curl' << 'EOF'
 #!/bin/bash
 case "$*" in
-*169.254.169.254/*) echo '{"access_token":"none"}' ;;
+*169.254.169.254/* | *metadata.google.internal/*) echo '{"access_token":"none"}' ;;
+*monitoring.googleapis.com/*) jq -r '.timeSeries[0].points[0].value.int64Value' > /gcp-size ;;
+# Every container counts this whole host's use: a tenth of a CPU for each instead.
+*/proxy/metrics/resource*) awk -v t="$(date +%s)" 'BEGIN {printf "node_cpu_usage_seconds_total %f %d000\nnode_memory_working_set_bytes 1e+08\n", t / 10, t}' ;;
 *management.azure.com/*)
   [ ! -e /azure-down ] || exit 22
   if [[ "$*" =~ /virtualMachines/([^?]+) ]]; then
@@ -159,6 +165,58 @@ done
 [ "$(where)" = "{\"kd1-server\":$pods}" ] || fail "not all pods came back to the server"
 sleep 1
 [ "$(docker exec kd1-server sort -u /routes-gone | wc -l)" = "$grow" ] || fail "a route is left"
+
+echo "== as on Google Cloud: the server says how many machines are needed"
+{ sed -n '/^gcp_size_script() {/,/^}/p' cloud-init/lib.sh; echo gcp_size_script; } | docker exec -i kd1-server bash -s
+docker exec kd1-server bash -c 'systemctl stop kib-azure-nodes
+printf "%s\n" KIB_PROJECT=none KIB_GROUP_SIZE_EVERY=2 >> /etc/kib/deploy.env; systemctl daemon-reload; systemctl start kib-gcp-size'
+size() { docker exec kd1-server cat /gcp-size 2> /dev/null || echo none; }
+# steady WANTED: what it says, three times in a row.
+steady() { until_is 60 size "$1" && sleep 3 && [ "$(size)" = "$1" ] && sleep 3 && [ "$(size)" = "$1" ]; }
+patch $web '{"spec":{"replicas":9}}'
+api /apis/policy/v1/namespaces/default/poddisruptionbudgets -H 'Content-Type: application/json' -d '{"apiVersion":"policy/v1","kind":"PodDisruptionBudget","metadata":{"name":"web"},"spec":{"maxUnavailable":1,"selector":{"matchLabels":{"app":"web"}}}}' > /dev/null
+steady 0 || fail "$(size) machines asked for with nothing to do"
+echo "nothing to do: $(size)"
+cpu=$(api /api/v1/nodes/kd1-server | jq -r '.status.allocatable.cpu | if endswith("m") then .[:-1] | tonumber else tonumber * 1000 end * 6 / 10 | floor')
+big=/apis/apps/v1/namespaces/default/deployments/big
+api /apis/apps/v1/namespaces/default/deployments -H 'Content-Type: application/json' -d '{"apiVersion":"apps/v1","kind":"Deployment","metadata":{"name":"big"},"spec":{"replicas":3,"selector":{"matchLabels":{"app":"big"}},"template":{"metadata":{"labels":{"app":"big"}},"spec":{"terminationGracePeriodSeconds":2,"containers":[{"name":"c","image":"public.ecr.aws/docker/library/busybox:1.36","command":["sleep","3600"],"resources":{"requests":{"cpu":"'"$cpu"'m"}}}]}}}}' > /dev/null
+bigs() { api $big | jq '.status.availableReplicas // 0'; }
+steady 2 || fail "$(size) machines asked for, 2 needed"
+echo "three pods that ask for 60% of a machine each: $(size)"
+began=$(date +%s)
+booting=""
+for i in 1 2; do
+  join "$i" &
+  booting="$booting $!"
+done
+for p in $booting; do wait "$p" || fail "a machine did not boot"; done
+until_is 60 bigs 3 || fail "$(bigs) of the 3 run"
+echo "$(nodes) Ready, all 3 run after $(($(date +%s) - began)) s"
+steady 2 || fail "$(size) machines asked for once the pods run, 2 needed"
+patch $web '{"spec":{"replicas":12}}'
+until_is 60 available 12 || fail "$(available) of 12 pods available"
+echo "web: $(where)"
+patch $big '{"spec":{"replicas":1}}'
+steady 0 || fail "$(size) machines asked for, none needed"
+echo "one of the three left: $(size). The machines are shut down, one by one:"
+low=12
+for i in 1 2; do
+  began=$(date +%s)
+  docker stop -t 100 "kd1-node-$i" > /dev/null &
+  stopping=$!
+  while kill -0 $stopping 2> /dev/null; do
+    now=$(available)
+    [ "$now" -ge "$low" ] || low=$now
+    sleep 0.3
+  done
+  docker rm -v "kd1-node-$i" > /dev/null
+  until_is 10 left $((3 - i)) || fail "the Node kd1-node-$i is still there"
+  echo "$(left) left after $(($(date +%s) - began)) s, $(available) of 12 pods available: $(where)"
+done
+until_is 60 available 12 || fail "$(available) of 12 pods available"
+until_is 60 bigs 1 || fail "the pod left does not run"
+[ "$low" -ge 11 ] || fail "only $low of 12 pods at a time"
+echo "never under $low of 12 pods"
 if [ "$ok" = 1 ]; then
   echo PASS
 else

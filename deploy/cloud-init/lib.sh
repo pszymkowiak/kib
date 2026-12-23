@@ -9,6 +9,8 @@
 #   KIB_VERSION        the kib release (0.5.67), installed from GitHub
 #   KIB_TELEMETRY      off: kib sends no usage statistics (default on, TELEMETRY.md)
 #   KIB_SERVER_PODS    on: the servers run applications too (default off: their Nodes are tainted)
+#   KIB_GROUP_FROM_ZERO  on (gcp): the group may have no VM; the server says how many it should
+#                      have (kib-gcp-size), for a CPU under KIB_CPU_TARGET percent (default 60)
 #   KIB_SHA256         optional: the tarball's SHA-256, else the release's SHA256SUMS is trusted
 #   KIB_DOWNLOAD_URL   optional: where kib-VERSION-linux-amd64.tar.gz and SHA256SUMS are
 #                      (default: the GitHub release)
@@ -31,6 +33,8 @@ KIB_SERVICE_NETWORK=${KIB_SERVICE_NETWORK:-10.96}
 KIB_SHA256=${KIB_SHA256:-}
 KIB_TELEMETRY=${KIB_TELEMETRY:-on}
 KIB_SERVER_PODS=${KIB_SERVER_PODS:-off}
+KIB_GROUP_FROM_ZERO=${KIB_GROUP_FROM_ZERO:-off}
+KIB_CPU_TARGET=${KIB_CPU_TARGET:-60}
 KIB_DOWNLOAD_URL=${KIB_DOWNLOAD_URL:-https://github.com/pszymkowiak/kib/releases/download/v${KIB_VERSION}}
 export DEBIAN_FRONTEND=noninteractive
 
@@ -312,6 +316,94 @@ After=kib-serve.service
 
 [Service]
 ExecStart=/usr/local/sbin/kib-azure-nodes
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target
+EOF
+}
+
+# On Google Cloud, with a group that starts from nothing (KIB_GROUP_FROM_ZERO=on): the server
+# writes to Cloud Monitoring how many VMs the group should have, and the group's autoscaler
+# follows it. Google cannot scale a group from zero on a CPU, which an empty group has not.
+# The number is what is missing beside this server for the CPU and memory in use on all machines
+# together, and for the pods' requests, packed one by one: it does not move when the group does.
+gcp_size_script() {
+  cat > /usr/local/sbin/kib-gcp-size << 'EOF'
+#!/bin/bash
+set -uo pipefail
+# shellcheck source=/dev/null
+. /etc/kib/deploy.env
+series="https://monitoring.googleapis.com/v3/projects/${KIB_PROJECT}/timeSeries"
+api() { curl -fsS --max-time 10 --cacert /etc/kib/ca.pem -H "Authorization: Bearer $(cat /etc/kib/token)" "https://127.0.0.1:6443$1"; }
+token() { curl -fsS --max-time 5 -H Metadata-Flavor:Google "http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token" | jq -r .access_token; }
+d=$(mktemp -d)
+trap 'rm -rf "$d"' EXIT
+echo '{}' > "$d/before"
+said=""
+while :; do
+  sleep "${KIB_GROUP_SIZE_EVERY:-60}" & wait $!
+  api /api/v1/nodes > "$d/nodes" || continue
+  api '/api/v1/pods?fieldSelector=status.phase!=Succeeded,status.phase!=Failed' > "$d/pods" || continue
+  # What each machine's kib counts: CPU seconds since it began, with the time, and memory.
+  for n in $(jq -r '.items[].metadata.name' "$d/nodes"); do
+    api "/api/v1/nodes/$n/proxy/metrics/resource" 2> /dev/null | awk -v n="$n" -v t="$(date +%s%3N)" '
+      /^node_cpu_usage_seconds_total /{c = $2; if (NF > 2) t = $3} /^node_memory_working_set_bytes /{m = $2}
+      END {if (c != "") printf "{\"%s\": {\"cpu\": %s, \"at\": %s, \"mem\": %s}}\n", n, c, t, m}'
+  done | jq -s 'add // {}' > "$d/now"
+  want=$(jq -n --slurpfile nodes "$d/nodes" --slurpfile pods "$d/pods" --slurpfile now "$d/now" --slurpfile before "$d/before" \
+    --argjson target "${KIB_CPU_TARGET:-60}" '
+    def q: tostring | capture("^(?<n>[0-9.]+(e[0-9]+)?)(?<u>[A-Za-z]*)$") | (.n | tonumber) *
+      ({"": 1, m: 0.001, k: 1e3, M: 1e6, G: 1e9, T: 1e12, Ki: 1024, Mi: 1048576, Gi: 1073741824, Ti: 1099511627776}[.u] // 1);
+    def asks($r): [(.spec.containers | map(.resources.requests[$r] // 0 | q) | add // 0),
+      (.spec.initContainers // [] | map(.resources.requests[$r] // 0 | q) | max // 0)] | max;
+    $now[0] as $now | $before[0] as $before
+    | ($nodes[0].items | map({name: .metadata.name, server: (.metadata.labels | has("node-role.kubernetes.io/control-plane")),
+        cpu: (.status.allocatable.cpu | q), mem: (.status.allocatable.memory | q), pods: (.status.allocatable.pods // 110 | q)})) as $n
+    | ($n | map(select(.server))) as $servers | ($n | map(select(.server | not))) as $group
+    | (($group + $servers)[0]) as $one
+    | ($pods[0].items | map({node: .spec.nodeName, cpu: asks("cpu"), mem: asks("memory"),
+        daemon: any(.metadata.ownerReferences[]?; .kind == "DaemonSet"),
+        waits: any(.status.conditions[]?; .type == "PodScheduled" and .status == "False" and (.message // "" | contains("Insufficient")))})) as $all
+    | ($all | map(select(.daemon)) | group_by(.node) | map({cpu: map(.cpu) | add, mem: map(.mem) | add, pods: length})
+        | {cpu: (map(.cpu) | max // 0), mem: (map(.mem) | max // 0), pods: (map(.pods) | max // 0)}) as $daemons
+    | def room: {cpu: (.cpu - $daemons.cpu), mem: (.mem - $daemons.mem), pods: (.pods - $daemons.pods)};
+    def fits($p): .cpu >= $p.cpu and .mem >= $p.mem and .pods >= 1;
+    def with($p): {cpu: (.cpu - $p.cpu), mem: (.mem - $p.mem), pods: (.pods - 1)};
+    # The pods a machine can hold at all, the largest first, each in the first with room for it.
+    ($one | room) as $empty
+    | ($all | map(. as $p | select(.daemon | not) | select($empty | fits($p))) | sort_by(-.cpu / $one.cpu - .mem / $one.mem)) as $p
+    | (reduce $p[] as $p ($servers | map(room); ([range(length) as $i | select(.[$i] | fits($p)) | $i] | first) as $i
+        | if $i == null then . + [$empty | with($p)] else .[$i] |= with($p) end) | length - ($servers | length)) as $packed
+    # What has to be offered in all for this use, less what the servers have, in VMs of the group.
+    | def vms($r; $total): ($total - ($servers | map(.[$r]) | add // 0)) / $one[$r];
+    [ 0,
+      vms("cpu"; ([$now | to_entries[] | . as $e | $before[$e.key] // empty
+        | select($e.value.at > .at and $e.value.cpu >= .cpu) | ($e.value.cpu - .cpu) * 1000 / ($e.value.at - .at)] | add // 0) * 100 / $target),
+      vms("mem"; ([$now[].mem] | add // 0) / 0.8),
+      $packed,
+      # Pods spread so that one has no place, though all would fit: a machine more.
+      (if any($p[]; .waits) then ($group | length) + 1 else 0 end)
+    ] | max | ceil') || continue
+  mv "$d/now" "$d/before"
+  [ -n "$want" ] || continue
+  [ "$want" = "$said" ] || echo "kib-gcp-size: $want VMs beside the server"
+  said=$want
+  jq -n --arg g "${KIB_CLUSTER}-nodes" --arg p "$KIB_PROJECT" --arg v "$want" --arg t "$(date -u +%FT%TZ)" '{timeSeries: [{
+    metric: {type: "custom.googleapis.com/kib/group_size", labels: {group_name: $g}}, resource: {type: "global", labels: {project_id: $p}},
+    metricKind: "GAUGE", valueType: "INT64", points: [{interval: {endTime: $t}, value: {int64Value: $v}}]}]}' |
+    curl -fsS --max-time 10 -X POST -H "Authorization: Bearer $(token)" -H 'Content-Type: application/json' --data-binary @- "$series" > /dev/null
+done
+EOF
+  chmod 0755 /usr/local/sbin/kib-gcp-size
+  cat > /etc/systemd/system/kib-gcp-size.service << 'EOF'
+[Unit]
+Description=kib: tell Google Cloud how many VMs the group should have
+After=kib-serve.service
+
+[Service]
+ExecStart=/usr/local/sbin/kib-gcp-size
 Restart=always
 RestartSec=10
 

@@ -24,22 +24,29 @@ locals {
   pod_cidr   = "${var.pod_network}.0.0/16"
   secrets    = ["ca-crt", "token", "ca-key", "sa-key"]
   common = {
-    KIB_CLOUD         = "gcp"
-    KIB_CLUSTER       = var.name
-    KIB_VERSION       = var.kib_version
-    KIB_TELEMETRY     = var.telemetry
-    KIB_SHA256        = var.kib_sha256
-    KIB_DOWNLOAD_URL  = var.kib_download_url
-    KIB_POD_NETWORK   = var.pod_network
-    KIB_SERVERS       = join(",", local.server_ips)
-    KIB_PROJECT       = var.project
-    KIB_SECRET_PREFIX = "${var.name}-"
+    KIB_CLOUD       = "gcp"
+    KIB_CLUSTER     = var.name
+    KIB_VERSION     = var.kib_version
+    KIB_TELEMETRY   = var.telemetry
+    KIB_SERVER_PODS = var.server_runs_pods ? "on" : "off"
+    # The server tells Google how many VMs the group should have (kib-gcp-size).
+    KIB_GROUP_FROM_ZERO = local.from_zero ? "on" : "off"
+    KIB_CPU_TARGET      = tostring(var.cpu_target)
+    KIB_SHA256          = var.kib_sha256
+    KIB_DOWNLOAD_URL    = var.kib_download_url
+    KIB_POD_NETWORK     = var.pod_network
+    KIB_SERVERS         = join(",", local.server_ips)
+    KIB_PROJECT         = var.project
+    KIB_SECRET_PREFIX   = "${var.name}-"
     # A deleted VM gets about 90 s of shutdown.
     KIB_DRAIN_TIMEOUT = "60"
   }
-  lib      = file("${path.module}/../../cloud-init/lib.sh")
-  image    = "ubuntu-os-cloud/ubuntu-2404-lts-amd64"
-  ssh_keys = var.ssh_public_key == "" ? {} : { ssh-keys = "ubuntu:${var.ssh_public_key}" }
+  from_zero = var.nodes_min == 0
+  # Their CPU is shared: a guest that has all it may get still sees half of it idle.
+  shared_cpu = "^(e2-(micro|small|medium)|f1-micro|g1-small)$"
+  lib        = file("${path.module}/../../cloud-init/lib.sh")
+  image      = "ubuntu-os-cloud/ubuntu-2404-lts-amd64"
+  ssh_keys   = var.ssh_public_key == "" ? {} : { ssh-keys = "ubuntu:${var.ssh_public_key}" }
 }
 
 # The network: each VM gets a /24 of the pods' secondary range as an alias IP range (its pod
@@ -135,6 +142,14 @@ resource "google_secret_manager_secret_iam_member" "server" {
   secret_id = google_secret_manager_secret.kib[each.value[0]].id
   role      = each.value[1]
   member    = "serviceAccount:${google_service_account.server.email}"
+}
+
+# With a group that starts from nothing, the server writes the metric its autoscaler follows.
+resource "google_project_iam_member" "server_writes_metrics" {
+  count   = local.from_zero ? 1 : 0
+  project = var.project
+  role    = "roles/monitoring.metricWriter"
+  member  = "serviceAccount:${google_service_account.server.email}"
 }
 
 resource "google_secret_manager_secret_iam_member" "node" {
@@ -279,8 +294,8 @@ resource "google_compute_region_instance_group_manager" "nodes" {
   depends_on = [google_compute_instance.server, google_secret_manager_secret_iam_member.node]
 }
 
-# The group's own scaling, on its average CPU: kib has no cluster autoscaler (pending pods
-# do not add nodes).
+# Google adds and removes the nodes, on a metric: the group's average CPU, or, for a group that
+# may be empty and has none, how many VMs the server says are needed (kib-gcp-size).
 resource "google_compute_region_autoscaler" "nodes" {
   name   = "${var.name}-nodes"
   region = var.region
@@ -289,8 +304,29 @@ resource "google_compute_region_autoscaler" "nodes" {
     min_replicas    = var.nodes_min
     max_replicas    = var.nodes_max
     cooldown_period = 180
-    cpu_utilization {
-      target = var.cpu_target / 100
+    dynamic "cpu_utilization" {
+      for_each = local.from_zero ? [] : [var.cpu_target / 100]
+      content {
+        target = cpu_utilization.value
+      }
+    }
+    dynamic "metric" {
+      for_each = local.from_zero ? ["custom.googleapis.com/kib/group_size"] : []
+      content {
+        name                       = metric.value
+        filter                     = "metric.labels.group_name = \"${var.name}-nodes\" AND resource.type = \"global\""
+        single_instance_assignment = 1
+      }
+    }
+  }
+  lifecycle {
+    precondition {
+      condition     = !local.from_zero || (var.servers == 1 && var.server_runs_pods)
+      error_message = "nodes_min = 0 needs servers = 1 and server_runs_pods = true: else no VM runs the applications."
+    }
+    precondition {
+      condition     = !local.from_zero || !can(regex(local.shared_cpu, var.server_type)) && !can(regex(local.shared_cpu, var.node_type))
+      error_message = "nodes_min = 0 needs a server_type and a node_type with a CPU of their own (not e2-micro, e2-small, e2-medium): on a shared one the CPU never reads as busy, and no node would come."
     }
   }
 }
