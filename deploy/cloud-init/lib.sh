@@ -15,7 +15,7 @@
 #   KIB_SERVERS        the servers' private addresses, comma-separated
 # and where the secrets are, per cloud:
 #   aws:   KIB_REGION, KIB_SECRET_PREFIX (Secrets Manager names: PREFIXca-crt, ...)
-#   azure: KIB_VAULT_NODE (ca-crt, token), KIB_VAULT_SERVER (ca-key, sa-key),
+#   azure: KIB_VAULT_NODE (ca-crt, join-key), KIB_VAULT_SERVER (token, ca-key, sa-key),
 #          KIB_AZURE_CLIENT_ID (the VM's user-assigned identity), KIB_ROUTE_TABLE_ID
 #   gcp:   KIB_PROJECT, KIB_SECRET_PREFIX (Secret Manager names)
 #   local: KIB_SECRET_DIR, a directory shared by the VMs (deploy/test.sh's containers)
@@ -70,6 +70,13 @@ install_kib() {
   mkdir -p /etc/kib
   chmod 0700 /etc/kib
   /usr/local/bin/kib version
+  case "$(/usr/local/bin/kib --help 2>&1 || true)" in
+    *--join-key-file*) ;;
+    *)
+      log "kib $KIB_VERSION does not know join keys: these recipes need 0.5.68 or later"
+      exit 1
+      ;;
+  esac
 }
 
 private_ip() {
@@ -99,10 +106,10 @@ gcp_token() {
 }
 
 # The vault a secret lives in on Azure: what nodes read in one, the rest in the other, so a
-# node's identity cannot read the CA's key.
+# node's identity reads neither the CA's key nor the administrator's token.
 azure_vault() {
   case "$1" in
-    ca-crt | token) echo "$KIB_VAULT_NODE" ;;
+    ca-crt | join-key) echo "$KIB_VAULT_NODE" ;;
     *) echo "$KIB_VAULT_SERVER" ;;
   esac
 }
@@ -208,10 +215,13 @@ set -euo pipefail
 . /etc/kib/deploy.env
 token() { curl -fsS -H Metadata:true "http://169.254.169.254/metadata/identity/oauth2/token?api-version=2018-02-01&resource=https://management.azure.com/&client_id=${KIB_AZURE_CLIENT_ID}" | jq -r .access_token; }
 node=$(hostname)
+# A node shows its own certificate, which reads its Node; a server's agent has the token.
+auth=(--cert /var/lib/kib/node.pem)
+[ ! -s /etc/kib/token ] || auth=(-H "Authorization: Bearer $(cat /etc/kib/token)")
 cidr=""
 for i in $(seq 1 120); do
   for s in ${KIB_SERVERS//,/ }; do
-    cidr=$(curl -fsS --max-time 5 --cacert /etc/kib/ca.pem -H "Authorization: Bearer $(cat /etc/kib/token)" "https://$s:6443/api/v1/nodes/$node" | jq -r '.spec.podCIDR // empty') && break
+    cidr=$(curl -fsS --max-time 5 --cacert /etc/kib/ca.pem "${auth[@]}" "https://$s:6443/api/v1/nodes/$node" | jq -r '.spec.podCIDR // empty') && break
   done
   [ -n "$cidr" ] && break
   [ "${1:-}" = delete ] && [ "$i" -ge 3 ] && exit 0
@@ -259,7 +269,7 @@ save_env() {
 }
 
 # Pods must not reach the metadata service: it hands out this VM's identity, which reads the
-# cluster's token (and on servers the CA's key). Pods of the host network still can.
+# join key (and on servers the administrator's token and the CA's key). Pods of the host network still can.
 metadata_block() {
   local rule="FORWARD -s ${KIB_POD_NETWORK}.0.0/16 -d 169.254.169.254/32 -j DROP"
   cat > /etc/systemd/system/kib-metadata-block.service << EOF2

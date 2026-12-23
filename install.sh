@@ -24,7 +24,8 @@
 #   KIB_SANS=a,b                more names or addresses for the server certificate
 #   node:
 #   KIB_SERVER=https://h:6443   the control plane (required)
-#   KIB_TOKEN=... | KIB_TOKEN_FILE=path   its bearer token
+#   KIB_JOIN_KEY=... | KIB_JOIN_KEY_FILE=path   a key that only joins nodes (kib token create, on the server)
+#   KIB_TOKEN=... | KIB_TOKEN_FILE=path   or the administrator's token (the node then holds the whole cluster)
 #   KIB_CA=PEM-or-base64 | KIB_CA_FILE=path   the CA of its certificate
 #   KIB_NODE_NAME, KIB_NODE_ADDRESS   default: the hostname, and this host's address toward the server
 #   uninstall:
@@ -83,7 +84,7 @@ after_dir() {
 cleanup() { [ -z "$TMP" ] || rm -rf "$TMP"; }
 
 usage() {
-  sed -n '2,37p' "$0" 2> /dev/null | sed 's/^# \{0,1\}//' || true
+  sed -n '2,38p' "$0" 2> /dev/null | sed 's/^# \{0,1\}//' || true
   echo "Usage: install.sh [--dry-run] [--uninstall] [--help]"
 }
 
@@ -161,10 +162,12 @@ toon_node() {
   cat << 'EOF'
 # kib node settings, in TOON: each key is a `kib node` flag without its dashes.
 # The server kib-server's /etc/kib/kib.toon sets up: plain HTTP on this machine. Once it
-# listens with TLS and a token, make this https:// and set the two lines below.
+# listens with TLS and a token, make this https:// and set ca-file, and token-file here.
+# On another machine a join key instead of the token (`kib token create`, docs/join-keys.md).
 server: http://127.0.0.1:6443
 dir: /var/lib/kib
 # token-file: /etc/kib/token
+# join-key-file: /etc/kib/join-key
 # ca-file: /etc/kib/ca.pem
 # Anonymous usage statistics, once a day (TELEMETRY.md lists every field): `kib telemetry off` stops them.
 # telemetry: off
@@ -485,10 +488,13 @@ config() {
 server_config() {
   say "Server configuration"
   if [ "${KIB_TLS:-}" = self-signed ]; then
-    # The CA too: pods are given it (kube-root-ca.crt) to trust the API with.
+    # The CA too: pods are given it (kube-root-ca.crt) to trust the API with, and it signs the
+    # certificates of the nodes that join with a key.
     toon_server | sed -e 's|^listen: .*|listen: 0.0.0.0:6443|' -e 's|^# tls-cert:|tls-cert:|' \
       -e 's|^# tls-key:|tls-key:|' -e 's|^# token-file:|token-file:|' |
       EXTRA="root-ca-file: $ETC/ca.pem
+cluster-signing-cert-file: $ETC/ca.pem
+cluster-signing-key-file: $ETC/ca-key.pem
 " after_dir | config "$ETC/kib.toon"
   else
     toon_server | config "$ETC/kib.toon"
@@ -502,10 +508,11 @@ node_config() {
     if [ "${KIB_TLS:-}" = self-signed ]; then server=https://127.0.0.1:6443; else server=http://127.0.0.1:6443; fi
   fi
   token=''
+  key=''
   ca=''
   case $server in
     https://*)
-      token=$ETC/token
+      if [ "$ROLE" = node ] && [ "$JOIN" = 1 ]; then key=$ETC/join-key; else token=$ETC/token; fi
       ca=$ETC/ca.pem
       [ -s "$ca" ] || [ "$DRY" = 1 ] || ca=
       ;;
@@ -520,6 +527,7 @@ node_config() {
 "
   set -- -e "s|^server: .*|server: $server|"
   [ -z "$token" ] || set -- "$@" -e 's|^# token-file:|token-file:|'
+  [ -z "$key" ] || set -- "$@" -e 's|^# join-key-file:|join-key-file:|'
   [ -z "$ca" ] || set -- "$@" -e 's|^# ca-file:|ca-file:|'
   toon_node | sed "$@" | EXTRA=$extra after_dir | config "$ETC/node.toon"
   name=${KIB_NODE_NAME:-}
@@ -546,7 +554,7 @@ telemetry() {
   note "a private image, an address or a content. Every field: https://github.com/$REPO/blob/main/TELEMETRY.md"
 }
 
-# The token and CA a joining node is given.
+# What a joining node is given: a key that only joins nodes (or the administrator's token), and the CA.
 node_credentials() {
   case ${KIB_SERVER:-} in
     "") die "KIB_ROLE=node needs KIB_SERVER, the control plane's URL (https://host:6443): a node without a server has nothing to run" ;;
@@ -557,13 +565,22 @@ node_credentials() {
   esac
   case $KIB_SERVER in
     https://*)
-      if [ -n "${KIB_TOKEN:-}" ]; then
+      if [ -n "${KIB_JOIN_KEY:-}" ]; then
+        JOIN=1
+        printf '%s\n' "$KIB_JOIN_KEY" | put "$ETC/join-key" 600 secret
+      elif [ -n "${KIB_JOIN_KEY_FILE:-}" ]; then
+        [ -s "$KIB_JOIN_KEY_FILE" ] || die "KIB_JOIN_KEY_FILE=$KIB_JOIN_KEY_FILE: missing or empty"
+        JOIN=1
+        put "$ETC/join-key" 600 secret < "$KIB_JOIN_KEY_FILE"
+      elif [ -n "${KIB_TOKEN:-}" ]; then
         printf '%s\n' "$KIB_TOKEN" | put "$ETC/token" 600 secret
       elif [ -n "${KIB_TOKEN_FILE:-}" ]; then
         [ -s "$KIB_TOKEN_FILE" ] || die "KIB_TOKEN_FILE=$KIB_TOKEN_FILE: missing or empty"
         put "$ETC/token" 600 secret < "$KIB_TOKEN_FILE"
+      elif [ -s "$STATE/node.pem" ]; then
+        JOIN=1 # joined already: its certificate is there
       elif [ ! -s "$ETC/token" ]; then
-        die "KIB_ROLE=node with an https server needs its token: KIB_TOKEN or KIB_TOKEN_FILE (the server's $ETC/token)"
+        die "KIB_ROLE=node with an https server needs a join key: KIB_JOIN_KEY or KIB_JOIN_KEY_FILE (on the server: sudo kib token create)"
       fi
       if [ -n "${KIB_CA:-}" ]; then
         case $KIB_CA in
@@ -618,6 +635,66 @@ units() {
   done
 }
 
+# The node's certificate is there: made since the key was given, or an earlier one the server takes.
+certified() {
+  [ -s "$STATE/node.pem" ] || return 1
+  [ -e "$ETC/join-key" ] || return 0
+  [ -z "$(find "$STATE/node.pem" -newer "$ETC/join-key")" ] || return 0
+  has curl || return 1
+  set -- -fs --max-time 5 -o /dev/null --cert "$STATE/node.pem"
+  [ ! -s "$ETC/ca.pem" ] || set -- "$@" --cacert "$ETC/ca.pem"
+  curl "$@" "${KIB_SERVER%%,*}/api/v1/nodes?limit=1"
+}
+
+# A node that joined with a key has its own certificate: neither the key nor the administrator's
+# token a node was given before has anything to do on this machine any more.
+joined() {
+  if [ "$DRY" = 1 ]; then
+    note "once the node has its certificate ($STATE/node.pem), $ETC/join-key is removed"
+    return
+  fi
+  if ! grep -q '^join-key-file:' "$ETC/node.toon"; then
+    warn "$ETC/node.toon was kept, and names no join key: rerun with KIB_RECONFIGURE=1 for this node to join with it"
+    return
+  fi
+  if [ "${KIB_NO_START:-0}" = 1 ] || [ "$SYSTEMD" != 1 ]; then return; fi
+  n=0
+  until certified; do
+    n=$((n + 1))
+    if [ $n -gt 60 ]; then
+      warn "the server has not given this node its certificate yet; the reason: journalctl -u kib-node (the join key stays in $ETC/join-key)"
+      return
+    fi
+    sleep 1
+  done
+  note "this node has its own certificate: $STATE/node.pem"
+  run rm -f "$ETC/join-key"
+  if [ -e "$ETC/token" ] && [ ! -e "$ETC/kib.toon" ]; then
+    run rm -f "$ETC/token"
+    note "the administrator's token, which this node used before, is gone from this machine"
+  fi
+}
+
+# The words of the join command that let a machine in: a key made for it, good for a day. The
+# administrator's token when this server cannot make one: an older kib, or a configuration kept
+# from before that signs no certificates.
+join_words() {
+  if [ "${KIB_NO_START:-0}" != 1 ] && [ "$SYSTEMD" = 1 ] && grep -q '^cluster-signing-cert-file:' "$ETC/kib.toon"; then
+    n=0
+    while [ $n -lt 30 ]; do
+      if key=$(KIB_TELEMETRY=0 "$BIN_DIR/kib" token create --ttl 24h --description "install.sh" 2> "$TMP/token.err"); then
+        echo "KIB_JOIN_KEY=$key"
+        return
+      fi
+      # A kib without `kib token` answers with its usage.
+      ! grep -q '^usage:\|^Usage:' "$TMP/token.err" || break
+      n=$((n + 1))
+      sleep 1
+    done
+  fi
+  echo "KIB_TOKEN=$(cat "$ETC/token")"
+}
+
 # A kubeconfig for this host's API (the token in it when there is one), and how to use it.
 summary() {
   listen=$(sed -n 's/^listen: *//p' "$ETC/kib.toon" 2> /dev/null || true)
@@ -650,9 +727,13 @@ summary() {
   } | put "$kc" 600 secret
   if [ "$tls" = 1 ] && [ -s "$ETC/token" ] && [ -s "$ETC/ca.pem" ]; then
     addr=$(host_address)
-    say "A node joins with (this holds the token: keep it secret):"
+    words=$(join_words)
+    case $words in
+      KIB_JOIN_KEY=*) say "A machine joins as a node with (the key is good for 24 h; another: sudo kib token create --print-join-command):" ;;
+      *) say "A node joins with (this holds the administrator's token: keep it secret; docs/join-keys.md has a key that only joins nodes):" ;;
+    esac
     echo
-    echo "  curl -fsSL https://raw.githubusercontent.com/$REPO/main/install.sh | sudo KIB_ROLE=node KIB_SERVER=https://$addr:$port KIB_TOKEN=$(cat "$ETC/token") KIB_CA=$(base64 < "$ETC/ca.pem" | tr -d '\n')${VERSION:+ KIB_VERSION=$VERSION} sh"
+    echo "  curl -fsSL https://raw.githubusercontent.com/$REPO/main/install.sh | sudo KIB_ROLE=node KIB_SERVER=https://$addr:$port $words KIB_CA=$(base64 < "$ETC/ca.pem" | tr -d '\n')${VERSION:+ KIB_VERSION=$VERSION} sh"
     echo
   elif [ "$tls" = 0 ]; then
     note "the API listens on $url, this host only; nodes on other machines need TLS and a token:"
@@ -786,9 +867,13 @@ main() {
   say "Role: $ROLE$([ "$ROLE" = serve ] && echo ' (control plane and node on this host)')"
   kubelet_check
   if [ "$ROLE" = node ] && [ -n "${KIB_TLS:-}" ]; then die "KIB_TLS is for KIB_ROLE=server or serve; a node is given the server's CA (KIB_CA or KIB_CA_FILE)"; fi
+  JOIN=0
   [ "$ROLE" != node ] || node_credentials
   deps
   install_binary
+  if [ "$JOIN" = 1 ] && [ "$DRY" != 1 ] && ! KIB_TELEMETRY=0 "$BIN_DIR/kib" --help 2>&1 | grep -e --join-key-file > /dev/null; then
+    die "kib $VERSION does not know join keys: install a later one (KIB_VERSION), as the server"
+  fi
   run mkdir -p "$ETC"
   if [ "${KIB_TLS:-}" = self-signed ]; then
     has openssl || [ "$DRY" = 1 ] || die "KIB_TLS=self-signed needs openssl"
@@ -801,6 +886,7 @@ main() {
   [ "$ROLE" = server ] || node_config
   telemetry
   units
+  [ "$JOIN" != 1 ] || joined
   [ "$ROLE" = node ] || summary
   if [ "$ROLE" = node ]; then say "Done: the node registers with ${KIB_SERVER}; kubectl get nodes there shows it"; fi
 }

@@ -30,6 +30,8 @@ pub struct Cfg {
     pub port: u16,
     /// Required on requests to the log server, when set.
     pub token: Option<String>,
+    /// The node's own certificate, when it joined with a join key (join.rs); `api` shows it.
+    pub identity: Option<Arc<crate::join::Identity>>,
     /// The API server's CA: client certificates it signed are taken by the log server too (as
     /// kube-apiserver presents one to kubelets).
     pub ca: Option<String>,
@@ -287,7 +289,7 @@ impl Cfg {
     fn shallow(&self) -> Cfg {
         Cfg { api: self.api.clone(), name: self.name.clone(), dir: self.dir.clone(), runtime: self.runtime.clone(), simulate: self.simulate,
             max_pods: self.max_pods, labels: self.labels.clone(), taints: self.taints.clone(), address: self.address.clone(), port: self.port,
-            token: self.token.clone(), ca: self.ca.clone(), pod_cidr: None, cluster_cidr: self.cluster_cidr.clone(), cni: self.cni.clone(), cluster_dns: self.cluster_dns.clone(), workers: self.workers, proxy: false, nodes: 1, static_pods: None, userns_range: self.userns_range.clone(), device_plugins: false }
+            token: self.token.clone(), identity: self.identity.clone(), ca: self.ca.clone(), pod_cidr: None, cluster_cidr: self.cluster_cidr.clone(), cni: self.cni.clone(), cluster_dns: self.cluster_dns.clone(), workers: self.workers, proxy: false, nodes: 1, static_pods: None, userns_range: self.userns_range.clone(), device_plugins: false }
     }
 
     /// The Node's status as it is now; `before`: its conditions as the API has them, whose last
@@ -471,6 +473,12 @@ fn register(cfg: &Cfg, c: &mut Conn, runtime_version: &str) -> Result<Option<Str
     let mut labels = json!({"kubernetes.io/hostname": cfg.name, "kubernetes.io/os": "linux", "kubernetes.io/arch": match std::env::consts::ARCH { "x86_64" => "amd64", "aarch64" => "arm64", a => a },
         "beta.kubernetes.io/os": "linux", "beta.kubernetes.io/arch": match std::env::consts::ARCH { "x86_64" => "amd64", "aarch64" => "arm64", a => a }});
     for (k, v) in &cfg.labels {
+        // With its own certificate a node does not say what it is for the cluster: the API server
+        // would refuse the whole of it.
+        if cfg.identity.is_some() && !crate::nodeauth::may_label(k) {
+            warn!("node {}: --labels {k}: not a label a node may give itself: an administrator does (kubectl label node {} {k}={v})", cfg.name, cfg.name);
+            continue;
+        }
         labels[k.as_str()] = json!(v);
     }
     // The node server's certificate, by its SHA-256: the API server reaches the node over TLS
@@ -522,6 +530,20 @@ fn register(cfg: &Cfg, c: &mut Conn, runtime_version: &str) -> Result<Option<Str
     }
     warn!("node {}: no spec.podCIDR assigned after 30 s", cfg.name);
     Ok(None)
+}
+
+/// Says it when this node joined another machine's control plane with the administrator's token:
+/// it works, as before join keys, and whoever breaks into this machine has the cluster.
+fn holds_the_cluster(cfg: &Cfg, c: &mut Conn) {
+    if cfg.token.is_none() || cfg.simulate || matches!(cfg.api.base.host.as_str(), "127.0.0.1" | "::1" | "localhost") {
+        return;
+    }
+    let review = json!({"apiVersion": "authentication.k8s.io/v1", "kind": "SelfSubjectReview"});
+    let who = c.json("POST", "/apis/authentication.k8s.io/v1/selfsubjectreviews", Some(&review)).map(|r| r["status"]["userInfo"]["groups"].clone()).unwrap_or_default();
+    if who.as_array().into_iter().flatten().any(|g| g == "system:masters") {
+        warn!("node {}: its --token-file is the administrator's: whoever takes this machine has the whole cluster. \
+            A join key gives a node its own certificate instead: https://github.com/pszymkowiak/kib/blob/main/docs/join-keys.md", cfg.name);
+    }
 }
 
 /// Renews the Lease every ten seconds and re-posts the Ready condition every minute.
@@ -874,6 +896,12 @@ pub fn run(cfg: Cfg) -> Result<(), String> {
         }
         _ => None,
     };
+    // Its own certificate first, when it joins with a key: the node server's is made before, as
+    // it proves a node that comes back to be the one it was.
+    if let Some(identity) = &cfg.identity {
+        let _ = serving(&cfg);
+        identity.clone().obtain();
+    }
     let mut c = cfg.api.conn();
     let cidr = loop {
         match register(&cfg, &mut c, &runtime_version) {
@@ -886,6 +914,7 @@ pub fn run(cfg: Cfg) -> Result<(), String> {
     };
     info!("node {} registered with {} ({}{})", cfg.name, cfg.api.origin(), if cfg.simulate { "simulated" } else { "pod network " },
         cidr.as_deref().unwrap_or(""));
+    holds_the_cluster(&cfg, &mut c);
     {
         let (cfg, v) = (cfg.clone(), runtime_version.clone());
         std::thread::spawn(move || heartbeat(cfg, v));
@@ -1691,7 +1720,7 @@ mod tests {
 
     fn a_node(name: &str, api: Api) -> Cfg {
         Cfg { api, name: name.into(), dir: std::env::temp_dir(), runtime: "crun".into(), simulate: true, max_pods: 110, labels: Vec::new(), taints: Vec::new(),
-            address: "127.0.0.1".into(), port: 0, token: None, ca: Some("ca.crt".into()), pod_cidr: None, cluster_cidr: String::new(), cni: None, cluster_dns: None, workers: 1, proxy: false,
+            address: "127.0.0.1".into(), port: 0, token: None, identity: None, ca: Some("ca.crt".into()), pod_cidr: None, cluster_cidr: String::new(), cni: None, cluster_dns: None, workers: 1, proxy: false,
             nodes: 1, static_pods: None, userns_range: None, device_plugins: false }
     }
 

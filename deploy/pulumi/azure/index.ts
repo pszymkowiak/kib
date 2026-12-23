@@ -13,7 +13,7 @@ const name = cfg.get("name") ?? "kib";
 if (!/^[a-z][a-z0-9]{1,11}$/.test(name)) {
     throw new Error("name: 2 to 12 lowercase letters and digits (it prefixes the Key Vault names)");
 }
-const kibVersion = cfg.get("kibVersion") ?? "0.5.36";
+const kibVersion = cfg.get("kibVersion") ?? "0.5.68";
 const kibSha256 = cfg.get("kibSha256") ?? "";
 const kibDownloadUrl = cfg.get("kibDownloadUrl") ?? "";
 const servers = cfg.getNumber("servers") ?? 1;
@@ -82,7 +82,7 @@ const outbound = new azure.lb.OutboundRule("outbound", {
     frontendIpConfigurations: [{ name: "public" }],
 });
 
-// Identities and vaults: servers write both; nodes read the node vault (CA certificate, token).
+// Identities and vaults: servers write both; nodes read the node vault (CA certificate, join key).
 const serverId = new azure.authorization.UserAssignedIdentity(`${name}-server`, { ...rgArgs, name: `${name}-server` });
 const nodeId = new azure.authorization.UserAssignedIdentity(`${name}-node`, { ...rgArgs, name: `${name}-node` });
 const vault = (id: string, vaultName: pulumi.Output<string>) => new azure.keyvault.KeyVault(id, {
@@ -102,8 +102,9 @@ const nodeRoles = [
     role("node-vault", kvNode.id, "Key Vault Secrets User", nodeId.principalId),
     role("node-routes", routes.id, "Network Contributor", nodeId.principalId),
 ];
-// You, to read the token and CA for kubectl (kubeconfig.sh).
+// You, to read the CA (node vault) and the token (server vault) for kubectl (kubeconfig.sh).
 role("me-vault", kvNode.id, "Key Vault Secrets User", me.objectId);
+role("me-cp-vault", kvCp.id, "Key Vault Secrets User", me.objectId);
 
 const common = pulumi.all([vaultNode, vaultCp, routes.id]).apply(([vn, vc, rt]) => ({
     KIB_CLOUD: "azure",

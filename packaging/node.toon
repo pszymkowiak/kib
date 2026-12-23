@@ -1,9 +1,11 @@
 # kib node settings, in TOON: each key is a `kib node` flag without its dashes.
 # The server kib-server's /etc/kib/kib.toon sets up: plain HTTP on this machine. Once it
-# listens with TLS and a token, make this https:// and set the two lines below.
+# listens with TLS and a token, make this https:// and set ca-file, and token-file here.
+# On another machine a join key instead of the token (`kib token create`, docs/join-keys.md).
 server: http://127.0.0.1:6443
 dir: /var/lib/kib
 # token-file: /etc/kib/token
+# join-key-file: /etc/kib/join-key
 # ca-file: /etc/kib/ca.pem
 # Anonymous usage statistics, once a day (TELEMETRY.md lists every field): `kib telemetry off` stops them.
 # telemetry: off

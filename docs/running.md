@@ -26,6 +26,16 @@ kib serve --listen 0.0.0.0:6443 --tls-cert cert.pem --tls-key key.pem --token-fi
 kubectl --server https://host:6443 --certificate-authority cert.pem --token "$(cat token)" get pods
 ```
 
+A machine joins with a key that lets it be a node and nothing else, made on the server, not with
+that token, which is the administrator's ([join-keys.md](join-keys.md)). The server signs the
+nodes' certificates, so it needs a CA and its key:
+
+```sh
+kib serve ... --ca-file ca.pem --cluster-signing-cert-file ca.pem --cluster-signing-key-file ca-key.pem
+kib token create --server https://host:6443 --token-file token --ca-file ca.pem > join-key
+kib node --server https://host:6443 --join-key-file join-key --ca-file ca.pem     # on the machine
+```
+
 `kib` with no arguments prints every command and option; `kib version` its version.
 
 On macOS, kib builds (`cargo build --release`) with the client tools (`kib tui`,
@@ -52,9 +62,10 @@ kib serve --listen 0.0.0.0:6443 --tls-cert server.pem --tls-key server-key.pem -
   --ca-file ca.pem --cluster-signing-cert-file ca.pem --cluster-signing-key-file ca-key.pem \
   --service-account-key-file sa.key --raft-id 1 --raft-peers 1=kib-1:6443,2=kib-2:6443,3=kib-3:6443 \
   --control-plane-size 3
-# other nodes, with every server, promotable to the control plane:
-kib node --server https://kib-1:6443,https://kib-2:6443,https://kib-3:6443 --token-file token --ca-file ca.pem \
-  --labels node-role.kubernetes.io/control-plane-candidate= --control-plane-args "--listen 0.0.0.0:6443 ..."
+# other nodes, with every server, promotable to the control plane once labelled so:
+kib node --server https://kib-1:6443,https://kib-2:6443,https://kib-3:6443 --join-key-file join-key --ca-file ca.pem \
+  --control-plane-args "--listen 0.0.0.0:6443 ..."
+kubectl label node NAME node-role.kubernetes.io/control-plane-candidate=
 kubectl get --raw /raft/v1/status     # term, leader, members
 ```
 

@@ -359,6 +359,66 @@ fn new_key() -> Result<(Vec<u8>, Vec<u8>), String> {
     Ok((pkcs8.as_ref().to_vec(), spki))
 }
 
+/// A new P-256 private key, PKCS#8 PEM.
+pub fn private_key() -> Result<String, String> {
+    new_key().map(|(pkcs8, _)| pem("PRIVATE KEY", &pkcs8))
+}
+
+fn pair(key_pem: &str) -> Result<ring::signature::EcdsaKeyPair, String> {
+    let key = pem_block(key_pem, "PRIVATE KEY").ok_or("no PRIVATE KEY (PKCS#8)")?;
+    ring::signature::EcdsaKeyPair::from_pkcs8(&ring::signature::ECDSA_P256_SHA256_ASN1_SIGNING, &key, &ring::rand::SystemRandom::new()).map_err(|e| format!("not an ECDSA P-256 key: {e}"))
+}
+
+/// A certificate request (PKCS#10, PEM) for this common name and these organizations, signed
+/// with the key it is for.
+pub fn certificate_request(cn: &str, orgs: &[&str], key_pem: &str) -> Result<String, String> {
+    use ring::signature::KeyPair;
+    let key = pair(key_pem)?;
+    let mut bits = vec![0u8];
+    bits.extend_from_slice(key.public_key().as_ref());
+    let spki = seq(&[seq(&[oid("1.2.840.10045.2.1"), oid("1.2.840.10045.3.1.7")]), der(0x03, &bits)]);
+    let rdn = |id: &str, v: &str| der(0x31, &seq(&[oid(id), der(0x0c, v.as_bytes())]));
+    let mut subject: Vec<Vec<u8>> = orgs.iter().map(|o| rdn("2.5.4.10", o)).collect();
+    subject.push(rdn("2.5.4.3", cn));
+    // Version 1 (0), the subject, its key, no attributes.
+    let info = seq(&[der(0x02, &[0]), seq(&subject), spki, der(0xa0, &[])]);
+    let sig = key.sign(&ring::rand::SystemRandom::new(), &info).map_err(|e| e.to_string())?;
+    let mut bitstr = vec![0u8];
+    bitstr.extend_from_slice(sig.as_ref());
+    Ok(pem("CERTIFICATE REQUEST", &seq(&[info, seq(&[oid("1.2.840.10045.4.3.2")]), der(0x03, &bitstr)])))
+}
+
+/// `data` signed with this key (ECDSA P-256, SHA-256).
+pub fn sign_data(key_pem: &str, data: &[u8]) -> Result<Vec<u8>, String> {
+    pair(key_pem)?.sign(&ring::rand::SystemRandom::new(), data).map(|s| s.as_ref().to_vec()).map_err(|e| e.to_string())
+}
+
+/// Whether the key of this certificate (DER, ECDSA P-256) signed `data`.
+pub fn signed_by(cert: &[u8], data: &[u8], sig: &[u8]) -> bool {
+    (|| {
+        let spki = cert_parts(cert)?.1;
+        let bits = children(&spki, &tlv(&spki, 0)?).into_iter().nth(1).filter(|b| b.tag == 0x03 && b.end > b.body)?;
+        ring::signature::UnparsedPublicKey::new(&ring::signature::ECDSA_P256_SHA256_ASN1, &spki[bits.body + 1..bits.end]).verify(data, sig).ok()
+    })().is_some()
+}
+
+/// When a certificate (DER) begins and ceases to be valid, in seconds.
+pub fn validity(cert: &[u8]) -> Option<(i64, i64)> {
+    let top = tlv(cert, 0)?;
+    let tbs = children(cert, &top).into_iter().next()?;
+    let parts = children(cert, &tbs);
+    let skip = usize::from(parts.first()?.tag == 0xa0);
+    let times = children(cert, parts.get(skip + 3)?);
+    let read = |t: &Tlv| {
+        let text = std::str::from_utf8(&cert[t.body..t.end]).ok()?.strip_suffix('Z')?;
+        // UTCTime has two digits of the year: 50 and above are of the last century.
+        let full = if t.tag == 0x17 { format!("{}{text}", if text.get(..2)? < "50" { "20" } else { "19" }) } else { text.to_string() };
+        (full.len() == 14 && full.bytes().all(|b| b.is_ascii_digit()))
+            .then(|| util::epoch(&format!("{}-{}-{}T{}:{}:{}Z", &full[..4], &full[4..6], &full[6..8], &full[8..10], &full[10..12], &full[12..])))
+    };
+    Some((read(times.first()?)?, read(times.get(1)?)?))
+}
+
 fn common_name(cn: &str) -> Vec<u8> {
     seq(&[der(0x31, &seq(&[oid("2.5.4.3"), der(0x0c, cn.as_bytes())]))])
 }
@@ -473,6 +533,41 @@ pub mod tests {
     }
 
     #[test]
+    fn a_node_asks_for_its_certificate_as_openssl_reads_it() {
+        let key = private_key().unwrap();
+        let csr = certificate_request("system:node:n1", &["system:nodes"], &key).unwrap();
+        let der = pem_block(&csr, "CERTIFICATE REQUEST").unwrap();
+        assert_eq!(names(&parse_csr(&der).unwrap().0), ("system:node:n1".to_string(), vec!["system:nodes".to_string()]));
+        let dir = std::env::temp_dir().join(format!("kib-pki-csr-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("n.csr"), &csr).unwrap();
+        // Its own signature holds, and the subject is the one asked for.
+        if let Ok(out) = Command::new("openssl").args(["req", "-in", "n.csr", "-noout", "-verify", "-subject"]).current_dir(&dir).output() {
+            let said = String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr);
+            assert!(out.status.success() && said.contains("system:node:n1") && said.contains("system:nodes"), "{said}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_certificate_says_until_when_and_what_its_key_signed() {
+        let (cert, key) = self_signed("system:node:n1", &[], &["n1".into()], 3600).unwrap();
+        let der = pem_block(&cert, "CERTIFICATE").unwrap();
+        let (from, to) = validity(&der).unwrap();
+        let now = util::unix();
+        assert!((from - (now - 300)).abs() <= 2 && (to - (now + 3600)).abs() <= 2, "{from} {to} {now}");
+        // Past 2049 the year has four digits.
+        let (long, _) = self_signed("x", &[], &["x".into()], 40 * 365 * 86400).unwrap();
+        assert!((validity(&pem_block(&long, "CERTIFICATE").unwrap()).unwrap().1 - (now + 40 * 365 * 86400)).abs() <= 2);
+        let sig = sign_data(&key, b"a request").unwrap();
+        assert!(signed_by(&der, b"a request", &sig));
+        assert!(!signed_by(&der, b"another", &sig));
+        let (other, _) = self_signed("system:node:n1", &[], &["n1".into()], 3600).unwrap();
+        assert!(!signed_by(&pem_block(&other, "CERTIFICATE").unwrap(), b"a request", &sig));
+        assert!(!signed_by(b"not a certificate", b"a request", &sig));
+    }
+
+    #[test]
     fn who_is_never_signed_for() {
         let spec = |cn: &str, orgs: &[&str]| serde_json::json!({"request": request(cn, orgs)});
         let of = |signer: &str, cn: &str, orgs: &[&str]| requested(&spec(cn, orgs)).and_then(|(cn, orgs)| never_signed(signer, &cn, &orgs));
@@ -485,19 +580,34 @@ pub mod tests {
         assert_eq!(of("example.com/ca", "jane", &["system:masters"]), None);
     }
 
+    /// The signing CA of every test here (there is one per process): openssl's when it is there.
+    /// Certificate and key, PEM.
+    pub fn ca() -> &'static (String, String) {
+        static MADE: OnceLock<(String, String)> = OnceLock::new();
+        MADE.get_or_init(|| {
+            let dir = std::env::temp_dir().join(format!("kib-pki-of-tests-{}", std::process::id()));
+            let _ = std::fs::create_dir_all(&dir);
+            let made = Command::new("openssl").args(["req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes", "-keyout", "ca-key.pem", "-out", "ca.pem", "-days", "2",
+                "-subj", "/CN=test-ca", "-addext", "basicConstraints=critical,CA:TRUE", "-addext", "keyUsage=critical,keyCertSign,cRLSign"]).current_dir(&dir).output();
+            let read = |f: &str| std::fs::read_to_string(dir.join(f)).unwrap();
+            let ca = if made.is_ok_and(|o| o.status.success()) { (read("ca.pem"), read("ca-key.pem")) } else { new_ca("test-ca", 2 * 86400).unwrap() };
+            let _ = std::fs::remove_dir_all(&dir);
+            set_ca(&ca.0, &ca.1).unwrap();
+            ca
+        })
+    }
+
     #[test]
     fn signs_a_request_openssl_accepts() {
         let dir = std::env::temp_dir().join(format!("kib-pki-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
         let run = |args: &[&str]| Command::new("openssl").args(args).current_dir(&dir).output();
-        let Ok(o) = run(&["req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes", "-keyout", "ca-key.pem", "-out", "ca.pem", "-days", "2", "-subj", "/CN=test-ca", "-addext", "basicConstraints=critical,CA:TRUE", "-addext", "keyUsage=critical,keyCertSign,cRLSign"]) else { return };
+        let Ok(o) = run(&["req", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes", "-keyout", "k.pem", "-outform", "DER", "-out", "r.der", "-subj", "/CN=alice/O=dev/O=ops"]) else { return };
         if !o.status.success() {
             return; // no openssl here
         }
-        run(&["req", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes", "-keyout", "k.pem", "-outform", "DER", "-out", "r.der", "-subj", "/CN=alice/O=dev/O=ops"]).unwrap();
-        let ca_cert = std::fs::read_to_string(dir.join("ca.pem")).unwrap();
-        let ca_key = std::fs::read_to_string(dir.join("ca-key.pem")).unwrap();
-        set_ca(&ca_cert, &ca_key).unwrap();
+        let (ca_cert, _) = ca();
+        std::fs::write(dir.join("ca.pem"), ca_cert).unwrap();
         let csr = std::fs::read(dir.join("r.der")).unwrap();
         let (subject, _) = parse_csr(&csr).unwrap();
         assert_eq!(names(&subject), ("alice".to_string(), vec!["dev".to_string(), "ops".to_string()]));
@@ -507,7 +617,7 @@ pub mod tests {
         assert!(v.status.success(), "{}", String::from_utf8_lossy(&v.stderr));
         let der = pem_block(&pem, "CERTIFICATE").unwrap();
         // Names openssl's CA by the identifier openssl gave it.
-        let openssl_ca = pem_block(&ca_cert, "CERTIFICATE").unwrap();
+        let openssl_ca = pem_block(ca_cert, "CERTIFICATE").unwrap();
         assert_eq!(authority_id(&der), Some(subject_id(&openssl_ca).unwrap()));
         assert_eq!(cert_user(&der).unwrap().0, "alice");
         let (fp, _) = front_proxy().unwrap();

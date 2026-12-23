@@ -41,21 +41,24 @@ deploy/
  │node  │      │node  │  ...  │node  │    Auto Scaling group / scale set / MIG
  └──────┘      └──────┘       └──────┘
 
- secret store: ca-crt, token (nodes read)  ·  ca-key, sa-key (servers only)
+ secret store: ca-crt, join-key (nodes read)  ·  token, ca-key, sa-key (servers only)
 ```
 
 1. **Server 1** installs kib (the release tarball, its SHA-256 checked) and crun from
    Ubuntu, then, if the secret store has no CA yet, makes the cluster's secrets with openssl:
    an ECDSA P-256 CA (kib signs CertificateSigningRequests and the Raft members' client
-   certificates with it), a random bearer token, and the service-account signing key. It
-   stores them through its VM identity, the CA certificate last (it marks the set complete).
+   certificates with it), the administrator's bearer token, the service-account signing key and
+   the join key. It stores them through its VM identity, the CA certificate last (it marks the
+   set complete), and gives the cluster the join key once it answers (`kib-join-key.service`).
 2. **Servers 2 and 3** wait for the secrets, then each server makes its own serving
    certificate signed by the CA: its private address, the load balancer's address,
    127.0.0.1, `kubernetes.default.svc` and the `kubernetes` Service's address. They run
    `kib serve` with `--raft-id N --raft-peers 1=IP:6443,...` (README: "Several control
    planes"); one leads, the others pass writes on.
-3. **Nodes** wait for the CA certificate and the token, then run
-   `kib node --server https://S1:6443,https://S2:6443,https://S3:6443 --token-file --ca-file`.
+3. **Nodes** wait for the CA certificate and the join key, then run
+   `kib node --server https://S1:6443,https://S2:6443,https://S3:6443 --join-key-file --ca-file`.
+   With the key each asks for a certificate of its own, and uses that from then on
+   (`docs/join-keys.md`).
    They talk to the servers directly: kib nodes take a list and move along it on failure,
    and an AWS NLB would not let a target reach itself through it anyway. The load balancer
    is for clients.
@@ -89,7 +92,7 @@ You pay for, per cloud (on-demand list prices, the defaults: 1 server, 2 nodes):
 | VMs | 3 × t3.medium (2 vCPU, 4 GiB) + 30 GiB gp3 each | 3 × Standard_B2s + 30 GiB Premium SSD each | 3 × e2-medium + 30 GiB pd-balanced each |
 | Load balancer | NLB: hourly + LCU | Standard LB: per rule-hour (2 rules) + data processed | forwarding rule hourly + data processed |
 | Addresses | a public IPv4 per instance (AWS charges each) | one Standard public IP (the LB's) | the LB's address; Cloud NAT per VM-hour + data |
-| Secrets | Secrets Manager: 4 secrets per month + API calls | Key Vault: 2 vaults, per 10,000 operations | Secret Manager: 4 secrets' versions + access operations |
+| Secrets | Secrets Manager: 5 secrets per month + API calls | Key Vault: 2 vaults, per 10,000 operations | Secret Manager: 5 secrets' versions + access operations |
 | Also | data transfer out | data transfer out | data transfer out |
 
 With `servers = 3` add two server VMs. Nodes the autoscaler adds are billed like any VM.
@@ -148,7 +151,7 @@ Server 1 needs a few minutes after the VM starts (packages, kib, the secrets); u
 |---|---|---|
 | `region` / `location` | eu-west-1, westeurope, europe-west1 | |
 | `name` | kib | prefix of every resource; on Azure 2 to 12 letters and digits |
-| `kib_version` | 0.5.36 | the GitHub release installed |
+| `kib_version` | 0.5.68 | the GitHub release installed |
 | `kib_sha256` | empty | the tarball's SHA-256; empty: checked against the release's `SHA256SUMS` |
 | `kib_download_url` | empty | a mirror of the release's files; empty: GitHub (see Limits) |
 | `servers` | 1 | 1, 3 or 5 |
@@ -193,17 +196,21 @@ VM is gone by itself:
 ## Security model
 
 - **The API is closed by default**: nothing reaches 6443 from outside until you list
-  addresses in `api_allowed_cidrs`. Even then it takes TLS (the cluster's own CA) and the
-  token: kib refuses to listen beyond loopback without both.
-- **One bearer token** is the cluster's credential, with full rights (kib's
-  `--token-file`): kubectl uses it, and every node holds it. A node broken into is the
-  cluster's admin; treat nodes as the control plane's equals. (Client certificates signed
-  by the cluster CA through CertificateSigningRequests work too; the examples do not hand
-  them out.)
+  addresses in `api_allowed_cidrs`. Even then it takes TLS (the cluster's own CA) and a
+  credential: kib refuses to listen beyond loopback without both.
+- **One bearer token** has full rights (kib's `--token-file`): kubectl uses it, and the servers
+  hold it. No node does.
+- **Nodes join with a join key** (`docs/join-keys.md`), which only lets a machine become a node.
+  Each node then has its own certificate, limited as Kubernetes' Node authorizer does: a node
+  broken into gives the pods it runs and their Secrets, not the other nodes' nor the cluster.
+  It can still read the join key in the secret store, so add a node, on which pods would be put:
+  the group's identity is what lets a machine in. To change the key: `kib token create` with
+  `--ttl 0` on a server, its value in place of the secret `join-key`, `kib token revoke` the old one.
 - **Secrets are made on the VM** and never pass through Terraform or Pulumi: their state
   holds only the empty secret containers. The CA's key and the service-account key are
-  readable by the servers' identity only; nodes can read the CA certificate and the token.
-- **Why not custom data / user data?** Putting the token and CA in the nodes' user data
+  readable by the servers' identity only, and so is the administrator's token; nodes can read
+  the CA certificate and the join key.
+- **Why not custom data / user data?** Putting the join key and CA in the nodes' user data
   would save the secret store, but user data is readable by anyone who can describe the
   VM or scale set (`ec2:DescribeInstanceAttribute`, Azure's VM model, GCE metadata), sits in
   the IaC state and plan output, and on Azure and GCP is served by the metadata service to
@@ -255,8 +262,9 @@ Offline only (no cloud account was used):
   of the scripts they write (`kib-drain`, `kib-route`, ...);
 - `deploy/test.sh`: the boot scripts run as written in four Ubuntu 24.04 containers booted
   by systemd, the secret store a shared directory (`KIB_CLOUD=local`): server 1 makes the
-  secrets, the others take them, three servers elect a Raft leader, a node joins and runs a
-  pod, and `kib-drain` evicts the pod and deletes the Node.
+  secrets, the others take them, three servers elect a Raft leader, a node joins with the join
+  key, is refused every Secret and the other Nodes by each server, and runs a pod, and
+  `kib-drain` evicts the pod and deletes the Node.
 
 Not checked: anything that talks to a cloud (the secret stores' and metadata services'
 calls, IAM, the load balancers, the pod routing per cloud, the termination hooks).

@@ -88,6 +88,11 @@ pub fn provider() -> Arc<rustls::crypto::CryptoProvider> {
 
 /// TLS settings: the system's CAs, or only the given CA bundle.
 pub fn tls_config(ca_file: Option<&str>) -> io::Result<Arc<rustls::ClientConfig>> {
+    tls_config_as(ca_file, None)
+}
+
+/// `tls_config`, with the client certificate `shown` gives at each connection.
+pub fn tls_config_as(ca_file: Option<&str>, shown: Option<Arc<dyn rustls::client::ResolvesClientCert>>) -> io::Result<Arc<rustls::ClientConfig>> {
     use rustls::pki_types::{pem::PemObject, CertificateDer};
     let roots = match ca_file {
         Some(f) => {
@@ -100,8 +105,17 @@ pub fn tls_config(ca_file: Option<&str>) -> io::Result<Arc<rustls::ClientConfig>
         None => system_roots(),
     };
     let config = rustls::ClientConfig::builder_with_provider(provider()).with_safe_default_protocol_versions().map_err(io::Error::other)?
-        .with_root_certificates(roots).with_no_client_auth();
-    Ok(Arc::new(config))
+        .with_root_certificates(roots);
+    Ok(Arc::new(match shown {
+        Some(s) => {
+            let mut config = config.with_client_cert_resolver(s);
+            // A session taken up again is the client it was then: without the certificate given
+            // since, or with the one renewed since.
+            config.resumption = rustls::client::Resumption::disabled();
+            config
+        }
+        None => config.with_no_client_auth(),
+    }))
 }
 
 /// TLS settings from PEM in memory: the CA (the system's when empty), and a client
@@ -555,7 +569,9 @@ impl Conn {
             let resp = sent.and_then(|_| head(rd, method));
             match resp {
                 Ok(resp) => {
-                    let keep = !resp.header("connection").map_or(false, |v| v.eq_ignore_ascii_case("close"));
+                    // A certificate is shown when the connection is made: once refused, the next
+                    // request is on a new one, with the certificate there is then.
+                    let keep = resp.status != 401 && !resp.header("connection").map_or(false, |v| v.eq_ignore_ascii_case("close"));
                     let mut reader = Reader { rd: self.rd.take().expect("connected"), body: resp.body };
                     let mut out = Vec::new();
                     reader.read_to_end(&mut out)?;

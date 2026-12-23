@@ -330,11 +330,15 @@ fn conn(raw: TcpStream, sv: &Server) -> std::io::Result<()> {
         // A service account's token this server signed: its signature is checked once.
         let claims = (bearer.matches('.').count() == 2).then(|| crate::sa::verify(bearer)).flatten()
             .filter(|c| crate::sa::audiences(c).iter().any(|a| a == crate::sa::ISSUER) && token_live(&sv.st, c));
-        // The server's token, a service account's, or a client certificate.
-        let allowed = open || sv.token.as_ref().map_or(true, |t| same(bearer, t)) || claims.is_some() || (bearer.is_empty() && cert_user.is_some());
+        // A join key: it may ask for a node's certificate, no more (join.rs).
+        let joining = (sv.token.is_some() && crate::join::parse(bearer).is_some()).then(|| crate::join::user(&sv.st.lock(), bearer)).flatten();
+        // The server's token, a service account's, a join key, or a client certificate.
+        let allowed = open || sv.token.as_ref().map_or(true, |t| same(bearer, t)) || claims.is_some() || joining.is_some() || (bearer.is_empty() && cert_user.is_some());
         // None: the admin, whose userInfo is made only where it is asked for (`who`).
         let mut user = if let Some(claims) = claims {
             Some(crate::sa::user(&claims))
+        } else if joining.is_some() {
+            joining
         } else if let (true, Some((cn, orgs))) = (bearer.is_empty() && sv.token.is_some(), &cert_user) {
             let mut groups = orgs.clone();
             groups.push("system:authenticated".into());
@@ -480,6 +484,27 @@ pub fn warn_client(msg: String) {
 fn who() -> Value {
     let v = WHO.with(|w| w.borrow().clone());
     if v.is_object() { v } else { admin() }
+}
+
+/// The node the request is of, when a node sent it with its own certificate: what it writes is
+/// looked at once more, with the object at hand (NodeRestriction, nodeauth.rs).
+fn who_node() -> Option<String> {
+    WHO.with(|w| crate::nodeauth::name(&w.borrow()).map(String::from))
+}
+
+/// A write refused to a node, or to a join key, in the words of the admission plugin.
+fn not_its_own(res: &Res, name: &str, why: String) -> Fail {
+    let group = if res.group.is_empty() { String::new() } else { format!(".{}", res.group) };
+    fail(403, "Forbidden", &format!("{}{group} \"{name}\" is forbidden: {why}", res.name))
+}
+
+/// What a request makes, looked at for who makes it, before anything is filled in.
+fn requester_admission(g: &Inner, res: &Res, ns: &str, o: &mut Value) -> Result<(), Fail> {
+    let made = match who_node() {
+        Some(node) => crate::nodeauth::create(g, &node, res.store(), ns, o),
+        None => WHO.with(|w| crate::join::may_create(&w.borrow(), res.store(), o)),
+    };
+    made.map_err(|e| not_its_own(res, s(&o["metadata"]["name"]), e))
 }
 
 /// Unknown fields found in what was sent, by the request's field validation: an error when
@@ -1147,12 +1172,14 @@ fn resource(s: &mut dyn Write, sv: &Server, raw: &TcpStream, r: &Req, group: &st
 
 /// How the API server reaches a node's server: over TLS to the certificate its Node object
 /// names (a kib node publishes it), with the API server's own client certificate when the
-/// cluster has a CA; or plain HTTP to a node that names none (older kib nodes). Whether the
-/// cluster's token must still be sent (no client certificate to show) comes with it.
-fn node_tls(node: &Value) -> Option<(Arc<rustls::ClientConfig>, bool)> {
-    let sha = node["metadata"]["annotations"][crate::pki::SERVING_ANNOTATION].as_str()?;
+/// cluster has a CA; or plain HTTP to a node that names none (kib before 0.5.51). With it, the
+/// cluster's token to send: only when there is no client certificate to show. That token is the
+/// administrator's, and a node writes its own Node: one that joined with a certificate would
+/// take its annotation away and be handed the cluster.
+fn node_tls<'a>(sv: &'a Server, node: &Value) -> (Option<Arc<rustls::ClientConfig>>, Option<&'a String>) {
     let client = crate::pki::kubelet_client().map(|(c, k)| (c.as_str(), k.as_str()));
-    client::pinned(sha, client).ok().map(|cfg| (cfg, client.is_none()))
+    let tls = node["metadata"]["annotations"][crate::pki::SERVING_ANNOTATION].as_str().and_then(|sha| client::pinned(sha, client).ok());
+    (tls, sv.token.as_ref().filter(|_| client.is_none()))
 }
 
 /// A pod's log stream, from the node that runs it.
@@ -1171,14 +1198,10 @@ fn log_stream(sv: &Server, r: &Req, ns: &str, name: &str) -> Result<Box<dyn Read
         }
     }
     let host = if ip.contains(':') { format!("[{ip}]") } else { ip.clone() };
-    let tls = node_tls(&node);
+    let (tls, token) = node_tls(sv, &node);
     let scheme = if tls.is_some() { "https" } else { "http" };
     let base = client::Url::parse(&format!("{scheme}://{host}:{port}")).map_err(|e| fail(500, "InternalError", &e.to_string()))?;
-    let token = match &tls {
-        Some((_, false)) => None, // the client certificate says who asks
-        _ => sv.token.clone(),
-    };
-    let api = client::Api { base, token, tls: tls.map(|(t, _)| t) };
+    let api = client::Api { base, token: token.cloned(), tls };
     let body = api.stream(&path).map_err(|e| fail(if e.code >= 400 { e.code } else { 502 }, "BadGateway", &format!("node {node_name}: {}", e.message)))?;
     Ok(Box::new(body))
 }
@@ -1509,6 +1532,8 @@ fn review(s: &mut dyn Write, sv: &Server, r: &Req, res: &Res, ns: &str) -> std::
                 } else {
                     json!({"authenticated": true, "user": crate::sa::user(&claims), "audiences": common})
                 }
+            } else if let Some(user) = crate::join::user(&sv.st.lock(), token) {
+                json!({"authenticated": true, "user": user, "audiences": o["spec"]["audiences"]})
             } else {
                 json!({"authenticated": false, "error": "invalid bearer token"})
             }
@@ -1685,6 +1710,11 @@ fn runtime_class_admission(g: &Inner, o: &mut Value) -> Result<(), Fail> {
 /// and gets the account's API credentials as a projected volume (kube-api-access-*):
 /// a token, the cluster's CA and the namespace, unless it or its account opts out.
 fn service_account_admission(g: &Inner, ns: &str, o: &mut Value) -> Result<(), Fail> {
+    // The mirror of a static pod runs from its file: it is given no account, whose token and pull
+    // secrets the node that writes the mirror would then have a right to.
+    if o["metadata"]["annotations"]["kubernetes.io/config.mirror"].is_string() {
+        return Ok(());
+    }
     let spec = &mut o["spec"];
     let account = spec["serviceAccountName"].as_str().filter(|a| !a.is_empty()).or(spec["serviceAccount"].as_str().filter(|a| !a.is_empty())).unwrap_or("default").to_string();
     spec["serviceAccountName"] = json!(account);
@@ -1742,6 +1772,9 @@ fn token_request(st: &Store, r: &Req, ns: &str, name: &str) -> Result<(u16, Stri
     let g = st.lock();
     let sa = g.value(&key("serviceaccounts", ns, name)).ok_or_else(|| fail(404, "NotFound", &format!("serviceaccounts \"{name}\" not found")))?;
     let spec = &b["spec"];
+    if let Some(node) = who_node() {
+        crate::nodeauth::token(&g, &node, ns, name, spec).map_err(|e| not_its_own(obj::res("serviceaccounts"), name, e))?;
+    }
     let seconds = spec["expirationSeconds"].as_i64().unwrap_or(3600);
     if seconds < 600 {
         return Err(fail(422, "Invalid", "TokenRequest.authentication.k8s.io \"\" is invalid: spec.expirationSeconds: Invalid value: may not specify a duration less than 10 minutes"));
@@ -1891,17 +1924,16 @@ fn node_link(sv: &Server, ip: &str, port: u16, node_name: &str, path: &str) -> R
         let tcp = TcpStream::connect_timeout(&addr, Duration::from_secs(5)).map_err(|e| format!("node {node_name}: {e}"))?;
         // Over TLS to the node's own certificate when it names one (see node_tls).
         let node = sv.st.get(&obj::key("nodes", "", &node_name)).map(|o| o.value()).unwrap_or(Value::Null);
-        let tls = node_tls(&node);
-        let send_token = tls.as_ref().is_none_or(|(_, t)| *t);
+        let (tls, token) = node_tls(sv, &node);
         let mut link = match tls {
-            Some((cfg, _)) => {
+            Some(cfg) => {
                 let name = rustls::pki_types::ServerName::try_from(ip.clone()).map_err(|e| e.to_string())?;
                 let conn = rustls::ClientConnection::new(cfg, name).map_err(|e| e.to_string())?;
                 client::pipe(conn, tcp).map_err(|e| format!("node {node_name}: {e}"))?
             }
             None => tcp,
         };
-        let auth = sv.token.as_ref().filter(|_| send_token).map(|t| format!("Authorization: Bearer {t}\r\n")).unwrap_or_default();
+        let auth = token.map(|t| format!("Authorization: Bearer {t}\r\n")).unwrap_or_default();
         write!(link, "POST {path} HTTP/1.1\r\nHost: {ip}\r\n{auth}Content-Length: 0\r\n\r\n").map_err(|e| e.to_string())?;
         // The head byte by byte, so nothing of the streams after it is read here.
         let mut head = Vec::new();
@@ -1989,13 +2021,16 @@ fn proxy(s: &mut dyn Write, sv: &Server, r: &Req, res: &Res, ns: &str, name: &st
     let path = if tail.is_empty() { "/".to_string() } else { tail.to_string() };
     let url = if r.raw_query.is_empty() { path } else { format!("{path}?{}", r.raw_query) };
     // A node's own server over TLS to its certificate, when its Node object names one.
-    let node_link = if res.store() == "nodes" { sv.st.get(&key("nodes", "", name)).and_then(|o| node_tls(&o.value())) } else { None };
+    let (node_link, token) = match sv.st.get(&key("nodes", "", name)).filter(|_| res.store() == "nodes") {
+        Some(o) => node_tls(sv, &o.value()),
+        None => (None, None),
+    };
     let answer = (|| -> std::io::Result<(u16, String, Vec<u8>)> {
         let addr: std::net::SocketAddr = format!("{}:{p}", if ip.contains(':') { format!("[{ip}]") } else { ip.clone() }).parse().map_err(std::io::Error::other)?;
         let tcp = TcpStream::connect_timeout(&addr, Duration::from_secs(10))?;
         tcp.set_read_timeout(Some(Duration::from_secs(60)))?;
         // https:...: TLS to the target, its certificate not checked, as the API server's proxy.
-        let mut up: Box<dyn Stream> = if let Some((cfg, _)) = &node_link {
+        let mut up: Box<dyn Stream> = if let Some(cfg) = &node_link {
             let host = rustls::pki_types::ServerName::try_from(ip.clone()).map_err(std::io::Error::other)?;
             let conn = rustls::ClientConnection::new(cfg.clone(), host).map_err(std::io::Error::other)?;
             Box::new(rustls::StreamOwned::new(conn, tcp))
@@ -2010,10 +2045,7 @@ fn proxy(s: &mut dyn Write, sv: &Server, r: &Req, res: &Res, ns: &str, name: &st
         let body = r.parsed.borrow().as_ref().map(|v| v.to_string().into_bytes()).unwrap_or_else(|| r.body.clone());
         let ctype = if r.ctype.is_empty() { String::new() } else { format!("Content-Type: {}\r\n", r.ctype) };
         // A node's server takes the cluster's token, as kubelet takes the API server's credentials.
-        let auth = match (res.name, &sv.token, &node_link) {
-            ("nodes", Some(t), None | Some((_, true))) => format!("Authorization: Bearer {t}\r\n"),
-            _ => String::new(),
-        };
+        let auth = token.map(|t| format!("Authorization: Bearer {t}\r\n")).unwrap_or_default();
         let head = format!("{} {url} HTTP/1.1\r\nHost: {ip}:{p}\r\nUser-Agent: kib-proxy\r\nAccept: */*\r\n{auth}{ctype}Content-Length: {}\r\nConnection: close\r\n\r\n", r.method, body.len());
         up.write_all(head.as_bytes())?;
         up.write_all(&body)?;
@@ -2574,6 +2606,13 @@ fn view(st: &Store, r: &Req, res: &Res, ns: &str, name: Option<&str>, sub: &str,
     }
 }
 
+/// Whether a node (none: anyone else) may delete or evict what is stored under this key.
+fn may_delete(g: &Inner, node: Option<&str>, res: &Res, k: &str) -> Result<(), Fail> {
+    let Some(node) = node else { return Ok(()) };
+    let Some(cur) = g.value(k) else { return Ok(()) }; // not found, said below
+    crate::nodeauth::delete(node, res.store(), &cur).map_err(|e| not_its_own(res, obj::split_key(k).1, e))
+}
+
 fn act_core(st: &Store, r: &Req, res: &Res, ns: &str, name: Option<&str>, sub: &str, prefix: &str) -> Result<(u16, String), Fail> {
     let n = match (r.method.as_str(), name) {
         ("GET", None) => return list(st, r, res, prefix),
@@ -2582,6 +2621,7 @@ fn act_core(st: &Store, r: &Req, res: &Res, ns: &str, name: Option<&str>, sub: &
             if r.q("dryRun").is_some() {
                 // Checked, defaulted and admitted as a create would be, then not stored.
                 let (_, ns, mut o) = prepare(res, ns, b)?;
+                requester_admission(&st.lock(), res, &ns, &mut o)?;
                 builtin_admission(&st.lock(), res, &ns, &mut o)?;
                 let name = s_owned(&o["metadata"]["name"]);
                 crate::admission::run(st, res, "", "CREATE", &ns, &name, Some(&mut o), None)
@@ -2629,7 +2669,11 @@ fn act_core(st: &Store, r: &Req, res: &Res, ns: &str, name: Option<&str>, sub: &
                 crate::admission::run(st, res, "", "DELETE", ns, n, None, Some(&cur))
                     .map_err(|(code, msg)| fail(code, crate::admission::reason_of(code), &msg))?;
             }
-            let out = st.write(|g| delete(g, res, &k, &opts)).map_err(|e| fail(500, "InternalError", &e))??;
+            let node = who_node();
+            let out = st.write(|g| {
+                may_delete(g, node.as_deref(), res, &k)?;
+                delete(g, res, &k, &opts)
+            }).map_err(|e| fail(500, "InternalError", &e))??;
             Ok((200, out.to_string()))
         }
         ("POST", "binding") if res.store() == "pods" => {
@@ -2647,7 +2691,11 @@ fn act_core(st: &Store, r: &Req, res: &Res, ns: &str, name: Option<&str>, sub: &
             let (d, pre) = (&b["deleteOptions"], &b["deleteOptions"]["preconditions"]);
             let opts = DelOpts { grace: d["gracePeriodSeconds"].as_i64(), orphan: false, uid: pre["uid"].as_str().map(String::from), rv: pre["resourceVersion"].as_str().map(String::from),
                 dry: r.q("dryRun").is_some() || d["dryRun"].as_array().is_some_and(|a| !a.is_empty()) };
-            st.write(|g| evict(g, res, &k, ns, n, &opts)).map_err(|e| fail(500, "InternalError", &e))??;
+            let node = who_node();
+            st.write(|g| {
+                may_delete(g, node.as_deref(), res, &k)?;
+                evict(g, res, &k, ns, n, &opts)
+            }).map_err(|e| fail(500, "InternalError", &e))??;
             Ok((201, success(json!({"name": n, "kind": "pods"}))))
         }
         ("PUT" | "PATCH", "" | "status" | "scale" | "ephemeralcontainers" | "resize" | "approval" | "finalize") if (sub != "scale" || res.scale) && (!matches!(sub, "ephemeralcontainers" | "resize") || res.store() == "pods")
@@ -2667,12 +2715,15 @@ fn act_core(st: &Store, r: &Req, res: &Res, ns: &str, name: Option<&str>, sub: &
             let status_only = b.as_object().map_or(false, |m| m.keys().all(|k| matches!(k.as_str(), "status" | "apiVersion" | "kind")));
             // Not those with rules of their own (who approves a certificate, a custom resource's
             // schema), nor those admission has something to say of.
-            let plain = res.custom.is_none() && res.store() != "certificatesigningrequests";
+            let plain = res.custom.is_none() && res.store() != "certificatesigningrequests" && !(res.store() == "persistentvolumeclaims" && who_node().is_some());
             if sub == "status" && r.ctype.contains("merge-patch") && !r.ctype.contains("strategic") && b["status"].is_object() && status_only && plain
                 && !crate::admission::concerns(st, res, sub, "UPDATE") {
                 for _ in 0..8 {
                     let Some(cur_o) = st.get(&k) else { break };
                     let mut cur = cur_o.value();
+                    if let Some(node) = who_node().filter(|_| res.store() == "pods") {
+                        crate::nodeauth::update(&node, res.store(), sub, &cur, &cur).map_err(|e| not_its_own(res, n, e))?;
+                    }
                     if !obj::merge_changed(&mut cur["status"], &b["status"]) {
                         return Ok((200, cur_o.raw.to_string()));
                     }
@@ -2743,6 +2794,7 @@ fn act_core(st: &Store, r: &Req, res: &Res, ns: &str, name: Option<&str>, sub: &
                         may_create(g, res, ns, n)?;
                         let mut b = b.clone();
                         b["metadata"]["name"] = json!(n);
+                        requester_admission(g, res, ns, &mut b)?;
                         rbac_write_in(g, res, ns, &b)?;
                         return create(g, res, ns, b).map(|o| o.raw.to_string());
                     }
@@ -2772,6 +2824,9 @@ fn act_core(st: &Store, r: &Req, res: &Res, ns: &str, name: Option<&str>, sub: &
 /// The object after an update or a patch of `cur` with body `b`.
 fn change(res: &Res, cur: &Value, b: &Value, r: &Req, sub: &str, n: &str) -> Result<Value, Fail> {
     let new = change_of(res, cur, b, r, sub, n)?;
+    if let Some(node) = who_node() {
+        crate::nodeauth::update(&node, res.store(), sub, cur, &new).map_err(|e| not_its_own(res, n, e))?;
+    }
     // Patches can build what no body could (JSON Patch moves and adds, step by step): an
     // object nesting deeper than a body may is refused, before it is stored or compared.
     if obj::depth(&new) > obj::MAX_DEPTH {
@@ -3185,6 +3240,9 @@ fn create_shared(st: &Store, res: &Res, ns: &str, o: Value) -> Result<Result<O, 
         Err(e) => return Ok(Err(e)),
     };
     let name = s_owned(&o["metadata"]["name"]);
+    if let Err(e) = requester_admission(&st.lock(), res, &ns, &mut o) {
+        return Ok(Err(e));
+    }
     if let Err(e) = builtin_admission(&st.lock(), res, &ns, &mut o) {
         return Ok(Err(e));
     }
@@ -4090,6 +4148,35 @@ mod tests {
         assert!(st.get("clusterroles//new").is_none() && st.get("clusterroles//applied").is_none());
         // A role that aggregates nothing is hers to make, with rules she holds.
         assert_eq!(ask("POST", roles, JSON, &role("plain", json!({"rules": [{"apiGroups": ["rbac.authorization.k8s.io"], "resources": ["clusterroles"], "verbs": ["get"]}]}))).0, 201);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_node_is_never_sent_the_administrators_token_by_a_server_with_a_ca() {
+        crate::pki::tests::ca();
+        let (st, dir) = store();
+        let sv = Server { st, tls: None, token: Some("secret".into()) };
+        // A node writes its own Node: one that takes its certificate's name away asks to be
+        // spoken to as an old one, in clear and with the token.
+        let (tls, token) = node_tls(&sv, &json!({"metadata": {"name": "n1", "annotations": {}}}));
+        assert!(tls.is_none() && token.is_none());
+        let (tls, token) = node_tls(&sv, &json!({"metadata": {"name": "n1", "annotations": {crate::pki::SERVING_ANNOTATION: "a".repeat(64)}}}));
+        assert!(tls.is_some() && token.is_none());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_mirror_pod_is_given_no_account() {
+        let (st, dir) = store();
+        let g = st.lock();
+        let mut mirror = json!({"metadata": {"name": "etcd", "annotations": {"kubernetes.io/config.mirror": "x"}}, "spec": {"containers": [{"name": "c"}]}});
+        let before = mirror.clone();
+        service_account_admission(&g, "default", &mut mirror).unwrap();
+        assert_eq!(mirror, before);
+        mirror["metadata"]["annotations"] = json!({});
+        service_account_admission(&g, "default", &mut mirror).unwrap();
+        assert_eq!(mirror["spec"]["serviceAccountName"], "default");
+        drop(g);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
