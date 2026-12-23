@@ -28,6 +28,11 @@ set -euo pipefail
 exec > >(tee -a /var/log/kib-boot.log) 2>&1
 echo "kib boot: $(date -u +%FT%TZ) role ${0##*/} cloud ${KIB_CLOUD}"
 
+# This machine's Node: its name up to the first dot (Google's have the zone and the project
+# behind, too long for a label), without the capitals Azure gives a scale set's machines.
+KIB_NODE_NAME=$(hostname)
+KIB_NODE_NAME=${KIB_NODE_NAME%%.*}
+KIB_NODE_NAME=${KIB_NODE_NAME,,}
 KIB_POD_NETWORK=${KIB_POD_NETWORK:-10.90}
 KIB_SERVICE_NETWORK=${KIB_SERVICE_NETWORK:-10.96}
 KIB_SHA256=${KIB_SHA256:-}
@@ -190,10 +195,16 @@ cloud_prepare() {
     gcp)
       # This VM's pod range is its alias IP range, which the VPC routes to it. The guest agent
       # would make the whole range local to the host (for alias IPs of the host's own use),
-      # which would take the pods' traffic away from the bridge.
+      # which would take the pods' traffic away from the bridge. Google's images come with the
+      # setting, on.
       mkdir -p /etc/default
-      if ! grep -q '^\[IpForwarding\]' /etc/default/instance_configs.cfg 2> /dev/null; then
-        printf '[IpForwarding]\nip_aliases = false\n' >> /etc/default/instance_configs.cfg
+      local agent=/etc/default/instance_configs.cfg
+      if grep -qs '^ip_aliases' "$agent"; then
+        sed -i 's/^ip_aliases.*/ip_aliases = false/' "$agent"
+      elif grep -qs '^\[IpForwarding\]' "$agent"; then
+        sed -i 's/^\[IpForwarding\].*/&\nip_aliases = false/' "$agent"
+      else
+        printf '[IpForwarding]\nip_aliases = false\n' >> "$agent"
       fi
       systemctl restart google-guest-agent 2> /dev/null || true
       KIB_POD_CIDR=$(retry gcp_meta instance/network-interfaces/0/ip-aliases/0)
@@ -227,8 +238,7 @@ route() {
   echo "kib-route: $1 $name: given up after $n tries"
   return 1
 }
-# kib's name for it: Azure gives a scale set's machines capitals, a Node's name has none.
-node=$(hostname | tr '[:upper:]' '[:lower:]')
+node=$KIB_NODE_NAME
 cidr=${2:-}
 for i in $(seq 1 120); do
   [ -n "$cidr" ] && break
@@ -390,8 +400,8 @@ while :; do
   [ -n "$want" ] || continue
   [ "$want" = "$said" ] || echo "kib-gcp-size: $want VMs beside the server"
   said=$want
-  jq -n --arg g "${KIB_CLUSTER}-nodes" --arg p "$KIB_PROJECT" --arg v "$want" --arg t "$(date -u +%FT%TZ)" '{timeSeries: [{
-    metric: {type: "custom.googleapis.com/kib/group_size", labels: {group_name: $g}}, resource: {type: "global", labels: {project_id: $p}},
+  jq -n --arg c "${KIB_CLUSTER//-/_}" --arg g "${KIB_CLUSTER}-nodes" --arg p "$KIB_PROJECT" --arg v "$want" --arg t "$(date -u +%FT%TZ)" '{timeSeries: [{
+    metric: {type: "custom.googleapis.com/kib/\($c)/group_size", labels: {group_name: $g}}, resource: {type: "global", labels: {project_id: $p}},
     metricKind: "GAUGE", valueType: "INT64", points: [{interval: {endTime: $t}, value: {int64Value: $v}}]}]}' |
     curl -fsS --max-time 10 -X POST -H "Authorization: Bearer $(token)" -H 'Content-Type: application/json' --data-binary @- "$series" > /dev/null
 done

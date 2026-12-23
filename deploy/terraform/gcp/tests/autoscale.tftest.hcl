@@ -13,19 +13,24 @@ run "the_group_alone" {
     error_message = "the group's own CPU, nothing else"
   }
   assert {
-    condition     = length(google_project_iam_member.server_writes_metrics) == 0
-    error_message = "no right to write metrics that nobody reads"
+    condition     = length(google_project_iam_member.server_writes_metrics) == 0 && length(google_monitoring_metric_descriptor.group_size) == 0
+    error_message = "no metric, nor the right to write one, that nobody reads"
   }
 }
 
 run "from_one_vm" {
   command = plan
   variables {
+    name             = "my-kib"
     server_runs_pods = true
     server_type      = "e2-standard-2"
     node_type        = "e2-standard-2"
     nodes_min        = 0
     nodes_max        = 4
+  }
+  assert {
+    condition     = google_monitoring_metric_descriptor.group_size[0].type == "custom.googleapis.com/kib/my_kib/group_size" && google_compute_region_autoscaler.nodes.autoscaling_policy[0].metric[0].name == "custom.googleapis.com/kib/my_kib/group_size" && google_monitoring_metric_descriptor.group_size[0].value_type == "INT64"
+    error_message = "the metric followed is the one declared"
   }
   assert {
     condition     = google_compute_region_autoscaler.nodes.autoscaling_policy[0].min_replicas == 0 && google_compute_region_autoscaler.nodes.autoscaling_policy[0].max_replicas == 4
@@ -36,7 +41,7 @@ run "from_one_vm" {
     error_message = "the server's number alone: with a CPU rule Google keeps one VM"
   }
   assert {
-    condition     = google_compute_region_autoscaler.nodes.autoscaling_policy[0].metric[0].filter == "metric.labels.group_name = \"kib-nodes\" AND resource.type = \"global\""
+    condition     = google_compute_region_autoscaler.nodes.autoscaling_policy[0].metric[0].filter == "metric.labels.group_name = \"my-kib-nodes\" AND resource.type = \"global\""
     error_message = "the series kib-gcp-size writes"
   }
 }

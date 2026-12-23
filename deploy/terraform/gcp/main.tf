@@ -42,6 +42,8 @@ locals {
     KIB_DRAIN_TIMEOUT = "60"
   }
   from_zero = var.nodes_min == 0
+  # The cluster's own metric: two in one project do not delete each other's.
+  group_size = "custom.googleapis.com/kib/${replace(var.name, "-", "_")}/group_size"
   # Their CPU is shared: a guest that has all it may get still sees half of it idle.
   shared_cpu = "^(e2-(micro|small|medium)|f1-micro|g1-small)$"
   lib        = file("${path.module}/../../cloud-init/lib.sh")
@@ -152,6 +154,21 @@ resource "google_project_iam_member" "server_writes_metrics" {
   member  = "serviceAccount:${google_service_account.server.email}"
 }
 
+# The first value would make it: declared here to be deleted with the rest, after the server,
+# whose next value would make it again. The autoscaler says CUSTOM_METRIC_INVALID until some
+# time after the first value, a minute after the server's boot, and follows it all the same.
+resource "google_monitoring_metric_descriptor" "group_size" {
+  count        = local.from_zero ? 1 : 0
+  type         = local.group_size
+  display_name = "kib: VMs needed beside the server"
+  description  = "Written every minute by the server of a kib cluster whose group may be empty; label group_name."
+  metric_kind  = "GAUGE"
+  value_type   = "INT64"
+  labels {
+    key = "group_name"
+  }
+}
+
 resource "google_secret_manager_secret_iam_member" "node" {
   for_each  = toset(["ca-crt", "token"])
   secret_id = google_secret_manager_secret.kib[each.value].id
@@ -202,7 +219,7 @@ resource "google_compute_instance" "server" {
   lifecycle {
     ignore_changes = [metadata["user-data"], boot_disk[0].initialize_params[0].image]
   }
-  depends_on = [google_secret_manager_secret_iam_member.server, google_compute_router_nat.main]
+  depends_on = [google_secret_manager_secret_iam_member.server, google_compute_router_nat.main, google_monitoring_metric_descriptor.group_size]
 }
 
 # The API's load balancer, for clients (kubectl); nodes talk to the servers directly.
@@ -311,7 +328,7 @@ resource "google_compute_region_autoscaler" "nodes" {
       }
     }
     dynamic "metric" {
-      for_each = local.from_zero ? ["custom.googleapis.com/kib/group_size"] : []
+      for_each = local.from_zero ? [local.group_size] : []
       content {
         name                       = metric.value
         filter                     = "metric.labels.group_name = \"${var.name}-nodes\" AND resource.type = \"global\""
@@ -329,4 +346,5 @@ resource "google_compute_region_autoscaler" "nodes" {
       error_message = "nodes_min = 0 needs a server_type and a node_type with a CPU of their own (not e2-micro, e2-small, e2-medium): on a shared one the CPU never reads as busy, and no node would come."
     }
   }
+  depends_on = [google_monitoring_metric_descriptor.group_size]
 }

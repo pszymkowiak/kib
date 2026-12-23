@@ -105,6 +105,7 @@ fi
 # `kib serve` settings, in TOON: each key is a flag without its dashes (packaging/kib.toon).
 {
   echo "listen: 0.0.0.0:6443"
+  echo "name: $KIB_NODE_NAME"
   echo "dir: /var/lib/kib"
   echo "log-sync: fsync"
   echo "telemetry: $KIB_TELEMETRY"

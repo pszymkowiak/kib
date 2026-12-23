@@ -102,7 +102,20 @@ const serverIam = secretNames.flatMap((s) => ["roles/secretmanager.secretAccesso
         secretId: secrets[s].id, role: r, member: pulumi.interpolate`serviceAccount:${serverSa.email}`,
     })));
 // With a group that starts from nothing, the server writes the metric its autoscaler follows.
+// The cluster's own metric: two in one project do not delete each other's.
+const groupSizeMetric = `custom.googleapis.com/kib/${name.replace(/-/g, "_")}/group_size`;
+const groupSize: pulumi.Resource[] = [];
 if (fromZero) {
+    // The first value would make it: declared here to be deleted with the rest, after the server,
+    // whose next value would make it again. The autoscaler says CUSTOM_METRIC_INVALID until some
+    // time after the first value, a minute after the server's boot, and follows it all the same.
+    groupSize.push(new gcp.monitoring.MetricDescriptor(`${name}-group-size`, {
+        type: groupSizeMetric,
+        displayName: "kib: VMs needed beside the server",
+        description: "Written every minute by the server of a kib cluster whose group may be empty; label group_name.",
+        metricKind: "GAUGE", valueType: "INT64",
+        labels: [{ key: "group_name" }],
+    }));
     new gcp.projects.IAMMember(`${name}-server-metrics`, {
         project, role: "roles/monitoring.metricWriter", member: pulumi.interpolate`serviceAccount:${serverSa.email}`,
     });
@@ -130,7 +143,7 @@ const serverVms = ips.map((ip, i) => new gcp.compute.Instance(`${name}-server-${
         ...sshKeys,
         "user-data": userData("server", { ...common, KIB_RAFT_ID: String(i + 1), KIB_RAFT_PEERS: raftPeers(ips), KIB_API_HOST: host }),
     })),
-}, { ignoreChanges: ["metadata", "bootDisk"], dependsOn: [...serverIam, nat] }));
+}, { ignoreChanges: ["metadata", "bootDisk"], dependsOn: [...serverIam, nat, ...groupSize] }));
 
 const group = new gcp.compute.InstanceGroup(`${name}-servers`, {
     name: `${name}-servers`, zone, instances: serverVms.map((vm) => vm.selfLink),
@@ -173,13 +186,13 @@ new gcp.compute.RegionAutoscaler(`${name}-nodes`, {
         minReplicas: nodesMin, maxReplicas: nodesMax, cooldownPeriod: 180,
         ...(fromZero ? {
             metrics: [{
-                name: "custom.googleapis.com/kib/group_size",
+                name: groupSizeMetric,
                 filter: `metric.labels.group_name = "${name}-nodes" AND resource.type = "global"`,
                 singleInstanceAssignment: 1,
             }],
         } : { cpuUtilization: { target: cpuTarget / 100 } }),
     },
-});
+}, { dependsOn: groupSize });
 
 export const apiUrl = pulumi.interpolate`https://${address.address}:6443`;
 export const serverPrivateIps = ips;

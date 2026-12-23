@@ -47,8 +47,9 @@ if [ -z "${KIB_DOWNLOAD_URL:-}" ]; then
   srv=$!
   KIB_DOWNLOAD_URL=http://172.31.251.1:8098
 fi
+# Named as the clouds name theirs: Azure's have capitals, Google's the zone and project behind.
 run() {
-  docker run -d --stop-signal SIGRTMIN+3 --name "$1" --hostname "${1/node/NODE}" --network "$net" --ip "$2" --privileged --cgroupns=private \
+  docker run -d --stop-signal SIGRTMIN+3 --name "$1" --hostname "${1/node/NODE}.zone.c.project.internal" --network "$net" --ip "$2" --privileged --cgroupns=private \
     --add-host us.i.posthog.com:127.0.0.1 --tmpfs /run --tmpfs /run/lock -v kd1-secrets:/secrets -v /var/lib/kib "$tag" > /dev/null
   sleep 2
   [ "$(docker inspect -f '{{.State.Running}}' "$1")" = true ] || {
@@ -98,7 +99,7 @@ docker exec -i kd1-server bash -c 'touch /azure-vms; cat > /usr/local/bin/curl; 
 #!/bin/bash
 case "$*" in
 *169.254.169.254/* | *metadata.google.internal/*) echo '{"access_token":"none"}' ;;
-*monitoring.googleapis.com/*) jq -r '.timeSeries[0].points[0].value.int64Value' > /gcp-size ;;
+*monitoring.googleapis.com/*) jq -r '.timeSeries[0] | select(.metric.type == "custom.googleapis.com/kib/kd1/group_size").points[0].value.int64Value' > /gcp-size ;;
 # Every container counts this whole host's use: a tenth of a CPU for each instead.
 */proxy/metrics/resource*) awk -v t="$(date +%s)" 'BEGIN {printf "node_cpu_usage_seconds_total %f %d000\nnode_memory_working_set_bytes 1e+08\n", t / 10, t}' ;;
 *management.azure.com/*)
@@ -193,9 +194,13 @@ for p in $booting; do wait "$p" || fail "a machine did not boot"; done
 until_is 60 bigs 3 || fail "$(bigs) of the 3 run"
 echo "$(nodes) Ready, all 3 run after $(($(date +%s) - began)) s"
 steady 2 || fail "$(size) machines asked for once the pods run, 2 needed"
+# Three more, on the machines that will leave: there has to be something to drain.
+patch /api/v1/nodes/kd1-server '{"spec":{"unschedulable":true}}'
 patch $web '{"spec":{"replicas":12}}'
 until_is 60 available 12 || fail "$(available) of 12 pods available"
+patch /api/v1/nodes/kd1-server '{"spec":{"unschedulable":false}}'
 echo "web: $(where)"
+where | jq -e '."kd1-server" == 9' > /dev/null || fail "the new pods are not on the new machines"
 patch $big '{"spec":{"replicas":1}}'
 steady 0 || fail "$(size) machines asked for, none needed"
 echo "one of the three left: $(size). The machines are shut down, one by one:"
