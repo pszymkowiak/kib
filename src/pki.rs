@@ -275,6 +275,11 @@ pub fn ca_pem() -> Option<String> {
     CA.get().map(|ca| pem("CERTIFICATE", &ca.cert))
 }
 
+/// The CA's private key, PEM: for another server of the same control plane only.
+pub fn ca_key_pem() -> Option<String> {
+    CA.get().map(|ca| pem("PRIVATE KEY", &ca.key))
+}
+
 fn pem(label: &str, der: &[u8]) -> String {
     let b64 = util::b64(der);
     let lines: Vec<&str> = b64.as_bytes().chunks(64).map(|c| std::str::from_utf8(c).unwrap_or("")).collect();

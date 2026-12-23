@@ -24,21 +24,34 @@ locals {
   pod_cidr   = "${var.pod_network}.0.0/16"
   secrets    = ["ca-crt", "token", "ca-key", "sa-key"]
   common = {
-    KIB_CLOUD         = "gcp"
-    KIB_CLUSTER       = var.name
-    KIB_VERSION       = var.kib_version
-    KIB_SHA256        = var.kib_sha256
-    KIB_DOWNLOAD_URL  = var.kib_download_url
-    KIB_POD_NETWORK   = var.pod_network
-    KIB_SERVERS       = join(",", local.server_ips)
-    KIB_PROJECT       = var.project
-    KIB_SECRET_PREFIX = "${var.name}-"
+    KIB_CLOUD       = "gcp"
+    KIB_CLUSTER     = var.name
+    KIB_VERSION     = var.kib_version
+    KIB_TELEMETRY   = var.telemetry
+    KIB_SERVER_PODS = var.server_runs_pods ? "on" : "off"
+    # The server tells Google how many VMs the group should have (kib-gcp-size).
+    KIB_GROUP_FROM_ZERO = local.from_zero ? "on" : "off"
+    KIB_CPU_TARGET      = tostring(var.cpu_target)
+    KIB_SERVER_CPUS     = tostring(lookup(local.shared_cpus, var.server_type, 0))
+    KIB_NODE_CPUS       = tostring(lookup(local.shared_cpus, var.node_type, 0))
+    KIB_SHA256          = var.kib_sha256
+    KIB_DOWNLOAD_URL    = var.kib_download_url
+    KIB_POD_NETWORK     = var.pod_network
+    KIB_SERVERS         = join(",", local.server_ips)
+    KIB_PROJECT         = var.project
+    KIB_SECRET_PREFIX   = "${var.name}-"
     # A deleted VM gets about 90 s of shutdown.
     KIB_DRAIN_TIMEOUT = "60"
   }
-  lib      = file("${path.module}/../../cloud-init/lib.sh")
-  image    = "ubuntu-os-cloud/ubuntu-2404-lts-amd64"
-  ssh_keys = var.ssh_public_key == "" ? {} : { ssh-keys = "ubuntu:${var.ssh_public_key}" }
+  from_zero = var.nodes_min == 0
+  # The cluster's own metric: two in one project do not delete each other's.
+  group_size = "custom.googleapis.com/kib/${replace(var.name, "-", "_")}/group_size"
+  # The CPUs a type sustains, for those that share them: they show 1 or 2, and one that has all
+  # it may get still sees half of it idle. kib-gcp-size counts these.
+  shared_cpus = { e2-micro = 0.25, e2-small = 0.5, e2-medium = 1, f1-micro = 0.2, g1-small = 0.5 }
+  lib         = file("${path.module}/../../cloud-init/lib.sh")
+  image       = "ubuntu-os-cloud/ubuntu-2404-lts-amd64"
+  ssh_keys    = var.ssh_public_key == "" ? {} : { ssh-keys = "ubuntu:${var.ssh_public_key}" }
 }
 
 # The network: each VM gets a /24 of the pods' secondary range as an alias IP range (its pod
@@ -136,6 +149,29 @@ resource "google_secret_manager_secret_iam_member" "server" {
   member    = "serviceAccount:${google_service_account.server.email}"
 }
 
+# With a group that starts from nothing, the server writes the metric its autoscaler follows.
+resource "google_project_iam_member" "server_writes_metrics" {
+  count   = local.from_zero ? 1 : 0
+  project = var.project
+  role    = "roles/monitoring.metricWriter"
+  member  = "serviceAccount:${google_service_account.server.email}"
+}
+
+# The first value would make it: declared here to be deleted with the rest, after the server,
+# whose next value would make it again. The autoscaler says CUSTOM_METRIC_INVALID until some
+# time after the first value, a minute after the server's boot, and follows it all the same.
+resource "google_monitoring_metric_descriptor" "group_size" {
+  count        = local.from_zero ? 1 : 0
+  type         = local.group_size
+  display_name = "kib: VMs needed beside the server"
+  description  = "Written every minute by the server of a kib cluster whose group may be empty; label group_name."
+  metric_kind  = "GAUGE"
+  value_type   = "INT64"
+  labels {
+    key = "group_name"
+  }
+}
+
 resource "google_secret_manager_secret_iam_member" "node" {
   for_each  = toset(["ca-crt", "token"])
   secret_id = google_secret_manager_secret.kib[each.value].id
@@ -186,7 +222,7 @@ resource "google_compute_instance" "server" {
   lifecycle {
     ignore_changes = [metadata["user-data"], boot_disk[0].initialize_params[0].image]
   }
-  depends_on = [google_secret_manager_secret_iam_member.server, google_compute_router_nat.main]
+  depends_on = [google_secret_manager_secret_iam_member.server, google_compute_router_nat.main, google_monitoring_metric_descriptor.group_size]
 }
 
 # The API's load balancer, for clients (kubectl); nodes talk to the servers directly.
@@ -278,8 +314,8 @@ resource "google_compute_region_instance_group_manager" "nodes" {
   depends_on = [google_compute_instance.server, google_secret_manager_secret_iam_member.node]
 }
 
-# The group's own scaling, on its average CPU: kib has no cluster autoscaler (pending pods
-# do not add nodes).
+# Google adds and removes the nodes, on a metric: the group's average CPU, or, for a group that
+# may be empty and has none, how many VMs the server says are needed (kib-gcp-size).
 resource "google_compute_region_autoscaler" "nodes" {
   name   = "${var.name}-nodes"
   region = var.region
@@ -288,8 +324,26 @@ resource "google_compute_region_autoscaler" "nodes" {
     min_replicas    = var.nodes_min
     max_replicas    = var.nodes_max
     cooldown_period = 180
-    cpu_utilization {
-      target = var.cpu_target / 100
+    dynamic "cpu_utilization" {
+      for_each = local.from_zero ? [] : [var.cpu_target / 100]
+      content {
+        target = cpu_utilization.value
+      }
+    }
+    dynamic "metric" {
+      for_each = local.from_zero ? [local.group_size] : []
+      content {
+        name                       = metric.value
+        filter                     = "metric.labels.group_name = \"${var.name}-nodes\" AND resource.type = \"global\""
+        single_instance_assignment = 1
+      }
     }
   }
+  lifecycle {
+    precondition {
+      condition     = !local.from_zero || (var.servers == 1 && var.server_runs_pods)
+      error_message = "nodes_min = 0 needs servers = 1 and server_runs_pods = true: else no VM runs the applications."
+    }
+  }
+  depends_on = [google_monitoring_metric_descriptor.group_size]
 }

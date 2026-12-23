@@ -8,7 +8,9 @@ import { raftPeers, serverIps, userData } from "../userdata";
 const cfg = new pulumi.Config();
 const region = aws.config.region ?? "eu-west-1";
 const name = cfg.get("name") ?? "kib";
-const kibVersion = cfg.get("kibVersion") ?? "0.5.36";
+const kibVersion = cfg.get("kibVersion") ?? "0.5.67";
+// "off": kib sends no usage statistics (TELEMETRY.md).
+const telemetry = cfg.get("telemetry") ?? "on";
 const kibSha256 = cfg.get("kibSha256") ?? "";
 const kibDownloadUrl = cfg.get("kibDownloadUrl") ?? "";
 const servers = cfg.getNumber("servers") ?? 1;
@@ -40,6 +42,7 @@ const common: Record<string, string> = {
     KIB_CLOUD: "aws",
     KIB_CLUSTER: name,
     KIB_VERSION: kibVersion,
+    KIB_TELEMETRY: telemetry,
     KIB_SHA256: kibSha256,
     KIB_DOWNLOAD_URL: kibDownloadUrl,
     KIB_POD_NETWORK: podNetwork,
