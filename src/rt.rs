@@ -196,6 +196,9 @@ struct Sandbox {
     /// The Ready condition last reported: 0 none yet, 1 False, 2 True. The API saying another
     /// (the controllers marked the pod not ready while its node was lost) has it reported again.
     reported_ready: AtomicU8,
+    /// What `reconcile` found the last time it looked at the pod held in `pod`: nothing to do as
+    /// long as it is the same one, and the Ready condition it has is the one reported.
+    settled: AtomicU8,
     /// The pod's address: kib's own network's for its octet, or what the CNI plugins gave
     /// (kept in the pod's directory, kib/ip, for a restarted node to adopt it).
     ip: Mutex<String>,
@@ -226,6 +229,29 @@ impl Sandbox {
     fn ip(&self) -> String {
         lock(&self.ip).clone()
     }
+
+    /// Whether `reconcile` has nothing to do for `pod`: it looked at this very one already, found
+    /// it running as it should, and the Ready condition the API has is the one reported.
+    fn unchanged(&self, pod: &Arc<Value>) -> bool {
+        let api = self.settled.load(SeqCst);
+        let ours = self.reported_ready.load(SeqCst);
+        api != 0 && (api == NO_READY || ours == 0 || api == ours) && !self.done.load(SeqCst) && Arc::ptr_eq(pod, &lock(&self.pod))
+    }
+
+    /// `reconcile` is done with `pod`. One with ephemeral containers is looked at every time:
+    /// they start once the pod is initialized.
+    fn settle(&self, pod: &Value) {
+        let ephemeral = pod["spec"]["ephemeralContainers"].as_array().is_some_and(|l| !l.is_empty());
+        self.settled.store(if ephemeral { 0 } else { api_ready(pod).map_or(NO_READY, |r| if r { 2 } else { 1 }) }, SeqCst);
+    }
+}
+
+/// `Sandbox::settled` for a pod without a Ready condition; otherwise as `reported_ready`.
+const NO_READY: u8 = 3;
+
+/// The Ready condition the API has of the pod.
+fn api_ready(pod: &Value) -> Option<bool> {
+    pod["status"]["conditions"].as_array().into_iter().flatten().find(|c| c["type"] == "Ready").map(|c| c["status"] == "True")
 }
 
 pub struct Runtime {
@@ -659,9 +685,16 @@ impl Runtime {
     fn reconcile(self: &Arc<Self>, key: &str) {
         let pod = lock(&self.pods).get(key).cloned();
         let mut boxes = lock(&self.boxes);
+        // Looked at already, and nothing new since: most pods, every second.
+        if let (Some(p), Some(sb)) = (&pod, boxes.get(key)) {
+            if sb.unchanged(p) {
+                return;
+            }
+        }
         if let Some(sb) = boxes.get(key).cloned() {
             let same = pod.as_ref().map_or(false, |p| p["metadata"]["uid"] == sb.uid.as_str());
             let deleting = pod.as_ref().map_or(true, |p| !p["metadata"]["deletionTimestamp"].is_null());
+            sb.settled.store(0, SeqCst);
             if let (true, Some(p)) = (same, &pod) {
                 let before = std::mem::replace(&mut *lock(&sb.pod), p.clone());
                 // A deadline given, or shortened.
@@ -686,9 +719,8 @@ impl Runtime {
                 // The API's Ready is not the one last reported (the controllers marked the pod not
                 // ready while its node was lost, and it is back): reported again, as kubelet's
                 // status manager puts back what differs from what it holds.
-                let api_ready = p["status"]["conditions"].as_array().into_iter().flatten().find(|c| c["type"] == "Ready").map(|c| c["status"] == "True");
                 let ours = sb.reported_ready.load(SeqCst);
-                if let (Some(r), false) = (api_ready, ours == 0 || sb.done.load(SeqCst)) {
+                if let (Some(r), false) = (api_ready(p), ours == 0 || sb.done.load(SeqCst)) {
                     if r != (ours == 2) {
                         let (rt, sb) = (self.clone(), sb.clone());
                         std::thread::spawn(move || {
@@ -712,6 +744,9 @@ impl Runtime {
                 terminate(self, &sb, pod.as_deref());
             }
             if !sb.done.load(SeqCst) {
+                if let (true, false, Some(p)) = (same, deleting, &pod) {
+                    sb.settle(p);
+                }
                 return;
             }
             boxes.remove(key);
@@ -2694,7 +2729,7 @@ fn new_box(key: &str, pod: &Arc<Value>, octet: u8, userns: Option<u64>, dir: Pat
     let start = pod["status"]["startTime"].as_str().map_or_else(util::now, String::from);
     Arc::new(Sandbox { key: key.to_string(), uid, octet, userns, dir, grace: AtomicU32::new(grace), stop: AtomicBool::new(false), done: AtomicBool::new(false),
         pids: Mutex::new(HashMap::new()), init: Mutex::new(fresh("initContainers")), main: Mutex::new(fresh("containers")), eph_names: Mutex::new(Vec::new()), eph: Mutex::new(Vec::new()), phase: Mutex::new("Pending".into()),
-        initialized: AtomicBool::new(false), started_at: Mutex::new(start), pod: Mutex::new(pod.clone()), failure: Mutex::new(None), deadline: Mutex::new(Watch::NotYet), reporting: Mutex::new(()), reported_ready: AtomicU8::new(0), sidecars_off: AtomicBool::new(false),
+        initialized: AtomicBool::new(false), started_at: Mutex::new(start), pod: Mutex::new(pod.clone()), failure: Mutex::new(None), deadline: Mutex::new(Watch::NotYet), reporting: Mutex::new(()), reported_ready: AtomicU8::new(0), settled: AtomicU8::new(0), sidecars_off: AtomicBool::new(false),
         kill_reasons: Mutex::new(HashMap::new()), ip: Mutex::new(ip), begun: Instant::now(), mains_started: Default::default() })
 }
 
@@ -6952,6 +6987,36 @@ mod tests {
         assert_eq!(lock(&sb.pod)["metadata"]["labels"]["a"], "2");
         // Nothing else moved: it runs on, and no status was asked for.
         assert!(lock(&rt.boxes).contains_key(key) && !sb.stop.load(SeqCst) && !sb.done.load(SeqCst));
+        // Looked at once: nothing to do until another comes, or its Ready is not the one reported.
+        let ready = |on: bool| {
+            let mut v = (*second).clone();
+            v["status"]["conditions"] = json!([{"type": "Ready", "status": if on { "True" } else { "False" }}]);
+            Arc::new(v)
+        };
+        assert!(sb.unchanged(&second) && !sb.unchanged(&first));
+        let on = ready(true);
+        assert!(!sb.unchanged(&on));
+        lock(&rt.pods).insert(key.into(), on.clone());
+        rt.reconcile(key);
+        assert!(sb.unchanged(&on), "nothing reported yet");
+        sb.reported_ready.store(2, SeqCst);
+        assert!(sb.unchanged(&on));
+        sb.reported_ready.store(1, SeqCst);
+        assert!(!sb.unchanged(&on), "the API's Ready is not ours: reported again");
+        sb.reported_ready.store(2, SeqCst);
+        sb.done.store(true, SeqCst);
+        assert!(!sb.unchanged(&on));
+        sb.done.store(false, SeqCst);
+        // One with ephemeral containers, and one being deleted, are looked at every time.
+        let mut eph = (*on).clone();
+        eph["spec"]["ephemeralContainers"] = json!([{"name": "e", "image": "i"}]);
+        let eph = Arc::new(eph);
+        lock(&rt.pods).insert(key.into(), eph.clone());
+        rt.reconcile(key);
+        assert!(!sb.unchanged(&eph) && Arc::ptr_eq(&lock(&sb.pod), &eph));
+        lock(&rt.pods).insert(key.into(), second.clone());
+        rt.reconcile(key);
+        assert!(sb.unchanged(&second));
         // The log server finds its container's log by the same pod.
         assert_eq!(rt.log("ns", "p", "c", false), Some((PathBuf::from("/nonexistent/pods/u1/c/c/log/console.log"), false)));
         assert_eq!(rt.log("ns", "p", "other", false), None);
