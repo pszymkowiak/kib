@@ -1323,7 +1323,7 @@ fn delegated(cfg: &Cfg, who: &Caller, method: &str, path: &str) -> bool {
             return *ok;
         }
     }
-    let mut c = cfg.api.conn();
+    let mut c = cfg.api.lent();
     let user = match who {
         Caller::Token(t) => {
             let review = json!({"apiVersion": "authentication.k8s.io/v1", "kind": "TokenReview", "spec": {"token": t}});

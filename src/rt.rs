@@ -1212,7 +1212,7 @@ impl Runtime {
             "expirationSeconds": t["expirationSeconds"].as_i64().unwrap_or(3600).max(600),
             "boundObjectRef": {"kind": "Pod", "apiVersion": "v1", "name": name, "uid": pod["metadata"]["uid"]}}});
         let path = format!("/api/v1/namespaces/{ns}/serviceaccounts/{}/token", crate::client::q(account));
-        let r = self.api.conn().json("POST", &path, Some(&body)).ok()?;
+        let r = self.api.lent().json("POST", &path, Some(&body)).ok()?;
         let token = r["status"]["token"].as_str()?.to_string();
         let exp = r["status"]["expirationTimestamp"].as_str().map(util::epoch).unwrap_or(now + 600);
         let mut l = lock(&TOKENS);
@@ -1253,6 +1253,8 @@ impl Runtime {
             "metadata": {"generateName": format!("{name}-"), "namespace": ns,
                 "ownerReferences": [{"apiVersion": "v1", "kind": "Pod", "name": name, "uid": uid, "controller": false}]}, "spec": spec});
         let base = format!("/apis/certificates.k8s.io/v1/namespaces/{ns}/podcertificaterequests");
+        // On a connection of its own: on one kept open, a request that fails is sent again, and this
+        // one would make two.
         let made = self.api.conn().json("POST", &base, Some(&req)).ok()?;
         let pcr = s(&made["metadata"]["name"]).to_string();
         // The signer's answer: a chain, or a Denied or Failed condition.
@@ -1311,7 +1313,7 @@ impl Runtime {
 
     /// The node's part of the pod's claims made larger (crate::volumes::grow).
     fn grow_claims(&self, pod: &Value) {
-        let patch = |path: &str, body: &Value| self.api.conn().merge_patch_quiet(path, body).map_err(|e| e.to_string());
+        let patch = |path: &str, body: &Value| self.api.lent().merge_patch_quiet(path, body).map_err(|e| e.to_string());
         for spec in pod["spec"]["volumes"].as_array().into_iter().flatten() {
             let v = &*crate::volumes::as_claim(pod, spec);
             if !v["persistentVolumeClaim"].is_object() {
