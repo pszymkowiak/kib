@@ -4440,7 +4440,11 @@ fn run_container(rt: &Runtime, pod: &Value, sb: &Sandbox, c: &Value, kind: Kind,
             };
             event(pod, Some((list_of(kind), name)), false, "Pulled", &said);
             let image_id = fs::read_to_string(lower.with_extension("digest")).ok().map(|d| format!("{image}@{}", d.trim())).unwrap_or_default();
-            rt.remove_container(&cdir, &id); // what an earlier run left
+            // What an earlier run left: nothing when there was none, whose config.json comes before
+            // anything is mounted or run.
+            if cdir.join("config.json").exists() {
+                rt.remove_container(&cdir, &id);
+            }
             let env = match rt.environment(pod, c, &ip) {
                 Ok(e) => e,
                 Err(e) => {
