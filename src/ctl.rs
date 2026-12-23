@@ -4364,7 +4364,7 @@ mod tests {
         assert_eq!(st.lock().value("pods/default/p").unwrap()["spec"]["nodeName"], "n1");
         st.write_async(|g| drop(g.del("configmaps/default/owner")));
         pump(&mut c);
-        assert_eq!(st.lock().value("pods/default/p").map_or(true, |p| !p["metadata"]["deletionTimestamp"].is_null()), true);
+        assert!(st.lock().value("pods/default/p").is_none_or(|p| !p["metadata"]["deletionTimestamp"].is_null()));
         let _ = std::fs::remove_dir_all(dir);
     }
 
