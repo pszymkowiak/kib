@@ -260,6 +260,27 @@ pub struct Runtime {
     pub cni: Option<crate::cni::Cni>,
 }
 
+/// The ConfigMaps and Secrets read during one round over the pods' volumes, each read once however
+/// many pods have it: every pod has `kube-root-ca.crt`.
+#[derive(Default)]
+struct Round(std::cell::RefCell<HashMap<String, (Instant, Result<Option<Data>, String>)>>);
+
+impl Round {
+    /// What `path` was a moment ago, else what it is now: a round may take long, and a pod started
+    /// meanwhile is not given back what was there before.
+    fn data(&self, path: &str, read: impl FnOnce() -> Result<Option<Data>, String>) -> Result<Option<Data>, String> {
+        let known = self.0.borrow().get(path).filter(|(at, _)| at.elapsed() < Duration::from_secs(1)).map(|(_, d)| d.clone());
+        known.unwrap_or_else(|| {
+            let (at, data) = (Instant::now(), read());
+            self.0.borrow_mut().insert(path.to_string(), (at, data.clone()));
+            data
+        })
+    }
+}
+
+/// A ConfigMap's or a Secret's data, as bytes per key.
+type Data = std::rc::Rc<BTreeMap<String, Vec<u8>>>;
+
 /// The node's events (kubelet's: Pulled, Created, Started, Killing, Failed, BackOff), sent
 /// by a thread of their own so that no container waits on the API for them.
 static EVENTS: std::sync::OnceLock<Mutex<std::sync::mpsc::Sender<Value>>> = std::sync::OnceLock::new();
@@ -585,9 +606,10 @@ impl Runtime {
                             }
                         }
                     }
+                    let round = Round::default();
                     for b in boxes.iter().filter(|b| !b.stop.load(SeqCst) && !b.done.load(SeqCst)) {
                         let pod = lock(&b.pod).clone();
-                        if let Err(e) = r.volumes(&pod, &b.dir, false, &|| b.stop.load(SeqCst)) {
+                        if let Err(e) = r.volumes(&pod, &b.dir, Some(&round), &|| b.stop.load(SeqCst)) {
                             warn!("pod {}: volumes: {e}", b.key);
                         }
                     }
@@ -1158,8 +1180,12 @@ impl Runtime {
 
     /// A ConfigMap's or a Secret's data, as bytes per key; none when there is no such object, an
     /// error when that is not known: one that is optional is not taken for absent then.
-    fn source(&self, kind: &str, ns: &str, name: &str) -> Result<Option<BTreeMap<String, Vec<u8>>>, String> {
-        let Some(o) = self.look(&format!("/api/v1/namespaces/{ns}/{kind}/{}", crate::client::q(name)))? else { return Ok(None) };
+    fn source(&self, kind: &str, ns: &str, name: &str) -> Result<Option<Data>, String> {
+        self.source_at(kind, &format!("/api/v1/namespaces/{ns}/{kind}/{}", crate::client::q(name)))
+    }
+
+    fn source_at(&self, kind: &str, path: &str) -> Result<Option<Data>, String> {
+        let Some(o) = self.look(path)? else { return Ok(None) };
         let mut out = BTreeMap::new();
         for (k, v) in o["data"].as_object().into_iter().flatten() {
             let bytes = if kind == "secrets" { util::unb64(s(v)).unwrap_or_default() } else { s(v).as_bytes().to_vec() };
@@ -1168,7 +1194,7 @@ impl Runtime {
         for (k, v) in o["binaryData"].as_object().into_iter().flatten() {
             out.insert(k.clone(), util::unb64(s(v)).unwrap_or_default());
         }
-        Ok(Some(out))
+        Ok(Some(out.into()))
     }
 
     /// The node's part of the pod's claims made larger (crate::volumes::grow).
@@ -1192,9 +1218,16 @@ impl Runtime {
 
     /// The files of a volume's ConfigMap or Secret, `src` its source: none when it is optional
     /// and not there.
-    fn projected_source(&self, kind: &str, ns: &str, name: &str, src: &Value, mode: u32) -> Result<Vec<(String, Vec<u8>, u32)>, String> {
+    fn projected_source(&self, round: Option<&Round>, kind: &str, ns: &str, name: &str, src: &Value, mode: u32) -> Result<Vec<(String, Vec<u8>, u32)>, String> {
         let optional = src["optional"] == true;
-        match self.source(kind, ns, name)? {
+        let data = match round {
+            Some(round) => {
+                let path = format!("/api/v1/namespaces/{ns}/{kind}/{}", crate::client::q(name));
+                round.data(&path, || self.source_at(kind, &path))?
+            }
+            None => self.source(kind, ns, name)?,
+        };
+        match data {
             Some(data) => project(&data, &src["items"], mode, optional),
             None if optional => Ok(Vec::new()),
             None => Err(format!("{kind} \"{name}\" not found")),
@@ -1206,7 +1239,8 @@ impl Runtime {
     /// that cannot be read, optional or not. Later, what cannot be had leaves its volume as it
     /// is, and the others are refreshed.
     /// `gone`: the pod stops, an image volume is waited for no more.
-    fn volumes(&self, pod: &Value, dir: &Path, first: bool, gone: &dyn Fn() -> bool) -> Result<(), String> {
+    fn volumes(&self, pod: &Value, dir: &Path, round: Option<&Round>, gone: &dyn Fn() -> bool) -> Result<(), String> {
+        let first = round.is_none();
         let ns = s(&pod["metadata"]["namespace"]);
         let gid = pod["spec"]["securityContext"]["fsGroup"].as_u64().map(|g| g as u32);
         'volumes: for spec in pod["spec"]["volumes"].as_array().into_iter().flatten() {
@@ -1279,7 +1313,7 @@ impl Runtime {
             } else if v["configMap"].is_object() || v["secret"].is_object() {
                 let (src, kind, key) = if v["configMap"].is_object() { (&v["configMap"], "configmaps", "name") } else { (&v["secret"], "secrets", "secretName") };
                 let mode = src["defaultMode"].as_u64().unwrap_or(0o644) as u32;
-                match self.projected_source(kind, ns, s(&src[key]), src, mode) {
+                match self.projected_source(round, kind, ns, s(&src[key]), src, mode) {
                     Ok(f) => files = Some(f),
                     Err(e) if first => return Err(e),
                     Err(e) => debug!("volume {name}: left as it is: {e}"),
@@ -1295,7 +1329,7 @@ impl Runtime {
                         if !src.is_object() {
                             continue;
                         }
-                        match self.projected_source(kind, ns, s(&src["name"]), src, mode) {
+                        match self.projected_source(round, kind, ns, s(&src["name"]), src, mode) {
                             Ok(f) => all.extend(f),
                             Err(e) if first => return Err(e),
                             Err(e) => {
@@ -1415,8 +1449,8 @@ impl Runtime {
             let (src, kind) = if f["configMapRef"].is_object() { (&f["configMapRef"], "configmaps") } else { (&f["secretRef"], "secrets") };
             match self.source(kind, ns, s(&src["name"]))? {
                 Some(data) => {
-                    for (k, v) in data {
-                        put(format!("{prefix}{k}"), String::from_utf8_lossy(&v).into_owned(), &mut out);
+                    for (k, v) in data.iter() {
+                        put(format!("{prefix}{k}"), String::from_utf8_lossy(v).into_owned(), &mut out);
                     }
                 }
                 None if src["optional"] == true => {}
@@ -5104,7 +5138,7 @@ fn run_pod(rt_arc: &Arc<Runtime>, pod: &Value, sb_arc: &Arc<Sandbox>, adopted: b
             if rt.cni.is_some() && quick_volumes(pod) {
                 std::thread::scope(|scope| {
                     let current = lock(&sb.pod).clone();
-                    let volumes = scope.spawn(move || rt.volumes(&current, dir, true, &|| sb.stop.load(SeqCst)));
+                    let volumes = scope.spawn(move || rt.volumes(&current, dir, None, &|| sb.stop.load(SeqCst)));
                     let made = net();
                     early = volumes.join().ok();
                     made
@@ -5144,7 +5178,7 @@ fn run_pod(rt_arc: &Arc<Runtime>, pod: &Value, sb_arc: &Arc<Sandbox>, adopted: b
             // A copy: the volumes may wait on the API (tokens, certificates) and the pod's lock
             // must not be held meanwhile, for reconcile takes it under the boxes lock.
             let current = lock(&sb.pod).clone();
-            match early.take().unwrap_or_else(|| rt.volumes(&current, dir, true, &|| sb.stop.load(SeqCst))) {
+            match early.take().unwrap_or_else(|| rt.volumes(&current, dir, None, &|| sb.stop.load(SeqCst))) {
                 Ok(()) => break,
                 Err(e) => {
                     debug!("pod {}: volumes not ready: {e}", sb.key);
@@ -6647,9 +6681,11 @@ mod tests {
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = l.local_addr().unwrap().port();
         let code = Arc::new(AtomicU16::new(503));
-        let now = code.clone();
+        let reads = Arc::new(AtomicU16::new(0));
+        let (now, count) = (code.clone(), reads.clone());
         std::thread::spawn(move || {
             for mut c in l.incoming().flatten() {
+                count.fetch_add(1, SeqCst);
                 let mut rd = BufReader::new(c.try_clone().unwrap());
                 let (mut first, mut h) = (String::new(), String::new());
                 let _ = rd.read_line(&mut first);
@@ -6672,25 +6708,42 @@ mod tests {
         let has = |v: &str| d.join("vol").join(v).join("k").exists();
         for bad in [500, 503, 403] {
             code.store(bad, SeqCst);
-            let e = rt.volumes(&pod, &d, true, &|| false).unwrap_err();
+            let e = rt.volumes(&pod, &d, None, &|| false).unwrap_err();
             assert!(e.contains(&bad.to_string()), "{e}");
             assert!(rt.environment(&pod, &c, "10.0.0.1").is_err());
         }
         // Absent for sure: empty volumes, and no variable.
         code.store(404, SeqCst);
-        rt.volumes(&pod, &d, true, &|| false).unwrap();
+        rt.volumes(&pod, &d, None, &|| false).unwrap();
         assert_eq!([has("a"), has("b"), has("c")], [false, false, true]);
         assert!(!rt.environment(&pod, &c, "10.0.0.1").unwrap().iter().any(|(k, _)| k == "K" || k == "k"));
         // There since; then not to be read again: it stays, and the volumes after it are refreshed.
         code.store(200, SeqCst);
-        rt.volumes(&pod, &d, false, &|| false).unwrap();
+        rt.volumes(&pod, &d, Some(&Default::default()), &|| false).unwrap();
         assert_eq!([has("a"), has("b"), has("c")], [true, true, true]);
         assert!(rt.environment(&pod, &c, "10.0.0.1").unwrap().iter().any(|(k, _)| k == "K"));
         code.store(503, SeqCst);
         fs::remove_dir_all(d.join("vol/c")).unwrap();
         fs::create_dir_all(d.join("vol/c")).unwrap();
-        rt.volumes(&pod, &d, false, &|| false).unwrap();
+        rt.volumes(&pod, &d, Some(&Default::default()), &|| false).unwrap();
         assert_eq!([has("a"), has("b"), has("c")], [true, true, true]);
+        // A round reads `cm` and `other` once each, for however many volumes and pods; the next one, again.
+        for status in [200, 503] {
+            code.store(status, SeqCst);
+            for _ in 0..2 {
+                let (round, before) = (Round::default(), reads.load(SeqCst));
+                for _ in 0..3 {
+                    rt.volumes(&pod, &d, Some(&round), &|| false).unwrap();
+                }
+                assert_eq!(reads.load(SeqCst) - before, 2);
+                // One that lasts does not go by what it read long before.
+                if status == 200 {
+                    std::thread::sleep(Duration::from_millis(1050));
+                    rt.volumes(&pod, &d, Some(&round), &|| false).unwrap();
+                    assert_eq!(reads.load(SeqCst) - before, 4);
+                }
+            }
+        }
         let _ = fs::remove_dir_all(&d);
     }
 
@@ -7024,6 +7077,20 @@ mod tests {
         deadline(&sb);
         assert!(sb.stop.load(SeqCst));
         assert_eq!(lock(&sb.failure).clone().unwrap().0, "DeadlineExceeded");
+        // One given while the containers run is watched from then on, and shortened, looked at again.
+        let sb = new_box("pods/ns/p", &pod(Value::Null), 7, None, PathBuf::from("/nonexistent"), Some("10.90.0.7".into()));
+        *lock(&sb.started_at) = util::stamp(util::unix() - 10);
+        *lock(&sb.deadline) = Watch::Unneeded;
+        watch_deadline(&sb);
+        assert!(matches!(*lock(&sb.deadline), Watch::Unneeded), "none asked, none watched");
+        for limit in [3600, 2] {
+            *lock(&sb.pod) = pod(json!(limit));
+            watch_deadline(&sb);
+            assert!(matches!(*lock(&sb.deadline), Watch::By(_)));
+            std::thread::sleep(Duration::from_millis(50));
+            assert_eq!(sb.stop.load(SeqCst), limit == 2);
+        }
+        assert_eq!(lock(&sb.failure).clone().unwrap().0, "DeadlineExceeded");
     }
     /// A registry on the loopback with one image, app:v1, of one layer (the file `data`), sent in a
     /// hundred pieces with `pause` ms before each.
@@ -7210,7 +7277,7 @@ mod tests {
         let pod = Arc::new(json!({"metadata": {"name": "v", "namespace": "ns", "uid": "v"}, "spec": {"volumes": [{"name": "files", "image": {"reference": registry.image()}}]}}));
         let sb = new_box("pods/ns/v", &pod, 7, None, rt.dir.join("pods/v"), Some("10.90.0.7".into()));
         let (rt2, sb2) = (rt.clone(), sb.clone());
-        let run = std::thread::spawn(move || rt2.volumes(&pod, &sb2.dir, true, &|| sb2.stop.load(SeqCst)));
+        let run = std::thread::spawn(move || rt2.volumes(&pod, &sb2.dir, None, &|| sb2.stop.load(SeqCst)));
         assert!(within(LONG, || with(&image, "tmp").join("data").exists()));
         terminate(&rt, &sb, None);
         assert!(within(AT_ONCE, || run.is_finished()), "the pod waits for the end of its volume's pull");
