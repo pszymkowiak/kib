@@ -283,6 +283,22 @@ fn public_tls() -> io::Result<Arc<rustls::ClientConfig>> {
     Ok(CFG.get_or_init(|| c).clone())
 }
 
+/// The socket, whose reads give up after `patience`, and whose reader gives its free memory back
+/// when it is kept waiting (crate::heap, Linux's).
+#[cfg(target_os = "linux")]
+pub use crate::heap::{rest, Waiting};
+#[cfg(target_os = "linux")]
+pub fn waiting(tcp: TcpStream, patience: Duration) -> io::Result<Waiting> {
+    Waiting::new(tcp, patience)
+}
+#[cfg(not(target_os = "linux"))]
+pub fn waiting(tcp: TcpStream, patience: Duration) -> io::Result<TcpStream> {
+    tcp.set_read_timeout(Some(patience))?;
+    Ok(tcp)
+}
+#[cfg(not(target_os = "linux"))]
+pub fn rest() {}
+
 fn connect(u: &Url, tls: Option<&Arc<rustls::ClientConfig>>, timeout: Duration) -> io::Result<Box<dyn Stream>> {
     connect_for(u, tls, timeout, Duration::from_secs(120))
 }
@@ -292,7 +308,7 @@ fn connect_for(u: &Url, tls: Option<&Arc<rustls::ClientConfig>>, timeout: Durati
     let addr = (u.host.as_str(), u.port).to_socket_addrs()?.next().ok_or_else(|| io::Error::other(format!("{}: no address", u.host)))?;
     let tcp = TcpStream::connect_timeout(&addr, timeout)?;
     tcp.set_nodelay(true)?;
-    tcp.set_read_timeout(Some(silence))?;
+    let tcp = waiting(tcp, silence)?;
     if !u.tls {
         return Ok(Box::new(tcp));
     }

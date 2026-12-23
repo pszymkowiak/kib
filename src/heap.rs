@@ -7,6 +7,9 @@
 //! processes' too, who inherit it. And before the allocator's start: it takes its first gigabyte
 //! then, before main, and a huge page once given stays.
 use libc::{c_int, c_void};
+use std::io::{self, Read, Write};
+use std::net::TcpStream;
+use std::time::Duration;
 
 extern "C" {
     fn mi_process_init();
@@ -57,8 +60,85 @@ pub fn rest() {
     unsafe { mi_collect(true) };
 }
 
+/// A socket whose reader rests once it is kept waiting: most of a server's threads, and of an
+/// agent's, wait for the next request or event of a connection, for minutes. A read gives up
+/// after `patience`, unless the socket is given another timeout: it is then as that says.
+pub struct Waiting {
+    tcp: TcpStream,
+    patience: Duration,
+}
+
+/// How long a reader waits before it rests: not between the requests of a busy connection.
+const SOON: Duration = Duration::from_secs(2);
+
+impl Waiting {
+    pub fn new(tcp: TcpStream, patience: Duration) -> io::Result<Waiting> {
+        tcp.set_read_timeout(Some(SOON.min(patience)))?;
+        Ok(Waiting { tcp, patience })
+    }
+}
+
+impl Read for Waiting {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let got = self.tcp.read(buf);
+        if !matches!(&got, Err(e) if e.kind() == io::ErrorKind::WouldBlock) || self.patience <= SOON || self.tcp.read_timeout()? != Some(SOON) {
+            return got;
+        }
+        rest();
+        self.tcp.set_read_timeout(Some(self.patience - SOON))?;
+        let got = self.tcp.read(buf);
+        self.tcp.set_read_timeout(Some(SOON))?;
+        got
+    }
+}
+
+impl Write for Waiting {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.tcp.write(buf)
+    }
+    fn write_vectored(&mut self, bufs: &[io::IoSlice]) -> io::Result<usize> {
+        self.tcp.write_vectored(bufs)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    /// What comes late is read, as what comes at once; nothing at all is a timeout, at the
+    /// patience given or at the timeout set since.
+    #[test]
+    fn a_reader_kept_waiting_reads_on() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut from = TcpStream::connect(l.local_addr().unwrap()).unwrap();
+        let mut at = Waiting::new(l.accept().unwrap().0, SOON * 2).unwrap();
+        let mut b = [0u8; 8];
+        from.write_all(b"soon").unwrap();
+        assert_eq!(at.read(&mut b).unwrap(), 4);
+        let late = std::thread::spawn(move || {
+            std::thread::sleep(SOON + Duration::from_millis(300));
+            from.write_all(b"later").unwrap();
+            from
+        });
+        assert_eq!(at.read(&mut b).unwrap(), 5);
+        let _open = late.join().unwrap();
+        let gave_up_after = |at: &mut Waiting| {
+            let begun = std::time::Instant::now();
+            assert_eq!(at.read(&mut [0u8; 8]).unwrap_err().kind(), io::ErrorKind::WouldBlock);
+            begun.elapsed()
+        };
+        let took = gave_up_after(&mut at);
+        assert!(took >= SOON * 2 - Duration::from_millis(50) && took < SOON * 3, "{took:?}");
+        at.tcp.set_read_timeout(Some(Duration::from_millis(15))).unwrap();
+        assert!(gave_up_after(&mut at) < SOON);
+        // One of little patience does not wait for longer than that.
+        let mut hasty = Waiting::new(at.tcp, Duration::from_millis(100)).unwrap();
+        assert!(gave_up_after(&mut hasty) < SOON);
+    }
+
     /// The heap, of this thread and of another, is in memory the kernel makes no huge page of.
     #[test]
     fn the_heap_is_on_small_pages() {

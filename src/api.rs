@@ -160,20 +160,19 @@ fn line(rd: &mut impl BufRead, line: &mut String) -> std::io::Result<()> {
 
 fn conn(raw: TcpStream, sv: &Server) -> std::io::Result<()> {
     raw.set_nodelay(true)?;
-    raw.set_read_timeout(Some(Duration::from_secs(600)))?;
+    let mut sock = crate::client::waiting(raw.try_clone()?, Duration::from_secs(600))?;
     // A client certificate the TLS verified (against the client CA) authenticates its CN.
     let mut cert_user: Option<(String, Vec<String>)> = None;
     let stream: Box<dyn Stream> = match &sv.tls {
         Some(config) => {
             let mut session = rustls::ServerConnection::new(config.clone()).map_err(std::io::Error::other)?;
-            let mut sock = raw.try_clone()?;
             while session.is_handshaking() {
                 session.complete_io(&mut sock)?;
             }
             cert_user = session.peer_certificates().and_then(|c| c.first()).and_then(|c| crate::pki::cert_user(c.as_ref()));
             Box::new(rustls::StreamOwned::new(session, sock))
         }
-        None => Box::new(raw.try_clone()?),
+        None => Box::new(sock),
     };
     let mut rd = BufReader::with_capacity(16 << 10, stream);
     let mut h = String::new();
@@ -3800,6 +3799,7 @@ fn watch(s: &mut dyn Write, raw: &TcpStream, st: &Store, r: &Req, res: &Res, pre
     let batch = Duration::from_millis(std::env::var("KIB_WATCH_BATCH_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(10));
     let mut last_send: Option<Instant> = None;
     let mut looked = Instant::now();
+    let mut rested = false;
     loop {
         // By this watch's own clock, not once nothing was written for a while: something always
         // is (the leader's Leases, every two seconds). All up to `cur` is sent here.
@@ -3819,6 +3819,13 @@ fn watch(s: &mut dyn Write, raw: &TcpStream, st: &Store, r: &Req, res: &Res, pre
             }
             if left(raw)? {
                 return Ok(false);
+            }
+            // Nothing sent for a while: its buffer, as large as the largest changes were, and what
+            // else the thread has free.
+            if !rested && last_send.map_or(true, |t| t.elapsed() >= LOOK) {
+                rested = true;
+                out = Vec::new();
+                crate::client::rest();
             }
         }
         if let Some(t) = last_send {
@@ -3886,6 +3893,7 @@ fn watch(s: &mut dyn Write, raw: &TcpStream, st: &Store, r: &Req, res: &Res, pre
         }
         if !out.is_empty() {
             last_send = Some(Instant::now());
+            rested = false;
         }
         chunk(s, &out)?;
         s.flush()?;
