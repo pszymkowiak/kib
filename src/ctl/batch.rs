@@ -235,7 +235,7 @@ impl Ctl {
                 }).collect()
             });
             for (pk, v) in made {
-                self.observe_pod(&pk, Some(Pod::of(&v)));
+                self.observe_own(&pk, &v, true);
             }
         }
         let still = if to_delete.is_empty() { active.len() as i64 + to_create.len() as i64 } else { 0 };
