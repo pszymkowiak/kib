@@ -24,10 +24,19 @@ if (![1, 3, 5].includes(servers)) {
 }
 const serverSize = cfg.get("serverSize") ?? "Standard_B2s";
 const nodeSize = cfg.get("nodeSize") ?? "Standard_B2s";
+// The server runs applications too: with nodesMin 0, the cluster is one VM until there is more to do.
+const serverRunsPods = cfg.getBoolean("serverRunsPods") ?? false;
 const nodesMin = cfg.getNumber("nodesMin") ?? 1;
 const nodesMax = cfg.getNumber("nodesMax") ?? 5;
 const nodesDesired = cfg.getNumber("nodesDesired") ?? 2;
 const cpuTarget = cfg.getNumber("cpuTarget") ?? 60;
+const fromZero = nodesMin === 0;
+if (fromZero && (servers !== 1 || !serverRunsPods)) {
+    throw new Error("nodesMin 0 needs servers 1 and serverRunsPods true: else no VM runs the applications, and no single CPU says when to add one");
+}
+if (fromZero && [serverSize, nodeSize].some((s) => s.startsWith("Standard_B"))) {
+    throw new Error("nodesMin 0 needs a serverSize and a nodeSize that are not burstable (Standard_B): out of credits their CPU is held under cpuTarget, and no node would come");
+}
 const sshPublicKey = cfg.require("sshPublicKey");
 // Where kubectl may reach the API from; none by default.
 const apiAllowedCidrs = cfg.getObject<string[]>("apiAllowedCidrs") ?? [];
@@ -114,6 +123,7 @@ const common = pulumi.all([vaultNode, vaultCp, routes.id]).apply(([vn, vc, rt]) 
     KIB_CLUSTER: name,
     KIB_VERSION: kibVersion,
     KIB_TELEMETRY: telemetry,
+    KIB_SERVER_PODS: serverRunsPods ? "on" : "off",
     KIB_SHA256: kibSha256,
     KIB_DOWNLOAD_URL: kibDownloadUrl,
     KIB_POD_NETWORK: podNetwork,
@@ -178,24 +188,33 @@ const nodes = new azure.compute.OrchestratedVirtualMachineScaleSet(`${name}-node
     terminationNotification: { enabled: true, timeout: "PT5M" },
 }, { ignoreChanges: ["instances"], dependsOn: [...nodeRoles, outbound, ...serverVms] });
 
-// The scale set's own scaling on its average CPU: kib has no cluster autoscaler.
-const cpu = (operator: string, threshold: number, window: string, direction: string, cooldown: string) => ({
-    metricTrigger: {
-        metricName: "Percentage CPU", metricResourceId: nodes.id, timeGrain: "PT1M", statistic: "Average",
-        timeWindow: window, timeAggregation: "Average", operator, threshold,
-    },
-    scaleAction: { direction, type: "ChangeCount", value: 1, cooldown },
-});
+// Azure adds and removes the nodes, on a metric: one more when any "Increase" rule holds, one
+// fewer when all the "Decrease" rules do. A group without a VM has no CPU to read: with nodesMin
+// 0 the server's brings the first node ("ExactCount": up to 1, never down to it), and has to be
+// low too for a node to go. See deploy/terraform/azure.
+const cpu = (of: pulumi.Input<string>, direction: "Increase" | "Decrease", type = "ChangeCount") => {
+    const up = direction === "Increase";
+    return {
+        metricTrigger: {
+            metricName: "Percentage CPU", metricResourceId: of, timeGrain: "PT1M", statistic: "Average",
+            timeWindow: up ? "PT5M" : "PT10M", timeAggregation: "Average",
+            operator: up ? "GreaterThan" : "LessThan", threshold: up ? cpuTarget : Math.floor(cpuTarget / 2),
+        },
+        scaleAction: { direction, type, value: 1, cooldown: up ? "PT5M" : "PT10M" },
+    };
+};
 new azure.monitoring.AutoscaleSetting(`${name}-nodes`, {
     ...rgArgs,
     name: `${name}-nodes`,
     targetResourceId: nodes.id,
     profiles: [{
         name: "cpu",
-        capacity: { default: nodesDesired, minimum: nodesMin, maximum: nodesMax },
+        // The default is what Azure goes back up to when it cannot read a metric: an empty group has none.
+        capacity: { default: fromZero ? 0 : nodesDesired, minimum: nodesMin, maximum: nodesMax },
         rules: [
-            cpu("GreaterThan", cpuTarget, "PT5M", "Increase", "PT5M"),
-            cpu("LessThan", Math.floor(cpuTarget / 2), "PT10M", "Decrease", "PT10M"),
+            cpu(nodes.id, "Increase"),
+            cpu(nodes.id, "Decrease"),
+            ...(fromZero ? [cpu(serverVms[0].id, "Increase", "ExactCount"), cpu(serverVms[0].id, "Decrease")] : []),
         ],
     }],
 });

@@ -8,6 +8,7 @@
 #   KIB_CLUSTER        the cluster's name
 #   KIB_VERSION        the kib release (0.5.67), installed from GitHub
 #   KIB_TELEMETRY      off: kib sends no usage statistics (default on, TELEMETRY.md)
+#   KIB_SERVER_PODS    on: the servers run applications too (default off: their Nodes are tainted)
 #   KIB_SHA256         optional: the tarball's SHA-256, else the release's SHA256SUMS is trusted
 #   KIB_DOWNLOAD_URL   optional: where kib-VERSION-linux-amd64.tar.gz and SHA256SUMS are
 #                      (default: the GitHub release)
@@ -29,6 +30,7 @@ KIB_POD_NETWORK=${KIB_POD_NETWORK:-10.90}
 KIB_SERVICE_NETWORK=${KIB_SERVICE_NETWORK:-10.96}
 KIB_SHA256=${KIB_SHA256:-}
 KIB_TELEMETRY=${KIB_TELEMETRY:-on}
+KIB_SERVER_PODS=${KIB_SERVER_PODS:-off}
 KIB_DOWNLOAD_URL=${KIB_DOWNLOAD_URL:-https://github.com/pszymkowiak/kib/releases/download/v${KIB_VERSION}}
 export DEBIAN_FRONTEND=noninteractive
 

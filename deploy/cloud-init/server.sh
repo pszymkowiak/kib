@@ -4,6 +4,7 @@
 # the API, the store, and, with KIB_RAFT_PEERS, one of three or five Raft members; plus
 # a node agent tainted NoSchedule, so the control plane reaches pods (webhooks, aggregated
 # APIs) through the pod network as the nodes do, while workloads go to the group's nodes.
+# With KIB_SERVER_PODS=on it is not tainted: a cluster may be this one VM (deploy/README.md).
 #
 # Variables of its own:
 #   KIB_RAFT_ID     this server's member id, 1 to N (1 alone: no Raft)
@@ -120,7 +121,9 @@ fi
   echo "service-network: \"${KIB_SERVICE_NETWORK}\""
   echo "cluster-cidr: ${KIB_POD_NETWORK}.0.0/16"
   echo "labels: \"node-role.kubernetes.io/control-plane=\""
-  echo "taints: \"node-role.kubernetes.io/control-plane:NoSchedule\""
+  if [ "$KIB_SERVER_PODS" != on ]; then
+    echo "taints: \"node-role.kubernetes.io/control-plane:NoSchedule\""
+  fi
   if [ -n "${KIB_POD_CIDR:-}" ]; then
     echo "pod-cidr: $KIB_POD_CIDR"
   fi

@@ -13,6 +13,7 @@ deploy/
   cloud-init/node.sh     a node's first boot (kib node), its drain on the way out
   kubeconfig.sh          a kubeconfig from the secret store, with your own cloud credentials
   test.sh                the boot scripts in containers, no cloud (below)
+  test-one-vm.sh         the same for one VM that grows and comes back to one
   terraform/{aws,azure,gcp}
   pulumi/{aws,azure,gcp}
 ```
@@ -65,6 +66,7 @@ deploy/
 The control plane runs `kib serve` rather than `kib server`: its node agent (tainted
 `node-role.kubernetes.io/control-plane:NoSchedule`) gives it routes to the pods, so
 admission webhooks and aggregated APIs (metrics-server) work as on a kubeadm control plane.
+On Azure, `server_runs_pods = true` leaves the taint out ([From one VM](#from-one-vm-azure)).
 
 ### The pod network on each cloud
 
@@ -142,6 +144,39 @@ Server 1 needs a few minutes after the VM starts (packages, kib, the secrets); u
 `kubeconfig.sh` says the secrets are not there yet. Each VM logs its boot to
 `/var/log/kib-boot.log`; then `journalctl -u kib-serve` or `-u kib-node`.
 
+### From one VM (Azure)
+
+A cluster can be one VM that runs everything, and Azure adds up to four more when it is busy:
+
+```sh
+cat > terraform.tfvars << 'EOF'
+servers           = 1
+server_runs_pods  = true                  # the server runs applications too
+server_size       = "Standard_D2as_v6"    # not a burstable size (B): see below
+node_size         = "Standard_D2as_v6"
+nodes_min         = 0
+nodes_desired     = 0
+nodes_max         = 4
+api_allowed_cidrs = ["203.0.113.4/32"]
+ssh_public_key    = "ssh-ed25519 AAAA..."
+EOF
+```
+
+- **Up**: the server's CPU above `cpu_target` for 5 minutes brings the first node; the group's
+  CPU brings the next ones, one at a time.
+- **Down**: one node goes when both the server's and the group's CPU have been under half of
+  `cpu_target` for 10 minutes. Azure gives no notice: its pods come back on the other VMs
+  within seconds (`kib-azure-nodes`). Run two copies of what must not stop.
+- **Pods already running stay where they are.** A new node takes new pods: a
+  HorizontalPodAutoscaler (with metrics-server) makes them as the load grows. The CPU does not
+  see a pod that waits for memory: it stays Pending until you raise the group's size.
+- **Not on a burstable size** (Standard_B, refused here): out of credits, its CPU is held at a
+  base level, 20% for the default Standard_B2s. That is under `cpu_target`: no node would come.
+  The same holds for a group of such nodes that starts from 1.
+- **The server is not replaced**: when it is down nothing is scheduled or repaired, and its disk
+  is the cluster. It also holds the CA's key and the cluster's token, beside your applications:
+  run only what you trust with the cluster, set memory limits, back the disk up.
+
 ### Variables
 
 | Variable | Default | |
@@ -155,6 +190,7 @@ Server 1 needs a few minutes after the VM starts (packages, kib, the secrets); u
 | `servers` | 1 | 1, 3 or 5 |
 | `server_type`, `node_type` (`_size` on Azure) | t3.medium, Standard_B2s, e2-medium | |
 | `nodes_min`, `nodes_max`, `nodes_desired` | 1, 5, 2 | |
+| `server_runs_pods` | false | Azure: the servers run applications too; needed, with 1 server, for `nodes_min = 0` |
 | `cpu_target` | 60 | the group's average CPU the scaling policy aims at |
 | `ssh_public_key` | empty (required on Azure) | |
 | `ssh_allowed_cidrs` | none | AWS and GCP; Azure VMs have no public address |
@@ -192,10 +228,12 @@ kib does not notice a VM is gone by itself. **On Azure it does not**: see below.
 - **On Azure, a VM of the scale set goes at once.** The termination notification is asked for,
   and `kib-azure-events` drains on it, but in the tests of 2026-12-23 no Terminate event came:
   not on a change of capacity, nor on the deletion of a chosen instance, nor from the rule on
-  CPU, on VMs that had asked for events for up to 15 minutes. So every server looks at the group's VMs every 10 s
-  (`kib-azure-nodes`) and, as a cloud controller does, deletes the Node and the route of a VM
-  that no longer exists: its pods are replaced within seconds instead of after 5 minutes. To
-  take a VM away without its pods being cut, drain it first:
+  CPU, on VMs that had asked for events for up to 15 minutes and had the notification set. Nor
+  was there a clean shutdown, on which `kib-drain` would run too, in the journal of a VM
+  followed to its end. Both stay in place, should they come. So every server looks at the
+  group's VMs every 10 s (`kib-azure-nodes`) and, as a cloud controller does, deletes the Node
+  and the route of a VM that no longer exists: its pods are replaced within seconds instead of
+  after 5 minutes. To take a VM away without its pods being cut, drain it first:
   `kubectl drain NODE --ignore-daemonsets`, then `az vmss delete-instances -g NAME -n
   NAME-nodes --instance-ids VM` (the VM is the Node's label `kib.io/azure-vm`).
 
@@ -273,6 +311,16 @@ Without a cloud account:
     missing: done in 18 and 28 s, never fewer than 8 of the 9 pods available;
   - **nobody joins without the cluster's key**: each of the three servers refuses a machine
     with no key, with a wrong one, or with a Raft certificate of its own making.
+
+From one VM, without a cloud account either (2026-12-23, kib 0.5.67):
+
+- `deploy/test-one-vm.sh`: one server with 4 pods, four machines more, 20 pods 4 per machine;
+  then the four vanish one by one without notice, and the 20 pods are available again after 5
+  to 11 s each time, the last on the server alone. While the pretended Azure fails, no Node is
+  deleted;
+- `terraform test` in `terraform/azure` (Terraform 1.7 or later): the rules made, with a
+  pretended Azure. **Azure itself has not run these rules yet**: that the server's CPU brings
+  the first node of an empty group is what its documentation says.
 
 On Azure (2026-12-23, `terraform/azure`, kib 0.5.67, eastus; 3 servers and 1 to 10 nodes, all
 Standard_D2as_v6), on a cluster made from nothing with these files:

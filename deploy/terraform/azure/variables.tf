@@ -52,9 +52,16 @@ variable "node_size" {
   default = "Standard_B2s"
 }
 
+variable "server_runs_pods" {
+  description = "The servers run applications too. With servers = 1 and nodes_min = 0, the cluster is one VM until there is more to do."
+  type        = bool
+  default     = false
+}
+
 variable "nodes_min" {
-  type    = number
-  default = 1
+  description = "Fewest nodes beside the servers. 0 needs servers = 1 and server_runs_pods = true."
+  type        = number
+  default     = 1
 }
 
 variable "nodes_max" {
@@ -69,7 +76,7 @@ variable "nodes_desired" {
 }
 
 variable "cpu_target" {
-  description = "Average CPU (percent): above it for 5 minutes, one node more; under half of it for 10 minutes, one less."
+  description = "Average CPU (percent): above it for 5 minutes, one node more; under half of it for 10 minutes, one less. With nodes_min = 0, the server's CPU brings the first node, and has to be low too for one to go."
   type        = number
   default     = 60
 }
