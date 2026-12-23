@@ -453,6 +453,15 @@ impl Raft {
         }
     }
 
+    /// At start: a member alone in its set has no leader to wait for and leads at once, unless
+    /// its log holds a membership change it does not know to be committed.
+    pub fn campaign_alone(&mut self) {
+        let alone = self.voters.len() == 1 && self.promotable();
+        if alone && !self.log.iter().any(|e| e.index > self.commit && matches!(e.kind, EntryKind::Conf(_))) {
+            self.campaign(false, false);
+        }
+    }
+
     /// Appends `n` entries of the current term; their indexes, for the caller's payloads.
     pub fn propose(&mut self, n: usize) -> Result<Vec<u64>, ProposeError> {
         self.check_leader()?;
