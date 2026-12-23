@@ -182,6 +182,8 @@ struct Sandbox {
     pod: Mutex<Arc<Value>>,
     /// Why the node failed the pod itself (DeadlineExceeded), and how.
     failure: Mutex<Option<(String, String)>>,
+    /// Who watches activeDeadlineSeconds.
+    deadline: Mutex<Watch>,
     /// The containers are done: the sidecars stop.
     sidecars_off: AtomicBool,
     /// Why kib stopped a container itself (a failed probe, the pod deleted), by container
@@ -200,6 +202,18 @@ struct Sandbox {
     /// the usage report's pod start durations.
     begun: Instant,
     mains_started: std::sync::atomic::AtomicUsize,
+}
+
+/// The watch of a pod's activeDeadlineSeconds: a thread only for a pod that has one, which may
+/// come while it runs.
+enum Watch {
+    /// The containers are not at it yet.
+    NotYet,
+    /// They run, without a deadline.
+    Unneeded,
+    By(std::thread::JoinHandle<()>),
+    /// The containers are over.
+    Over,
 }
 
 impl Sandbox {
@@ -633,6 +647,10 @@ impl Runtime {
             let deleting = pod.as_ref().map_or(true, |p| !p["metadata"]["deletionTimestamp"].is_null());
             if let (true, Some(p)) = (same, &pod) {
                 let before = std::mem::replace(&mut *lock(&sb.pod), p.clone());
+                // A deadline given, or shortened.
+                if before["spec"]["activeDeadlineSeconds"] != p["spec"]["activeDeadlineSeconds"] {
+                    watch_deadline(&sb);
+                }
                 // Annotations changed: what they ask of the node (kib.io/signal...), in a thread.
                 if before["metadata"]["annotations"] != p["metadata"]["annotations"] && !sb.done.load(SeqCst) {
                     let (rt, sb) = (self.clone(), sb.clone());
@@ -2624,7 +2642,7 @@ fn new_box(key: &str, pod: &Arc<Value>, octet: u8, userns: Option<u64>, dir: Pat
     let start = pod["status"]["startTime"].as_str().map_or_else(util::now, String::from);
     Arc::new(Sandbox { key: key.to_string(), uid, octet, userns, dir, grace: AtomicU32::new(grace), stop: AtomicBool::new(false), done: AtomicBool::new(false),
         pids: Mutex::new(HashMap::new()), init: Mutex::new(fresh("initContainers")), main: Mutex::new(fresh("containers")), eph_names: Mutex::new(Vec::new()), eph: Mutex::new(Vec::new()), phase: Mutex::new("Pending".into()),
-        initialized: AtomicBool::new(false), started_at: Mutex::new(start), pod: Mutex::new(pod.clone()), failure: Mutex::new(None), reporting: Mutex::new(()), reported_ready: AtomicU8::new(0), sidecars_off: AtomicBool::new(false),
+        initialized: AtomicBool::new(false), started_at: Mutex::new(start), pod: Mutex::new(pod.clone()), failure: Mutex::new(None), deadline: Mutex::new(Watch::NotYet), reporting: Mutex::new(()), reported_ready: AtomicU8::new(0), sidecars_off: AtomicBool::new(false),
         kill_reasons: Mutex::new(HashMap::new()), ip: Mutex::new(ip), begun: Instant::now(), mains_started: Default::default() })
 }
 
@@ -4719,6 +4737,7 @@ fn run_container(rt: &Runtime, pod: &Value, sb: &Sandbox, c: &Value, kind: Kind,
             };
             scope.spawn(move || probes(rt, sb, c, idx, sidecar, ip, pid, over, since))
         });
+        crate::heap::rest();
         wait_gone(pid);
         over.store(true, SeqCst);
         // The probes are told that it is over, not left to find out at their next look.
@@ -4973,8 +4992,16 @@ fn probes(rt: &Runtime, sb: &Sandbox, c: &Value, idx: usize, sidecar: bool, ip: 
             }
         }
         // Until the next look, or the container's end (run_container wakes us).
-        let quick = if started { &quick_r } else { &quick_s }.wait(begun.elapsed()).filter(|_| killed.is_none());
-        std::thread::park_timeout(quick.unwrap_or(Duration::MAX).min(Duration::from_millis(100)));
+        let now = begun.elapsed();
+        let until = |at: u64| Duration::from_secs(at).saturating_sub(now);
+        let next = match killed {
+            // The grace period may be shortened meanwhile.
+            Some(when) => Duration::from_secs(sb.grace.load(SeqCst) as u64).saturating_sub(when.elapsed()).clamp(Duration::from_millis(10), Duration::from_millis(500)),
+            None if !started => until(next_s),
+            None => [readiness.as_ref().map(|_| next_r), liveness.as_ref().map(|_| next_l)].into_iter().flatten().map(until).min().unwrap_or(Duration::from_secs(3600)),
+        };
+        let quick = if started { &quick_r } else { &quick_s }.wait(now).filter(|_| killed.is_none());
+        std::thread::park_timeout(quick.map_or(next, |q| q.min(next)));
     }
 }
 
@@ -5233,83 +5260,95 @@ fn run_pod(rt_arc: &Arc<Runtime>, pod: &Value, sb_arc: &Arc<Sandbox>, adopted: b
     // The containers, each with its own life and restarts.
     let containers: Vec<Value> = pod["spec"]["containers"].as_array().cloned().unwrap_or_default();
     let ran = &AtomicBool::new(false);
-    std::thread::scope(|scope| {
-        let watch = scope.spawn(move || deadline(sb));
-        let mut running = Vec::new();
-        for (i, c) in containers.iter().enumerate() {
-            let adopted_pid = back.get(s(&c["name"])).copied();
-            running.push(scope.spawn(move || {
-                let mut adopted_pid = adopted_pid;
-                // On adoption, a container that is not running any more had already ended: before
-                // kib stopped (its state says so), or since (its exit is still to be handled).
-                let mut unseen = None;
-                if adopted && adopted_pid.is_none() {
-                    let st = lock(&sb.main)[i].clone();
-                    if st.state["terminated"]["exitCode"].as_i64().is_some_and(|code| !restarts_after(c, policy, code)) {
-                        return;
-                    }
-                    if ended_unseen(&st, &sb.dir.join("c").join(s(&c["name"]))) {
-                        unseen = Some(ended_before(rt, sb, c, &st));
-                    }
-                }
-                loop {
-                    // One that runs is waited for, even in a pod that is stopping already.
-                    if sb.stop.load(SeqCst) && adopted_pid.is_none() {
-                        return;
-                    }
-                    // The pod as it is now: its annotations and labels feed the environment and subPathExpr.
-                    let current = lock(&sb.pod).clone();
-                    // The container as the pod has it now (a resize changes its resources).
-                    let now_c = current["spec"]["containers"].get(i).filter(|x| x["name"] == c["name"]).cloned().unwrap_or_else(|| c.clone());
-                    let exit = unseen.take().or_else(|| {
-                        ran.store(true, SeqCst);
-                        run_container(rt, &current, sb, &now_c, Kind::Main, i, adopted_pid.take())
-                    });
-                    if sb.stop.load(SeqCst) {
-                        return;
-                    }
-                    let Some(Exit { code, state }) = exit else {
-                        report(rt, sb, pod);
-                        nap(sb, 5);
-                        continue;
-                    };
-                    let for_resize = std::mem::take(&mut lock(&sb.main)[i].resize_restart);
-                    let restart = for_resize || restarts_after(&now_c, policy, code);
-                    let back_off = if restart { back_off_of(&sb.main, i, &state) } else { 0 };
-                    let restarts = {
-                        let mut l = lock(&sb.main);
-                        l[i].ready = false;
-                        l[i].started = false;
-                        l[i].state = state.clone();
-                        if restart {
-                            l[i].last = state;
-                        }
-                        l[i].restarts
-                    };
-                    if !restart {
-                        settle(rt, sb, pod);
-                        return;
-                    }
-                    lock(&sb.main)[i].restarts += 1;
-                    crate::telemetry::count("container_restarts");
-                    crate::telemetry::error("CrashLoopBackOff");
-                    info!("pod {}: {}: restarting in {back_off}s (restart {})", sb.key, s(&c["name"]), restarts + 1);
-                    event(pod, Some(("containers", s(&c["name"]))), true, "BackOff", "Back-off restarting failed container");
-                    lock(&sb.main)[i].state = json!({"waiting": {"reason": "CrashLoopBackOff",
-                        "message": format!("back-off {back_off}s restarting failed container={} pod={}", s(&c["name"]), s(&pod["metadata"]["name"]))}});
-                    report(rt, sb, pod);
-                    nap(sb, back_off);
-                }
-            }));
+    {
+        let mut watch = lock(&sb.deadline);
+        if let Watch::NotYet = *watch {
+            *watch = Watch::Unneeded;
         }
-        // The containers over, the deadline's watch is told, not left to find out at its next look.
+    }
+    watch_deadline(sb_arc);
+    let life = |i: usize, c: &Value| {
+        let mut adopted_pid = back.get(s(&c["name"])).copied();
+        // On adoption, a container that is not running any more had already ended: before
+        // kib stopped (its state says so), or since (its exit is still to be handled).
+        let mut unseen = None;
+        if adopted && adopted_pid.is_none() {
+            let st = lock(&sb.main)[i].clone();
+            if st.state["terminated"]["exitCode"].as_i64().is_some_and(|code| !restarts_after(c, policy, code)) {
+                return;
+            }
+            if ended_unseen(&st, &sb.dir.join("c").join(s(&c["name"]))) {
+                unseen = Some(ended_before(rt, sb, c, &st));
+            }
+        }
+        loop {
+            // One that runs is waited for, even in a pod that is stopping already.
+            if sb.stop.load(SeqCst) && adopted_pid.is_none() {
+                return;
+            }
+            // The pod as it is now: its annotations and labels feed the environment and subPathExpr.
+            let current = lock(&sb.pod).clone();
+            // The container as the pod has it now (a resize changes its resources).
+            let now_c = current["spec"]["containers"].get(i).filter(|x| x["name"] == c["name"]).cloned().unwrap_or_else(|| c.clone());
+            let exit = unseen.take().or_else(|| {
+                ran.store(true, SeqCst);
+                run_container(rt, &current, sb, &now_c, Kind::Main, i, adopted_pid.take())
+            });
+            if sb.stop.load(SeqCst) {
+                return;
+            }
+            let Some(Exit { code, state }) = exit else {
+                report(rt, sb, pod);
+                nap(sb, 5);
+                continue;
+            };
+            let for_resize = std::mem::take(&mut lock(&sb.main)[i].resize_restart);
+            let restart = for_resize || restarts_after(&now_c, policy, code);
+            let back_off = if restart { back_off_of(&sb.main, i, &state) } else { 0 };
+            let restarts = {
+                let mut l = lock(&sb.main);
+                l[i].ready = false;
+                l[i].started = false;
+                l[i].state = state.clone();
+                if restart {
+                    l[i].last = state;
+                }
+                l[i].restarts
+            };
+            if !restart {
+                settle(rt, sb, pod);
+                return;
+            }
+            lock(&sb.main)[i].restarts += 1;
+            crate::telemetry::count("container_restarts");
+            crate::telemetry::error("CrashLoopBackOff");
+            info!("pod {}: {}: restarting in {back_off}s (restart {})", sb.key, s(&c["name"]), restarts + 1);
+            event(pod, Some(("containers", s(&c["name"]))), true, "BackOff", "Back-off restarting failed container");
+            lock(&sb.main)[i].state = json!({"waiting": {"reason": "CrashLoopBackOff",
+                "message": format!("back-off {back_off}s restarting failed container={} pod={}", s(&c["name"]), s(&pod["metadata"]["name"]))}});
+            report(rt, sb, pod);
+            nap(sb, back_off);
+        }
+    };
+    std::thread::scope(|scope| {
+        // Each a thread of its own but the last, followed by this one: most pods have one container.
+        let life = &life;
+        let running: Vec<_> = containers.iter().enumerate().rev().skip(1).map(|(i, c)| scope.spawn(move || life(i, c))).collect();
+        if let Some(c) = containers.last() {
+            life(containers.len() - 1, c);
+        }
         for container in running {
             if let Err(panic) = container.join() {
                 std::panic::resume_unwind(panic);
             }
         }
-        watch.thread().unpark();
     });
+    // The containers over, the deadline's watch is told, not left to find out at its next look.
+    let watch = std::mem::replace(&mut *lock(&sb.deadline), Watch::Over);
+    if let Watch::By(watch) = watch {
+        watch.thread().unpark();
+        let _ = watch.join();
+    }
     let failed = lock(&sb.failure).is_some();
     if failed {
         // Failed by the node: the containers stopped, as terminated.
@@ -5367,6 +5406,23 @@ fn run_pod(rt_arc: &Arc<Runtime>, pod: &Value, sb_arc: &Arc<Sandbox>, adopted: b
     }
 }
 
+/// The pod's deadline followed by a thread of its own, once its containers run and if it has
+/// one: started here, or told that the deadline changed.
+fn watch_deadline(sb: &Arc<Sandbox>) {
+    let mut watch = lock(&sb.deadline);
+    match &*watch {
+        Watch::Unneeded if !lock(&sb.pod)["spec"]["activeDeadlineSeconds"].is_null() => {
+            let its = sb.clone();
+            match std::thread::Builder::new().stack_size(256 << 10).spawn(move || deadline(&its)) {
+                Ok(t) => *watch = Watch::By(t),
+                Err(e) => error!("pod {}: its deadline is not watched: {e}", sb.key),
+            }
+        }
+        Watch::By(t) => t.thread().unpark(),
+        _ => {}
+    }
+}
+
 /// activeDeadlineSeconds, as the pod has it now (it may be shortened): past it, the pod
 /// fails (DeadlineExceeded) and its containers are stopped. Until the pod stops or is done.
 fn deadline(sb: &Sandbox) {
@@ -5376,8 +5432,13 @@ fn deadline(sb: &Sandbox) {
         }
         let limit = lock(&sb.pod)["spec"]["activeDeadlineSeconds"].as_i64();
         let start = util::epoch(&lock(&sb.started_at));
+        let mut next = Duration::from_millis(250);
         if let Some(limit) = limit.filter(|_| start > 0) {
-            if util::unix() - start >= limit {
+            let left = limit - (util::unix() - start);
+            // Its last second is looked at closely, the clock being read in whole ones. And that
+            // clock may be set, or the machine sleep: it is looked at every ten seconds at least.
+            next = next.max(Duration::from_secs((left - 1).clamp(0, 10) as u64));
+            if left <= 0 {
                 *lock(&sb.failure) = Some(("DeadlineExceeded".into(), "Pod was active on the node longer than the specified deadline".into()));
                 sb.stop.store(true, SeqCst);
                 let until = Instant::now() + Duration::from_secs(sb.grace.load(SeqCst) as u64);
@@ -5396,8 +5457,8 @@ fn deadline(sb: &Sandbox) {
                 return;
             }
         }
-        // Until the next look, or the containers' end (run_pod wakes us).
-        std::thread::park_timeout(Duration::from_millis(250));
+        // Until the next look, another deadline, or the containers' end (both wake us).
+        std::thread::park_timeout(next);
     }
 }
 

@@ -10,6 +10,7 @@ use libc::{c_int, c_void};
 
 extern "C" {
     fn mi_process_init();
+    fn mi_collect(force: bool);
     fn mi_manage_os_memory_ex(start: *mut c_void, size: usize, committed: bool, pinned: bool, zero: bool, numa: c_int, exclusive: bool, id: *mut *mut c_void) -> bool;
 }
 
@@ -47,6 +48,13 @@ extern "C" fn small_pages() {
             libc::munmap(at, FIRST);
         }
     }
+}
+
+/// Before a thread sleeps for long: the pages it keeps to allocate from, free, go back to the
+/// others and to the machine. The allocator does it by itself only as the thread allocates, or
+/// ends: some 200 KiB each, for the threads that wait for a container's end.
+pub fn rest() {
+    unsafe { mi_collect(true) };
 }
 
 #[cfg(test)]
