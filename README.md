@@ -7,6 +7,8 @@
 
 # kib
 
+**Simply start small. Grow when you need to.**
+
 **Kubernetes for your homelab and small clusters, in one static binary.** The same API
 (kubectl, Helm, operators all work), without the stack of components and the memory they eat.
 
@@ -31,6 +33,13 @@ from [docs/compare.md](docs/compare.md) by `hack/compare/stats.py`.</sub>
 <sub>Every bar is a measured figure, read from [docs/compare.md](docs/compare.md) and
 [docs/benchmarks.md](docs/benchmarks.md) by `hack/compare/gif.py`; each scene's footer names
 its source, the kib version and the date.</sub>
+
+<p align="center">
+  <img src="docs/demo.gif" width="800" alt="A terminal on a bare Debian 13: one line installs kib, kubectl shows the node Ready, a Deployment of three nginx pods is rolled out, and ps lists all of kib's processes with their memory">
+</p>
+
+<sub>A real terminal, in real time (kib 0.5.67; a container with systemd stands for the machine, images
+come from Docker Hub): `hack/demo/record.py`.</sub>
 
 ## Why
 
@@ -110,6 +119,28 @@ On macOS, `brew install pszymkowiak/tap/kib` (Linux too): the client commands, c
 podman, and the control plane, as the node needs Linux. The
 [release](https://github.com/pszymkowiak/kib/releases) also has `.apk` and Arch packages
 ([packaging/README.md](packaging/README.md)).
+
+### Start small, grow
+
+One machine is a whole cluster. When it is full, open it to others, then run on each new
+machine the command this prints:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/pszymkowiak/kib/main/install.sh | sudo KIB_TLS=self-signed KIB_RECONFIGURE=1 sh
+```
+
+It writes `/etc/kib/*.toon` again: settings of your own are kept beside, in `.bak`, to put back
+(usage statistics turned off stay off). The pods already there keep running, new ones go to the new machines,
+and Services answer on all of them. To take a machine away: `kubectl drain`, then `kubectl
+delete node`. And it is Kubernetes at every size: the same kubectl, Helm charts and operators.
+
+Checked with `hack/demo/grow.sh 8` (kib 0.5.67, 2026-12-22; containers with systemd on one PC
+stand for the machines): one machine with three pods, seven more Ready 14 s after the command
+was run on them, the first pods never stopped, 48 pods spread over the eight, the Service
+answering on each, and all 48 Running again after one machine was taken away.
+
+The new machines run pods; the control plane stays on the first. Three control planes are
+chosen when the cluster is made ([docs/ha.md](docs/ha.md)): one does not become three yet.
 
 ## Works with your Kubernetes
 
@@ -329,6 +360,8 @@ hack/conformance.sh           # the Kubernetes conformance suite, against hack/c
 hack/helm-bench.sh OUT        # ten Helm charts, installed and checked
 hack/compare.sh up|run|report # kib against k3s, k0s, MicroK8s, kubeadm and kind, on Azure
 python3 hack/compare/gif.py   # docs/compare.gif, from docs/compare.md and docs/benchmarks.md
+python3 hack/demo/record.py   # docs/demo.gif, a real terminal: kib installed, its first pods
+hack/demo/grow.sh 4           # one machine, then four, then three, with install.sh
 ```
 
 More in [docs/testing.md](docs/testing.md); releases and packages in
