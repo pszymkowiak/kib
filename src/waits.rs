@@ -166,7 +166,7 @@ static HANDS: (Mutex<(VecDeque<Task>, usize)>, Condvar) = (Mutex::new((VecDeque:
 const IDLE: Duration = Duration::from_secs(15);
 
 /// `what` at once, by a thread that waits for something to do, or else a new one.
-fn hand(what: Task) {
+pub fn hand(what: Task) {
     let mut q = locked(&HANDS.0);
     q.0.push_back(what);
     if q.1 >= q.0.len() {

@@ -286,6 +286,18 @@ pub struct Runtime {
     pub cni: Option<crate::cni::Cni>,
 }
 
+/// The pods' account tokens: the pod's UID and which one it is, the token, when it was given, and
+/// until when it is good.
+static TOKENS: Mutex<Vec<(String, String, i64, i64)>> = Mutex::new(Vec::new());
+/// The pods' certificates: which one (as above), its key, its chain, and when to ask for another.
+static CERTS: Mutex<Vec<(String, String, String, i64)>> = Mutex::new(Vec::new());
+
+/// A copy in the place of what is held, freshly allocated (`Runtime::gather`).
+fn anew<T: Clone>(held: &Mutex<T>) {
+    let mut held = lock(held);
+    *held = held.clone();
+}
+
 /// The ConfigMaps and Secrets read during one round over the pods' volumes, each read once however
 /// many pods have it: every pod has `kube-root-ca.crt`.
 #[derive(Default)]
@@ -590,6 +602,9 @@ impl Runtime {
                         .chain(boxes.iter().map(|b| b.uid.clone())).collect();
                     lock(&r.sandbox_failures).retain(|uid, _| known.contains(uid));
                     lock(&r.finished).retain(|uid| known.contains(uid));
+                    let known_id = |id: &str| id.split('/').next().is_some_and(|uid| known.contains(uid));
+                    lock(&TOKENS).retain(|(id, ..)| known_id(id));
+                    lock(&CERTS).retain(|(id, ..)| known_id(id));
                     // Devices of pods neither running here nor still to run: freed (a pod deleted
                     // while kib was down, or done before it came back).
                     if let (Some(m), true) = (crate::devices::get(), r.adopted.load(SeqCst)) {
@@ -655,6 +670,8 @@ impl Runtime {
                     }
                     if gathered {
                         drop(round);
+                        anew(&TOKENS);
+                        anew(&CERTS);
                         crate::heap::rest();
                     }
                     // Claims made larger, once a minute: in a thread of its own, one at a time, as
@@ -954,7 +971,12 @@ impl Runtime {
         match run_pod(&self, &pod, &sb, from) {
             Some(its) => {
                 drop(pod);
-                self.at_rest(sb, its)
+                // By one of the few threads that take turns: what waits for the container's end is
+                // then kept beside the others', not on pages of this thread's alone.
+                crate::waits::hand(Box::new(move || {
+                    let its = Started { at: its.at.clone(), ..its };
+                    self.at_rest(sb, its)
+                }))
             }
             None => {
                 sb.done.store(true, SeqCst);
@@ -999,10 +1021,9 @@ impl Runtime {
             }
         }
         *lock(&sb.began) = began;
-        for list in [&sb.init, &sb.main, &sb.eph] {
-            let mut list = lock(list);
-            *list = list.clone();
-        }
+        [&sb.init, &sb.main, &sb.eph].into_iter().for_each(anew);
+        [&sb.phase, &sb.started_at, &sb.ip].into_iter().for_each(anew);
+        anew(&sb.pids);
         true
     }
 
@@ -1177,7 +1198,6 @@ impl Runtime {
     /// A token for the pod's service account, from TokenRequest; the one held while it has
     /// more than a fifth of its life left.
     fn account_token(&self, pod: &Value, t: &Value) -> Option<String> {
-        static TOKENS: Mutex<Vec<(String, String, i64, i64)>> = Mutex::new(Vec::new());
         let id = format!("{}/{}/{}", s(&pod["metadata"]["uid"]), s(&t["path"]), s(&t["audience"]));
         let now = util::unix();
         if let Some((_, tok, issued, exp)) = lock(&TOKENS).iter().find(|(k, ..)| *k == id) {
@@ -1205,7 +1225,6 @@ impl Runtime {
     /// key and a proof of possession (the pod's UID signed), and the chain its signer issues;
     /// kept per pod and volume, renewed past the signer's beginRefreshAt.
     fn pod_certificate(&self, pod: &Value, pc: &Value) -> Option<(String, String)> {
-        static CERTS: Mutex<Vec<(String, String, String, i64)>> = Mutex::new(Vec::new());
         let id = format!("{}/{}/{}", s(&pod["metadata"]["uid"]), s(&pc["signerName"]), s(&pc["credentialBundlePath"]));
         let now = util::unix();
         if let Some((_, key, chain, refresh)) = lock(&CERTS).iter().find(|(k, ..)| *k == id) {
