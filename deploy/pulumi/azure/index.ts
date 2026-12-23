@@ -13,7 +13,9 @@ const name = cfg.get("name") ?? "kib";
 if (!/^[a-z][a-z0-9]{1,11}$/.test(name)) {
     throw new Error("name: 2 to 12 lowercase letters and digits (it prefixes the Key Vault names)");
 }
-const kibVersion = cfg.get("kibVersion") ?? "0.5.36";
+const kibVersion = cfg.get("kibVersion") ?? "0.5.67";
+// "off": kib sends no usage statistics (TELEMETRY.md).
+const telemetry = cfg.get("telemetry") ?? "on";
 const kibSha256 = cfg.get("kibSha256") ?? "";
 const kibDownloadUrl = cfg.get("kibDownloadUrl") ?? "";
 const servers = cfg.getNumber("servers") ?? 1;
@@ -97,6 +99,8 @@ const serverRoles = [
     role("server-node-vault", kvNode.id, "Key Vault Secrets Officer", serverId.principalId),
     role("server-cp-vault", kvCp.id, "Key Vault Secrets Officer", serverId.principalId),
     role("server-routes", routes.id, "Network Contributor", serverId.principalId),
+    // Which machines exist, to delete the Nodes of those that are gone (kib-azure-nodes).
+    role("server-reads", rg.id, "Reader", serverId.principalId),
 ];
 const nodeRoles = [
     role("node-vault", kvNode.id, "Key Vault Secrets User", nodeId.principalId),
@@ -109,6 +113,7 @@ const common = pulumi.all([vaultNode, vaultCp, routes.id]).apply(([vn, vc, rt]) 
     KIB_CLOUD: "azure",
     KIB_CLUSTER: name,
     KIB_VERSION: kibVersion,
+    KIB_TELEMETRY: telemetry,
     KIB_SHA256: kibSha256,
     KIB_DOWNLOAD_URL: kibDownloadUrl,
     KIB_POD_NETWORK: podNetwork,

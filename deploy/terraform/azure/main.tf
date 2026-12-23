@@ -47,6 +47,7 @@ locals {
     KIB_CLOUD          = "azure"
     KIB_CLUSTER        = var.name
     KIB_VERSION        = var.kib_version
+    KIB_TELEMETRY      = var.telemetry
     KIB_SHA256         = var.kib_sha256
     KIB_DOWNLOAD_URL   = var.kib_download_url
     KIB_POD_NETWORK    = var.pod_network
@@ -261,6 +262,13 @@ resource "azurerm_role_assignment" "routes" {
   scope                = azurerm_route_table.pods.id
   role_definition_name = "Network Contributor"
   principal_id         = each.value
+}
+
+# The servers see which machines exist, to delete the Nodes of those that are gone (kib-azure-nodes).
+resource "azurerm_role_assignment" "server_reads" {
+  scope                = azurerm_resource_group.main.id
+  role_definition_name = "Reader"
+  principal_id         = azurerm_user_assigned_identity.server.principal_id
 }
 
 # The control plane: fixed private addresses (the Raft members and the nodes name them).

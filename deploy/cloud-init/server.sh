@@ -106,6 +106,7 @@ fi
   echo "listen: 0.0.0.0:6443"
   echo "dir: /var/lib/kib"
   echo "log-sync: fsync"
+  echo "telemetry: $KIB_TELEMETRY"
   echo "tls-cert: /etc/kib/server.pem"
   echo "tls-key: /etc/kib/server-key.pem"
   echo "token-file: /etc/kib/token"
@@ -159,12 +160,13 @@ metadata_block
 save_env
 if [ "$KIB_CLOUD" = azure ]; then
   azure_route_script
+  azure_nodes_script
   systemctl daemon-reload
-  systemctl enable kib-routes.service
+  systemctl enable kib-routes.service kib-azure-nodes.service
 fi
 systemctl daemon-reload
 systemctl enable --now kib-serve.service
 if [ "$KIB_CLOUD" = azure ]; then
-  systemctl start --no-block kib-routes.service
+  systemctl start --no-block kib-routes.service kib-azure-nodes.service
 fi
 log "kib serve started"
