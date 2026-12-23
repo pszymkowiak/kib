@@ -99,9 +99,84 @@ it again). The kube-scheduler and kube-controller-manager Leases
   copy); `kib server --force-new-cluster` on one of them, by hand, makes a new
   cluster of one from its state (as etcd's flag: every entry of its log taken
   as committed, the other members removed), which then grows back to
-  `--control-plane-size` by self-repair. The lost members must not be started
-  again with their old state: two of three, they would still be a majority of
-  the old membership. Remove the flag once the cluster is back.
+  `--control-plane-size` by self-repair. The new cluster refuses the lost
+  members' messages (of a set made after 0.5.67), and they its own, but they must not be started again with
+  their old state: two of three, they would still be a majority of the old
+  membership, and elect each other. Remove the flag once the cluster is back.
+
+## Growing from one server to several
+
+A single server, with its data, becomes the first of several; its pods and the other nodes'
+keep running. On machines set up by `install.sh` with `KIB_TLS=self-signed` (or the
+packages, with TLS and a token), the same command on the server, then on two of its nodes, one
+after the other:
+
+```sh
+sudo kib promote
+```
+
+It takes no setting (`--address IP` if the address found is not the one the servers should
+use), says what it did and what comes next, and changes nothing where it is done already.
+
+- **On the server**, it checks first that the others could reach it (its address, its
+  certificate, the CA's key), then writes `raft-id: 1` and `raft-peers` in
+  `/etc/kib/kib.toon` (the old one kept as `kib.toon.bak`) and restarts `kib-server`, alone:
+  the pods belong to `kib-node`. If the server does not come up, the old configuration is put
+  back.
+- **On a node**, it asks the control plane to take a new member, with the token the node has;
+  gets what the servers share (the CA's key, the service accounts' key, the networks); makes
+  the machine a certificate, `kib.toon`, `admin.kubeconfig` and the `kib-server` service; and
+  waits until that server votes.
+
+Two servers are a step, not a goal: both are then needed for a write, so the loss of either
+stops them. Go on to three.
+
+The nodes ask for the list of servers every 30 s and keep it (`/var/lib/kib/servers`), so
+they move to another when the one they were set up with is gone, even if they start after.
+kubectl is not told: `admin.kubeconfig` on each server names that server.
+
+**What makes it safe.** Raft's log starts with the objects there are: a new set of one takes the
+whole store as its first snapshot (index 1), and a server that joins, with nothing, is sent
+that snapshot and the log after it. Up to 0.5.67 the log started empty: the servers that
+joined got only what was written since, and the older objects were lost with the first server.
+A set of one that an older kib made so is healed when it starts, its store ahead of its log.
+Starts that would make two histories of the objects are refused, with what to do instead:
+
+- several servers started together (`--raft-peers` with more than one) where this one holds
+  objects: the others would never get them;
+- a server that joins (`--raft-join`) with objects of its own: they would be replaced;
+- a member started without `--raft-peers`, or whose log is gone.
+
+And each set has an identity, which its servers send with every message: a server refuses
+those of another set (403, and a line in both logs), so that two control planes given each
+other's addresses, or the members dropped by `--force-new-cluster` and started again, do not mix
+with this one. (A set of several made by kib 0.5.67 or older has none, and its members are
+accepted as before.)
+
+**By hand**, without systemd: the server is started again with the settings it had, its state
+directory, and `--raft-id 1 --raft-peers 1=HOST:6443`. Then for each of the others:
+
+```sh
+echo '{"addr": "HOST2:6443"}' | kubectl create --raw /raft/v1/members -f -
+```
+
+answers with its `id`, the `peers` and what it needs to share with them (`ca`, `caKey`,
+`serviceAccountKey` in base64, `podNetwork`, `serviceNetwork`); it is started within 10 minutes, on an empty state
+directory, with `--raft-id ID --raft-peers PEERS --raft-join`. Since the answer holds the
+cluster's keys, only the administrator's token or a client certificate of `system:masters`
+gets it, whatever RBAC allows.
+
+**Taking a server out**, for good: stop it, then remove it from the others' set:
+
+```sh
+sudo systemctl disable --now kib-server     # on that machine, if it still runs
+kubectl delete --raw /raft/v1/members/1     # through another server; ids: get --raw /raft/v1/status
+```
+
+Refused for the server that leads (stopped first, another takes over), and if the servers
+left would not make a majority. The machine remains a node. To make it a server again, move its
+old state away (`/var/lib/kib/state` and `raft-state`), then `sudo kib promote`: it joins with a
+new id.
 
 ## Clients
 
@@ -111,8 +186,8 @@ it again). The kube-scheduler and kube-controller-manager Leases
   names server 1 only, and any server answers (a follower passes writes on).
 - **Pods** reach the API through the `kubernetes` Service, whose Endpoints list
   every server.
-- **kib nodes** take a list of servers (`--server a,b,c`) and move to another on
-  failure.
+- **kib nodes** take a server or a list (`--server a,b,c`), learn the others from
+  them, and move to another on failure.
 
 ## The test plan
 
@@ -204,7 +279,30 @@ seen before the change, not looked into), a leader not elected within the
 tests' 5 s twice, and `losing_two_of_three_refuses_writes_without_a_false_success`
 twice (its restarted node's port taken meanwhile by another test process).
 
-Found broken by these runs, and fixed (each with a unit test):
+**One server grown to three** (`hack/grow-e2e.py`, 2026-12-23, release build, same machine
+as above): four privileged containers with systemd, set up by `install.sh`
+(`KIB_TLS=self-signed`, then three nodes), 8 pods, and a client creating ConfigMaps one after
+the other through the whole run. `kib promote` on the server, then on two nodes; the first
+machine killed; back; its server taken out and joined again. Six runs, five with 447 objects
+at the start and one with 10,147:
+
+| | |
+|---|---|
+| `kib promote` on the server | 0.4 to 0.5 s, its restart included; the client's longest wait for a write 0.17 to 0.19 s |
+| `kib promote` on a node | 0.8 to 1.1 s until it votes; the longest wait for a write 0.02 to 0.06 s |
+| the three servers' lists | the same, 22 kinds: names, uids, resourceVersions, data; every object from before there, unchanged |
+| the first machine killed | a new leader 1.2 to 2.0 s later; the client's longest wait 1.1 to 1.8 s |
+| acknowledged writes | none lost of 10,416; every object from before still there and unchanged |
+| pods | the containers the same after the growth, and after the loss on the three machines left: none restarted |
+| nodes | the three left stay Ready, the lost one NotReady after 44 to 47 s; an agent restarted with the server it was set up with dead registers through another, 6.7 to 8.0 s after the loss |
+| the first machine back | the three lists the same again |
+
+Before (0.5.67), the same growth by hand: 296 objects of 13 kinds on the first server, 58 on
+each of the two that joined; the first one killed, none of the 200 ConfigMaps made before the
+growth was left. A set of one made so by 0.5.67, then started with this version and grown:
+all 302 objects on the three.
+
+Found broken by the earlier runs, and fixed (each with a unit test):
 
 - A new leader took writes before it had applied the old leader's last
   entries: its store numbered a write of its own at the version of one of
@@ -233,6 +331,6 @@ Not done: the conformance suite against a follower (the [Conformance] run takes
 hours here, and the shared test machine's rules exclude it); five servers; a
 virtual IP or a client that follows the leader (`kib cluster`'s kubeconfig names
 server 1). Not handled: members lost with `--force-new-cluster` must not come
-back with their old state (they would elect each other); a leader cut off
+back with their old state (they would elect each other, beside the new cluster); a leader cut off
 answers reads from its own copy until it steps down (about one election
 timeout).

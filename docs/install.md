@@ -103,6 +103,9 @@ A server installed without TLS is opened later with
 `KIB_TLS=self-signed KIB_RECONFIGURE=1`. With a certificate of your own, set `tls-cert`,
 `tls-key` and `token-file` in `/etc/kib/kib.toon` instead.
 
+To survive the loss of that first machine, three of them share the control plane:
+`sudo kib promote` on it, then on two of its nodes ([ha.md](ha.md#growing-from-one-server-to-several)).
+
 ## Uninstall
 
 ```sh
