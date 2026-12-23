@@ -61,7 +61,7 @@ All are environment variables, all optional. With `curl … | sudo sh`, put them
 | Variable | Default | |
 |---|---|---|
 | `KIB_ROLE` | `serve` | `serve`: control plane and node on this host; `server`: control plane only; `node`: join a control plane |
-| `KIB_VERSION` | latest | a release, `0.5.36` or `v0.5.36` |
+| `KIB_VERSION` | latest | a release, `0.5.67` or `v0.5.67` |
 | `KIB_BIN_DIR` | `/usr/local/bin` | where the binary goes |
 | `KIB_SKIP_DEPS` | | `1`: install no package, only say what lacks |
 | `KIB_ISCSI` | | `1`: also install and start `iscsid` (`open-iscsi`), for CSI drivers such as Longhorn |
@@ -92,7 +92,7 @@ curl -fsSL https://raw.githubusercontent.com/pszymkowiak/kib/main/install.sh | s
 It ends with the exact command a node joins with (it holds the token: keep it secret):
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/pszymkowiak/kib/main/install.sh | sudo KIB_ROLE=node KIB_SERVER=https://192.168.1.10:6443 KIB_TOKEN=… KIB_CA=… KIB_VERSION=0.5.36 sh
+curl -fsSL https://raw.githubusercontent.com/pszymkowiak/kib/main/install.sh | sudo KIB_ROLE=node KIB_SERVER=https://192.168.1.10:6443 KIB_TOKEN=… KIB_CA=… KIB_VERSION=0.5.67 sh
 ```
 
 A node without `KIB_SERVER` is refused; with an `https://` server it needs the token. Without

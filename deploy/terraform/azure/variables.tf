@@ -17,7 +17,7 @@ variable "name" {
 variable "kib_version" {
   description = "kib release installed from GitHub (without the v)."
   type        = string
-  default     = "0.5.36"
+  default     = "0.5.67"
 }
 
 variable "kib_sha256" {
@@ -94,4 +94,14 @@ variable "pod_network" {
   description = "Pods get A.B.N.0/24 per node (kib server --pod-network)."
   type        = string
   default     = "10.90"
+}
+
+variable "telemetry" {
+  description = "off: kib sends no usage statistics (TELEMETRY.md)."
+  type        = string
+  default     = "on"
+  validation {
+    condition     = contains(["on", "off"], var.telemetry)
+    error_message = "telemetry is on or off."
+  }
 }

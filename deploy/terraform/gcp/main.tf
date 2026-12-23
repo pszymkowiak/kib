@@ -27,6 +27,7 @@ locals {
     KIB_CLOUD         = "gcp"
     KIB_CLUSTER       = var.name
     KIB_VERSION       = var.kib_version
+    KIB_TELEMETRY     = var.telemetry
     KIB_SHA256        = var.kib_sha256
     KIB_DOWNLOAD_URL  = var.kib_download_url
     KIB_POD_NETWORK   = var.pod_network

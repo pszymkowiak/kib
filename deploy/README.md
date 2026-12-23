@@ -148,7 +148,8 @@ Server 1 needs a few minutes after the VM starts (packages, kib, the secrets); u
 |---|---|---|
 | `region` / `location` | eu-west-1, westeurope, europe-west1 | |
 | `name` | kib | prefix of every resource; on Azure 2 to 12 letters and digits |
-| `kib_version` | 0.5.36 | the GitHub release installed |
+| `kib_version` | 0.5.67 | the GitHub release installed |
+| `telemetry` | on | `off`: kib sends no usage statistics ([TELEMETRY.md](../TELEMETRY.md)) |
 | `kib_sha256` | empty | the tarball's SHA-256; empty: checked against the release's `SHA256SUMS` |
 | `kib_download_url` | empty | a mirror of the release's files; empty: GitHub (see Limits) |
 | `servers` | 1 | 1, 3 or 5 |
@@ -221,12 +222,7 @@ VM is gone by itself:
 
 ## Limits
 
-- **The repository is private for now**: `https://github.com/pszymkowiak/kib/releases`
-  answers 404 without credentials, so set `kib_download_url` to a mirror of the release's
-  `kib-VERSION-linux-amd64.tar.gz` and `SHA256SUMS` (an S3 or GCS bucket, a storage
-  account) until it is public. Without `kib_sha256`, the checksum comes from the same place
-  as the tarball: it catches a broken download, not a tampered mirror.
-- **x86_64 only** (the release has no arm64 tarball yet): no Graviton, Ampere or Axion.
+- **x86_64 VMs only**: the boot scripts install the amd64 release (kib has an arm64 one).
 - **A control-plane VM is a pet**: its disk holds its copy of the state, so the examples
   never replace a server on a change of image or boot script (`ignore_changes`). With 3 or
   5 servers, one lost for good leaves the others serving; kib's self-repair
@@ -253,10 +249,17 @@ Offline only (no cloud account was used):
 - `npm install` and `npx tsc --noEmit` for each Pulumi program, in `node:22`;
 - shellcheck of the boot scripts as the clouds get them (variables, `lib.sh`, the role) and
   of the scripts they write (`kib-drain`, `kib-route`, ...);
-- `deploy/test.sh`: the boot scripts run as written in four Ubuntu 24.04 containers booted
-  by systemd, the secret store a shared directory (`KIB_CLOUD=local`): server 1 makes the
+- `deploy/test.sh`: the boot scripts run as written in Ubuntu 24.04 containers booted by
+  systemd, the secret store a shared directory (`KIB_CLOUD=local`). Server 1 makes the
   secrets, the others take them, three servers elect a Raft leader, a node joins and runs a
-  pod, and `kib-drain` evicts the pod and deletes the Node.
+  pod, and `kib-drain` evicts the pod and deletes the Node. On 2026-12-23 with kib 0.5.67, twice:
+  - **the group grows** by 3 machines at once with one of the three servers stopped (the Raft
+    leader, the second time): 3 Ready 7 and 10 s after their boot scripts started (Ubuntu's
+    packages already in the image), 9 pods spread 3 each;
+  - **the group shrinks** to 1, two machines drained together under a budget of one pod
+    missing: done in 18 and 28 s, never fewer than 8 of the 9 pods available;
+  - **nobody joins without the cluster's key**: each of the three servers refuses a machine
+    with no key, with a wrong one, or with a Raft certificate of its own making.
 
 Not checked: anything that talks to a cloud (the secret stores' and metadata services'
 calls, IAM, the load balancers, the pod routing per cloud, the termination hooks).

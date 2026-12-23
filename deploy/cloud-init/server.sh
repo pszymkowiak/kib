@@ -106,6 +106,7 @@ fi
   echo "listen: 0.0.0.0:6443"
   echo "dir: /var/lib/kib"
   echo "log-sync: fsync"
+  echo "telemetry: $KIB_TELEMETRY"
   echo "tls-cert: /etc/kib/server.pem"
   echo "tls-key: /etc/kib/server-key.pem"
   echo "token-file: /etc/kib/token"

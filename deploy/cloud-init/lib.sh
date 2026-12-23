@@ -6,10 +6,11 @@
 # Variables every role reads:
 #   KIB_CLOUD          aws, azure or gcp
 #   KIB_CLUSTER        the cluster's name
-#   KIB_VERSION        the kib release (0.5.36), installed from GitHub
+#   KIB_VERSION        the kib release (0.5.67), installed from GitHub
+#   KIB_TELEMETRY      off: kib sends no usage statistics (default on, TELEMETRY.md)
 #   KIB_SHA256         optional: the tarball's SHA-256, else the release's SHA256SUMS is trusted
 #   KIB_DOWNLOAD_URL   optional: where kib-VERSION-linux-amd64.tar.gz and SHA256SUMS are
-#                      (default: the GitHub release; a mirror while the repository is private)
+#                      (default: the GitHub release)
 #   KIB_POD_NETWORK    pods get A.B.N.0/24 per node (default 10.90)
 #   KIB_SERVICE_NETWORK  service addresses A.B.0.0/16 (default 10.96)
 #   KIB_SERVERS        the servers' private addresses, comma-separated
@@ -27,6 +28,7 @@ echo "kib boot: $(date -u +%FT%TZ) role ${0##*/} cloud ${KIB_CLOUD}"
 KIB_POD_NETWORK=${KIB_POD_NETWORK:-10.90}
 KIB_SERVICE_NETWORK=${KIB_SERVICE_NETWORK:-10.96}
 KIB_SHA256=${KIB_SHA256:-}
+KIB_TELEMETRY=${KIB_TELEMETRY:-on}
 KIB_DOWNLOAD_URL=${KIB_DOWNLOAD_URL:-https://github.com/pszymkowiak/kib/releases/download/v${KIB_VERSION}}
 export DEBIAN_FRONTEND=noninteractive
 

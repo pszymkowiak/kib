@@ -33,6 +33,7 @@ done
   if [ -n "${KIB_POD_CIDR:-}" ]; then
     echo "pod-cidr: $KIB_POD_CIDR"
   fi
+  echo "telemetry: $KIB_TELEMETRY"
   echo "log:"
   echo "  level: info"
   echo "  color: never"
