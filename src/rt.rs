@@ -1143,12 +1143,7 @@ impl Runtime {
             let _ = fs::remove_file(dir.join("kib/cni.json"));
         }
         if let Some(o) = octet {
-            if Path::new(&format!("/run/netns/kib{o}")).exists() {
-                sh("ip", &format!("netns del kib{o}"));
-            }
-            if self.cni.is_none() {
-                sh("ip", &format!("link del kib{o}"));
-            }
+            crate::link::unwire(&format!("kib{o}"), self.cni.is_none());
         }
         // The octet is free for another pod: a done pod's directory (its logs) stays, and must
         // not name it at the next start of kib.
@@ -3746,31 +3741,23 @@ fn user_namespace(pod: &Value, sb: &Sandbox) -> Result<(), String> {
     Ok(())
 }
 
-/// A network namespace for the pod, wired to the bridge by a veth pair: two runs of `ip`.
-fn network(octet: u8, ip: &str, gateway: &str) -> Result<(), String> {
-    let ns = format!("kib{octet}");
-    // A pod in a user namespace has its network namespace already, made owned by it.
-    let add = if Path::new(&crate::cni::netns_path(&ns)).exists() { vec![] } else { vec![format!("netns add {ns}")] };
-    // One queue each way, all that a veth uses unless told otherwise: not said, the kernel sets
-    // aside room for one per CPU the machine may have, at both ends.
-    let one = "numtxqueues 1 numrxqueues 1";
-    ip_batch(None, &[add, vec![format!("link add {ns} {one} type veth peer name eth0 {one} netns {ns}"), format!("link set {ns} master {BRIDGE} up")]].concat())?;
-    // A MAC fixed per address: a later pod on the same IP needs no fresh ARP from the node.
-    ip_batch(Some(&ns), &[format!("link set eth0 address 06:00:0a:5a:00:{octet:02x}"), format!("addr add {ip}/24 dev eth0"), "link set eth0 up".into(),
-        "link set lo up".into(), format!("route add default via {gateway}")])
+/// A network namespace for the pod, wired to the bridge by a veth pair of that MTU.
+fn network(octet: u8, ip: &str, gateway: &str, mtu: u32) -> Result<(), String> {
+    let address = |a: &str| a.parse::<std::net::Ipv4Addr>().map_err(|e| format!("network: {a}: {e}"));
+    crate::link::wire(&crate::link::Wire { name: &format!("kib{octet}"), bridge: BRIDGE, mac: [0x06, 0x00, 0x0a, 0x5a, 0x00, octet],
+        ip: address(ip)?, prefix: 24, gateway: address(gateway)?, mtu })
 }
 
-/// Gives a pod's interface the MTU of the pods' network when it has another: one just made has
-/// Ethernet's, one that was there before kib started that of then (its connections follow). The
-/// bridge drops without a word what is too large for a neighbour's.
+/// Gives the interface of a pod that was there before kib started the MTU of the pods' network,
+/// when it has that of then (its connections follow). The bridge drops without a word what is too
+/// large for a neighbour's.
 fn set_mtu_of(octet: u8, mtu: u32) {
     let ns = format!("kib{octet}");
     let now = fs::read_to_string(format!("/sys/class/net/{ns}/mtu")).ok().and_then(|m| m.trim().parse::<u32>().ok());
     if now.is_none_or(|m| m == mtu) {
         return;
     }
-    let done = ip_batch(Some(&ns), &[format!("link set eth0 mtu {mtu}")]).and_then(|()| ip_batch(None, &[format!("link set {ns} mtu {mtu}")]));
-    match done {
+    match crate::link::set_mtu(&ns, mtu) {
         Ok(()) => debug!("{ns}: MTU {mtu}, it was {}", now.unwrap_or(0)),
         Err(e) => warn!("{ns}: its MTU stays {}, not {mtu}: {e}", now.unwrap_or(0)),
     }
@@ -5316,10 +5303,7 @@ fn run_pod(rt_arc: &Arc<Runtime>, pod: &Value, sb_arc: &Arc<Sandbox>, from: From
             let net = || -> Result<(), String> {
                 if pod["spec"]["hostNetwork"] != true {
                     match &rt.cni {
-                        None => {
-                            network(sb.octet, &sb.ip(), &rt.net.gateway())?;
-                            set_mtu_of(sb.octet, rt.net.mtu);
-                        }
+                        None => network(sb.octet, &sb.ip(), &rt.net.gateway(), rt.net.mtu)?,
                         Some(cni) => {
                             // The cluster's network plugins make it, in a namespace kib names.
                             let ns = format!("kib{}", sb.octet);
