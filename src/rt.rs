@@ -27,6 +27,8 @@ pub mod asks;
 mod image;
 
 const BRIDGE: &str = "kib0";
+/// The dummy device the pods' macvlan interfaces and the gateway share when the node makes its own network.
+const BUS: &str = "kib0-net";
 /// Docker's default capabilities: enough for images that start as root and drop to a user.
 const CAPS: [&str; 14] = ["CHOWN", "DAC_OVERRIDE", "FSETID", "FOWNER", "MKNOD", "NET_RAW", "SETGID", "SETUID", "SETFCAP", "SETPCAP",
     "NET_BIND_SERVICE", "SYS_CHROOT", "KILL", "AUDIT_WRITE"];
@@ -456,12 +458,24 @@ fn bridge_mac(now: Option<&str>) -> &str {
     now.map(str::trim).filter(|m| m.bytes().any(|b| !matches!(b, b'0' | b':'))).unwrap_or("06:00:0a:5a:00:01")
 }
 
-/// kib's own pod network on this node: the bridge (the pods' gateway), forwarding, room for
-/// many neighbours, and the masquerade of what leaves the cluster.
+/// kib's own pod network on this node: a macvlan gateway on a dummy bus (or a bridge, kept on
+/// upgrade or where the kernel has no macvlan), forwarding, room for many neighbours, and the
+/// masquerade of what leaves the cluster.
 fn own_network(net: &Net) {
     let gw = net.gateway();
     let now = fs::read_to_string(format!("/sys/class/net/{BRIDGE}/address")).ok();
-    sh("ip", &format!("link add {BRIDGE} type bridge"));
+    let exists = Path::new(&format!("/sys/class/net/{BRIDGE}")).exists();
+    if !exists {
+        let macvlan = (Path::new(&format!("/sys/class/net/{BUS}")).exists() || sh("ip", &format!("link add {BUS} type dummy")))
+            && sh("ip", &format!("link set {BUS} mtu 65535 up"))
+            && sh("ip", &format!("link add link {BUS} name {BRIDGE} address {} type macvlan mode bridge", bridge_mac(now.as_deref())));
+        if !macvlan {
+            sh("ip", &format!("link del {BUS}"));
+            sh("ip", &format!("link add {BRIDGE} type bridge"));
+        }
+    } else if Path::new(&format!("/sys/class/net/{BUS}")).exists() {
+        sh("ip", &format!("link set {BUS} mtu 65535 up"));
+    }
         if !sh("ip", &format!("link set {BRIDGE} mtu {}", net.mtu)) {
             warn!("the bridge {BRIDGE} does not take an MTU of {}: large packets to pods may be lost", net.mtu);
         }
@@ -3789,12 +3803,12 @@ fn network(octet: u8, ip: &str, gateway: &str, mtu: u32) -> Result<(), String> {
 fn set_mtu_of(octet: u8, mtu: u32) {
     let ns = format!("kib{octet}");
     let now = fs::read_to_string(format!("/sys/class/net/{ns}/mtu")).ok().and_then(|m| m.trim().parse::<u32>().ok());
-    if now.is_none_or(|m| m == mtu) {
+    if now == Some(mtu) {
         return;
     }
     match crate::link::set_mtu(&ns, mtu) {
-        Ok(()) => debug!("{ns}: MTU {mtu}, it was {}", now.unwrap_or(0)),
-        Err(e) => warn!("{ns}: its MTU stays {}, not {mtu}: {e}", now.unwrap_or(0)),
+        Ok(()) => debug!("{ns}: MTU {mtu}{}", now.map(|m| format!(", it was {m}")).unwrap_or_default()),
+        Err(e) => warn!("{ns}: its MTU not set to {mtu}: {e}"),
     }
 }
 
