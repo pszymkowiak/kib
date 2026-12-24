@@ -17,10 +17,11 @@
 use serde::Deserialize;
 use serde_json::value::RawValue;
 use serde_json::Value;
-use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, BufRead, BufReader, BufWriter, Write};
+use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -117,6 +118,72 @@ impl Obj {
 
 pub type O = Arc<Obj>;
 
+/// A superseded object in the event ring, its JSON text deflated to keep watch history small.
+#[derive(Debug)]
+pub struct ColdObj {
+    packed: Box<[u8]>,
+    raw_len: usize,
+    node: Option<Box<str>>,
+    labels: Option<Box<str>>,
+}
+
+impl ColdObj {
+    fn pack(o: &Obj) -> Option<Arc<ColdObj>> {
+        let mut enc = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::fast());
+        enc.write_all(o.raw.as_bytes()).ok()?;
+        let packed = enc.finish().ok()?;
+        if packed.len() + 64 >= o.raw.len() {
+            return None;
+        }
+        Some(Arc::new(ColdObj {
+            packed: packed.into_boxed_slice(),
+            raw_len: o.raw.len(),
+            node: o.node.clone(),
+            labels: o.labels.get().cloned(),
+        }))
+    }
+
+    fn inflate(&self) -> O {
+        let mut raw = Vec::with_capacity(self.raw_len);
+        let _ = flate2::read::DeflateDecoder::new(&*self.packed).read_to_end(&mut raw);
+        let raw = String::from_utf8(raw).unwrap_or_default().into_boxed_str();
+        let labels = std::sync::OnceLock::new();
+        if let Some(l) = &self.labels {
+            let _ = labels.set(l.clone());
+        }
+        Arc::new(Obj { raw, node: self.node.clone(), labels, tree: std::sync::OnceLock::new() })
+    }
+}
+
+/// An object held in the event ring: live (shared with `objs` while current) or deflated once superseded.
+#[derive(Clone, Debug)]
+pub enum Stored {
+    Live(O),
+    Cold(Arc<ColdObj>),
+}
+
+impl Stored {
+    pub fn to_obj(&self) -> O {
+        match self {
+            Stored::Live(o) => o.clone(),
+            Stored::Cold(c) => c.inflate(),
+        }
+    }
+
+    fn live(&self) -> Option<&O> {
+        match self {
+            Stored::Live(o) => Some(o),
+            Stored::Cold(_) => None,
+        }
+    }
+}
+
+impl From<O> for Stored {
+    fn from(o: O) -> Self {
+        Stored::Live(o)
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Kind {
     Added,
@@ -139,14 +206,22 @@ pub struct Event {
     pub kind: Kind,
     pub key: Arc<str>,
     /// The object after the change; for a deletion, as it was last.
-    pub obj: O,
+    pub obj: Stored,
     /// The object before the change, for watchers whose selector it left or entered.
-    pub prev: Option<O>,
+    pub prev: Option<Stored>,
     /// `obj` in protobuf, allocated only when a protobuf watcher asks and shared by the others.
     pub proto: std::sync::OnceLock<Arc<std::sync::OnceLock<Option<Box<[u8]>>>>>,
 }
 
 impl Event {
+    pub fn obj(&self) -> O {
+        self.obj.to_obj()
+    }
+
+    pub fn prev(&self) -> Option<O> {
+        self.prev.as_ref().map(Stored::to_obj)
+    }
+
     pub fn proto(&self) -> Arc<std::sync::OnceLock<Option<Box<[u8]>>>> {
         self.proto.get_or_init(Arc::default).clone()
     }
@@ -159,6 +234,8 @@ pub struct Inner {
     /// When each event of the ring was made and the bytes of its objects; their sum.
     event_meta: VecDeque<(std::time::Instant, usize)>,
     event_bytes: usize,
+    /// Approximate bytes of superseded objects in `events` not yet deflated.
+    uncooled_bytes: usize,
     /// The last version given out, and the last one on disk.
     pub rv: u64,
     pub durable: u64,
@@ -199,6 +276,12 @@ const EVENTS: usize = 100_000;
 const EVENTS_MIN: usize = 1_000;
 const EVENTS_AGE: std::time::Duration = std::time::Duration::from_secs(300);
 const EVENTS_BYTES: usize = 64 << 20;
+/// Superseded objects in the event ring are deflated after a write burst settles, once enough
+/// bytes of them have accumulated to make a background pass worthwhile.
+const COOL_AGE: Duration = Duration::from_secs(5);
+const COOL_EVERY: Duration = Duration::from_secs(5);
+const COOL_MIN_BYTES: usize = 128 << 10;
+const COOL_MIN_OBJ: usize = 512;
 
 /// Where writers' time goes, for KIB_STORE_STATS: waiting for the lock, holding it, waiting for the log.
 struct Stats {
@@ -565,7 +648,7 @@ impl Store {
         sync_dir(dir);
         let live_bytes = objs.values().map(|o| o.raw.len() as u64).sum();
         info!("store: {} objects ({} kB) at version {rv} in {}{}", objs.len(), live_bytes / 1024, dir.display(), if raft > 0 { format!(", raft applied up to {raft}") } else { String::new() });
-        let inner = Inner { objs, events: VecDeque::new(), event_meta: VecDeque::new(), event_bytes: 0, rv, durable: rv, pending: Vec::new(), live_bytes, orphans: HashSet::new(), failed: None, raft_applied: raft, rotate: None };
+        let inner = Inner { objs, events: VecDeque::new(), event_meta: VecDeque::new(), event_bytes: 0, uncooled_bytes: 0, rv, durable: rv, pending: Vec::new(), live_bytes, orphans: HashSet::new(), failed: None, raft_applied: raft, rotate: None };
         let st = Arc::new(Store { replicate: std::sync::OnceLock::new(), inner: Mutex::new(inner), changed: Condvar::new(), work: Condvar::new(), dir: dir.to_path_buf(),
             on_disk: std::sync::atomic::AtomicU64::new(rv), disk_lock: Mutex::new(()), disk: Condvar::new() });
         let s = st.clone();
@@ -578,10 +661,13 @@ impl Store {
     }
 
     /// The committer: writes what is pending, syncs it, tells everyone waiting.
-    fn commit(&self, mut log: File) {
+    fn commit(self: Arc<Self>, mut log: File) {
         // What the log holds: a failed write is cut back to it.
         let mut log_bytes = log.metadata().map_or(0, |m| m.len());
         let compacting = Arc::new(Mutex::new(()));
+        let cooling = Arc::new(AtomicBool::new(false));
+        let mut last_big = std::time::Instant::now();
+        let mut last_cool = std::time::Instant::now();
         // KIB_STORE_STATS=1: every 5 s, how the log keeps up (for tuning).
         let stats = std::env::var_os("KIB_STORE_STATS").is_some();
         STATS.on.store(stats, std::sync::atomic::Ordering::Relaxed);
@@ -596,6 +682,16 @@ impl Store {
             let (mut buf, rv) = {
                 let mut g = self.lock();
                 while g.pending.is_empty() {
+                    let cool_wait = (g.uncooled_bytes >= COOL_MIN_BYTES && !cooling.load(Ordering::Relaxed)).then(|| {
+                        COOL_AGE.saturating_sub(last_big.elapsed()).max(COOL_EVERY.saturating_sub(last_cool.elapsed()))
+                    });
+                    if cool_wait == Some(Duration::ZERO) {
+                        last_cool = std::time::Instant::now();
+                        drop(g);
+                        self.spawn_cool(&cooling);
+                        g = self.lock();
+                        continue;
+                    }
                     if dirty {
                         // Nothing new: what is written gets its sync within 100 ms all the same.
                         let (ng, t) = self.work.wait_timeout(g, Duration::from_millis(100)).unwrap_or_else(|e| e.into_inner());
@@ -611,6 +707,8 @@ impl Store {
                             }
                             g = self.lock();
                         }
+                    } else if let Some(wait_for) = cool_wait {
+                        g = self.work.wait_timeout(g, wait_for).unwrap_or_else(|e| e.into_inner()).0;
                     } else {
                         g = self.work.wait(g).unwrap_or_else(|e| e.into_inner());
                     }
@@ -628,6 +726,9 @@ impl Store {
                 }
                 (std::mem::replace(&mut g.pending, std::mem::take(&mut spare)), g.rv)
             };
+            if buf.len() >= 4096 {
+                last_big = std::time::Instant::now();
+            }
             // Replicated first (the leader's batches through Raft), then on this server's disk.
             if let Some(r) = self.replicate.get() {
                 if let Err(e) = r(&buf) {
@@ -681,11 +782,16 @@ impl Store {
             let free = compacting.try_lock().is_ok();
             // The snapshot and what is still pending are taken together: the old log then ends exactly at `at`.
             let snapshot = (big && free).then(|| (g.rv, g.objs.iter().map(|(k, o)| (k.clone(), o.clone())).collect::<Vec<_>>(), std::mem::take(&mut g.pending), g.raft_applied));
+            let cool_now = g.uncooled_bytes >= EVENTS_BYTES / 2 && last_cool.elapsed() >= Duration::from_secs(10) && !cooling.load(Ordering::Relaxed);
             let durable = g.durable;
             let live = g.live_bytes;
             drop(g);
             self.on_disk(durable);
             self.changed.notify_all();
+            if cool_now {
+                last_cool = std::time::Instant::now();
+                self.spawn_cool(&cooling);
+            }
             if let Some((at, objs, tail, raft)) = snapshot {
                 info!("store: compacting at version {at}: the log is {} MB, {} objects ({} MB) live", log_bytes >> 20, objs.len(), live >> 20);
                 if let (false, Some(r)) = (tail.is_empty(), self.replicate.get()) {
@@ -759,6 +865,88 @@ impl Store {
     pub fn get(&self, key: &str) -> Option<O> {
         self.lock().objs.get(key).cloned()
     }
+
+    fn spawn_cool(self: &Arc<Self>, cooling: &Arc<AtomicBool>) {
+        if cooling.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
+            return;
+        }
+        let st = self.clone();
+        let flag = cooling.clone();
+        if std::thread::Builder::new().name("cool".into()).spawn(move || {
+            struct Reset(Arc<AtomicBool>);
+            impl Drop for Reset {
+                fn drop(&mut self) {
+                    self.0.store(false, Ordering::Release);
+                }
+            }
+            let _reset = Reset(flag);
+            st.cool_events(COOL_AGE);
+        }).is_err() {
+            cooling.store(false, Ordering::Release);
+        }
+    }
+
+    /// Deflates superseded objects in the event ring that have not been touched for `min_age`.
+    /// Compression runs outside the lock; live objects (still in `objs`) are never touched.
+    fn cool_events(&self, min_age: Duration) {
+        let mut candidates: HashMap<usize, (std::time::Instant, O)> = HashMap::new();
+        let before;
+        {
+            let g = self.lock();
+            before = g.uncooled_bytes;
+            for (e, &(at, _)) in g.events.iter().zip(&g.event_meta) {
+                let cur = g.objs.get(&e.key);
+                for slot in [Some(&e.obj), e.prev.as_ref()].into_iter().flatten() {
+                    let Some(o) = slot.live() else { continue };
+                    if o.raw.len() < COOL_MIN_OBJ || cur.is_some_and(|live| Arc::ptr_eq(live, o)) {
+                        continue;
+                    }
+                    let ptr = Arc::as_ptr(o) as usize;
+                    candidates.entry(ptr).and_modify(|x| x.0 = at).or_insert_with(|| (at, o.clone()));
+                }
+            }
+        }
+        let mut young_bytes = 0usize;
+        let mut work: Vec<(usize, O)> = Vec::new();
+        for (ptr, (at, o)) in candidates {
+            if at.elapsed() >= min_age {
+                work.push((ptr, o));
+            } else {
+                young_bytes += o.raw.len();
+            }
+        }
+        let mut packed: HashMap<usize, Arc<ColdObj>> = HashMap::with_capacity(work.len());
+        for (ptr, o) in &work {
+            if let Some(c) = ColdObj::pack(o) {
+                packed.insert(*ptr, c);
+            }
+        }
+        let mut dropped: Vec<O> = Vec::new();
+        {
+            let mut g = self.lock();
+            if !packed.is_empty() {
+                for e in &mut g.events {
+                    for slot in [Some(&mut e.obj), e.prev.as_mut()].into_iter().flatten() {
+                        let Some(o) = slot.live() else { continue };
+                        if let Some(c) = packed.get(&(Arc::as_ptr(o) as usize)) {
+                            let old = std::mem::replace(slot, Stored::Cold(c.clone()));
+                            if let Stored::Live(o) = old {
+                                dropped.push(o);
+                            }
+                        }
+                    }
+                }
+            }
+            g.uncooled_bytes = young_bytes + g.uncooled_bytes.saturating_sub(before);
+        }
+        let did = !dropped.is_empty();
+        drop(dropped);
+        drop(work);
+        drop(packed);
+        if did {
+            crate::client::rest();
+        }
+    }
 }
 
 impl Inner {
@@ -796,7 +984,13 @@ impl Inner {
         self.pending.reserve(key.len() + raw.map_or(4, str::len) + 48);
         let _ = line(&mut self.pending, self.rv, &key, raw);
         let bytes = obj.raw.len() + prev.as_ref().map_or(0, |p| p.raw.len());
-        self.events.push_back(Event { rv: self.rv, kind, key, obj, prev, proto: std::sync::OnceLock::new() });
+        if let Some(p) = prev.as_ref().filter(|p| p.raw.len() >= COOL_MIN_OBJ) {
+            self.uncooled_bytes += p.raw.len();
+        }
+        if kind == Kind::Deleted && obj.raw.len() >= COOL_MIN_OBJ {
+            self.uncooled_bytes += obj.raw.len();
+        }
+        self.events.push_back(Event { rv: self.rv, kind, key, obj: Stored::Live(obj), prev: prev.map(Stored::Live), proto: std::sync::OnceLock::new() });
         self.event_meta.push_back((std::time::Instant::now(), bytes));
         self.event_bytes += bytes;
         while let Some(&(at, b)) = self.event_meta.front() {
@@ -969,6 +1163,7 @@ impl Store {
         g.events.clear();
         g.event_meta.clear();
         g.event_bytes = 0;
+        g.uncooled_bytes = 0;
         g.pending.clear();
         g.rv = rv;
         g.durable = rv;
@@ -1198,7 +1393,7 @@ mod tests {
             assert_eq!(g.del_parsed("pods/default/r", v), Ok((last.clone(), 2)));
             assert!(!g.contains("pods/default/r") && g.del("pods/default/r").is_none());
             let e = g.events.back().unwrap();
-            assert_eq!((e.kind, e.obj.value(), e.obj.node.as_deref(), e.prev.as_ref().map(|p| p.value()["metadata"]["resourceVersion"].clone())), (Kind::Deleted, last, Some("n1"), Some(json!("1"))));
+            assert_eq!((e.kind, e.obj().value(), e.obj().node.as_deref(), e.prev().map(|p| p.value()["metadata"]["resourceVersion"].clone())), (Kind::Deleted, last, Some("n1"), Some(json!("1"))));
         }).unwrap();
         fs::remove_dir_all(&d).unwrap();
     }
@@ -1215,6 +1410,42 @@ mod tests {
         let g = st.lock();
         assert_eq!(g.since(0).unwrap().count(), 5);
         assert_eq!(g.since(3).unwrap().map(|e| e.rv).collect::<Vec<_>>(), vec![4, 5]);
+        drop(g);
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn superseded_events_cool_and_inflate_identically() {
+        let d = tmp();
+        let st = Store::open(&d, None).unwrap();
+        let pad = "a".repeat(512);
+        let (v1, v2, v3) = st.write(|g| {
+            let (o1, _) = g.put("pods/default/p", json!({"metadata": {"name": "p", "labels": {"app": "web"}}, "spec": {"nodeName": "n1"}, "data": pad}));
+            assert_eq!(o1.label("app"), Some("web"));
+            let (o2, _) = g.put("pods/default/p", json!({"metadata": {"name": "p", "labels": {"app": "api"}}, "spec": {"nodeName": "n2"}, "data": pad}));
+            let (o3, _) = g.put("pods/default/p", json!({"metadata": {"name": "p", "labels": {"app": "api"}}, "spec": {"nodeName": "n2"}, "status": {"phase": "Running"}, "data": pad}));
+            (o1.raw.clone(), o2.raw.clone(), o3.raw.clone())
+        }).unwrap();
+        st.cool_events(Duration::ZERO);
+        let g = st.lock();
+        let evs: Vec<&Event> = g.since(0).unwrap().collect();
+        assert_eq!(evs.len(), 3);
+        // Superseded versions are deflated and shared across obj/prev; the current version stays live.
+        assert!(matches!(evs[0].obj, Stored::Cold(_)));
+        assert!(matches!(evs[1].prev, Some(Stored::Cold(_))));
+        assert!(matches!(evs[1].obj, Stored::Cold(_)));
+        assert!(matches!(evs[2].prev, Some(Stored::Cold(_))));
+        assert!(matches!(evs[2].obj, Stored::Live(_)));
+        assert_eq!(g.uncooled_bytes, 0);
+        // Inflating produces byte-identical JSON, node, and labels.
+        let r1 = evs[0].obj();
+        let r1_prev = evs[1].prev().unwrap();
+        let r2 = evs[1].obj();
+        let r3 = evs[2].obj();
+        assert_eq!((&*r1.raw, r1.node.as_deref(), r1.label("app")), (&*v1, Some("n1"), Some("web")));
+        assert_eq!((&*r1_prev.raw, r1_prev.node.as_deref(), r1_prev.label("app")), (&*v1, Some("n1"), Some("web")));
+        assert_eq!((&*r2.raw, r2.node.as_deref(), r2.label("app")), (&*v2, Some("n2"), Some("api")));
+        assert_eq!((&*r3.raw, r3.node.as_deref(), r3.label("app")), (&*v3, Some("n2"), Some("api")));
         drop(g);
         fs::remove_dir_all(&d).unwrap();
     }
@@ -1241,7 +1472,7 @@ mod tests {
         assert_eq!((some.label("app"), some.label("tier"), some.label("escaped"), some.label("missing")), (Some("web"), Some("front"), Some("a\"b"), None));
         let bad = Obj::new(r#"{"metadata":{"labels":{"app":123}}}"#.into(), None);
         assert!(!bad.has_labels());
-        let e = Event { rv: 1, kind: Kind::Added, key: Arc::from("pods/default/a"), obj: Arc::new(some), prev: None, proto: std::sync::OnceLock::new() };
+        let e = Event { rv: 1, kind: Kind::Added, key: Arc::from("pods/default/a"), obj: Stored::Live(Arc::new(some)), prev: None, proto: std::sync::OnceLock::new() };
         assert!(e.proto.get().is_none());
         let p1 = e.proto();
         let p2 = e.proto();

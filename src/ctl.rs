@@ -1081,12 +1081,13 @@ impl Ctl {
             g = self.st.changed.wait_timeout(g, Duration::from_millis(500)).unwrap_or_else(|e| e.into_inner()).0;
         }
         let evs = g.since(self.cursor)?;
-        let mut out = Vec::new();
+        let mut raw = Vec::new();
         for e in evs.take(20_000) {
-            out.push((e.rv, e.kind, e.key.clone(), e.obj.clone()));
+            raw.push((e.rv, e.kind, e.key.clone(), e.obj.clone()));
             self.cursor = e.rv;
         }
-        Some(out)
+        drop(g);
+        Some(raw.into_iter().map(|(rv, kind, k, o)| (rv, kind, k, o.to_obj())).collect())
     }
 
     /// Takes in a batch of events: read in parallel, observed in order.

@@ -3605,20 +3605,25 @@ fn table(res: &Res, items: &[Value], rv: u64) -> Value {
 }
 
 /// What a watcher with filter `f` sees of one event: ADDED and DELETED when an object enters or leaves its selection.
-fn seen(e: &Event, f: &Filter) -> Option<&'static str> {
+fn seen_objs(kind: Kind, key: &str, obj: &Obj, prev: Option<&Obj>, f: &Filter) -> Option<&'static str> {
     if f.all() {
-        return Some(e.kind.name());
+        return Some(kind.name());
     }
-    let now = f.matches(&e.key, &e.obj);
-    let before = e.prev.as_ref().map_or(false, |p| f.matches(&e.key, p));
-    match (e.kind, before, now) {
+    let now = f.matches(key, obj);
+    let before = prev.map_or(false, |p| f.matches(key, p));
+    match (kind, before, now) {
         (Kind::Deleted, _, true) => Some("DELETED"),
         (Kind::Deleted, _, false) => None,
-        (_, true, true) => Some(e.kind.name()),
+        (_, true, true) => Some(kind.name()),
         (_, false, true) => Some("ADDED"),
         (_, true, false) => Some("DELETED"),
         (_, false, false) => None,
     }
+}
+
+#[cfg(test)]
+fn seen(e: &Event, f: &Filter) -> Option<&'static str> {
+    seen_objs(e.kind, &e.key, &e.obj(), e.prev().as_deref(), f)
 }
 
 fn chunk(s: &mut dyn Write, data: &[u8]) -> std::io::Result<()> {
@@ -3873,7 +3878,7 @@ fn watch(s: &mut dyn Write, raw: &TcpStream, st: &Store, r: &Req, res: &Res, pre
         // are matched after it is let go: a dozen watches filtering every event under it
         // would hold it a good part of the time. A watch that selects nothing takes only what
         // it sends: every reference taken here is a count the other watches' threads take too.
-        let mut todo: Vec<(&'static str, O, u64, Option<Arc<std::sync::OnceLock<Option<Box<[u8]>>>>>)> = Vec::new();
+        let mut todo: Vec<(&'static str, crate::store::Stored, u64, Option<Arc<std::sync::OnceLock<Option<Box<[u8]>>>>>)> = Vec::new();
         let mut mine: Vec<Event> = Vec::new();
         let all = f.all();
         for e in events {
@@ -3893,19 +3898,30 @@ fn watch(s: &mut dyn Write, raw: &TcpStream, st: &Store, r: &Req, res: &Res, pre
         }
         cur = cur.max(g.durable);
         drop(g);
-        todo.extend(mine.into_iter().filter_map(|e| seen(&e, f).map(|kind| {
-            let p = proto.then(|| e.proto());
-            (kind, e.obj, e.rv, p)
-        })));
-        for (kind, o, rv, cache) in &todo {
+        let mut sent = false;
+        let mut send = |kind: &str, o: &Obj, rv: u64, cache: Option<&std::sync::OnceLock<Option<Box<[u8]>>>>| -> std::io::Result<()> {
             trace!("watch {prefix}: {kind} at {rv}");
-            event(&mut out, kind, o, *rv, cache.as_deref());
+            event(&mut out, kind, o, rv, cache);
+            sent = true;
             if out.len() > 1 << 20 {
                 chunk(s, &out)?;
                 out.clear();
             }
+            Ok(())
+        };
+        for (kind, o, rv, cache) in todo {
+            let o = o.to_obj();
+            send(kind, &o, rv, cache.as_deref())?;
         }
-        if !out.is_empty() {
+        for e in mine {
+            let o = e.obj();
+            let prev = e.prev();
+            if let Some(kind) = seen_objs(e.kind, &e.key, &o, prev.as_deref(), f) {
+                let cache = proto.then(|| e.proto());
+                send(kind, &o, e.rv, cache.as_deref())?;
+            }
+        }
+        if sent {
             last_send = Some(Instant::now());
             rested = false;
         }
@@ -5004,7 +5020,7 @@ mod tests {
     #[test]
     fn watch_filters_turn_into_added_and_deleted() {
         let f = Filter { labels: vec![], fields: obj::parse_fields("spec.nodeName=n1") };
-        let o = |node: Option<&str>| Arc::new(Obj::new("{}".into(), node.map(Into::into)));
+        let o = |node: Option<&str>| crate::store::Stored::Live(Arc::new(Obj::new("{}".into(), node.map(Into::into))));
         let ev = |kind, prev, obj| Event { rv: 1, kind, key: Arc::from("pods/default/p"), obj, prev, proto: std::sync::OnceLock::new() };
         assert_eq!(seen(&ev(Kind::Modified, Some(o(None)), o(Some("n1"))), &f), Some("ADDED"));
         assert_eq!(seen(&ev(Kind::Modified, Some(o(Some("n1"))), o(Some("n1"))), &f), Some("MODIFIED"));
