@@ -44,6 +44,8 @@ mod heap;
 mod hpa;
 mod k8s;
 #[cfg(target_os = "linux")]
+mod kubelet;
+#[cfg(target_os = "linux")]
 mod init;
 mod join;
 #[cfg(target_os = "linux")]
@@ -63,6 +65,8 @@ mod raft;
 mod rbac;
 mod replica;
 mod schema;
+#[cfg(target_os = "linux")]
+mod resolvconf;
 #[cfg(target_os = "linux")]
 mod rt;
 mod sa;
@@ -141,6 +145,14 @@ kib server            the control plane: API, store, scheduler, controllers
   --service-account-key-file F  the token signing key (the same on every server)
   --pod-network A.B   pods get A.B.N.0/24 per node     (default 10.90)
   --service-network A.B  service addresses, A.B.0.0/16 (default 10.96)
+  --cluster-domain D  the cluster's DNS domain (kubelet's clusterDomain; default
+                      cluster.local): the same for every node, and for the certificates
+                      `kib promote` makes
+  --service-account-issuer URL[,URL]  the issuer of service accounts' tokens (default
+                      https://kubernetes.default.svc.cluster.local whatever the domain);
+                      the tokens of those named after the first are taken too
+  --claims-dir DIR    where the nodes keep the volumes of the `standard` class made from
+                      now on, a directory each has (default: claims in the node's --dir)
 
 kib node              a node: runs the pods the scheduler binds to it
   --server URL[,URL]  the API server, kib or Kubernetes (default http://127.0.0.1:8080);
@@ -155,11 +167,16 @@ kib node              a node: runs the pods the scheduler binds to it
   --ca-file FILE      CA bundle of the API server's certificate
   --name NAME         name of the node, lower case     (default the hostname)
   --dir DIR           images and pod files             (default /var/lib/kib)
+  --root-dir DIR      kubelet's directory (default /var/lib/kubelet), where storage drivers
+                      register and mount, and seccomp profiles and checkpoints are; the
+                      device plugins' socket does not move with it, as kubelet's
   --runtime FILE      the OCI runtime                  (default crun)
   --address IP        address the cluster reaches this node at (default: found)
   --port N            port of the log server           (default 10250)
   --pod-cidr CIDR     pod network when the server assigns none
   --cluster-cidr CIDR all pod networks, not masqueraded (default 10.90.0.0/16)
+  --mtu N             the largest packet of pods' interfaces on kib's own network (default:
+                      the node's network's, 1500 at most)
   --max-pods N        pods this node takes              (default 110)
   --cni-conf-dir DIR  pods' networks made by the cluster's CNI plugins, as
                       configured here (/etc/cni/net.d), not by kib's bridge
@@ -168,6 +185,11 @@ kib node              a node: runs the pods the scheduler binds to it
                       the control plane promotes it (certificates, --dir...)
   --cluster-dns IP    the cluster DNS pods are given (kubelet's clusterDNS); by
                       default kib's own, or with CNI the kube-dns Service's
+  --cluster-domain D  the cluster's DNS domain, in pods' search path and kib's DNS
+                      (kubelet's clusterDomain; default cluster.local)
+  --resolv-conf FILE  the resolvers of names outside the cluster, asked by kib's DNS and
+                      given to pods of dnsPolicy Default (kubelet's resolvConf), in place of
+                      the host's: systemd-resolved's own, else those of /etc/resolv.conf
   --nodes N           with --simulate: N nodes NAME-00000..., as kwok (default 1)
   --labels k=v,...    labels of the Node
   --taints k=v:Effect,...  taints of the Node
@@ -298,12 +320,18 @@ impl Args {
 
 fn server(a: &Args, dir: &std::path::Path) -> (Arc<store::Store>, String) {
     let _ = std::fs::create_dir_all(dir);
+    if let Some(i) = a.given("--service-account-issuer") {
+        sa::set_issuers(&i).unwrap_or_else(|e| die(format!("--service-account-issuer {e}")));
+    }
     match a.given("--service-account-key-file") {
         Some(f) => sa::init_at(std::path::Path::new(&f)),
         None => sa::init(dir),
     }.unwrap_or_else(|e| die(format!("service account key: {e}")));
     let pods = a.flag("--pod-network", a.given("--net").map(|n| n.rsplitn(2, '.').nth(1).unwrap_or("10.90").to_string()).as_deref().unwrap_or("10.90"));
     api::set_net(api::Net { pods, services: a.flag("--service-network", "10.96") });
+    if let Some(d) = a.given("--claims-dir").filter(|d| !d.is_empty()) {
+        ctl::set_claims_dir(&d).unwrap_or_else(|e| die(format!("--claims-dir {e}")));
+    }
     let listen = a.flag("--listen", "127.0.0.1:8080");
     // The cluster signer (CertificateSigningRequests), and the CA client certificates are
     // taken from: --client-ca-file, else the signer's.
@@ -479,6 +507,15 @@ fn node_cfg(a: &Args, dir: PathBuf, server: &str) -> node::Cfg {
         }
         t
     }).collect()).unwrap_or_default();
+    if let Some(n) = a.given("--mtu") {
+        rt::set_mtu(&n).unwrap_or_else(|e| die(format!("--mtu {e}")));
+    }
+    if let Some(d) = a.given("--root-dir").filter(|d| !d.is_empty()) {
+        kubelet::set(&d).unwrap_or_else(|e| die(format!("--root-dir {e}")));
+    }
+    if let Some(f) = a.given("--resolv-conf").filter(|f| !f.is_empty()) {
+        resolvconf::set(&f).unwrap_or_else(|e| die(format!("--resolv-conf {e}")));
+    }
     oci::set_insecure(insecure_registries(a, std::path::Path::new(CONTAINERD_CERTS_D)));
     seccomp::set_default(a.has("--seccomp-default"));
     // CDI: where its specs are, and the runtime handlers run as crun plus CDI devices; none by
@@ -749,6 +786,9 @@ fn main() {
     let tel = telemetry::settings(a.given("--telemetry").as_deref(), a.given("--telemetry-key").as_deref(), a.given("--telemetry-endpoint").as_deref(), &|k| std::env::var(k).ok())
         .unless(telemetry::kept_off());
     let dir = PathBuf::from(a.flag("--dir", "/var/lib/kib"));
+    if let Some(d) = a.given("--cluster-domain").filter(|d| !d.is_empty()) {
+        util::set_cluster_domain(&d).unwrap_or_else(|e| die(format!("--cluster-domain {e}")));
+    }
     if matches!(cmd.as_str(), "apply" | "convert" | "tui" | "pull" | "version") {
         telemetry::client(&cmd, telemetry::client_dir(a.given("--dir").as_deref()), tel.clone());
     }
@@ -933,6 +973,20 @@ mod tests {
         assert_eq!(heredoc(script, "unit_node"), include_str!("../packaging/systemd/kib-node.service"));
         assert_eq!(heredoc(script, "toon_server"), include_str!("../packaging/kib.toon"));
         assert_eq!(heredoc(script, "toon_node"), include_str!("../packaging/node.toon"));
+    }
+
+    #[test]
+    fn settings_of_the_place_are_in_the_help_the_configuration_and_the_docs() {
+        let docs = include_str!("../docs/running.md");
+        let docs = &docs[docs.find("\n## Settings that depend on the place\n").unwrap()..];
+        for name in ["resolv-conf", "cluster-domain", "service-account-issuer", "root-dir", "mtu", "claims-dir"] {
+            assert!(super::USAGE.contains(&format!("\n  --{name} ")), "--{name}: not in kib --help");
+            // The line the docs give for it, read as /etc/kib/*.toon is.
+            let line = docs.lines().find(|l| l.starts_with(&format!("{name}: "))).unwrap_or_else(|| panic!("{name}: no example in docs/running.md"));
+            let conf = super::toon::parse(line).unwrap();
+            let value = line[name.len() + 2..].trim_matches('"').to_string();
+            assert_eq!(super::config_flags(conf.as_object().unwrap(), ""), [format!("--{name}"), value]);
+        }
     }
 
     #[cfg(target_os = "linux")]

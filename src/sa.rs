@@ -8,8 +8,44 @@ use serde_json::{json, Value};
 use std::path::Path;
 use std::sync::OnceLock;
 
-/// Who issues: the name pods reach the API server by, as kubeadm sets it.
-pub const ISSUER: &str = "https://kubernetes.default.svc.cluster.local";
+/// Who issues unless `--service-account-issuer` says otherwise: the name pods reach the API server
+/// by, as kubeadm sets it. Not of the --cluster-domain: a cluster given another one would refuse
+/// the tokens it has issued.
+const ISSUER: &str = "https://kubernetes.default.svc.cluster.local";
+
+/// `--service-account-issuer`, as kube-apiserver takes it several times: the first issues, the
+/// tokens of all are taken (those of an issuer the cluster had before).
+static ISSUERS: OnceLock<Vec<String>> = OnceLock::new();
+
+pub fn set_issuers(list: &str) -> Result<(), String> {
+    let all: Vec<String> = list.split(',').map(|i| i.trim().to_string()).filter(|i| !i.is_empty()).collect();
+    if let Some(bad) = all.iter().find(|i| i.contains(char::is_whitespace) || i.contains(':') && crate::client::Url::parse(i).is_err()) {
+        return Err(format!("{bad}: a URL expected, as {ISSUER}"));
+    }
+    if !all.is_empty() {
+        let _ = ISSUERS.set(all);
+    }
+    Ok(())
+}
+
+/// The issuers given, for another server of the same control plane.
+pub fn given_issuers() -> Option<String> {
+    ISSUERS.get().map(|l| l.join(","))
+}
+
+fn issuers() -> Vec<&'static str> {
+    ISSUERS.get().map_or(vec![ISSUER], |l| l.iter().map(String::as_str).collect())
+}
+
+/// Who issues the tokens made now, which is also the audience of the API's own.
+pub fn issuer() -> &'static str {
+    issuers()[0]
+}
+
+/// Whether this audience is the API server: any of its issuers, as kube-apiserver's --api-audiences.
+pub fn is_api(audience: &str) -> bool {
+    issuers().contains(&audience)
+}
 
 struct Key {
     pair: EcdsaKeyPair,
@@ -75,6 +111,10 @@ pub struct Binding<'a> {
 
 /// A signed token for the service account; its expiry (unix seconds).
 pub fn issue(b: &Binding, audiences: &[String], seconds: i64) -> Result<(String, i64), String> {
+    issue_as(issuer(), b, audiences, seconds)
+}
+
+fn issue_as(issuer: &str, b: &Binding, audiences: &[String], seconds: i64) -> Result<(String, i64), String> {
     let key = KEY.get().ok_or("the API server has no service account key")?;
     let now = crate::util::unix();
     let exp = now + seconds;
@@ -88,7 +128,7 @@ pub fn issue(b: &Binding, audiences: &[String], seconds: i64) -> Result<(String,
     if let Some((name, uid)) = b.secret {
         k8s["secret"] = json!({"name": name, "uid": uid});
     }
-    let claims = json!({"iss": ISSUER, "sub": format!("system:serviceaccount:{}:{}", b.namespace, b.account), "aud": audiences,
+    let claims = json!({"iss": issuer, "sub": format!("system:serviceaccount:{}:{}", b.namespace, b.account), "aud": audiences,
         "exp": exp, "iat": now, "nbf": now, "jti": crate::util::uid(), "kubernetes.io": k8s});
     let head = json!({"alg": "ES256", "typ": "JWT", "kid": key.kid});
     let signing = format!("{}.{}", b64url(head.to_string().as_bytes()), b64url(claims.to_string().as_bytes()));
@@ -98,6 +138,10 @@ pub fn issue(b: &Binding, audiences: &[String], seconds: i64) -> Result<(String,
 
 /// The claims of a token this server signed, still valid; None otherwise.
 pub fn verify(token: &str) -> Option<Value> {
+    verify_of(token, &issuers())
+}
+
+fn verify_of(token: &str, issuers: &[&str]) -> Option<Value> {
     let key = KEY.get()?;
     let mut parts = token.split('.');
     let (h, c, sig) = (parts.next()?, parts.next()?, parts.next()?);
@@ -108,7 +152,7 @@ pub fn verify(token: &str) -> Option<Value> {
     public.verify(format!("{h}.{c}").as_bytes(), &unb64url(sig)?).ok()?;
     let claims: Value = serde_json::from_slice(&unb64url(c)?).ok()?;
     let now = crate::util::unix();
-    (claims["iss"] == ISSUER && claims["exp"].as_i64().map_or(false, |e| e > now) && claims["nbf"].as_i64().map_or(true, |n| n <= now + 60)).then_some(claims)
+    (claims["iss"].as_str().is_some_and(|i| issuers.contains(&i)) && claims["exp"].as_i64().map_or(false, |e| e > now) && claims["nbf"].as_i64().map_or(true, |n| n <= now + 60)).then_some(claims)
 }
 
 /// The audiences a token's claims name (one string or a list).
@@ -137,7 +181,8 @@ pub fn user(claims: &Value) -> Value {
 }
 
 pub fn discovery() -> Value {
-    json!({"issuer": ISSUER, "jwks_uri": format!("{ISSUER}/openid/v1/jwks"), "response_types_supported": ["id_token"],
+    let issuer = issuer();
+    json!({"issuer": issuer, "jwks_uri": format!("{}/openid/v1/jwks", issuer.trim_end_matches('/')), "response_types_supported": ["id_token"],
         "subject_types_supported": ["public"], "id_token_signing_alg_values_supported": ["ES256"]})
 }
 
@@ -163,6 +208,12 @@ mod tests {
         let c = verify(&t).unwrap();
         assert_eq!(c["sub"], "system:serviceaccount:ns:default");
         assert_eq!(user(&c)["extra"]["authentication.kubernetes.io/pod-name"], json!(["p"]));
+        // Another issuer: the tokens there are, issued by the one before, only while it is named too.
+        assert_eq!(c["iss"], ISSUER);
+        let (new, _) = issue_as("https://oidc.example", &b, &["api".to_string()], 600).unwrap();
+        assert!(verify_of(&new, &["https://oidc.example", ISSUER]).is_some() && verify_of(&t, &["https://oidc.example", ISSUER]).is_some());
+        assert!(verify_of(&t, &["https://oidc.example"]).is_none() && verify(&new).is_none());
+        assert!(set_issuers("https://a.example, not a url:").is_err() && set_issuers("").is_ok() && given_issuers().is_none());
         let mut bad = t.clone();
         bad.push('x');
         assert!(verify(&bad).is_none());

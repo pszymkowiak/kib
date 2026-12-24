@@ -50,6 +50,98 @@ kib updates itself once a day (on by default; `auto-update: off` in its configur
 off) to releases signed with the release key, restarting with its pods kept and rolling back
 if the new version does not report healthy: [update.md](update.md).
 
+## Settings that depend on the place
+
+Each is an option of `kib node` or `kib server` (`kib serve` takes both), and a line of the same
+name, without its dashes, in `/etc/kib/node.toon` or `/etc/kib/kib.toon`. Left out, nothing changes.
+
+**The resolvers of other names** (`kib node`, kubelet's `resolvConf`):
+
+```
+resolv-conf: /etc/kib/resolv.conf
+```
+
+Names outside the cluster go to the node's own resolvers: those systemd-resolved asks
+(`/run/systemd/resolve/resolv.conf`), else those of `/etc/resolv.conf`, up to three, in their
+order. The file is read again as it changes. kib's DNS runs on the node, so a resolver on the
+node's loopback (dnsmasq, Docker's `127.0.0.11`) serves too, and so does one on IPv6. A pod with
+`dnsPolicy: Default` gets the first one it can reach, or kib's DNS when there is none. A node with
+no resolver at all resolves the cluster's names only: the log says so (`dns: no nameserver in`),
+and the pods are told SERVFAIL. Up to 0.5.67 such names went to `1.1.1.1` without a word, and so
+they did where the only resolver is on loopback. Resolvers that do not answer are logged too.
+
+Where systemd-resolved sends some names to a VPN's resolver, `resolv-conf: /etc/resolv.conf` asks
+systemd-resolved itself, which knows which. With the cluster's own DNS (`--cluster-dns`, or CNI
+plugins) kib's does not run, and a node whose resolvers are all on loopback has none to give
+CoreDNS, which may then not start when its pod is made again (`dns: this node has no nameserver a
+pod reaches`, as kib starts): name one here.
+
+**The cluster's domain** (`kib server` and every `kib node`, kubelet's `clusterDomain`):
+
+```
+cluster-domain: k8s.example.com
+```
+
+`cluster.local` unless set. It is the domain of kib's DNS, of the pods' search path and of the name
+a pod with a `subdomain` has. A node joined to a cluster of another domain (kubeadm's
+`networking.dnsDomain`) must be told it, or its pods look their short names up in the wrong one.
+On the server it is for the certificates `kib promote` makes. Pods take it when they are made: change
+it on a new cluster, or make the pods again.
+
+**The issuer of service accounts' tokens** (`kib server`, kube-apiserver's option of that name):
+
+```
+service-account-issuer: "https://oidc.example.com,https://kubernetes.default.svc.cluster.local"
+```
+
+It stays `https://kubernetes.default.svc.cluster.local` whatever the domain, since a server refuses
+the tokens of an issuer it does not know. To change it, name the new one first and the one before
+after it: the first issues, the tokens of all are taken. Alone, the new one makes the tokens the pods
+and the clients hold refused at once, until each has a new one.
+
+**kubelet's directory** (`kib node`, kubelet's `--root-dir`):
+
+```
+root-dir: /var/lib/k0s/kubelet
+```
+
+`/var/lib/kubelet` unless set. In it storage drivers register and find what they mount, Localhost
+seccomp profiles are (`seccomp/`), and checkpoints go (`checkpoints/`). Give the drivers the same
+directory (Longhorn's `csi.kubeletRootDir`), by its real path: one that goes through a symbolic link
+is refused. Drain the node before changing it, or the volumes mounted under the one before stay
+mounted. The device plugins' socket stays `/var/lib/kubelet/device-plugins/kubelet.sock`, as under
+kubelet: that path is written in the plugins.
+
+**The largest packet of the pods' network** (`kib node`):
+
+```
+mtu: 1400
+```
+
+On kib's own network, the pods' interfaces and the bridge `kib0` have the MTU of the node's network
+as kib starts: the smaller of that of the interface `--address` is on and that of the default
+route's, never more than 1500. So 1460 on Google Cloud and 1420 on WireGuard, and the log says so
+(`pod network: MTU`). The pods that run are given it too, with no restart. Set `mtu` where the
+network is narrower further on than the node's interface shows (a tunnel on the router), or to use
+jumbo frames end to end. Up to 0.5.67 pods had 1500 everywhere: on a narrower network where the
+ICMP messages "fragmentation needed" are filtered, what a pod downloaded never came. With CNI
+plugins it is theirs to set (Calico's `veth_mtu`).
+
+**Where the volumes of the `standard` class are** (`kib server`, in `kib.toon`):
+
+```
+claims-dir: /data/kib-claims
+```
+
+By default a claim's data is on its pod's node, in `claims/<namespace>/<claim>` of that node's
+`--dir`; the PersistentVolume says `/var/lib/kib/claims/...` whatever that `--dir` is. With
+`claims-dir`, a volume made from then on is in that directory of the node (another disk), and its
+PersistentVolume says so. Each node must have the directory: where it is missing the pod waits and
+says why, so that a disk not mounted is not written beside. Make it below the mount point, not the
+mount point itself. The volumes that exist stay where they are, now and if the setting changes
+again. The nodes must be of the server's release first: up to 0.5.67 a node does not read where the
+volume says it is.
+
 ## Several control planes, with election and self-repair
 
 Three (or five) servers share the state by Raft ([ha.md](ha.md)): one leads and

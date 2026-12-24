@@ -29,12 +29,68 @@ const BRIDGE: &str = "kib0";
 const CAPS: [&str; 14] = ["CHOWN", "DAC_OVERRIDE", "FSETID", "FOWNER", "MKNOD", "NET_RAW", "SETGID", "SETUID", "SETFCAP", "SETPCAP",
     "NET_BIND_SERVICE", "SYS_CHROOT", "KILL", "AUDIT_WRITE"];
 
+/// What an interface is given unless told otherwise, and the most kib gives a pod's by itself.
+const ETHERNET: u32 = 1500;
+
+/// `--mtu`; none, it follows the node's interfaces.
+static MTU: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+
+pub fn set_mtu(n: &str) -> Result<(), String> {
+    let m = n.parse().ok().filter(|m| (576..=65535).contains(m)).ok_or_else(|| format!("{n}: a number from 576 to 65535 expected"))?;
+    let _ = MTU.set(m);
+    Ok(())
+}
+
+/// The largest packet the pods' interfaces are given: that of the interfaces what they send leaves
+/// by, the one the node's `address` is on (to the other nodes) and the default route's (to the
+/// rest), when less than Ethernet's: 1460 on Google Cloud, 1420 on WireGuard. A pod with more
+/// says to each peer that it takes more, and what the peer then sends is dropped before the node:
+/// it is told so by ICMP, and where that is filtered the pod waits for ever for what the node
+/// itself downloads. Not more than Ethernet's, though the interfaces take it: the way beyond may not.
+fn pod_mtu(address: &str) -> u32 {
+    let mtu = |i: String| fs::read_to_string(format!("/sys/class/net/{i}/mtu")).ok()?.trim().parse::<u32>().ok();
+    let ours = interface_of(address).filter(|i| i != "lo").and_then(mtu);
+    let out = default_interface(&fs::read_to_string("/proc/net/route").unwrap_or_default()).and_then(mtu);
+    [ours, out].into_iter().flatten().filter(|m| *m >= 576).fold(ETHERNET, u32::min)
+}
+
+/// The node's interface that has this address.
+fn interface_of(address: &str) -> Option<String> {
+    let want: std::net::Ipv4Addr = address.parse().ok()?;
+    let mut list: *mut libc::ifaddrs = std::ptr::null_mut();
+    if unsafe { libc::getifaddrs(&mut list) } != 0 {
+        return None;
+    }
+    let (mut at, mut found) = (list, None);
+    while let (Some(i), None) = (unsafe { at.as_ref() }, &found) {
+        if !i.ifa_addr.is_null() && unsafe { (*i.ifa_addr).sa_family } == libc::AF_INET as libc::sa_family_t {
+            let a = unsafe { &*(i.ifa_addr as *const libc::sockaddr_in) };
+            if u32::from_be(a.sin_addr.s_addr) == u32::from(want) {
+                found = Some(unsafe { std::ffi::CStr::from_ptr(i.ifa_name) }.to_string_lossy().into_owned());
+            }
+        }
+        at = i.ifa_next;
+    }
+    unsafe { libc::freeifaddrs(list) };
+    found
+}
+
+/// The interface of the default route, the preferred one of several, from /proc/net/route.
+fn default_interface(routes: &str) -> Option<String> {
+    routes.lines().skip(1).filter_map(|l| {
+        let f: Vec<&str> = l.split_whitespace().collect();
+        (f.len() > 7 && f[1] == "00000000" && f[7] == "00000000").then(|| (f[6].parse::<u32>().unwrap_or(u32::MAX), f[0].to_string()))
+    }).min().map(|(_, i)| i)
+}
+
 /// This node's pod network: one /24.
 #[derive(Clone)]
 pub struct Net {
     /// The first three octets: `10.90.3`.
     pub prefix: String,
     pub cluster: String,
+    /// The largest packet of the pods' interfaces and of the bridge.
+    mtu: u32,
 }
 
 impl Net {
@@ -44,7 +100,7 @@ impl Net {
             return Err(format!("kib takes a /24 pod network per node, not {cidr}"));
         }
         let prefix = ip.rsplitn(2, '.').nth(1).ok_or(format!("bad pod network {cidr}"))?.to_string();
-        Ok(Net { prefix, cluster: cluster.to_string() })
+        Ok(Net { prefix, cluster: cluster.to_string(), mtu: ETHERNET })
     }
 
     pub fn gateway(&self) -> String {
@@ -325,6 +381,9 @@ fn own_network(net: &Net) {
     let gw = net.gateway();
     let now = fs::read_to_string(format!("/sys/class/net/{BRIDGE}/address")).ok();
     sh("ip", &format!("link add {BRIDGE} type bridge"));
+        if !sh("ip", &format!("link set {BRIDGE} mtu {}", net.mtu)) {
+            warn!("the bridge {BRIDGE} does not take an MTU of {}: large packets to pods may be lost", net.mtu);
+        }
         sh("ip", &format!("link set {BRIDGE} address {}", bridge_mac(now.as_deref())));
         sh("ip", &format!("addr add {gw}/24 dev {BRIDGE}"));
         if !sh("ip", &format!("link set {BRIDGE} up")) {
@@ -364,7 +423,11 @@ impl Runtime {
         init_copy(&dir.join("bin"));
         // Containers' inits become our children once the runtime exits, so we can reap them.
         unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1) };
+        let net = Net { mtu: MTU.get().copied().unwrap_or_else(|| pod_mtu(&host_ip)), ..net };
         if cni.is_none() {
+            if net.mtu != ETHERNET {
+                info!("pod network: MTU {}, {}", net.mtu, if MTU.get().is_some() { "as --mtu says" } else { "that of the node's network" });
+            }
             own_network(&net);
         }
         if !sh(&runtime, "--version") {
@@ -2259,7 +2322,7 @@ impl Runner for Arc<Runtime> {
         let pid = lock(&sb.pids).get(container).copied().ok_or_else(not_here)?;
         let log = logdir(&cdir).join("console.log");
         let t = crate::checkpoint::Target { runtime: &self.runtime, id: &id, ns, pod: name, container, image: &image, image_id: &image_id, cdir: &cdir, pid, log: &log };
-        let made = crate::checkpoint::checkpoint(&t, Path::new(crate::checkpoint::DIR));
+        let made = crate::checkpoint::checkpoint(&t, &crate::checkpoint::dir());
         if made.is_ok() {
             crate::telemetry::count("checkpoints");
         }
@@ -2343,6 +2406,9 @@ impl Runtime {
                 Some((pod, sb)) => {
                     let key = sb.key.clone();
                     self.keep_netns(&pod, &uid, sb.octet);
+                    if self.cni.is_none() && pod["spec"]["hostNetwork"] != true {
+                        set_mtu_of(sb.octet, self.net.mtu);
+                    }
                     // Known before the sandbox is: a pod deleted at once stops them with SIGTERM.
                     *lock(&sb.pids) = pids;
                     boxes.insert(key.clone(), sb.clone());
@@ -3519,38 +3585,41 @@ fn network(octet: u8, ip: &str, gateway: &str) -> Result<(), String> {
         "link set lo up".into(), format!("route add default via {gateway}")])
 }
 
-/// The first nameserver of the node that a pod can reach (not a loopback stub).
-pub fn nameserver() -> String {
-    ["/run/systemd/resolve/resolv.conf", "/etc/resolv.conf"].iter()
-        .flat_map(|f| fs::read_to_string(f).unwrap_or_default().lines().map(String::from).collect::<Vec<_>>())
-        .filter_map(|l| l.strip_prefix("nameserver ").map(|s| s.trim().to_string()))
-        .find(|s| !s.starts_with("127.") && s != "::1")
-        .unwrap_or("1.1.1.1".into())
+/// Gives a pod's interface the MTU of the pods' network when it has another: one just made has
+/// Ethernet's, one that was there before kib started that of then (its connections follow). The
+/// bridge drops without a word what is too large for a neighbour's.
+fn set_mtu_of(octet: u8, mtu: u32) {
+    let ns = format!("kib{octet}");
+    let now = fs::read_to_string(format!("/sys/class/net/{ns}/mtu")).ok().and_then(|m| m.trim().parse::<u32>().ok());
+    if now.is_none_or(|m| m == mtu) {
+        return;
+    }
+    let done = ip_batch(Some(&ns), &[format!("link set eth0 mtu {mtu}")]).and_then(|()| ip_batch(None, &[format!("link set {ns} mtu {mtu}")]));
+    match done {
+        Ok(()) => debug!("{ns}: MTU {mtu}, it was {}", now.unwrap_or(0)),
+        Err(e) => warn!("{ns}: its MTU stays {}, not {mtu}: {e}", now.unwrap_or(0)),
+    }
 }
 
-/// The node's own resolvers, all of them.
-fn host_nameservers() -> Vec<String> {
-    let all: Vec<String> = fs::read_to_string("/etc/resolv.conf").unwrap_or_default().lines()
-        .filter_map(|l| l.strip_prefix("nameserver ").map(|s| s.trim().to_string())).collect();
-    if all.is_empty() { vec![nameserver()] } else { all }
-}
-
-/// The pod's resolv.conf, from its dnsPolicy and dnsConfig.
-fn resolv(pod: &Value) -> String {
-    resolv_with(pod, crate::dns::server(), &host_searches())
-}
-
-/// The search domains of the node's own resolver.
-fn host_searches() -> Vec<String> {
-    fs::read_to_string("/etc/resolv.conf").unwrap_or_default().lines()
-        .filter_map(|l| l.strip_prefix("search ").or_else(|| l.strip_prefix("domain ")))
-        .flat_map(|l| l.split_whitespace().map(String::from).collect::<Vec<_>>()).collect()
+/// The pod's resolv.conf, from its dnsPolicy and dnsConfig. On kib's own network (`own_net`) a
+/// pod whose node has no resolver it reaches (they listen on the node's loopback) asks kib's DNS,
+/// which reaches them.
+fn resolv(pod: &Value, own_net: bool) -> String {
+    let node = || crate::resolvconf::for_pods(own_net).or_else(|| crate::dns::own().map(String::from));
+    let cluster = crate::dns::server().map(|ip| (ip, util::cluster_domain()));
+    let out = resolv_with(pod, cluster, &node, &crate::resolvconf::searches());
+    if pod["spec"]["dnsPolicy"] != "None" && !out.starts_with("nameserver ") {
+        warn!("pod {}/{}: no nameserver in its resolv.conf: this node has none a pod reaches (one on the node's loopback is not); give a file that names one with --resolv-conf",
+            s(&pod["metadata"]["namespace"]), s(&pod["metadata"]["name"]));
+    }
+    out
 }
 
 /// As kubelet writes it: ClusterFirst (the default; Default for a host-network pod) gives the
 /// cluster DNS, the namespace's search path and ndots:5; Default the node's resolver; None
 /// only dnsConfig, which the others add to (its options replacing those of the same name).
-fn resolv_with(pod: &Value, cluster: Option<String>, host_search: &[String]) -> String {
+/// `cluster`: the cluster DNS's address, and its domain.
+fn resolv_with(pod: &Value, cluster: Option<(String, &str)>, node: &dyn Fn() -> Option<String>, host_search: &[String]) -> String {
     let spec = &pod["spec"];
     let cfg = &spec["dnsConfig"];
     let policy = spec["dnsPolicy"].as_str().unwrap_or("ClusterFirst");
@@ -3561,17 +3630,16 @@ fn resolv_with(pod: &Value, cluster: Option<String>, host_search: &[String]) -> 
     };
     let (mut servers, mut searches, mut options): (Vec<String>, Vec<String>, Vec<String>) = match (policy, cluster_first.then_some(cluster).flatten()) {
         ("None", _) => (Vec::new(), Vec::new(), Vec::new()),
-        (_, Some(ip)) => {
+        (_, Some((ip, d))) => {
             let ns = s(&pod["metadata"]["namespace"]);
-            let d = crate::dns::DOMAIN;
             let mut search = vec![format!("{ns}.svc.{d}"), format!("svc.{d}"), d.to_string()];
             search.extend(host_search.iter().cloned());
             (vec![ip], search, vec!["ndots:5".into()])
         }
         // A host-network pod is in the node's network: the node's resolvers as they are, a
         // loopback stub included (systemd-resolved, Docker's 127.0.0.11), as kubelet copies them.
-        _ if spec["hostNetwork"] == true => (host_nameservers(), host_search.to_vec(), Vec::new()),
-        _ => (vec![nameserver()], host_search.to_vec(), Vec::new()),
+        _ if spec["hostNetwork"] == true => (crate::resolvconf::host(), host_search.to_vec(), Vec::new()),
+        _ => (node().into_iter().collect(), host_search.to_vec(), Vec::new()),
     };
     servers.extend(cfg["nameservers"].as_array().into_iter().flatten().map(|n| s(n).to_string()));
     searches.extend(cfg["searches"].as_array().into_iter().flatten().map(|n| s(n).to_string()));
@@ -3594,12 +3662,12 @@ fn resolv_with(pod: &Value, cluster: Option<String>, host_search: &[String]) -> 
     out
 }
 
-/// The pod's /etc/hosts, as kubelet writes it.
-fn hosts(pod: &Value, ip: &str) -> String {
+/// The pod's /etc/hosts, as kubelet writes it in a cluster of this domain.
+fn hosts(pod: &Value, ip: &str, domain: &str) -> String {
     let name = hostname(pod);
     let mut out = String::from("# Kubernetes-managed hosts file.\n127.0.0.1\tlocalhost\n::1\tlocalhost ip6-localhost ip6-loopback\nfe00::0\tip6-localnet\nfe00::0\tip6-mcastprefix\nfe00::1\tip6-allnodes\nfe00::2\tip6-allrouters\n");
     match pod["spec"]["subdomain"].as_str().filter(|d| !d.is_empty()) {
-        Some(d) => out.push_str(&format!("{ip}\t{name}.{d}.{}.svc.cluster.local\t{name}\n", s(&pod["metadata"]["namespace"]))),
+        Some(d) => out.push_str(&format!("{ip}\t{name}.{d}.{}.svc.{domain}\t{name}\n", s(&pod["metadata"]["namespace"]))),
         None => out.push_str(&format!("{ip}\t{name}\n")),
     }
     let aliases: Vec<&Value> = pod["spec"]["hostAliases"].as_array().into_iter().flatten().collect();
@@ -4430,7 +4498,7 @@ fn run_container(rt: &Runtime, pod: &Value, sb: &Sandbox, c: &Value, kind: Kind,
                 // Seccomp, for the capabilities it ends up with (containerd's default profile allows
                 // mount with CAP_SYS_ADMIN, chroot with CAP_SYS_CHROOT...).
                 let caps: Vec<String> = b["process"]["capabilities"]["bounding"].as_array().into_iter().flatten().filter_map(|c| c.as_str()).map(String::from).collect();
-                if let Some(p) = crate::seccomp::profile(pod, c, &caps, Path::new(crate::seccomp::ROOT)).map_err(std::io::Error::other)? {
+                if let Some(p) = crate::seccomp::profile(pod, c, &caps, &crate::seccomp::root()).map_err(std::io::Error::other)? {
                     b["linux"]["seccomp"] = p;
                 }
                 let mut full: Vec<String> = vec!["PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".into()];
@@ -4973,7 +5041,10 @@ fn run_pod(rt_arc: &Arc<Runtime>, pod: &Value, sb_arc: &Arc<Sandbox>, adopted: b
             let net = || -> Result<(), String> {
                 if pod["spec"]["hostNetwork"] != true {
                     match &rt.cni {
-                        None => network(sb.octet, &sb.ip(), &rt.net.gateway())?,
+                        None => {
+                            network(sb.octet, &sb.ip(), &rt.net.gateway())?;
+                            set_mtu_of(sb.octet, rt.net.mtu);
+                        }
                         Some(cni) => {
                             // The cluster's network plugins make it, in a namespace kib names.
                             let ns = format!("kib{}", sb.octet);
@@ -5016,9 +5087,9 @@ fn run_pod(rt_arc: &Arc<Runtime>, pod: &Value, sb_arc: &Arc<Sandbox>, adopted: b
             }
             let ip = sb.ip();
             fs::write(dir.join("kib/ip"), &ip).map_err(|e| e.to_string())?;
-            fs::write(dir.join("kib/hosts"), hosts(pod, &ip)).map_err(|e| e.to_string())?;
+            fs::write(dir.join("kib/hosts"), hosts(pod, &ip, util::cluster_domain())).map_err(|e| e.to_string())?;
             fs::write(dir.join("kib/hostname"), format!("{host}\n")).map_err(|e| e.to_string())?;
-            fs::write(dir.join("kib/resolv.conf"), resolv(pod)).map_err(|e| e.to_string())?;
+            fs::write(dir.join("kib/resolv.conf"), resolv(pod, rt.cni.is_none())).map_err(|e| e.to_string())?;
             ensure_ipc(dir, pod)?;
             Ok(())
         })();
@@ -6350,17 +6421,44 @@ mod tests {
     }
 
     #[test]
+    fn the_mtu_is_that_of_the_way_out() {
+        let head = "Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT\n";
+        let wifi = "wlan0\t00000000\t0100A8C0\t0003\t0\t0\t600\t00000000\t0\t0\t0\n";
+        let wire = "eth0\t00000000\t0100000A\t0003\t0\t0\t100\t00000000\t0\t0\t0\n";
+        let near = "eth1\t0000000A\t00000000\t0001\t0\t0\t0\t00FFFFFF\t0\t0\t0\n";
+        assert_eq!(default_interface(&format!("{head}{near}{wifi}{wire}")).as_deref(), Some("eth0"));
+        assert_eq!((default_interface(&format!("{head}{near}")), default_interface("")), (None, None));
+        assert_eq!(interface_of("127.0.0.1").as_deref(), Some("lo"));
+        // An address none of its interfaces has (a cloud's public one), or not one.
+        assert_eq!((interface_of("192.0.2.77"), interface_of("node.example")), (None, None));
+        // Loopback's 65536 is not the network's, and never more than Ethernet's.
+        assert!((576..=ETHERNET).contains(&pod_mtu("127.0.0.1")));
+        for bad in ["", "auto", "100", "70000", "-1"] {
+            assert!(set_mtu(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
     fn hosts_and_resolv() {
         let pod = json!({"metadata": {"name": "p", "namespace": "ns"}, "spec": {"hostAliases": [{"ip": "1.2.3.4", "hostnames": ["foo", "bar"]}],
             "dnsPolicy": "None", "dnsConfig": {"nameservers": ["1.1.1.1"], "searches": ["a.b"], "options": [{"name": "ndots", "value": "2"}]}}});
-        let h = hosts(&pod, "10.0.0.5");
+        let h = hosts(&pod, "10.0.0.5", "cluster.local");
         assert!(h.contains("10.0.0.5\tp\n") && h.contains("1.2.3.4\tfoo\tbar"));
-        assert_eq!(resolv(&pod), "nameserver 1.1.1.1\nsearch a.b\noptions ndots:2\n");
+        assert_eq!(resolv(&pod, true), "nameserver 1.1.1.1\nsearch a.b\noptions ndots:2\n");
+        let none = || None;
         let plain = json!({"metadata": {"name": "p", "namespace": "ns"}, "spec": {"dnsConfig": {"options": [{"name": "ndots", "value": "2"}, {"name": "edns0"}]}}});
-        assert_eq!(resolv_with(&plain, Some("10.96.0.10".into()), &["corp.example".into()]),
+        assert_eq!(resolv_with(&plain, Some(("10.96.0.10".into(), "cluster.local")), &none, &["corp.example".into()]),
             "nameserver 10.96.0.10\nsearch ns.svc.cluster.local svc.cluster.local cluster.local corp.example\noptions ndots:2 edns0\n");
         let host = json!({"metadata": {"namespace": "ns"}, "spec": {"hostNetwork": true}});
-        assert!(!resolv_with(&host, Some("10.96.0.10".into()), &[]).contains("10.96.0.10"));
+        assert!(!resolv_with(&host, Some(("10.96.0.10".into(), "cluster.local")), &none, &[]).contains("10.96.0.10"));
+        // A cluster of another domain (--cluster-domain): in the search path, and in the pod's own name.
+        assert_eq!(resolv_with(&plain, Some(("10.96.0.10".into(), "k8s.corp")), &none, &[]), "nameserver 10.96.0.10\nsearch ns.svc.k8s.corp svc.k8s.corp k8s.corp\noptions ndots:2 edns0\n");
+        let named = json!({"metadata": {"name": "db-0", "namespace": "ns"}, "spec": {"subdomain": "db"}});
+        assert!(hosts(&named, "10.0.0.5", "k8s.corp").contains("10.0.0.5\tdb-0.db.ns.svc.k8s.corp\tdb-0\n"));
+        // The node's resolver: the one found for pods, and no other in its place when there is none.
+        let default = json!({"metadata": {"namespace": "ns"}, "spec": {"dnsPolicy": "Default"}});
+        assert_eq!(resolv_with(&default, Some(("10.96.0.10".into(), "cluster.local")), &|| Some("192.0.2.1".into()), &["lan".into()]), "nameserver 192.0.2.1\nsearch lan\n");
+        assert_eq!(resolv_with(&default, Some(("10.96.0.10".into(), "cluster.local")), &none, &[]), "");
     }
 
     #[test]

@@ -409,7 +409,7 @@ pub fn token(g: &Inner, node: &str, ns: &str, account: &str, spec: &Value) -> Re
     if pod["spec"]["nodeName"] != node || mirror(&pod) || pod["spec"]["serviceAccountName"] != account {
         return Err(format!("node \"{node}\" requested token bound to a pod scheduled on a different node, or of another service account"));
     }
-    for audience in spec["audiences"].as_array().into_iter().flatten().map(s).filter(|a| !a.is_empty() && *a != crate::sa::ISSUER) {
+    for audience in spec["audiences"].as_array().into_iter().flatten().map(s).filter(|a| !a.is_empty() && !crate::sa::is_api(a)) {
         if !asks_for(g, &pod, ns, audience) {
             return Err(format!("audience \"{audience}\" not found in pod spec volume"));
         }
@@ -609,7 +609,7 @@ mod tests {
         }
         // Tokens: for its pod, as that pod's account, for what the pod asks.
         let bound = |pod: &str, uid: &str, audiences: Value| json!({"audiences": audiences, "boundObjectRef": {"kind": "Pod", "apiVersion": "v1", "name": pod, "uid": uid}});
-        for audiences in [json!([]), json!([crate::sa::ISSUER]), json!(["vault"]), json!(["storage"])] {
+        for audiences in [json!([]), json!([crate::sa::issuer()]), json!(["vault"]), json!(["storage"])] {
             token(&g, "n1", "app", "web", &bound("web", "uid-web", audiences.clone())).unwrap_or_else(|e| panic!("{audiences}: {e}"));
         }
         assert!(token(&g, "n1", "app", "web", &bound("web", "uid-web", json!(["elsewhere"]))).is_err());

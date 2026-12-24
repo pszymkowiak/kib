@@ -329,7 +329,7 @@ fn conn(raw: TcpStream, sv: &Server) -> std::io::Result<()> {
         let bearer = bearer_of(&auth);
         // A service account's token this server signed: its signature is checked once.
         let claims = (bearer.matches('.').count() == 2).then(|| crate::sa::verify(bearer)).flatten()
-            .filter(|c| crate::sa::audiences(c).iter().any(|a| a == crate::sa::ISSUER) && token_live(&sv.st, c));
+            .filter(|c| crate::sa::audiences(c).iter().any(|a| crate::sa::is_api(a)) && token_live(&sv.st, c));
         // A join key: it may ask for a node's certificate, no more (join.rs).
         let joining = (sv.token.is_some() && crate::join::parse(bearer).is_some()).then(|| crate::join::user(&sv.st.lock(), bearer)).flatten();
         // The server's token, a service account's, a join key, or a client certificate.
@@ -1808,7 +1808,7 @@ fn token_request(st: &Store, r: &Req, ns: &str, name: &str) -> Result<(u16, Stri
     let seconds = seconds.min(1 << 32);
     let mut audiences: Vec<String> = spec["audiences"].as_array().into_iter().flatten().filter_map(|a| a.as_str().map(String::from)).collect();
     if audiences.is_empty() {
-        audiences.push(crate::sa::ISSUER.to_string());
+        audiences.push(crate::sa::issuer().to_string());
     }
     let bound = &spec["boundObjectRef"];
     let (mut pod, mut node) = (None, None);
@@ -4482,7 +4482,7 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let sv = Server { st: st.clone(), tls: None, token: Some("secret".into()) };
         std::thread::spawn(move || serve(sv, listener));
-        let token = |account: &str| crate::sa::issue(&crate::sa::Binding { namespace: "default", account, account_uid: "u", pod: None, node: None, secret: None }, &[crate::sa::ISSUER.to_string()], 3600).unwrap().0;
+        let token = |account: &str| crate::sa::issue(&crate::sa::Binding { namespace: "default", account, account_uid: "u", pod: None, node: None, secret: None }, &[crate::sa::issuer().to_string()], 3600).unwrap().0;
         let get = |path: &str, headers: &str| http(addr, &format!("GET {path} HTTP/1.1\r\nHost: kib\r\n{headers}Connection: close\r\n\r\n"));
         let head = |code: &str, ctype: &str, len: usize| format!("HTTP/1.1 {code}\r\nContent-Type: {ctype}\r\nCache-Control: no-cache, private\r\nContent-Length: {len}\r\n\r\n");
         let admin = "Authorization: Bearer secret\r\n";

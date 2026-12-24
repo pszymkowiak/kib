@@ -898,6 +898,12 @@ pub fn run(cfg: Cfg) -> Result<(), String> {
         let cfg = cfg.clone();
         std::thread::spawn(move || device_status(cfg));
     }
+    // The cluster DNS: kib's own on its network; with the cluster's network plugins, the
+    // cluster's (CoreDNS), as kubelet gives it.
+    let own_dns = cfg.cni.is_none() && cfg.cluster_dns.is_none();
+    if !own_dns && !cfg.simulate {
+        crate::resolvconf::tell_for_pods(cfg.cni.is_none());
+    }
     // Static pods start before the API answers: a control plane's own etcd and API server are
     // some. Their runtime is made now, on --pod-cidr (or any network: the CNI plugins give the
     // addresses), since the Node's podCIDR is not known yet.
@@ -906,6 +912,9 @@ pub fn run(cfg: Cfg) -> Result<(), String> {
             let cidr = cfg.pod_cidr.clone().or_else(|| cfg.cni.as_ref().map(|_| "10.90.255.0/24".to_string()))
                 .ok_or("static pods without the cluster's CNI plugins need --pod-cidr: they start before the API gives the node's")?;
             let net = rt::Net::new(&cidr, &cfg.cluster_cidr)?;
+            if own_dns {
+                crate::dns::runs_at(net.gateway());
+            }
             rt::keep_logs_in(PathBuf::from("/var/log"));
             let r = rt::Runtime::new(cfg.dir.clone(), cfg.runtime.clone(), net.clone(), cfg.address.clone(), up.clone(), cfg.api.clone(), cfg.cni.clone())?;
             let pods = crate::staticpods::read(dir, &cfg.name);
@@ -958,6 +967,9 @@ pub fn run(cfg: Cfg) -> Result<(), String> {
             None => {
                 let cidr = cidr.ok_or("this node has no pod network (spec.podCIDR); give one with --pod-cidr")?;
                 let net = rt::Net::new(&cidr, &cfg.cluster_cidr)?;
+                if own_dns {
+                    crate::dns::runs_at(net.gateway());
+                }
                 rt::keep_logs_in(PathBuf::from("/var/log"));
                 (rt::Runtime::new(cfg.dir.clone(), cfg.runtime.clone(), net.clone(), cfg.address.clone(), up.clone(), cfg.api.clone(), cfg.cni.clone())?, net)
             }
@@ -972,11 +984,9 @@ pub fn run(cfg: Cfg) -> Result<(), String> {
             let gateway = net.gateway();
             std::thread::spawn(move || svc::run(api, gateway));
         }
-        // The cluster DNS: kib's own on its network; with the cluster's network plugins, the
-        // cluster's (CoreDNS), as kubelet gives it.
-        if cfg.cni.is_none() && cfg.cluster_dns.is_none() {
+        if own_dns {
             let (api, gateway) = (cfg.api.clone(), net.gateway());
-            std::thread::spawn(move || crate::dns::run(api, gateway, rt::nameserver()));
+            std::thread::spawn(move || crate::dns::run(api, gateway));
         } else {
             crate::dns::use_cluster_dns(cfg.api.clone(), cfg.cluster_dns.clone());
         }

@@ -19,7 +19,9 @@ use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 const DEFAULT: &str = include_str!("seccomp.json");
 
 /// Where Localhost profiles are, as kubelet's (`<root-dir>/seccomp`).
-pub const ROOT: &str = "/var/lib/kubelet/seccomp";
+pub fn root() -> std::path::PathBuf {
+    crate::kubelet::path("seccomp")
+}
 
 /// The node's `--seccomp-default` (kubelet's SeccompDefault): RuntimeDefault for containers
 /// that ask for no profile.

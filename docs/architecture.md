@@ -83,7 +83,8 @@ kubectl ──HTTP──▶ kib serve ──────────────
   gateway of the node's /24 (`A.B.N.0/24` of the server's `--pod-network A.B`,
   10.90 by default, or the node's `--pod-cidr`); per pod a network
   namespace and a veth pair, with a MAC fixed per address so a new pod on a
-  reused IP is reachable at once. NAT to the outside with one iptables rule.
+  reused IP is reachable at once. Their MTU is that of the node's network, 1500
+  at most, or `--mtu`. NAT to the outside with one iptables rule.
   With `--cni-conf-dir`, the cluster's CNI plugins (Calico...) make the pod's
   network instead (see [limits.md](limits.md)).
 - **IPC.** A pod's containers share one IPC namespace (System V shared memory,
@@ -102,8 +103,12 @@ kubectl ──HTTP──▶ kib serve ──────────────
   specification (`<svc>.<ns>.svc.cluster.local`, headless Services' addresses,
   SRV records of named ports, `<a-b-c-d>.<ns>.pod.cluster.local`, PTR) from the
   Services and Endpoints it watches, on the pods' gateway, and passes every other
-  name to the node's own resolver. `--cluster-dns` gives pods another server
-  (with CNI, the kube-dns Service's by default).
+  name to the node's own resolvers, in their order, one on its loopback or on
+  IPv6 included; without any it answers SERVFAIL and the log says so: no public
+  resolver is asked in their place. `--resolv-conf` names others, `--cluster-domain`
+  another domain than `cluster.local`
+  ([running.md](running.md#settings-that-depend-on-the-place)). `--cluster-dns`
+  gives pods another server (with CNI, the kube-dns Service's by default).
 - **Probes.** `httpGet`, `tcpSocket`, `grpc` and `exec` startup, readiness and
   liveness probes. The network ones run from the host against the pod's IP, or
   the `host` the probe names (Calico's `localhost`, where a host-network pod
