@@ -9,6 +9,7 @@
 use crate::client::Api;
 use crate::node::{Runner, Updates};
 use crate::obj::{self, s};
+use crate::waits::Followed;
 use crate::{oci, util};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap};
@@ -180,8 +181,12 @@ struct Sandbox {
     /// The latest version of the pod, for the downward API files: the one the runtime
     /// holds (`Runtime::pods`), not a copy of it.
     pod: Mutex<Arc<Value>>,
+    /// The version its containers run by: the one it was started, or taken back, with.
+    began: Mutex<Arc<Value>>,
     /// Why the node failed the pod itself (DeadlineExceeded), and how.
     failure: Mutex<Option<(String, String)>>,
+    /// Who watches activeDeadlineSeconds.
+    deadline: Mutex<Watch>,
     /// The containers are done: the sidecars stop.
     sidecars_off: AtomicBool,
     /// Why kib stopped a container itself (a failed probe, the pod deleted), by container
@@ -193,6 +198,9 @@ struct Sandbox {
     /// The Ready condition last reported: 0 none yet, 1 False, 2 True. The API saying another
     /// (the controllers marked the pod not ready while its node was lost) has it reported again.
     reported_ready: AtomicU8,
+    /// What `reconcile` found the last time it looked at the pod held in `pod`: nothing to do as
+    /// long as it is the same one, and the Ready condition it has is the one reported.
+    settled: AtomicU8,
     /// The pod's address: kib's own network's for its octet, or what the CNI plugins gave
     /// (kept in the pod's directory, kib/ip, for a restarted node to adopt it).
     ip: Mutex<String>,
@@ -200,6 +208,18 @@ struct Sandbox {
     /// the usage report's pod start durations.
     begun: Instant,
     mains_started: std::sync::atomic::AtomicUsize,
+}
+
+/// The watch of a pod's activeDeadlineSeconds: a thread only for a pod that has one, which may
+/// come while it runs.
+enum Watch {
+    /// The containers are not at it yet.
+    NotYet,
+    /// They run, without a deadline.
+    Unneeded,
+    By(std::thread::JoinHandle<()>),
+    /// The containers are over.
+    Over,
 }
 
 impl Sandbox {
@@ -211,6 +231,29 @@ impl Sandbox {
     fn ip(&self) -> String {
         lock(&self.ip).clone()
     }
+
+    /// Whether `reconcile` has nothing to do for `pod`: it looked at this very one already, found
+    /// it running as it should, and the Ready condition the API has is the one reported.
+    fn unchanged(&self, pod: &Arc<Value>) -> bool {
+        let api = self.settled.load(SeqCst);
+        let ours = self.reported_ready.load(SeqCst);
+        api != 0 && (api == NO_READY || ours == 0 || api == ours) && !self.done.load(SeqCst) && Arc::ptr_eq(pod, &lock(&self.pod))
+    }
+
+    /// `reconcile` is done with `pod`. One with ephemeral containers is looked at every time:
+    /// they start once the pod is initialized.
+    fn settle(&self, pod: &Value) {
+        let ephemeral = pod["spec"]["ephemeralContainers"].as_array().is_some_and(|l| !l.is_empty());
+        self.settled.store(if ephemeral { 0 } else { api_ready(pod).map_or(NO_READY, |r| if r { 2 } else { 1 }) }, SeqCst);
+    }
+}
+
+/// `Sandbox::settled` for a pod without a Ready condition; otherwise as `reported_ready`.
+const NO_READY: u8 = 3;
+
+/// The Ready condition the API has of the pod.
+fn api_ready(pod: &Value) -> Option<bool> {
+    pod["status"]["conditions"].as_array().into_iter().flatten().find(|c| c["type"] == "Ready").map(|c| c["status"] == "True")
 }
 
 pub struct Runtime {
@@ -239,12 +282,42 @@ pub struct Runtime {
     pull_gate: PullGate,
     /// The hostPort rules last written (iptables nat chain KIB-HOSTPORTS).
     hostports: Mutex<String>,
-    /// Connections to the API server that the reads of it (`get`) take turns on, and when
-    /// each was last used.
-    idle: Mutex<Vec<(crate::client::Conn, Instant)>>,
     /// The cluster's network plugins, when they make the pods' networks (kib's bridge otherwise).
     pub cni: Option<crate::cni::Cni>,
 }
+
+/// The pods' account tokens: the pod's UID and which one it is, the token, when it was given, and
+/// until when it is good.
+static TOKENS: Mutex<Vec<(String, String, i64, i64)>> = Mutex::new(Vec::new());
+/// The pods' certificates: which one (as above), its key, its chain, and when to ask for another.
+static CERTS: Mutex<Vec<(String, String, String, i64)>> = Mutex::new(Vec::new());
+
+/// A copy in the place of what is held, freshly allocated (`Runtime::gather`).
+fn anew<T: Clone>(held: &Mutex<T>) {
+    let mut held = lock(held);
+    *held = held.clone();
+}
+
+/// The ConfigMaps and Secrets read during one round over the pods' volumes, each read once however
+/// many pods have it: every pod has `kube-root-ca.crt`.
+#[derive(Default)]
+struct Round(std::cell::RefCell<HashMap<String, (Instant, Result<Option<Data>, String>)>>);
+
+impl Round {
+    /// What `path` was a moment ago, else what it is now: a round may take long, and a pod started
+    /// meanwhile is not given back what was there before.
+    fn data(&self, path: &str, read: impl FnOnce() -> Result<Option<Data>, String>) -> Result<Option<Data>, String> {
+        let known = self.0.borrow().get(path).filter(|(at, _)| at.elapsed() < Duration::from_secs(1)).map(|(_, d)| d.clone());
+        known.unwrap_or_else(|| {
+            let (at, data) = (Instant::now(), read());
+            self.0.borrow_mut().insert(path.to_string(), (at, data.clone()));
+            data
+        })
+    }
+}
+
+/// A ConfigMap's or a Secret's data, as bytes per key.
+type Data = std::rc::Rc<BTreeMap<String, Vec<u8>>>;
 
 /// The node's events (kubelet's: Pulled, Created, Started, Killing, Failed, BackOff), sent
 /// by a thread of their own so that no container waits on the API for them.
@@ -434,7 +507,7 @@ impl Runtime {
             error!("cannot run {runtime}: pods will not start");
         }
         let rt = Arc::new(Runtime { dir, runtime, net, host_ip, up, api, boxes: Mutex::new(HashMap::new()), pods: Mutex::new(HashMap::new()), adopted: AtomicBool::new(false), finished: Default::default(), sandbox_failures: Mutex::new(HashMap::new()), pull_failures: Mutex::new(HashMap::new()),
-            pull: Mutex::new(HashMap::new()), pull_gate: PullGate::default(), hostports: Mutex::new(String::from("-")), idle: Mutex::new(Vec::new()), cni });
+            pull: Mutex::new(HashMap::new()), pull_gate: PullGate::default(), hostports: Mutex::new(String::from("-")), cni });
         Self::started(rt)
     }
 
@@ -444,12 +517,9 @@ impl Runtime {
         if EVENTS.set(Mutex::new(tx)).is_ok() {
             let api = rt.api.clone();
             std::thread::spawn(move || {
-                let mut c = api.conn();
                 for ev in rx {
                     let path = format!("/api/v1/namespaces/{}/events", s(&ev["metadata"]["namespace"]));
-                    if c.json("POST", &path, Some(&ev)).is_err() {
-                        c = api.conn(); // a fresh connection for the next one
-                    }
+                    let _ = api.lent().json("POST", &path, Some(&ev));
                 }
             });
         }
@@ -494,6 +564,8 @@ impl Runtime {
             // The last error of each pod's volumes given back late: a warning when it changes.
             let mut said: HashMap<String, String> = HashMap::new();
             let mut growing: Option<(Instant, std::thread::JoinHandle<()>)> = None;
+            // The version of each running pod last seen here, and whether it is gathered.
+            let mut seen: HashMap<String, (usize, bool)> = HashMap::new();
             loop {
                 // Anything a missed event left behind; every 10 s, volumes brought up to date.
                 std::thread::sleep(Duration::from_secs(1));
@@ -530,6 +602,9 @@ impl Runtime {
                         .chain(boxes.iter().map(|b| b.uid.clone())).collect();
                     lock(&r.sandbox_failures).retain(|uid, _| known.contains(uid));
                     lock(&r.finished).retain(|uid| known.contains(uid));
+                    let known_id = |id: &str| id.split('/').next().is_some_and(|uid| known.contains(uid));
+                    lock(&TOKENS).retain(|(id, ..)| known_id(id));
+                    lock(&CERTS).retain(|(id, ..)| known_id(id));
                     // Devices of pods neither running here nor still to run: freed (a pod deleted
                     // while kib was down, or done before it came back).
                     if let (Some(m), true) = (crate::devices::get(), r.adopted.load(SeqCst)) {
@@ -571,11 +646,33 @@ impl Runtime {
                             }
                         }
                     }
+                    let round = Round::default();
                     for b in boxes.iter().filter(|b| !b.stop.load(SeqCst) && !b.done.load(SeqCst)) {
                         let pod = lock(&b.pod).clone();
-                        if let Err(e) = r.volumes(&pod, &b.dir, false, &|| b.stop.load(SeqCst)) {
+                        if let Err(e) = r.volumes(&pod, &b.dir, Some(&round), &|| b.stop.load(SeqCst)) {
                             warn!("pod {}: volumes: {e}", b.key);
                         }
+                    }
+                    // What is held of the pods nothing happened to for ten seconds, put together.
+                    let mut gathered = false;
+                    seen.retain(|uid, _| known.contains(uid));
+                    for b in &boxes {
+                        let pod = lock(&b.pod).clone();
+                        let now = Arc::as_ptr(&pod) as usize;
+                        match seen.get(&b.uid) {
+                            Some((then, true)) if *then == now => {}
+                            Some((then, false)) if *then == now && b.unchanged(&pod) && r.gather(b, &pod) => {
+                                seen.insert(b.uid.clone(), (Arc::as_ptr(&lock(&b.pod)) as usize, true));
+                                gathered = true;
+                            }
+                            _ => drop(seen.insert(b.uid.clone(), (now, false))),
+                        }
+                    }
+                    if gathered {
+                        drop(round);
+                        anew(&TOKENS);
+                        anew(&CERTS);
+                        crate::heap::rest();
                     }
                     // Claims made larger, once a minute: in a thread of its own, one at a time, as
                     // a driver may take its time.
@@ -628,11 +725,22 @@ impl Runtime {
     fn reconcile(self: &Arc<Self>, key: &str) {
         let pod = lock(&self.pods).get(key).cloned();
         let mut boxes = lock(&self.boxes);
+        // Looked at already, and nothing new since: most pods, every second.
+        if let (Some(p), Some(sb)) = (&pod, boxes.get(key)) {
+            if sb.unchanged(p) {
+                return;
+            }
+        }
         if let Some(sb) = boxes.get(key).cloned() {
             let same = pod.as_ref().map_or(false, |p| p["metadata"]["uid"] == sb.uid.as_str());
             let deleting = pod.as_ref().map_or(true, |p| !p["metadata"]["deletionTimestamp"].is_null());
+            sb.settled.store(0, SeqCst);
             if let (true, Some(p)) = (same, &pod) {
                 let before = std::mem::replace(&mut *lock(&sb.pod), p.clone());
+                // A deadline given, or shortened.
+                if before["spec"]["activeDeadlineSeconds"] != p["spec"]["activeDeadlineSeconds"] {
+                    watch_deadline(&sb);
+                }
                 // Annotations changed: what they ask of the node (kib.io/signal...), in a thread.
                 if before["metadata"]["annotations"] != p["metadata"]["annotations"] && !sb.done.load(SeqCst) {
                     let (rt, sb) = (self.clone(), sb.clone());
@@ -651,9 +759,8 @@ impl Runtime {
                 // The API's Ready is not the one last reported (the controllers marked the pod not
                 // ready while its node was lost, and it is back): reported again, as kubelet's
                 // status manager puts back what differs from what it holds.
-                let api_ready = p["status"]["conditions"].as_array().into_iter().flatten().find(|c| c["type"] == "Ready").map(|c| c["status"] == "True");
                 let ours = sb.reported_ready.load(SeqCst);
-                if let (Some(r), false) = (api_ready, ours == 0 || sb.done.load(SeqCst)) {
+                if let (Some(r), false) = (api_ready(p), ours == 0 || sb.done.load(SeqCst)) {
                     if r != (ours == 2) {
                         let (rt, sb) = (self.clone(), sb.clone());
                         std::thread::spawn(move || {
@@ -677,6 +784,9 @@ impl Runtime {
                 terminate(self, &sb, pod.as_deref());
             }
             if !sb.done.load(SeqCst) {
+                if let (true, false, Some(p)) = (same, deleting, &pod) {
+                    sb.settle(p);
+                }
                 return;
             }
             boxes.remove(key);
@@ -849,13 +959,72 @@ impl Runtime {
         } else {
             info!("pod {}: starting (uid {})", sb.key, sb.uid);
         }
+        *lock(&sb.began) = pod;
         let rt = self.clone();
-        let _ = std::thread::Builder::new().stack_size(512 << 10).spawn(move || {
-            run_pod(&rt, &pod, &sb, adopted);
-            sb.done.store(true, SeqCst);
-            rt.reconcile(&sb.key);
-            rt.sync_hostports();
+        let _ = std::thread::Builder::new().stack_size(512 << 10).spawn(move || rt.live(sb, if adopted { From::Found } else { From::Start }));
+    }
+
+    /// A pod's life by this thread, to its end or until nothing is left to do but wait for its
+    /// container: another thread then goes on from there.
+    fn live(self: Arc<Self>, sb: Arc<Sandbox>, from: From) {
+        let pod = lock(&sb.began).clone();
+        match run_pod(&self, &pod, &sb, from) {
+            Some(its) => {
+                drop(pod);
+                // By one of the few threads that take turns: what waits for the container's end is
+                // then kept beside the others', not on pages of this thread's alone.
+                crate::waits::hand(Box::new(move || {
+                    let its = Started { at: its.at.clone(), ..its };
+                    self.at_rest(sb, its)
+                }))
+            }
+            None => {
+                sb.done.store(true, SeqCst);
+                self.reconcile(&sb.key);
+                self.sync_hostports();
+            }
+        }
+    }
+
+    /// A pod whose container runs, without a thread until its probes are due or it is gone.
+    fn at_rest(self: Arc<Self>, sb: Arc<Sandbox>, mut it: Started) {
+        let next = it.look(&self, &sb);
+        let Started { its, at, prober } = it;
+        its.once(next, move |its, gone| match gone {
+            true => self.live(sb, From::Ended(at)),
+            false => self.at_rest(sb, Started { its, at, prober }),
         });
+    }
+
+    /// What is held of a pod that nothing happens to any more, copied: one piece after the other,
+    /// where the pods before it are. As it started it was put together by several threads, among
+    /// what they needed for a moment only, and each small piece left kept a page (4 KiB) or more
+    /// from being given back: half of the agent's memory after a node's start, or a rollout. False
+    /// when another version came meanwhile.
+    fn gather(&self, sb: &Sandbox, pod: &Arc<Value>) -> bool {
+        let copy = Arc::new(Value::clone(pod));
+        // The one it was started with: the same, unless what it asks for changed since.
+        let began = lock(&sb.began).clone();
+        let same = |of: fn(&Value) -> &Value| of(&began) == of(pod);
+        let same = same(|p| &p["spec"]) && same(|p| &p["metadata"]["labels"]) && same(|p| &p["metadata"]["annotations"]);
+        let began = if same { copy.clone() } else { Arc::new(Value::clone(&began)) };
+        {
+            let _boxes = lock(&self.boxes); // no reconcile meanwhile
+            let mut pods = lock(&self.pods);
+            let mut held = lock(&sb.pod);
+            match pods.get_mut(&sb.key) {
+                Some(known) if Arc::ptr_eq(known, pod) && Arc::ptr_eq(&held, pod) => {
+                    *known = copy.clone();
+                    *held = copy;
+                }
+                _ => return false,
+            }
+        }
+        *lock(&sb.began) = began;
+        [&sb.init, &sb.main, &sb.eph].into_iter().for_each(anew);
+        [&sb.phase, &sb.started_at, &sb.ip].into_iter().for_each(anew);
+        anew(&sb.pids);
+        true
     }
 
     /// The pid of a container's init, if the runtime says it runs.
@@ -995,12 +1164,7 @@ impl Runtime {
             let _ = fs::remove_file(dir.join("kib/cni.json"));
         }
         if let Some(o) = octet {
-            if Path::new(&format!("/run/netns/kib{o}")).exists() {
-                sh("ip", &format!("netns del kib{o}"));
-            }
-            if self.cni.is_none() {
-                sh("ip", &format!("link del kib{o}"));
-            }
+            crate::link::unwire(&format!("kib{o}"), self.cni.is_none());
         }
         // The octet is free for another pod: a done pod's directory (its logs) stays, and must
         // not name it at the next start of kib.
@@ -1021,30 +1185,19 @@ impl Runtime {
         self.look(path).ok().flatten()
     }
 
-    /// One read of the API, on a connection kept from an earlier one when there is one
-    /// (a new connection is a TLS handshake; the volumes alone read every ten seconds). None is
-    /// the API's own word that there is no such thing; anything else that went wrong, an error.
+    /// One read of the API. None is the API's own word that there is no such thing; anything else
+    /// that went wrong, an error.
     fn look(&self, path: &str) -> Result<Option<Value>, String> {
-        // The one used last, unless it has been quiet for so long that something on the way
-        // may have dropped it without a word.
-        let kept = lock(&self.idle).pop().filter(|(_, used)| used.elapsed() < Duration::from_secs(30));
-        let mut c = kept.map_or_else(|| self.api.conn(), |(c, _)| c);
-        let got = match c.json("GET", path, None) {
+        match self.api.lent().json("GET", path, None) {
             Ok(v) => Ok(Some(v)),
             Err(e) if e.code == 404 => Ok(None),
             Err(e) => Err(format!("{}: {e}", path.split('?').next().unwrap_or(""))),
-        };
-        let mut idle = lock(&self.idle);
-        if idle.len() < 2 {
-            idle.push((c, Instant::now()));
         }
-        got
     }
 
     /// A token for the pod's service account, from TokenRequest; the one held while it has
     /// more than a fifth of its life left.
     fn account_token(&self, pod: &Value, t: &Value) -> Option<String> {
-        static TOKENS: Mutex<Vec<(String, String, i64, i64)>> = Mutex::new(Vec::new());
         let id = format!("{}/{}/{}", s(&pod["metadata"]["uid"]), s(&t["path"]), s(&t["audience"]));
         let now = util::unix();
         if let Some((_, tok, issued, exp)) = lock(&TOKENS).iter().find(|(k, ..)| *k == id) {
@@ -1059,7 +1212,7 @@ impl Runtime {
             "expirationSeconds": t["expirationSeconds"].as_i64().unwrap_or(3600).max(600),
             "boundObjectRef": {"kind": "Pod", "apiVersion": "v1", "name": name, "uid": pod["metadata"]["uid"]}}});
         let path = format!("/api/v1/namespaces/{ns}/serviceaccounts/{}/token", crate::client::q(account));
-        let r = self.api.conn().json("POST", &path, Some(&body)).ok()?;
+        let r = self.api.lent().json("POST", &path, Some(&body)).ok()?;
         let token = r["status"]["token"].as_str()?.to_string();
         let exp = r["status"]["expirationTimestamp"].as_str().map(util::epoch).unwrap_or(now + 600);
         let mut l = lock(&TOKENS);
@@ -1072,7 +1225,6 @@ impl Runtime {
     /// key and a proof of possession (the pod's UID signed), and the chain its signer issues;
     /// kept per pod and volume, renewed past the signer's beginRefreshAt.
     fn pod_certificate(&self, pod: &Value, pc: &Value) -> Option<(String, String)> {
-        static CERTS: Mutex<Vec<(String, String, String, i64)>> = Mutex::new(Vec::new());
         let id = format!("{}/{}/{}", s(&pod["metadata"]["uid"]), s(&pc["signerName"]), s(&pc["credentialBundlePath"]));
         let now = util::unix();
         if let Some((_, key, chain, refresh)) = lock(&CERTS).iter().find(|(k, ..)| *k == id) {
@@ -1101,6 +1253,8 @@ impl Runtime {
             "metadata": {"generateName": format!("{name}-"), "namespace": ns,
                 "ownerReferences": [{"apiVersion": "v1", "kind": "Pod", "name": name, "uid": uid, "controller": false}]}, "spec": spec});
         let base = format!("/apis/certificates.k8s.io/v1/namespaces/{ns}/podcertificaterequests");
+        // On a connection of its own: on one kept open, a request that fails is sent again, and this
+        // one would make two.
         let made = self.api.conn().json("POST", &base, Some(&req)).ok()?;
         let pcr = s(&made["metadata"]["name"]).to_string();
         // The signer's answer: a chain, or a Denied or Failed condition.
@@ -1140,8 +1294,12 @@ impl Runtime {
 
     /// A ConfigMap's or a Secret's data, as bytes per key; none when there is no such object, an
     /// error when that is not known: one that is optional is not taken for absent then.
-    fn source(&self, kind: &str, ns: &str, name: &str) -> Result<Option<BTreeMap<String, Vec<u8>>>, String> {
-        let Some(o) = self.look(&format!("/api/v1/namespaces/{ns}/{kind}/{}", crate::client::q(name)))? else { return Ok(None) };
+    fn source(&self, kind: &str, ns: &str, name: &str) -> Result<Option<Data>, String> {
+        self.source_at(kind, &format!("/api/v1/namespaces/{ns}/{kind}/{}", crate::client::q(name)))
+    }
+
+    fn source_at(&self, kind: &str, path: &str) -> Result<Option<Data>, String> {
+        let Some(o) = self.look(path)? else { return Ok(None) };
         let mut out = BTreeMap::new();
         for (k, v) in o["data"].as_object().into_iter().flatten() {
             let bytes = if kind == "secrets" { util::unb64(s(v)).unwrap_or_default() } else { s(v).as_bytes().to_vec() };
@@ -1150,12 +1308,12 @@ impl Runtime {
         for (k, v) in o["binaryData"].as_object().into_iter().flatten() {
             out.insert(k.clone(), util::unb64(s(v)).unwrap_or_default());
         }
-        Ok(Some(out))
+        Ok(Some(out.into()))
     }
 
     /// The node's part of the pod's claims made larger (crate::volumes::grow).
     fn grow_claims(&self, pod: &Value) {
-        let patch = |path: &str, body: &Value| self.api.conn().merge_patch_quiet(path, body).map_err(|e| e.to_string());
+        let patch = |path: &str, body: &Value| self.api.lent().merge_patch_quiet(path, body).map_err(|e| e.to_string());
         for spec in pod["spec"]["volumes"].as_array().into_iter().flatten() {
             let v = &*crate::volumes::as_claim(pod, spec);
             if !v["persistentVolumeClaim"].is_object() {
@@ -1174,9 +1332,16 @@ impl Runtime {
 
     /// The files of a volume's ConfigMap or Secret, `src` its source: none when it is optional
     /// and not there.
-    fn projected_source(&self, kind: &str, ns: &str, name: &str, src: &Value, mode: u32) -> Result<Vec<(String, Vec<u8>, u32)>, String> {
+    fn projected_source(&self, round: Option<&Round>, kind: &str, ns: &str, name: &str, src: &Value, mode: u32) -> Result<Vec<(String, Vec<u8>, u32)>, String> {
         let optional = src["optional"] == true;
-        match self.source(kind, ns, name)? {
+        let data = match round {
+            Some(round) => {
+                let path = format!("/api/v1/namespaces/{ns}/{kind}/{}", crate::client::q(name));
+                round.data(&path, || self.source_at(kind, &path))?
+            }
+            None => self.source(kind, ns, name)?,
+        };
+        match data {
             Some(data) => project(&data, &src["items"], mode, optional),
             None if optional => Ok(Vec::new()),
             None => Err(format!("{kind} \"{name}\" not found")),
@@ -1188,7 +1353,8 @@ impl Runtime {
     /// that cannot be read, optional or not. Later, what cannot be had leaves its volume as it
     /// is, and the others are refreshed.
     /// `gone`: the pod stops, an image volume is waited for no more.
-    fn volumes(&self, pod: &Value, dir: &Path, first: bool, gone: &dyn Fn() -> bool) -> Result<(), String> {
+    fn volumes(&self, pod: &Value, dir: &Path, round: Option<&Round>, gone: &dyn Fn() -> bool) -> Result<(), String> {
+        let first = round.is_none();
         let ns = s(&pod["metadata"]["namespace"]);
         let gid = pod["spec"]["securityContext"]["fsGroup"].as_u64().map(|g| g as u32);
         'volumes: for spec in pod["spec"]["volumes"].as_array().into_iter().flatten() {
@@ -1261,7 +1427,7 @@ impl Runtime {
             } else if v["configMap"].is_object() || v["secret"].is_object() {
                 let (src, kind, key) = if v["configMap"].is_object() { (&v["configMap"], "configmaps", "name") } else { (&v["secret"], "secrets", "secretName") };
                 let mode = src["defaultMode"].as_u64().unwrap_or(0o644) as u32;
-                match self.projected_source(kind, ns, s(&src[key]), src, mode) {
+                match self.projected_source(round, kind, ns, s(&src[key]), src, mode) {
                     Ok(f) => files = Some(f),
                     Err(e) if first => return Err(e),
                     Err(e) => debug!("volume {name}: left as it is: {e}"),
@@ -1277,7 +1443,7 @@ impl Runtime {
                         if !src.is_object() {
                             continue;
                         }
-                        match self.projected_source(kind, ns, s(&src["name"]), src, mode) {
+                        match self.projected_source(round, kind, ns, s(&src["name"]), src, mode) {
                             Ok(f) => all.extend(f),
                             Err(e) if first => return Err(e),
                             Err(e) => {
@@ -1397,8 +1563,8 @@ impl Runtime {
             let (src, kind) = if f["configMapRef"].is_object() { (&f["configMapRef"], "configmaps") } else { (&f["secretRef"], "secrets") };
             match self.source(kind, ns, s(&src["name"]))? {
                 Some(data) => {
-                    for (k, v) in data {
-                        put(format!("{prefix}{k}"), String::from_utf8_lossy(&v).into_owned(), &mut out);
+                    for (k, v) in data.iter() {
+                        put(format!("{prefix}{k}"), String::from_utf8_lossy(v).into_owned(), &mut out);
                     }
                 }
                 None if src["optional"] == true => {}
@@ -1470,8 +1636,18 @@ fn pem(label: &str, der: &[u8]) -> String {
 /// Children that kib waits for by polling: the reaper leaves them alone.
 static WAITED: Mutex<Vec<i32>> = Mutex::new(Vec::new());
 
+/// Whether a child has ended and nobody waited for it yet: asked, not reaped.
+fn a_child_ended() -> bool {
+    let mut ended: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    let r = unsafe { libc::waitid(libc::P_ALL, 0, &mut ended, libc::WEXITED | libc::WNOHANG | libc::WNOWAIT) };
+    r == 0 && unsafe { ended.si_pid() } != 0
+}
+
 /// Reaps this process's zombie children that have been so for a while (see Runtime::new).
 fn reap_zombies() {
+    if !a_child_ended() {
+        return;
+    }
     let me = std::process::id();
     let ticks = unsafe { libc::sysconf(libc::_SC_CLK_TCK) }.max(1) as u64;
     let uptime = fs::read_to_string("/proc/uptime").ok().and_then(|u| u.split_whitespace().next()?.parse::<f64>().ok()).unwrap_or(0.0);
@@ -2109,10 +2285,8 @@ fn atomic_write_as(dir: &Path, files: &[(String, Vec<u8>, u32)], uid: Option<u32
     let _one = lock(&WRITING);
     // Nothing to do when the content is what is there.
     let current = dir.join("..data");
-    let same = fs::read_link(&current).is_ok() && files.iter().all(|(p, data, mode)| {
-        let f = current.join(p);
-        fs::read(&f).ok().as_deref() == Some(&data[..]) && fs::metadata(&f).map_or(false, |m| m.permissions().mode() & 0o7777 == *mode & 0o777)
-    }) && count_files(&current) == files.len();
+    let same = fs::read_link(&current).is_ok() && files.iter().all(|(p, data, mode)| holds(&current.join(p), data, *mode & 0o777))
+        && count_files(&current) == files.len();
     if same {
         return Ok(());
     }
@@ -2164,15 +2338,22 @@ fn atomic_write_as(dir: &Path, files: &[(String, Vec<u8>, u32)], uid: Option<u32
     Ok(())
 }
 
+/// Whether the file has this content and this mode: its size and mode asked first, then read
+/// once, a piece at a time.
+fn holds(file: &Path, data: &[u8], mode: u32) -> bool {
+    use std::io::Read;
+    let Ok(mut f) = fs::File::open(file) else { return false };
+    if !f.metadata().is_ok_and(|m| m.is_file() && m.len() == data.len() as u64 && m.permissions().mode() & 0o7777 == mode) {
+        return false;
+    }
+    let mut piece = [0u8; 4096];
+    data.chunks(piece.len()).all(|want| f.read_exact(&mut piece[..want.len()]).is_ok() && piece[..want.len()] == *want)
+}
+
 fn count_files(dir: &Path) -> usize {
     let mut n = 0;
     for e in fs::read_dir(dir).into_iter().flatten().flatten() {
-        let p = e.path();
-        if p.is_dir() {
-            n += count_files(&p);
-        } else {
-            n += 1;
-        }
+        n += if e.file_type().is_ok_and(|t| t.is_dir()) { count_files(&e.path()) } else { 1 };
     }
     n
 }
@@ -2624,7 +2805,7 @@ fn new_box(key: &str, pod: &Arc<Value>, octet: u8, userns: Option<u64>, dir: Pat
     let start = pod["status"]["startTime"].as_str().map_or_else(util::now, String::from);
     Arc::new(Sandbox { key: key.to_string(), uid, octet, userns, dir, grace: AtomicU32::new(grace), stop: AtomicBool::new(false), done: AtomicBool::new(false),
         pids: Mutex::new(HashMap::new()), init: Mutex::new(fresh("initContainers")), main: Mutex::new(fresh("containers")), eph_names: Mutex::new(Vec::new()), eph: Mutex::new(Vec::new()), phase: Mutex::new("Pending".into()),
-        initialized: AtomicBool::new(false), started_at: Mutex::new(start), pod: Mutex::new(pod.clone()), failure: Mutex::new(None), reporting: Mutex::new(()), reported_ready: AtomicU8::new(0), sidecars_off: AtomicBool::new(false),
+        initialized: AtomicBool::new(false), started_at: Mutex::new(start), pod: Mutex::new(pod.clone()), began: Mutex::new(pod.clone()), failure: Mutex::new(None), deadline: Mutex::new(Watch::NotYet), reporting: Mutex::new(()), reported_ready: AtomicU8::new(0), settled: AtomicU8::new(0), sidecars_off: AtomicBool::new(false),
         kill_reasons: Mutex::new(HashMap::new()), ip: Mutex::new(ip), begun: Instant::now(), mains_started: Default::default() })
 }
 
@@ -3027,23 +3208,30 @@ fn kill_cgroups(root: &Path, id: &str) -> usize {
 /// The pod uids of the containers' cgroups on the node (`kib-<uid>-<name>`, and `kib-<uid>`
 /// of pods from before sandboxes), with each cgroup's name.
 fn pod_cgroups(root: &Path) -> Vec<(String, String)> {
-    let mut out = Vec::new();
-    let mut look = |dir: &Path| {
-        for e in fs::read_dir(dir).into_iter().flatten().flatten() {
-            let name = e.file_name().to_string_lossy().into_owned();
-            let Some(rest) = name.strip_prefix("kib-") else { continue };
-            // A uid from the API (36 characters with dashes), or a static pod's (32 hex digits).
-            let len = if rest.as_bytes().get(8) == Some(&b'-') { 36 } else { 32 };
-            let uid = rest.get(..len).unwrap_or("");
-            let shaped = uid.len() == len && uid.bytes().enumerate().all(|(i, b)| if len == 36 && matches!(i, 8 | 13 | 18 | 23) { b == b'-' } else { b.is_ascii_hexdigit() });
-            if shaped && (rest.len() == len || rest.as_bytes()[len] == b'-') && !out.iter().any(|(_, n)| *n == name) {
-                out.push((uid.to_string(), name));
-            }
-        }
+    let uid_of = |name: &str| {
+        let rest = name.strip_prefix("kib-")?;
+        // A uid from the API (36 characters with dashes), or a static pod's (32 hex digits).
+        let len = if rest.as_bytes().get(8) == Some(&b'-') { 36 } else { 32 };
+        let uid = rest.get(..len)?;
+        let shaped = uid.bytes().enumerate().all(|(i, b)| if len == 36 && matches!(i, 8 | 13 | 18 | 23) { b == b'-' } else { b.is_ascii_hexdigit() });
+        (shaped && (rest.len() == len || rest.as_bytes()[len] == b'-')).then(|| uid.to_string())
     };
-    look(root);
+    let mut out: Vec<(String, String)> = Vec::new();
+    let mut others = Vec::new();
     for e in fs::read_dir(root).into_iter().flatten().flatten().filter(|e| e.file_type().is_ok_and(|t| t.is_dir())) {
-        look(&e.path());
+        let name = e.file_name().to_string_lossy().into_owned();
+        match uid_of(&name) {
+            Some(uid) => out.push((uid, name)),
+            None => others.push(e.path()),
+        }
+    }
+    // Inside a hierarchy of v1; never inside a container's own cgroup, whose content is its
+    // (a kib that runs in a pod has its pods' there).
+    for e in others.iter().flat_map(|d| fs::read_dir(d).into_iter().flatten().flatten()) {
+        let name = e.file_name().to_string_lossy().into_owned();
+        if let Some(uid) = uid_of(&name).filter(|_| !out.iter().any(|(_, n)| *n == name)) {
+            out.push((uid, name));
+        }
     }
     out
 }
@@ -3574,28 +3762,23 @@ fn user_namespace(pod: &Value, sb: &Sandbox) -> Result<(), String> {
     Ok(())
 }
 
-/// A network namespace for the pod, wired to the bridge by a veth pair: two runs of `ip`.
-fn network(octet: u8, ip: &str, gateway: &str) -> Result<(), String> {
-    let ns = format!("kib{octet}");
-    // A pod in a user namespace has its network namespace already, made owned by it.
-    let add = if Path::new(&crate::cni::netns_path(&ns)).exists() { vec![] } else { vec![format!("netns add {ns}")] };
-    ip_batch(None, &[add, vec![format!("link add {ns} type veth peer name eth0 netns {ns}"), format!("link set {ns} master {BRIDGE} up")]].concat())?;
-    // A MAC fixed per address: a later pod on the same IP needs no fresh ARP from the node.
-    ip_batch(Some(&ns), &[format!("link set eth0 address 06:00:0a:5a:00:{octet:02x}"), format!("addr add {ip}/24 dev eth0"), "link set eth0 up".into(),
-        "link set lo up".into(), format!("route add default via {gateway}")])
+/// A network namespace for the pod, wired to the bridge by a veth pair of that MTU.
+fn network(octet: u8, ip: &str, gateway: &str, mtu: u32) -> Result<(), String> {
+    let address = |a: &str| a.parse::<std::net::Ipv4Addr>().map_err(|e| format!("network: {a}: {e}"));
+    crate::link::wire(&crate::link::Wire { name: &format!("kib{octet}"), bridge: BRIDGE, mac: [0x06, 0x00, 0x0a, 0x5a, 0x00, octet],
+        ip: address(ip)?, prefix: 24, gateway: address(gateway)?, mtu })
 }
 
-/// Gives a pod's interface the MTU of the pods' network when it has another: one just made has
-/// Ethernet's, one that was there before kib started that of then (its connections follow). The
-/// bridge drops without a word what is too large for a neighbour's.
+/// Gives the interface of a pod that was there before kib started the MTU of the pods' network,
+/// when it has that of then (its connections follow). The bridge drops without a word what is too
+/// large for a neighbour's.
 fn set_mtu_of(octet: u8, mtu: u32) {
     let ns = format!("kib{octet}");
     let now = fs::read_to_string(format!("/sys/class/net/{ns}/mtu")).ok().and_then(|m| m.trim().parse::<u32>().ok());
     if now.is_none_or(|m| m == mtu) {
         return;
     }
-    let done = ip_batch(Some(&ns), &[format!("link set eth0 mtu {mtu}")]).and_then(|()| ip_batch(None, &[format!("link set {ns} mtu {mtu}")]));
-    match done {
+    match crate::link::set_mtu(&ns, mtu) {
         Ok(()) => debug!("{ns}: MTU {mtu}, it was {}", now.unwrap_or(0)),
         Err(e) => warn!("{ns}: its MTU stays {}, not {mtu}: {e}", now.unwrap_or(0)),
     }
@@ -3737,35 +3920,62 @@ fn subpath_problem(base: &Path, sub: &str) -> Option<String> {
     None
 }
 
-/// The OCI bundle of one container of a pod in `dir`.
-/// What containers run as their init (`/.kib/init`): a copy of kib's binary, by its SHA-256.
+/// The program that stays in a container while its command runs (src/hold), compiled by build.rs.
+pub const HOLD: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/hold"));
+
+/// What containers run as their init (`/.kib/init`): a copy of kib's binary, by its SHA-256; and
+/// what then takes its place (`/.kib/hold`).
 static INIT: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+static HOLD_AT: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
 
 /// The copy of kib's binary bound into containers. Bound itself, the binary would be held by
 /// every container's mount (propagated to the node): an upgrade could not replace it (EBUSY).
 fn init_copy(bin: &Path) {
+    match kept_copy(bin, "hold", &mut std::io::Cursor::new(HOLD)) {
+        Ok(path) => drop(HOLD_AT.set(path)),
+        Err(e) => error!("node: {}: {e}; no container can start", bin.display()),
+    }
     let Ok(exe) = std::env::current_exe() else { return };
-    let Ok(bytes) = fs::read(&exe) else { return };
-    let name = format!("init-{}", &crate::client::fingerprint(&bytes)[..16]);
-    let path = bin.join(&name);
-    if !path.exists() {
-        let tmp = bin.join(format!(".{name}.{}", std::process::id()));
-        let made = fs::create_dir_all(bin).and_then(|_| fs::write(&tmp, &bytes)).and_then(|_| fs::set_permissions(&tmp, fs::Permissions::from_mode(0o755)))
-            .and_then(|_| fs::rename(&tmp, &path));
-        if let Err(e) = made {
-            let _ = fs::remove_file(&tmp);
-            return warn!("node: {}: {e}; containers bind {} itself", path.display(), exe.display());
-        }
+    let Ok(mut own) = fs::File::open(&exe) else { return };
+    match kept_copy(bin, "init", &mut own) {
+        Ok(path) => drop(INIT.set(path)),
+        Err(e) => return warn!("node: {}: {e}; containers bind {} itself", bin.display(), exe.display()),
     }
     // Removed when no mount holds them (EBUSY otherwise); one still bound lives on in its mounts.
     for e in fs::read_dir(bin).into_iter().flatten().flatten() {
-        if e.file_name() != name.as_str() {
+        if ![&INIT, &HOLD_AT].iter().any(|kept| kept.get().is_some_and(|k| *k == e.path())) {
             let _ = fs::remove_file(e.path());
         }
     }
-    let _ = INIT.set(path);
 }
 
+/// `from` as `bin/NAME-<sha256>`, written unless it is there. Read piece by piece: whole, kib's
+/// binary would take its size of the agent's memory, which the heap then keeps.
+fn kept_copy(bin: &Path, name: &str, from: &mut (impl std::io::Read + std::io::Seek)) -> std::io::Result<PathBuf> {
+    use sha2::Digest;
+    let mut sum = sha2::Sha256::new();
+    let mut piece = [0u8; 16 << 10];
+    loop {
+        match from.read(&mut piece)? {
+            0 => break,
+            n => sum.update(&piece[..n]),
+        }
+    }
+    let name = format!("{name}-{}", &util::hex(&sum.finalize())[..16]);
+    let path = bin.join(&name);
+    if !path.exists() {
+        let tmp = bin.join(format!(".{name}.{}", std::process::id()));
+        let made = fs::create_dir_all(bin).and_then(|_| from.rewind()).and_then(|_| std::io::copy(from, &mut fs::File::create(&tmp)?))
+            .and_then(|_| fs::set_permissions(&tmp, fs::Permissions::from_mode(0o755))).and_then(|_| fs::rename(&tmp, &path));
+        if let Err(e) = made {
+            let _ = fs::remove_file(&tmp);
+            return Err(e);
+        }
+    }
+    Ok(path)
+}
+
+/// The OCI bundle of one container of a pod in `dir`.
 fn bundle(dir: &Path, pod: &Value, c: &Value, octet: u8) -> Value {
     let name = s(&c["name"]);
     let cdir = dir.join("c").join(name);
@@ -3787,6 +3997,7 @@ fn bundle(dir: &Path, pod: &Value, c: &Value, octet: u8) -> Value {
     let mut resources = cgroup_resources(&c["resources"], false);
     asks::tune(&mut resources, pod, &c["resources"], dir, false);
     let kib = INIT.get().cloned().or_else(|| std::env::current_exe().ok()).unwrap_or_else(|| PathBuf::from("/proc/self/exe"));
+    let hold = HOLD_AT.get().cloned().unwrap_or_default();
     let bind = |dst: &str, src: &str, ro: bool| json!({"destination": dst, "type": "bind", "source": src, "options": ["rbind", if ro { "ro" } else { "rw" }]});
     let kernel = |dst: &str, kind: &str, opts: &[&str]| json!({"destination": dst, "type": kind, "source": kind, "options": opts});
     let shared = |f: &str| dir.join("kib").join(f).to_string_lossy().into_owned();
@@ -3807,6 +4018,7 @@ fn bundle(dir: &Path, pod: &Value, c: &Value, octet: u8) -> Value {
         json!({"destination": "/sys/fs/cgroup", "type": "cgroup", "source": "cgroup", "options": ["nosuid", "noexec", "nodev", "relatime", "ro"]}),
         bind("/.kib", &cdir.join("kib").to_string_lossy(), false),
         bind("/.kib/init", &kib.to_string_lossy(), true),
+        bind(crate::init::HOLD, &hold.to_string_lossy(), true),
         // A host-network pod sees the node's /etc/hosts, as kubelet leaves it.
         if pod["spec"]["hostNetwork"] == true { bind("/etc/hosts", "/etc/hosts", true) } else { bind("/etc/hosts", &shared("hosts"), false) },
         bind("/etc/hostname", &shared("hostname"), false),
@@ -3985,34 +4197,9 @@ fn host_devices(dir: &Path) -> Vec<Value> {
     out
 }
 
-/// Blocks until `pid` is gone, and reaps it when it is our child. Works for one that is not.
-fn wait_gone(pid: u32) {
-    wait_gone_within(pid, None);
-}
-
-/// `wait_gone` for at most `within`: whether it is gone.
+/// Waits for the end of `pid`, for at most `within`: whether it is gone. It need not be our child; one is reaped.
 pub fn wait_gone_within(pid: u32, within: Option<Duration>) -> bool {
-    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid as libc::pid_t, 0) } as i32;
-    if fd < 0 {
-        return true; // already gone
-    }
-    let deadline = within.map(|w| Instant::now() + w);
-    let mut p = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
-    let gone = loop {
-        let left = deadline.map_or(-1, |d| d.saturating_duration_since(Instant::now()).as_millis() as i32);
-        match unsafe { libc::poll(&mut p, 1, left) } {
-            0 => break false,
-            n if n < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) => {}
-            _ => break true,
-        }
-    };
-    unsafe {
-        if gone {
-            libc::waitpid(pid as libc::pid_t, std::ptr::null_mut(), libc::WNOHANG);
-        }
-        libc::close(fd);
-    }
-    gone
+    Followed::new(pid).gone(within)
 }
 
 /// Asks a container to stop: SIGTERM to its init, which passes its stop signal on, or that
@@ -4234,8 +4421,6 @@ enum Kind {
     Ephemeral,
 }
 
-/// Starts one container of the pod and waits for it; probes and hooks run meanwhile.
-/// Its state is kept at `idx` of the list of its kind (`sb.init`, `sb.main` or `sb.eph`).
 /// What a container gets from devices, when the node has device plugins or CDI runtime handlers:
 /// the edits of its plugins' Allocate answers (PreStartContainer first, for plugins asking for
 /// it), and those of the CDI devices named by these answers or, for a pod of a handler mapped to
@@ -4264,7 +4449,9 @@ fn container_devices(sb: &Sandbox, c: &Value, image: &Value, env: &serde_json::M
     Ok(edits)
 }
 
-fn run_container(rt: &Runtime, pod: &Value, sb: &Sandbox, c: &Value, kind: Kind, idx: usize, adopted_pid: Option<u32>) -> Option<Exit> {
+/// Starts one container of the pod, its postStart hook run, or takes back the one that runs.
+/// Its state is kept at `idx` of the list of its kind (`sb.init`, `sb.main` or `sb.eph`).
+fn start_container(rt: &Runtime, pod: &Value, sb: &Sandbox, c: &Value, kind: Kind, idx: usize, adopted_pid: Option<u32>) -> Option<Started> {
     let name = s(&c["name"]);
     let image = s(&c["image"]);
     let init = matches!(kind, Kind::Init | Kind::Ephemeral);
@@ -4368,7 +4555,11 @@ fn run_container(rt: &Runtime, pod: &Value, sb: &Sandbox, c: &Value, kind: Kind,
             };
             event(pod, Some((list_of(kind), name)), false, "Pulled", &said);
             let image_id = fs::read_to_string(lower.with_extension("digest")).ok().map(|d| format!("{image}@{}", d.trim())).unwrap_or_default();
-            rt.remove_container(&cdir, &id); // what an earlier run left
+            // What an earlier run left: nothing when there was none, whose config.json comes before
+            // anything is mounted or run.
+            if cdir.join("config.json").exists() {
+                rt.remove_container(&cdir, &id);
+            }
             let env = match rt.environment(pod, c, &ip) {
                 Ok(e) => e,
                 Err(e) => {
@@ -4536,8 +4727,9 @@ fn run_container(rt: &Runtime, pod: &Value, sb: &Sandbox, c: &Value, kind: Kind,
                 if let Some(from) = &restore {
                     crate::checkpoint::apply_diff(from, &cdir.join("upper"))?;
                     // CRIU mounts on the mount points it finds, not making them as the runtime's
-                    // run does: /.kib/init's, in the /.kib bind mount.
+                    // run does: /.kib/init's and /.kib/hold's, in the /.kib bind mount.
                     fs::write(cdir.join("kib/init"), "")?;
+                    fs::write(cdir.join("kib/hold"), "")?;
                     // A terminal's init held the FIFO of its sizes, which CRIU opens again by its path.
                     if c["tty"].as_bool() == Some(true) {
                         let fifo = std::ffi::CString::new(cdir.join("kib/resize").as_os_str().as_encoded_bytes()).map_err(std::io::Error::other)?;
@@ -4605,7 +4797,8 @@ fn run_container(rt: &Runtime, pod: &Value, sb: &Sandbox, c: &Value, kind: Kind,
                 false => Command::new(&rt.runtime),
                 true => {
                     let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("/proc/self/exe"));
-                    crate::pid1::held(&exe, &cdir, crate::sig::stop_signal(&spec), console.as_deref(), &rt.runtime)
+                    let hold = HOLD_AT.get().cloned().unwrap_or_default();
+                    crate::pid1::held(&exe, &cdir, crate::sig::stop_signal(&spec), &hold, console.as_deref(), &rt.runtime)
                 }
             };
             run.arg(format!("--log=file:{}", cdir.join("runtime.log").display()));
@@ -4705,29 +4898,53 @@ fn run_container(rt: &Runtime, pod: &Value, sb: &Sandbox, c: &Value, kind: Kind,
         killing(sb, pod, list_of(kind), name, &format!("Container {name} failed its postStart hook, will be restarted"));
         unsafe { libc::kill(pid as i32, libc::SIGKILL) };
     }
-    let over = AtomicBool::new(false);
-    std::thread::scope(|scope| {
-        // A container without probes has no thread looking after them.
-        let prober = (!init && has_probes(c)).then(|| {
-            let (over, ip) = (&over, &ip);
-            let sidecar = kind == Kind::Sidecar;
-            // The probes' initial delays count from the container's start, as kubelet's: one
-            // taken back over by a new kib is probed at once, not after its delay again.
-            let since = match adopted_pid {
-                Some(_) => Duration::from_secs((util::epoch(&util::now()) - util::epoch(&started_at)).max(0) as u64),
-                None => Duration::ZERO,
-            };
-            scope.spawn(move || probes(rt, sb, c, idx, sidecar, ip, pid, over, since))
-        });
-        wait_gone(pid);
-        over.store(true, SeqCst);
-        // The probes are told that it is over, not left to find out at their next look.
-        if let Some(p) = &prober {
-            p.thread().unpark();
-        }
-    });
-    lock(&sb.pids).remove(name);
-    Some(ended(rt, sb, c, &started_at, &util::now()))
+    // The probes' initial delays count from the container's start, as kubelet's: one taken back over
+    // by a new kib is probed at once, not after its delay again.
+    let since = match adopted_pid {
+        Some(_) => Duration::from_secs((util::epoch(&util::now()) - util::epoch(&started_at)).max(0) as u64),
+        None => Duration::ZERO,
+    };
+    let prober = (matches!(kind, Kind::Main | Kind::Sidecar) && has_probes(c)).then(|| Prober::new(sb, c, idx, kind == Kind::Sidecar, ip, since));
+    Some(Started { its: Followed::new(pid), at: started_at, prober })
+}
+
+/// A container that runs.
+struct Started {
+    its: Followed,
+    at: String,
+    prober: Option<Prober>,
+}
+
+impl Started {
+    /// Looks at its probes, if any and unless its pod stops: how long until the next look.
+    fn look(&mut self, rt: &Runtime, sb: &Sandbox) -> Option<Duration> {
+        let pid = self.its.pid;
+        self.prober.as_mut().filter(|_| !sb.stop.load(SeqCst)).map(|p| p.look(rt, sb, pid))
+    }
+
+    /// Follows it to its end.
+    fn follow(&mut self, rt: &Runtime, sb: &Sandbox) {
+        while !{
+            let next = self.look(rt, sb);
+            if next.is_none_or(|n| n >= Duration::from_secs(5)) {
+                crate::heap::rest();
+            }
+            self.its.gone(next)
+        } {}
+    }
+
+    /// What it ended with, once it is gone.
+    fn over(&self, rt: &Runtime, sb: &Sandbox, c: &Value) -> Exit {
+        lock(&sb.pids).remove(s(&c["name"]));
+        ended(rt, sb, c, &self.at, &util::now())
+    }
+}
+
+/// A container started and followed to its end, its probes looked at meanwhile.
+fn run_container(rt: &Runtime, pod: &Value, sb: &Sandbox, c: &Value, kind: Kind, idx: usize, adopted_pid: Option<u32>) -> Option<Exit> {
+    let mut it = start_container(rt, pod, sb, c, kind, idx, adopted_pid)?;
+    it.follow(rt, sb);
+    Some(it.over(rt, sb, c))
 }
 
 /// How a container that ended while kib was down did, for one `ended_unseen`: finished when its
@@ -4842,139 +5059,189 @@ impl Eager {
     }
 }
 
-/// The readiness, liveness and startup probes of a container, until it is over.
-#[allow(clippy::too_many_arguments)]
-fn probes(rt: &Runtime, sb: &Sandbox, c: &Value, idx: usize, sidecar: bool, ip: &str, pid: u32, over: &AtomicBool, since: Duration) {
-    let name = s(&c["name"]);
-    let startup = probe(&c["startupProbe"], c);
-    let readiness = probe(&c["readinessProbe"], c);
-    let liveness = probe(&c["livenessProbe"], c);
-    // Counted from the container's start: `since` ago, for one taken back over.
-    let begun = Instant::now().checked_sub(since).unwrap_or_else(Instant::now);
-    let held = lock(if sidecar { &sb.init } else { &sb.main }).get(idx).map(|st| (st.ready, st.started)).unwrap_or_default();
-    let mut started = startup.is_none() || (since > Duration::ZERO && held.1);
-    let (mut next_s, mut next_r, mut next_l) = (startup.as_ref().map_or(0, |p| p.delay), readiness.as_ref().map_or(0, |p| p.delay), liveness.as_ref().map_or(0, |p| p.delay));
-    let (mut fail_s, mut fail_r, mut ok_r, mut fail_l) = (0u64, 0u64, 0u64, 0u64);
-    // What the status already says, for one taken back over: a first success changes nothing.
-    let mut ready: Option<bool> = (since > Duration::ZERO).then_some(held.0);
-    let list = if sidecar { &sb.init } else { &sb.main };
-    let set = |f: &dyn Fn(&mut CState)| {
-        if let Some(st) = lock(list).get_mut(idx) {
-            f(st);
+/// The readiness, liveness and startup probes of a container: what they found so far.
+struct Prober {
+    name: String,
+    idx: usize,
+    sidecar: bool,
+    ip: String,
+    startup: Option<Probe>,
+    readiness: Option<Probe>,
+    liveness: Option<Probe>,
+    begun: Instant,
+    started: bool,
+    ready: Option<bool>,
+    /// When each is due, in seconds from `begun`.
+    next_s: u64,
+    next_r: u64,
+    next_l: u64,
+    fail_s: u64,
+    fail_r: u64,
+    ok_r: u64,
+    fail_l: u64,
+    killed: Option<Instant>,
+    quick_s: Eager,
+    quick_r: Eager,
+}
+
+impl Prober {
+    /// Of a container that has probes, started `since` ago when it is taken back over.
+    fn new(sb: &Sandbox, c: &Value, idx: usize, sidecar: bool, ip: String, since: Duration) -> Prober {
+        let (startup, readiness, liveness) = (probe(&c["startupProbe"], c), probe(&c["readinessProbe"], c), probe(&c["livenessProbe"], c));
+        let held = lock(if sidecar { &sb.init } else { &sb.main }).get(idx).map(|st| (st.ready, st.started)).unwrap_or_default();
+        let delay = |p: &Option<Probe>| p.as_ref().map_or(0, |p| p.delay);
+        Prober {
+            name: s(&c["name"]).to_string(),
+            idx,
+            sidecar,
+            ip,
+            // Counted from the container's start: `since` ago, for one taken back over.
+            begun: Instant::now().checked_sub(since).unwrap_or_else(Instant::now),
+            started: startup.is_none() || (since > Duration::ZERO && held.1),
+            // What the status already says, for one taken back over: a first success changes nothing.
+            ready: (since > Duration::ZERO).then_some(held.0),
+            next_s: delay(&startup),
+            next_r: delay(&readiness),
+            next_l: delay(&liveness),
+            fail_s: 0,
+            fail_r: 0,
+            ok_r: 0,
+            fail_l: 0,
+            killed: None,
+            quick_s: Eager::new(startup.as_ref(), since),
+            quick_r: Eager::new(readiness.as_ref(), since),
+            startup,
+            readiness,
+            liveness,
         }
-        let pod = lock(&sb.pod).clone();
-        report(rt, sb, &pod);
-    };
-    let clist = if sidecar { "initContainers" } else { "containers" };
-    let kill = |probe: &str| {
-        let pod = lock(&sb.pod).clone();
-        killing(sb, &pod, clist, name, &format!("Container {name} failed {probe} probe, will be restarted"));
-        ask_stop(sb, name, pid);
-    };
-    // kubelet's Unhealthy event, here once per run of failures (kubelet sends one per failure,
-    // which its recorder folds into a count; kib's events are not folded).
-    let unhealthy = |probe: &str| {
-        let pod = lock(&sb.pod).clone();
-        event(&pod, Some((clist, name)), true, "Unhealthy", &format!("{probe} probe failed"));
-    };
-    let mut killed: Option<Instant> = None;
-    let (mut quick_s, mut quick_r) = (Eager::new(startup.as_ref(), since), Eager::new(readiness.as_ref(), since));
-    while !over.load(SeqCst) && !sb.stop.load(SeqCst) {
-        let now = begun.elapsed();
+    }
+
+    /// Looks at what is due, `pid` being the container's: how long until the next look.
+    fn look(&mut self, rt: &Runtime, sb: &Sandbox, pid: u32) -> Duration {
+        let name = self.name.as_str();
+        let list = if self.sidecar { &sb.init } else { &sb.main };
+        let set = |f: &dyn Fn(&mut CState)| {
+            if let Some(st) = lock(list).get_mut(self.idx) {
+                f(st);
+            }
+            let pod = lock(&sb.pod).clone();
+            report(rt, sb, &pod);
+        };
+        let clist = if self.sidecar { "initContainers" } else { "containers" };
+        let kill = |probe: &str| {
+            let pod = lock(&sb.pod).clone();
+            killing(sb, &pod, clist, name, &format!("Container {name} failed {probe} probe, will be restarted"));
+            ask_stop(sb, name, pid);
+        };
+        // kubelet's Unhealthy event, here once per run of failures (kubelet sends one per failure,
+        // which its recorder folds into a count; kib's events are not folded).
+        let unhealthy = |probe: &str| {
+            let pod = lock(&sb.pod).clone();
+            event(&pod, Some((clist, name)), true, "Unhealthy", &format!("{probe} probe failed"));
+        };
+        let now = self.begun.elapsed();
         let t = now.as_secs();
-        if let Some(when) = killed {
+        if let Some(when) = self.killed {
             if when.elapsed() > Duration::from_secs(sb.grace.load(SeqCst) as u64) {
                 unsafe { libc::kill(pid as i32, libc::SIGKILL) };
             }
-        } else if !started {
-            if let Some(p) = &startup {
-                let regular = t >= next_s;
-                if regular || quick_s.due(now) {
-                    let ok = check(rt, sb, name, ip, &p.check, p.timeout);
+        } else if !self.started {
+            if let Some(p) = &self.startup {
+                let regular = t >= self.next_s;
+                if regular || self.quick_s.due(now) {
+                    let ok = check(rt, sb, name, &self.ip, &p.check, p.timeout);
                     if !ok {
-                        quick_s.missed(begun.elapsed());
+                        self.quick_s.missed(self.begun.elapsed());
                     }
                     if regular {
-                        next_s = t + p.period;
+                        self.next_s = t + p.period;
                     }
                     if regular || ok {
                         probed(sb, name, "Startup", ok);
                     }
                     if ok {
-                        started = true;
+                        self.started = true;
                         set(&|st| st.started = true);
-                        if readiness.is_none() {
+                        if self.readiness.is_none() {
                             set(&|st| st.ready = true);
                         }
                     } else if regular {
-                        fail_s += 1;
-                        if fail_s == 1 {
+                        self.fail_s += 1;
+                        if self.fail_s == 1 {
                             unhealthy("Startup");
                         }
-                        if fail_s >= p.failures && !asks::spare(sb, name, "Startup", fail_s, p.failures) {
-                            warn!("pod {}: {name}: startup probe failed {fail_s} times, killing it", sb.key);
-                            killed = Some(Instant::now());
+                        if self.fail_s >= p.failures && !asks::spare(sb, name, "Startup", self.fail_s, p.failures) {
+                            warn!("pod {}: {name}: startup probe failed {} times, killing it", sb.key, self.fail_s);
+                            self.killed = Some(Instant::now());
                             kill("startup");
                         }
                     }
                 }
             }
         } else {
-            if let Some(p) = &readiness {
-                let regular = t >= next_r;
-                if regular || quick_r.due(now) {
-                    let ok = check(rt, sb, name, ip, &p.check, p.timeout);
+            if let Some(p) = &self.readiness {
+                let regular = t >= self.next_r;
+                if regular || self.quick_r.due(now) {
+                    let ok = check(rt, sb, name, &self.ip, &p.check, p.timeout);
                     if ok {
-                        quick_r.next = None; // ready once: the regular looks from now on
+                        self.quick_r.next = None; // ready once: the regular looks from now on
                     } else {
-                        quick_r.missed(begun.elapsed());
+                        self.quick_r.missed(self.begun.elapsed());
                     }
                     if regular || ok {
-                        next_r = t + p.period;
+                        self.next_r = t + p.period;
                         probed(sb, name, "Readiness", ok);
                     }
                     if ok {
-                        ok_r += 1;
-                        fail_r = 0;
+                        self.ok_r += 1;
+                        self.fail_r = 0;
                     } else if regular {
-                        fail_r += 1;
-                        ok_r = 0;
-                        if fail_r == 1 {
+                        self.fail_r += 1;
+                        self.ok_r = 0;
+                        if self.fail_r == 1 {
                             unhealthy("Readiness");
                         }
                     }
-                    let turned = if ok { (ok_r >= p.successes).then_some(true) } else { (fail_r >= p.failures || ready.is_none()).then_some(false) };
-                    if let Some(r) = turned.filter(|r| ready != Some(*r)) {
+                    let turned = if ok { (self.ok_r >= p.successes).then_some(true) } else { (self.fail_r >= p.failures || self.ready.is_none()).then_some(false) };
+                    if let Some(r) = turned.filter(|r| self.ready != Some(*r)) {
                         info!("pod {}: {name}: {}", sb.key, if r { "ready" } else { "not ready" });
-                        ready = Some(r);
+                        self.ready = Some(r);
                         set(&|st| st.ready = r);
                     }
                 }
             }
-            if let Some(p) = &liveness {
-                if t >= next_l {
-                    next_l = t + p.period;
-                    let ok = check(rt, sb, name, ip, &p.check, p.timeout);
+            if let Some(p) = &self.liveness {
+                if t >= self.next_l {
+                    self.next_l = t + p.period;
+                    let ok = check(rt, sb, name, &self.ip, &p.check, p.timeout);
                     probed(sb, name, "Liveness", ok);
                     if ok {
-                        fail_l = 0;
+                        self.fail_l = 0;
                     } else {
-                        fail_l += 1;
-                        if fail_l == 1 {
+                        self.fail_l += 1;
+                        if self.fail_l == 1 {
                             unhealthy("Liveness");
                         }
-                        if fail_l >= p.failures && !asks::spare(sb, name, "Liveness", fail_l, p.failures) {
-                            warn!("pod {}: {name}: liveness probe failed {fail_l} times, killing it", sb.key);
-                            killed = Some(Instant::now());
+                        if self.fail_l >= p.failures && !asks::spare(sb, name, "Liveness", self.fail_l, p.failures) {
+                            warn!("pod {}: {name}: liveness probe failed {} times, killing it", sb.key, self.fail_l);
+                            self.killed = Some(Instant::now());
                             kill("liveness");
                         }
                     }
                 }
             }
         }
-        // Until the next look, or the container's end (run_container wakes us).
-        let quick = if started { &quick_r } else { &quick_s }.wait(begun.elapsed()).filter(|_| killed.is_none());
-        std::thread::park_timeout(quick.unwrap_or(Duration::MAX).min(Duration::from_millis(100)));
+        // Until the next look, or the container's end.
+        let now = self.begun.elapsed();
+        let until = |at: u64| Duration::from_secs(at).saturating_sub(now);
+        let next = match self.killed {
+            // The grace period may be shortened meanwhile.
+            Some(when) => Duration::from_secs(sb.grace.load(SeqCst) as u64).saturating_sub(when.elapsed()).clamp(Duration::from_millis(10), Duration::from_millis(500)),
+            None if !self.started => until(self.next_s),
+            None => [self.readiness.as_ref().map(|_| self.next_r), self.liveness.as_ref().map(|_| self.next_l)].into_iter().flatten().map(until).min().unwrap_or(Duration::from_secs(3600)),
+        };
+        let quick = if self.started { &self.quick_r } else { &self.quick_s }.wait(now).filter(|_| self.killed.is_none());
+        quick.map_or(next, |q| q.min(next))
     }
 }
 
@@ -4985,9 +5252,25 @@ fn quick_volumes(pod: &Value) -> bool {
         .all(|v| ["emptyDir", "configMap", "secret", "projected", "downwardAPI"].iter().any(|k| v[*k].is_object()))
 }
 
+/// Where a pod's life is taken up.
+enum From {
+    Start,
+    /// Its containers found by a new kib, running or ended meanwhile.
+    Found,
+    /// Its one container, started at this time and then left to itself, is gone.
+    Ended(String),
+}
+
 /// One pod's life: its sandbox, its init containers in order, then its containers side by side.
-fn run_pod(rt_arc: &Arc<Runtime>, pod: &Value, sb_arc: &Arc<Sandbox>, adopted: bool) {
+/// A pod of one container is left at rest while that runs: it is given back, for the pod's life to
+/// go on once it ended (`From::Ended`).
+fn run_pod(rt_arc: &Arc<Runtime>, pod: &Value, sb_arc: &Arc<Sandbox>, from: From) -> Option<Started> {
     let (rt, sb): (&Runtime, &Sandbox) = (rt_arc, sb_arc);
+    let adopted = matches!(from, From::Found);
+    let rested = match from {
+        From::Ended(at) => Some(at),
+        _ => None,
+    };
     let mut sidecars: Vec<std::thread::JoinHandle<()>> = Vec::new();
     let mut follow = |i: usize, c: &Value, back: Option<u32>| {
         let (rt, sb, c) = (rt_arc.clone(), sb_arc.clone(), c.clone());
@@ -4998,7 +5281,7 @@ fn run_pod(rt_arc: &Arc<Runtime>, pod: &Value, sb_arc: &Arc<Sandbox>, adopted: b
     let dir = &sb.dir;
     let policy = policy_of(pod);
     let host = hostname(pod);
-    if !adopted {
+    if !adopted && rested.is_none() {
         // Volumes made while the network plugins work (a Calico ADD is some 200 ms).
         let mut early: Option<Result<(), String>> = None;
         report(rt, sb, pod);
@@ -5041,10 +5324,7 @@ fn run_pod(rt_arc: &Arc<Runtime>, pod: &Value, sb_arc: &Arc<Sandbox>, adopted: b
             let net = || -> Result<(), String> {
                 if pod["spec"]["hostNetwork"] != true {
                     match &rt.cni {
-                        None => {
-                            network(sb.octet, &sb.ip(), &rt.net.gateway())?;
-                            set_mtu_of(sb.octet, rt.net.mtu);
-                        }
+                        None => network(sb.octet, &sb.ip(), &rt.net.gateway(), rt.net.mtu)?,
                         Some(cni) => {
                             // The cluster's network plugins make it, in a namespace kib names.
                             let ns = format!("kib{}", sb.octet);
@@ -5077,7 +5357,7 @@ fn run_pod(rt_arc: &Arc<Runtime>, pod: &Value, sb_arc: &Arc<Sandbox>, adopted: b
             if rt.cni.is_some() && quick_volumes(pod) {
                 std::thread::scope(|scope| {
                     let current = lock(&sb.pod).clone();
-                    let volumes = scope.spawn(move || rt.volumes(&current, dir, true, &|| sb.stop.load(SeqCst)));
+                    let volumes = scope.spawn(move || rt.volumes(&current, dir, None, &|| sb.stop.load(SeqCst)));
                     let made = net();
                     early = volumes.join().ok();
                     made
@@ -5108,7 +5388,7 @@ fn run_pod(rt_arc: &Arc<Runtime>, pod: &Value, sb_arc: &Arc<Sandbox>, adopted: b
                 *n
             };
             nap(sb, (5u64 << (n - 1).min(6)).min(300));
-            return;
+            return None;
         }
         lock(&rt.sandbox_failures).remove(&sb.uid);
         info!("pod {}: sandbox ready, address {}", sb.key, sb.ip());
@@ -5117,7 +5397,7 @@ fn run_pod(rt_arc: &Arc<Runtime>, pod: &Value, sb_arc: &Arc<Sandbox>, adopted: b
             // A copy: the volumes may wait on the API (tokens, certificates) and the pod's lock
             // must not be held meanwhile, for reconcile takes it under the boxes lock.
             let current = lock(&sb.pod).clone();
-            match early.take().unwrap_or_else(|| rt.volumes(&current, dir, true, &|| sb.stop.load(SeqCst))) {
+            match early.take().unwrap_or_else(|| rt.volumes(&current, dir, None, &|| sb.stop.load(SeqCst))) {
                 Ok(()) => break,
                 Err(e) => {
                     debug!("pod {}: volumes not ready: {e}", sb.key);
@@ -5128,7 +5408,7 @@ fn run_pod(rt_arc: &Arc<Runtime>, pod: &Value, sb_arc: &Arc<Sandbox>, adopted: b
                     nap(sb, 2);
                     if sb.stop.load(SeqCst) {
                         rt.teardown(dir, &sb.uid, Some(sb.octet));
-                        return;
+                        return None;
                     }
                 }
             }
@@ -5147,7 +5427,7 @@ fn run_pod(rt_arc: &Arc<Runtime>, pod: &Value, sb_arc: &Arc<Sandbox>, adopted: b
                 }
                 if sb.stop.load(SeqCst) {
                     rt.teardown(dir, &sb.uid, Some(sb.octet));
-                    return;
+                    return None;
                 }
                 continue;
             }
@@ -5162,7 +5442,7 @@ fn run_pod(rt_arc: &Arc<Runtime>, pod: &Value, sb_arc: &Arc<Sandbox>, adopted: b
                 // One that runs is waited for, even in a pod that is stopping already.
                 if sb.stop.load(SeqCst) && running.is_none() {
                     rt.teardown(dir, &sb.uid, Some(sb.octet));
-                    return;
+                    return None;
                 }
                 if running.is_none() && unseen.is_none() {
                     lock(&sb.init)[i].state = json!({"running": {"startedAt": util::now()}});
@@ -5177,7 +5457,7 @@ fn run_pod(rt_arc: &Arc<Runtime>, pod: &Value, sb_arc: &Arc<Sandbox>, adopted: b
                     Some(Exit { state, .. }) => {
                         if sb.stop.load(SeqCst) {
                             rt.teardown(dir, &sb.uid, Some(sb.octet));
-                            return;
+                            return None;
                         }
                         let back_off = back_off_of(&sb.init, i, &state);
                         {
@@ -5192,7 +5472,7 @@ fn run_pod(rt_arc: &Arc<Runtime>, pod: &Value, sb_arc: &Arc<Sandbox>, adopted: b
                             }
                             report(rt, sb, pod);
                             rt.teardown(dir, &sb.uid, Some(sb.octet));
-                            return;
+                            return None;
                         }
                         lock(&sb.init)[i].restarts += 1;
                         crate::telemetry::count("container_restarts");
@@ -5221,95 +5501,126 @@ fn run_pod(rt_arc: &Arc<Runtime>, pod: &Value, sb_arc: &Arc<Sandbox>, adopted: b
             follow(i, c, back.get(s(&c["name"])).copied());
         }
     }
-    // What the annotations asked before kib came back, or what the pod was made with (recorded).
-    asks::handle(rt, sb);
-    *lock(&sb.phase) = "Running".into();
-    for st in lock(&sb.main).iter_mut() {
-        if st.state["running"].is_null() && st.state["terminated"].is_null() {
-            st.state = json!({"waiting": {"reason": "ContainerCreating"}});
+    if rested.is_none() {
+        // What the annotations asked before kib came back, or what the pod was made with (recorded).
+        asks::handle(rt, sb);
+        *lock(&sb.phase) = "Running".into();
+        for st in lock(&sb.main).iter_mut() {
+            if st.state["running"].is_null() && st.state["terminated"].is_null() {
+                st.state = json!({"waiting": {"reason": "ContainerCreating"}});
+            }
         }
+        report(rt, sb, pod);
     }
-    report(rt, sb, pod);
     // The containers, each with its own life and restarts.
     let containers: Vec<Value> = pod["spec"]["containers"].as_array().cloned().unwrap_or_default();
     let ran = &AtomicBool::new(false);
-    std::thread::scope(|scope| {
-        let watch = scope.spawn(move || deadline(sb));
-        let mut running = Vec::new();
-        for (i, c) in containers.iter().enumerate() {
-            let adopted_pid = back.get(s(&c["name"])).copied();
-            running.push(scope.spawn(move || {
-                let mut adopted_pid = adopted_pid;
-                // On adoption, a container that is not running any more had already ended: before
-                // kib stopped (its state says so), or since (its exit is still to be handled).
-                let mut unseen = None;
-                if adopted && adopted_pid.is_none() {
-                    let st = lock(&sb.main)[i].clone();
-                    if st.state["terminated"]["exitCode"].as_i64().is_some_and(|code| !restarts_after(c, policy, code)) {
-                        return;
-                    }
-                    if ended_unseen(&st, &sb.dir.join("c").join(s(&c["name"]))) {
-                        unseen = Some(ended_before(rt, sb, c, &st));
-                    }
-                }
-                loop {
-                    // One that runs is waited for, even in a pod that is stopping already.
-                    if sb.stop.load(SeqCst) && adopted_pid.is_none() {
-                        return;
-                    }
-                    // The pod as it is now: its annotations and labels feed the environment and subPathExpr.
-                    let current = lock(&sb.pod).clone();
-                    // The container as the pod has it now (a resize changes its resources).
-                    let now_c = current["spec"]["containers"].get(i).filter(|x| x["name"] == c["name"]).cloned().unwrap_or_else(|| c.clone());
-                    let exit = unseen.take().or_else(|| {
-                        ran.store(true, SeqCst);
-                        run_container(rt, &current, sb, &now_c, Kind::Main, i, adopted_pid.take())
-                    });
-                    if sb.stop.load(SeqCst) {
-                        return;
-                    }
-                    let Some(Exit { code, state }) = exit else {
-                        report(rt, sb, pod);
-                        nap(sb, 5);
-                        continue;
-                    };
-                    let for_resize = std::mem::take(&mut lock(&sb.main)[i].resize_restart);
-                    let restart = for_resize || restarts_after(&now_c, policy, code);
-                    let back_off = if restart { back_off_of(&sb.main, i, &state) } else { 0 };
-                    let restarts = {
-                        let mut l = lock(&sb.main);
-                        l[i].ready = false;
-                        l[i].started = false;
-                        l[i].state = state.clone();
-                        if restart {
-                            l[i].last = state;
-                        }
-                        l[i].restarts
-                    };
-                    if !restart {
-                        settle(rt, sb, pod);
-                        return;
-                    }
-                    lock(&sb.main)[i].restarts += 1;
-                    crate::telemetry::count("container_restarts");
-                    crate::telemetry::error("CrashLoopBackOff");
-                    info!("pod {}: {}: restarting in {back_off}s (restart {})", sb.key, s(&c["name"]), restarts + 1);
-                    event(pod, Some(("containers", s(&c["name"]))), true, "BackOff", "Back-off restarting failed container");
-                    lock(&sb.main)[i].state = json!({"waiting": {"reason": "CrashLoopBackOff",
-                        "message": format!("back-off {back_off}s restarting failed container={} pod={}", s(&c["name"]), s(&pod["metadata"]["name"]))}});
-                    report(rt, sb, pod);
-                    nap(sb, back_off);
-                }
-            }));
+    if rested.is_none() {
+        let mut watch = lock(&sb.deadline);
+        if let Watch::NotYet = *watch {
+            *watch = Watch::Unneeded;
         }
-        // The containers over, the deadline's watch is told, not left to find out at its next look.
+        drop(watch);
+        watch_deadline(sb_arc);
+    }
+    let alone = containers.len() == 1 && sidecars.is_empty();
+    let life = |i: usize, c: &Value| -> Option<Started> {
+        let mut adopted_pid = back.get(s(&c["name"])).copied();
+        // On adoption, a container that is not running any more had already ended: before
+        // kib stopped (its state says so), or since (its exit is still to be handled).
+        let mut unseen = rested.as_ref().map(|at| {
+            lock(&sb.pids).remove(s(&c["name"]));
+            ended(rt, sb, c, at, &util::now())
+        });
+        if adopted && adopted_pid.is_none() {
+            let st = lock(&sb.main)[i].clone();
+            if st.state["terminated"]["exitCode"].as_i64().is_some_and(|code| !restarts_after(c, policy, code)) {
+                return None;
+            }
+            if ended_unseen(&st, &sb.dir.join("c").join(s(&c["name"]))) {
+                unseen = Some(ended_before(rt, sb, c, &st));
+            }
+        }
+        loop {
+            // One that runs is waited for, even in a pod that is stopping already.
+            if sb.stop.load(SeqCst) && adopted_pid.is_none() {
+                return None;
+            }
+            // The pod as it is now: its annotations and labels feed the environment and subPathExpr.
+            let current = lock(&sb.pod).clone();
+            // The container as the pod has it now (a resize changes its resources).
+            let now_c = current["spec"]["containers"].get(i).filter(|x| x["name"] == c["name"]).cloned().unwrap_or_else(|| c.clone());
+            let exit = match unseen.take() {
+                None if alone => {
+                    ran.store(true, SeqCst);
+                    match start_container(rt, &current, sb, &now_c, Kind::Main, i, adopted_pid.take()) {
+                        None => None,
+                        started => return started,
+                    }
+                }
+                None => {
+                    ran.store(true, SeqCst);
+                    run_container(rt, &current, sb, &now_c, Kind::Main, i, adopted_pid.take())
+                }
+                seen => seen,
+            };
+            if sb.stop.load(SeqCst) {
+                return None;
+            }
+            let Some(Exit { code, state }) = exit else {
+                report(rt, sb, pod);
+                nap(sb, 5);
+                continue;
+            };
+            let for_resize = std::mem::take(&mut lock(&sb.main)[i].resize_restart);
+            let restart = for_resize || restarts_after(&now_c, policy, code);
+            let back_off = if restart { back_off_of(&sb.main, i, &state) } else { 0 };
+            let restarts = {
+                let mut l = lock(&sb.main);
+                l[i].ready = false;
+                l[i].started = false;
+                l[i].state = state.clone();
+                if restart {
+                    l[i].last = state;
+                }
+                l[i].restarts
+            };
+            if !restart {
+                settle(rt, sb, pod);
+                return None;
+            }
+            lock(&sb.main)[i].restarts += 1;
+            crate::telemetry::count("container_restarts");
+            crate::telemetry::error("CrashLoopBackOff");
+            info!("pod {}: {}: restarting in {back_off}s (restart {})", sb.key, s(&c["name"]), restarts + 1);
+            event(pod, Some(("containers", s(&c["name"]))), true, "BackOff", "Back-off restarting failed container");
+            lock(&sb.main)[i].state = json!({"waiting": {"reason": "CrashLoopBackOff",
+                "message": format!("back-off {back_off}s restarting failed container={} pod={}", s(&c["name"]), s(&pod["metadata"]["name"]))}});
+            report(rt, sb, pod);
+            nap(sb, back_off);
+        }
+    };
+    let started = std::thread::scope(|scope| {
+        // Each a thread of its own but the last, followed by this one: most pods have one container.
+        let life = &life;
+        let running: Vec<_> = containers.iter().enumerate().rev().skip(1).map(|(i, c)| scope.spawn(move || life(i, c))).collect();
+        let started = containers.last().and_then(|c| life(containers.len() - 1, c));
         for container in running {
             if let Err(panic) = container.join() {
                 std::panic::resume_unwind(panic);
             }
         }
-        watch.thread().unpark();
+        started
     });
+    if started.is_some() {
+        return started;
+    }
+    // The containers over, the deadline's watch is told, not left to find out at its next look.
+    let watch = std::mem::replace(&mut *lock(&sb.deadline), Watch::Over);
+    if let Watch::By(watch) = watch {
+        watch.thread().unpark();
+        let _ = watch.join();
+    }
     let failed = lock(&sb.failure).is_some();
     if failed {
         // Failed by the node: the containers stopped, as terminated.
@@ -5365,6 +5676,24 @@ fn run_pod(rt_arc: &Arc<Runtime>, pod: &Value, sb_arc: &Arc<Sandbox>, adopted: b
             let _ = fs::remove_dir_all(entry.path().join("upper"));
         }
     }
+    None
+}
+
+/// The pod's deadline followed by a thread of its own, once its containers run and if it has
+/// one: started here, or told that the deadline changed.
+fn watch_deadline(sb: &Arc<Sandbox>) {
+    let mut watch = lock(&sb.deadline);
+    match &*watch {
+        Watch::Unneeded if !lock(&sb.pod)["spec"]["activeDeadlineSeconds"].is_null() => {
+            let its = sb.clone();
+            match std::thread::Builder::new().stack_size(256 << 10).spawn(move || deadline(&its)) {
+                Ok(t) => *watch = Watch::By(t),
+                Err(e) => error!("pod {}: its deadline is not watched: {e}", sb.key),
+            }
+        }
+        Watch::By(t) => t.thread().unpark(),
+        _ => {}
+    }
 }
 
 /// activeDeadlineSeconds, as the pod has it now (it may be shortened): past it, the pod
@@ -5376,8 +5705,13 @@ fn deadline(sb: &Sandbox) {
         }
         let limit = lock(&sb.pod)["spec"]["activeDeadlineSeconds"].as_i64();
         let start = util::epoch(&lock(&sb.started_at));
+        let mut next = Duration::from_millis(250);
         if let Some(limit) = limit.filter(|_| start > 0) {
-            if util::unix() - start >= limit {
+            let left = limit - (util::unix() - start);
+            // Its last second is looked at closely, the clock being read in whole ones. And that
+            // clock may be set, or the machine sleep: it is looked at every ten seconds at least.
+            next = next.max(Duration::from_secs((left - 1).clamp(0, 10) as u64));
+            if left <= 0 {
                 *lock(&sb.failure) = Some(("DeadlineExceeded".into(), "Pod was active on the node longer than the specified deadline".into()));
                 sb.stop.store(true, SeqCst);
                 let until = Instant::now() + Duration::from_secs(sb.grace.load(SeqCst) as u64);
@@ -5396,8 +5730,8 @@ fn deadline(sb: &Sandbox) {
                 return;
             }
         }
-        // Until the next look, or the containers' end (run_pod wakes us).
-        std::thread::park_timeout(Duration::from_millis(250));
+        // Until the next look, another deadline, or the containers' end (both wake us).
+        std::thread::park_timeout(next);
     }
 }
 
@@ -5624,6 +5958,22 @@ pub fn routes(api: Api, me: String) {
 
 #[cfg(test)]
 mod tests {
+    /// The copy bound into containers is whole, runs, and is written once.
+    #[test]
+    fn the_binary_is_copied_whole_once() {
+        let d = std::env::temp_dir().join(format!("kib-copy-{}", util::hex(&util::random(4))));
+        let bytes: Vec<u8> = (0..100_000u32).flat_map(|i| i.to_le_bytes()).collect();
+        let copy = || kept_copy(&d, "init", &mut std::io::Cursor::new(&bytes)).unwrap();
+        let path = copy();
+        assert_eq!(path, d.join(format!("init-{}", &crate::client::fingerprint(&bytes)[..16])));
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o755);
+        let made = fs::metadata(&path).unwrap().modified().unwrap();
+        assert_eq!((copy(), fs::metadata(&path).unwrap().modified().unwrap()), (path, made));
+        assert_eq!(fs::read_dir(&d).unwrap().count(), 1);
+        fs::remove_dir_all(&d).unwrap();
+    }
+
     #[test]
     fn static_status_kept() {
         let d = std::env::temp_dir().join(format!("kib-keep-{}", std::process::id()));
@@ -5719,6 +6069,8 @@ mod tests {
         std::fs::write(root.join(format!("kib-{uid}")).join("cgroup.procs"), "").unwrap();
         std::fs::create_dir_all(root.join("kib-node.service")).unwrap();
         std::fs::create_dir_all(root.join("kib-e34190c22c1e6c9eca795ed865ec9519-web")).unwrap();
+        // A kib in that pod: its own pods' cgroups are not this node's.
+        std::fs::create_dir_all(root.join("kib-e34190c22c1e6c9eca795ed865ec9519-web/kib-11111111-3c1f-4a43-9b8e-1d2f3a4b5c6d-inner")).unwrap();
         let mut found = super::pod_cgroups(&root);
         found.sort();
         assert_eq!(found, vec![(uid.to_string(), format!("kib-{uid}")), (uid.to_string(), id.clone()),
@@ -6330,7 +6682,37 @@ mod tests {
         atomic_write(&dir, &[("a".into(), b"3".to_vec(), 0o644)], None).unwrap();
         assert_eq!(fs::read(dir.join("a")).unwrap(), b"3");
         assert!(fs::symlink_metadata(dir.join("sub")).is_err());
+        // The same again: left alone. Anything of it changed (content, mode, a file more): written anew.
+        let big = vec![7u8; 10_000];
+        let files = [("a".to_string(), b"3".to_vec(), 0o644), ("big".to_string(), big.clone(), 0o644)];
+        atomic_write(&dir, &files, None).unwrap();
+        let at = || fs::read_link(dir.join("..data")).unwrap();
+        let before = at();
+        atomic_write(&dir, &files, None).unwrap();
+        assert_eq!(at(), before);
+        let mut other = big.clone();
+        other[9_999] = 8;
+        let changes: [&dyn Fn(); 4] = [&|| fs::write(dir.join("..data/big"), &other).unwrap(), &|| fs::write(dir.join("..data/a"), b"33").unwrap(),
+            &|| fs::set_permissions(dir.join("..data/a"), fs::Permissions::from_mode(0o600)).unwrap(), &|| fs::write(dir.join("..data/more"), b"").unwrap()];
+        for change in changes {
+            let before = at();
+            change();
+            atomic_write(&dir, &files, None).unwrap();
+            assert_ne!(at(), before);
+            assert_eq!((fs::read(dir.join("a")).unwrap(), fs::read(dir.join("big")).unwrap()), (b"3".to_vec(), big.clone()));
+        }
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_child_that_ended_is_seen_and_left_to_its_waiter() {
+        let mut child = Command::new("true").spawn().unwrap();
+        let end = Instant::now() + Duration::from_secs(10);
+        while !a_child_ended() {
+            assert!(Instant::now() < end);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(child.wait().unwrap().success());
     }
 
     #[test]
@@ -6500,7 +6882,7 @@ mod tests {
 
     fn test_runtime_in(dir: PathBuf, api: Api) -> Arc<Runtime> {
         Arc::new(Runtime { dir, runtime: "false".into(), net: Net::new("10.90.3.0/24", "10.90.0.0/16").unwrap(), host_ip: "192.0.2.1".into(),
-            up: Arc::new(Updates::new()), api, boxes: Mutex::new(HashMap::new()), pods: Mutex::new(HashMap::new()), adopted: AtomicBool::new(false), finished: Default::default(), sandbox_failures: Mutex::new(HashMap::new()), pull_failures: Mutex::new(HashMap::new()), pull: Mutex::new(HashMap::new()), pull_gate: PullGate::default(), hostports: Mutex::new(String::from("-")), idle: Mutex::new(Vec::new()), cni: None })
+            up: Arc::new(Updates::new()), api, boxes: Mutex::new(HashMap::new()), pods: Mutex::new(HashMap::new()), adopted: AtomicBool::new(false), finished: Default::default(), sandbox_failures: Mutex::new(HashMap::new()), pull_failures: Mutex::new(HashMap::new()), pull: Mutex::new(HashMap::new()), pull_gate: PullGate::default(), hostports: Mutex::new(String::from("-")), cni: None })
     }
 
     #[test]
@@ -6539,8 +6921,7 @@ mod tests {
         }
         assert_eq!(opened.load(SeqCst), 3);
         // One kept for long is not trusted (where the clock goes back that far).
-        if let Some(long_ago) = Instant::now().checked_sub(Duration::from_secs(60)) {
-            lock(&rt.idle)[0].1 = long_ago;
+        if crate::client::long_unused(&rt.api) {
             assert!(rt.get("/api/v1/thing/8").is_some());
             assert_eq!(opened.load(SeqCst), 4);
         }
@@ -6586,9 +6967,11 @@ mod tests {
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = l.local_addr().unwrap().port();
         let code = Arc::new(AtomicU16::new(503));
-        let now = code.clone();
+        let reads = Arc::new(AtomicU16::new(0));
+        let (now, count) = (code.clone(), reads.clone());
         std::thread::spawn(move || {
             for mut c in l.incoming().flatten() {
+                count.fetch_add(1, SeqCst);
                 let mut rd = BufReader::new(c.try_clone().unwrap());
                 let (mut first, mut h) = (String::new(), String::new());
                 let _ = rd.read_line(&mut first);
@@ -6611,25 +6994,42 @@ mod tests {
         let has = |v: &str| d.join("vol").join(v).join("k").exists();
         for bad in [500, 503, 403] {
             code.store(bad, SeqCst);
-            let e = rt.volumes(&pod, &d, true, &|| false).unwrap_err();
+            let e = rt.volumes(&pod, &d, None, &|| false).unwrap_err();
             assert!(e.contains(&bad.to_string()), "{e}");
             assert!(rt.environment(&pod, &c, "10.0.0.1").is_err());
         }
         // Absent for sure: empty volumes, and no variable.
         code.store(404, SeqCst);
-        rt.volumes(&pod, &d, true, &|| false).unwrap();
+        rt.volumes(&pod, &d, None, &|| false).unwrap();
         assert_eq!([has("a"), has("b"), has("c")], [false, false, true]);
         assert!(!rt.environment(&pod, &c, "10.0.0.1").unwrap().iter().any(|(k, _)| k == "K" || k == "k"));
         // There since; then not to be read again: it stays, and the volumes after it are refreshed.
         code.store(200, SeqCst);
-        rt.volumes(&pod, &d, false, &|| false).unwrap();
+        rt.volumes(&pod, &d, Some(&Default::default()), &|| false).unwrap();
         assert_eq!([has("a"), has("b"), has("c")], [true, true, true]);
         assert!(rt.environment(&pod, &c, "10.0.0.1").unwrap().iter().any(|(k, _)| k == "K"));
         code.store(503, SeqCst);
         fs::remove_dir_all(d.join("vol/c")).unwrap();
         fs::create_dir_all(d.join("vol/c")).unwrap();
-        rt.volumes(&pod, &d, false, &|| false).unwrap();
+        rt.volumes(&pod, &d, Some(&Default::default()), &|| false).unwrap();
         assert_eq!([has("a"), has("b"), has("c")], [true, true, true]);
+        // A round reads `cm` and `other` once each, for however many volumes and pods; the next one, again.
+        for status in [200, 503] {
+            code.store(status, SeqCst);
+            for _ in 0..2 {
+                let (round, before) = (Round::default(), reads.load(SeqCst));
+                for _ in 0..3 {
+                    rt.volumes(&pod, &d, Some(&round), &|| false).unwrap();
+                }
+                assert_eq!(reads.load(SeqCst) - before, 2);
+                // One that lasts does not go by what it read long before.
+                if status == 200 {
+                    std::thread::sleep(Duration::from_millis(1050));
+                    rt.volumes(&pod, &d, Some(&round), &|| false).unwrap();
+                    assert_eq!(reads.load(SeqCst) - before, 4);
+                }
+            }
+        }
         let _ = fs::remove_dir_all(&d);
     }
 
@@ -6652,6 +7052,53 @@ mod tests {
         assert_eq!(lock(&sb.pod)["metadata"]["labels"]["a"], "2");
         // Nothing else moved: it runs on, and no status was asked for.
         assert!(lock(&rt.boxes).contains_key(key) && !sb.stop.load(SeqCst) && !sb.done.load(SeqCst));
+        // Looked at once: nothing to do until another comes, or its Ready is not the one reported.
+        let ready = |on: bool| {
+            let mut v = (*second).clone();
+            v["status"]["conditions"] = json!([{"type": "Ready", "status": if on { "True" } else { "False" }}]);
+            Arc::new(v)
+        };
+        assert!(sb.unchanged(&second) && !sb.unchanged(&first));
+        let on = ready(true);
+        assert!(!sb.unchanged(&on));
+        lock(&rt.pods).insert(key.into(), on.clone());
+        rt.reconcile(key);
+        assert!(sb.unchanged(&on), "nothing reported yet");
+        sb.reported_ready.store(2, SeqCst);
+        assert!(sb.unchanged(&on));
+        sb.reported_ready.store(1, SeqCst);
+        assert!(!sb.unchanged(&on), "the API's Ready is not ours: reported again");
+        sb.reported_ready.store(2, SeqCst);
+        sb.done.store(true, SeqCst);
+        assert!(!sb.unchanged(&on));
+        sb.done.store(false, SeqCst);
+        // One with ephemeral containers, and one being deleted, are looked at every time.
+        let mut eph = (*on).clone();
+        eph["spec"]["ephemeralContainers"] = json!([{"name": "e", "image": "i"}]);
+        let eph = Arc::new(eph);
+        lock(&rt.pods).insert(key.into(), eph.clone());
+        rt.reconcile(key);
+        assert!(!sb.unchanged(&eph) && Arc::ptr_eq(&lock(&sb.pod), &eph));
+        lock(&rt.pods).insert(key.into(), second.clone());
+        rt.reconcile(key);
+        assert!(sb.unchanged(&second));
+        // Gathered: a copy in both places, with nothing to do for it either. The version it was
+        // started with is the same one when it asks for the same, else a copy of its own.
+        let held = || (lock(&rt.pods)[key].clone(), lock(&sb.pod).clone(), lock(&sb.began).clone());
+        assert!(rt.gather(&sb, &second));
+        let (known, pod, began) = held();
+        assert!(Arc::ptr_eq(&known, &pod) && !Arc::ptr_eq(&pod, &second) && *pod == *second && sb.unchanged(&known));
+        assert_eq!((began["metadata"]["labels"]["a"].as_str(), Arc::ptr_eq(&began, &first)), (Some("1"), false));
+        *lock(&sb.began) = on.clone();
+        assert!(rt.gather(&sb, &pod));
+        let (_, pod, began) = held();
+        assert!(Arc::ptr_eq(&began, &pod));
+        // Another version came meanwhile: it stays.
+        lock(&rt.pods).insert(key.into(), on.clone());
+        assert!(!rt.gather(&sb, &pod));
+        assert!(Arc::ptr_eq(&held().0, &on) && Arc::ptr_eq(&held().1, &pod));
+        lock(&rt.pods).insert(key.into(), second.clone());
+        rt.reconcile(key);
         // The log server finds its container's log by the same pod.
         assert_eq!(rt.log("ns", "p", "c", false), Some((PathBuf::from("/nonexistent/pods/u1/c/c/log/console.log"), false)));
         assert_eq!(rt.log("ns", "p", "other", false), None);
@@ -6698,7 +7145,7 @@ mod tests {
         // Through a pod's life: the exit code told, the pod Failed.
         let p = Arc::new(pod("life", "Never", &[&running, &done], &[Some("7"), Some("0")]));
         let sb = restored(&p, 0, &dir.join("pods/life")); // octet 0: no pod's
-        run_pod(&rt, &p, &sb, true);
+        live_through(&rt, &p, &sb);
         let st = lock(&sb.main)[0].clone();
         let t = &st.state["terminated"];
         assert_eq!((t["exitCode"].as_i64(), s(&t["reason"]), s(&t["startedAt"])), (Some(7), "Error", began), "{}", st.state);
@@ -6796,7 +7243,7 @@ mod tests {
         let (mut side, mut main) = (sleep(), sleep());
         let sb = adopted(&p, &[("side", side.id()), ("main", main.id())]);
         std::thread::scope(|scope| {
-            let life = scope.spawn(|| run_pod(&rt, &p, &sb, true));
+            let life = scope.spawn(|| live_through(&rt, &p, &sb));
             until("followed", &|| !lock(&sb.init)[0].id.is_empty() && !lock(&sb.main)[0].id.is_empty());
             assert_eq!(lock(&sb.pids).get("side"), Some(&side.id()));
             assert!(side.try_wait().unwrap().is_none());
@@ -6820,7 +7267,7 @@ mod tests {
         let mut main = sleep();
         let sb = adopted(&p, &[("main", main.id())]);
         std::thread::scope(|scope| {
-            let life = scope.spawn(|| run_pod(&rt, &p, &sb, true));
+            let life = scope.spawn(|| live_through(&rt, &p, &sb));
             until("its end told", &|| lock(&sb.init)[0].restarts == 1);
             assert_eq!(lock(&sb.init)[0].last["terminated"]["exitCode"], 7);
             assert_eq!(lock(&sb.main)[0].restarts, 0);
@@ -6837,11 +7284,31 @@ mod tests {
         exit("over", "main", "0");
         let sb = adopted(&p, &[]);
         assert!(ended_meanwhile(&sb, &p));
-        run_pod(&rt, &p, &sb, true);
+        live_through(&rt, &p, &sb);
         let st = lock(&sb.init)[0].clone();
         assert_eq!((st.state["terminated"]["exitCode"].as_i64(), st.restarts), (Some(7), 0), "{}", st.state);
         assert_eq!(lock(&sb.phase).as_str(), "Succeeded");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The life of a pod found running, to its end.
+    fn live_through(rt: &Arc<Runtime>, p: &Arc<Value>, sb: &Arc<Sandbox>) {
+        let mut from = From::Found;
+        while let Some(mut it) = run_pod(rt, p, sb, from) {
+            it.follow(rt, sb);
+            from = From::Ended(it.at);
+        }
+    }
+
+    /// The probes of a container, to its end.
+    fn probes(rt: &Runtime, sb: &Sandbox, c: &Value, its: u32, since: Duration) {
+        let prober = Some(Prober::new(sb, c, 0, false, "127.0.0.1".into(), since));
+        Started { its: Followed::new(its), at: util::now(), prober }.follow(rt, sb);
+    }
+
+    /// A container's process, for as long as it is not killed.
+    fn lasting() -> std::process::Child {
+        Command::new("sleep").arg("600").spawn().unwrap()
     }
 
     #[test]
@@ -6854,19 +7321,19 @@ mod tests {
             c[kind] = json!({"tcpSocket": {"port": port}, "periodSeconds": 10, "failureThreshold": 2}); // the quick looks' misses do not count
             let pod = Arc::new(json!({"metadata": {"name": "p", "namespace": "ns", "uid": "u1"}, "spec": {"containers": [c.clone()]}}));
             let sb = new_box("pods/ns/p", &pod, 7, None, PathBuf::from("/nonexistent"), Some("10.90.0.7".into()));
-            let over = AtomicBool::new(false);
+            let mut container = lasting();
+            let its = container.id();
             let begun = Instant::now();
             std::thread::scope(|scope| {
                 let c = &c;
-                let prober = scope.spawn(|| probes(&rt, &sb, c, 0, false, "127.0.0.1", 0x7fff_fff0, &over, Duration::ZERO));
+                scope.spawn(|| probes(&rt, &sb, c, its, Duration::ZERO));
                 std::thread::sleep(Duration::from_millis(200));
                 assert!(!lock(&sb.main)[0].ready);
                 let server = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
                 while !lock(&sb.main)[0].ready && begun.elapsed() < Duration::from_secs(9) {
                     std::thread::sleep(Duration::from_millis(1));
                 }
-                over.store(true, SeqCst);
-                prober.thread().unpark();
+                container.kill().unwrap();
                 drop(server);
             });
             assert!(lock(&sb.main)[0].ready && begun.elapsed() < Duration::from_secs(2), "{kind}: {:?}", begun.elapsed());
@@ -6909,20 +7376,19 @@ mod tests {
         let mut waited = Duration::ZERO;
         for _ in 0..10 {
             let sb = new_box("pods/ns/p", &pod(Value::Null), 7, None, PathBuf::from("/nonexistent"), Some("10.90.0.7".into()));
-            let over = AtomicBool::new(false);
+            let mut container = lasting();
+            let its = container.id();
             let mut t = Instant::now();
             std::thread::scope(|scope| {
-                // A pid that is nobody's: probes only signal a container that fails them.
-                let prober = scope.spawn(|| probes(&rt, &sb, &c, 0, false, "127.0.0.1", 0x7fff_fff0, &over, Duration::ZERO));
+                scope.spawn(|| probes(&rt, &sb, &c, its, Duration::ZERO));
                 let begun = Instant::now();
                 while !lock(&sb.main)[0].ready && begun.elapsed() < Duration::from_secs(10) {
                     std::thread::sleep(Duration::from_millis(1));
                 }
                 assert!(lock(&sb.main)[0].ready);
                 std::thread::sleep(Duration::from_millis(30));
-                over.store(true, SeqCst);
                 t = Instant::now();
-                prober.thread().unpark();
+                container.kill().unwrap();
             });
             waited += t.elapsed();
         }
@@ -6933,16 +7399,16 @@ mod tests {
         for was_ready in [false, true] {
             let sb = new_box("pods/ns/p", &pod(Value::Null), 7, None, PathBuf::from("/nonexistent"), Some("10.90.0.7".into()));
             lock(&sb.main)[0].ready = was_ready;
-            let over = AtomicBool::new(false);
+            let mut container = lasting();
+            let its = container.id();
             std::thread::scope(|scope| {
-                let prober = scope.spawn(|| probes(&rt, &sb, &slow, 0, false, "127.0.0.1", 0x7fff_fff0, &over, Duration::from_secs(3600)));
+                scope.spawn(|| probes(&rt, &sb, &slow, its, Duration::from_secs(3600)));
                 let begun = Instant::now();
                 while !lock(&sb.main)[0].ready && begun.elapsed() < Duration::from_secs(5) {
                     std::thread::sleep(Duration::from_millis(1));
                 }
                 assert!(lock(&sb.main)[0].ready, "probed at once, not after its delay");
-                over.store(true, SeqCst);
-                prober.thread().unpark();
+                container.kill().unwrap();
             });
         }
         // The deadline's watch of a pod that is done, likewise.
@@ -6962,6 +7428,20 @@ mod tests {
         *lock(&sb.started_at) = util::stamp(util::unix() - 10);
         deadline(&sb);
         assert!(sb.stop.load(SeqCst));
+        assert_eq!(lock(&sb.failure).clone().unwrap().0, "DeadlineExceeded");
+        // One given while the containers run is watched from then on, and shortened, looked at again.
+        let sb = new_box("pods/ns/p", &pod(Value::Null), 7, None, PathBuf::from("/nonexistent"), Some("10.90.0.7".into()));
+        *lock(&sb.started_at) = util::stamp(util::unix() - 10);
+        *lock(&sb.deadline) = Watch::Unneeded;
+        watch_deadline(&sb);
+        assert!(matches!(*lock(&sb.deadline), Watch::Unneeded), "none asked, none watched");
+        for limit in [3600, 2] {
+            *lock(&sb.pod) = pod(json!(limit));
+            watch_deadline(&sb);
+            assert!(matches!(*lock(&sb.deadline), Watch::By(_)));
+            std::thread::sleep(Duration::from_millis(50));
+            assert_eq!(sb.stop.load(SeqCst), limit == 2);
+        }
         assert_eq!(lock(&sb.failure).clone().unwrap().0, "DeadlineExceeded");
     }
     /// A registry on the loopback with one image, app:v1, of one layer (the file `data`), sent in a
@@ -7149,7 +7629,7 @@ mod tests {
         let pod = Arc::new(json!({"metadata": {"name": "v", "namespace": "ns", "uid": "v"}, "spec": {"volumes": [{"name": "files", "image": {"reference": registry.image()}}]}}));
         let sb = new_box("pods/ns/v", &pod, 7, None, rt.dir.join("pods/v"), Some("10.90.0.7".into()));
         let (rt2, sb2) = (rt.clone(), sb.clone());
-        let run = std::thread::spawn(move || rt2.volumes(&pod, &sb2.dir, true, &|| sb2.stop.load(SeqCst)));
+        let run = std::thread::spawn(move || rt2.volumes(&pod, &sb2.dir, None, &|| sb2.stop.load(SeqCst)));
         assert!(within(LONG, || with(&image, "tmp").join("data").exists()));
         terminate(&rt, &sb, None);
         assert!(within(AT_ONCE, || run.is_finished()), "the pod waits for the end of its volume's pull");

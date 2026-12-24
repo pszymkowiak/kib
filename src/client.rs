@@ -5,8 +5,8 @@
 use serde_json::Value;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
-use std::sync::{Arc, OnceLock, RwLock};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::time::{Duration, Instant};
 
 pub trait Stream: Read + Write + Send {}
 impl<T: Read + Write + Send> Stream for T {}
@@ -283,6 +283,22 @@ fn public_tls() -> io::Result<Arc<rustls::ClientConfig>> {
     Ok(CFG.get_or_init(|| c).clone())
 }
 
+/// The socket, whose reads give up after `patience`, and whose reader gives its free memory back
+/// when it is kept waiting (crate::heap, Linux's).
+#[cfg(target_os = "linux")]
+pub use crate::heap::{rest, Waiting};
+#[cfg(target_os = "linux")]
+pub fn waiting(tcp: TcpStream, patience: Duration) -> io::Result<Waiting> {
+    Waiting::new(tcp, patience)
+}
+#[cfg(not(target_os = "linux"))]
+pub fn waiting(tcp: TcpStream, patience: Duration) -> io::Result<TcpStream> {
+    tcp.set_read_timeout(Some(patience))?;
+    Ok(tcp)
+}
+#[cfg(not(target_os = "linux"))]
+pub fn rest() {}
+
 fn connect(u: &Url, tls: Option<&Arc<rustls::ClientConfig>>, timeout: Duration) -> io::Result<Box<dyn Stream>> {
     connect_for(u, tls, timeout, Duration::from_secs(120))
 }
@@ -292,7 +308,14 @@ fn connect_for(u: &Url, tls: Option<&Arc<rustls::ClientConfig>>, timeout: Durati
     let addr = (u.host.as_str(), u.port).to_socket_addrs()?.next().ok_or_else(|| io::Error::other(format!("{}: no address", u.host)))?;
     let tcp = TcpStream::connect_timeout(&addr, timeout)?;
     tcp.set_nodelay(true)?;
-    tcp.set_read_timeout(Some(silence))?;
+    // A machine that vanished acknowledges nothing: what is asked on a connection kept to it fails
+    // in ten seconds, not after `silence`.
+    #[cfg(target_os = "linux")]
+    unsafe {
+        let ms: libc::c_uint = 10_000;
+        libc::setsockopt(std::os::fd::AsRawFd::as_raw_fd(&tcp), libc::IPPROTO_TCP, libc::TCP_USER_TIMEOUT, (&raw const ms).cast(), std::mem::size_of_val(&ms) as u32);
+    }
+    let tcp = waiting(tcp, silence)?;
     if !u.tls {
         return Ok(Box::new(tcp));
     }
@@ -440,6 +463,12 @@ fn write_request(s: &mut dyn Write, method: &str, u: &Url, headers: &[(&str, &st
     s.flush()
 }
 
+/// The buffer of a connection kept open: for heads and chunk sizes, as a larger read goes past it.
+/// A buffer is written whole at the first read, and is the connection's for as long as it lasts.
+const HEAD: usize = 8 << 10;
+/// What one read of a TLS connection gives at most: a record.
+const RECORD: usize = 16 << 10;
+
 /// One GET, following redirects (registries send blobs to a CDN): status, headers and a body reader.
 pub fn get(url: &str, headers: &[(&str, &str)]) -> io::Result<(Response, Reader)> {
     let mut u = Url::parse(url)?;
@@ -517,6 +546,42 @@ impl From<io::Error> for Failure {
     }
 }
 
+/// Connections nobody uses now, the one used last at the end.
+static KEPT: Mutex<Vec<(Conn, Instant)>> = Mutex::new(Vec::new());
+
+/// How long a connection is kept without use: each has a thread of the server's to itself, and
+/// something on the way may drop it without a word. A node's heartbeat, every ten seconds, keeps one.
+const KEEP: Duration = Duration::from_secs(15);
+
+/// A connection taken for a moment, then left to the others.
+pub struct Lent(Option<Conn>);
+
+impl std::ops::Deref for Lent {
+    type Target = Conn;
+    fn deref(&self) -> &Conn {
+        self.0.as_ref().expect("lent")
+    }
+}
+
+impl std::ops::DerefMut for Lent {
+    fn deref_mut(&mut self) -> &mut Conn {
+        self.0.as_mut().expect("lent")
+    }
+}
+
+impl Drop for Lent {
+    fn drop(&mut self) {
+        let mut kept = KEPT.lock().unwrap_or_else(|e| e.into_inner());
+        // Those of a busier moment, not needed since: closed once the others may go on.
+        let quiet = kept.iter().take_while(|(_, used)| used.elapsed() >= KEEP).count();
+        let _closed: Vec<_> = kept.drain(..quiet).collect();
+        if let Some(c) = self.0.take().filter(|c| c.rd.is_some()) {
+            kept.push((c, Instant::now()));
+        }
+        drop(kept);
+    }
+}
+
 impl Api {
     pub fn conn(&self) -> Conn {
         Conn { api: self.clone(), rd: None }
@@ -542,6 +607,21 @@ impl Api {
             let answer = connect_for(&u, self.tls.as_ref(), Duration::from_secs(2), Duration::from_secs(2)).map_err(Failure::from).and_then(|s| self.stream_on(&u, s));
             (u.origin(), answer.ok().and_then(|r| serde_json::from_reader(r).ok()))
         }).collect()
+    }
+
+    /// A connection for a request or a few: the one used last by whoever is done with it, open
+    /// already, else a new one. For the threads that have something to ask now and then.
+    pub fn lent(&self) -> Lent {
+        let same = |c: &Conn| {
+            let tls = match (&c.api.tls, &self.tls) {
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                (a, b) => a.is_none() && b.is_none(),
+            };
+            tls && c.api.token == self.token && c.api.base.origin() == self.base.origin()
+        };
+        let mut kept = KEPT.lock().unwrap_or_else(|e| e.into_inner());
+        let last = kept.iter().rposition(|(c, used)| used.elapsed() < KEEP && same(c));
+        Lent(Some(last.map_or_else(|| self.conn(), |i| kept.remove(i).0)))
     }
 
     fn open(&self, path: &str) -> io::Result<(Url, Box<dyn Stream>)> {
@@ -594,7 +674,7 @@ impl Api {
             hs.push(("Authorization", a));
         }
         write_request(&mut *s, "GET", u, &hs, b"")?;
-        let mut rd = BufReader::with_capacity(64 << 10, s);
+        let mut rd = BufReader::with_capacity(HEAD, s);
         let resp = head(&mut rd, "GET")?;
         let mut reader = Reader { rd, body: resp.body };
         if resp.status >= 300 {
@@ -613,6 +693,17 @@ impl Api {
     }
 }
 
+/// The connections kept to that server, as if unused for a minute: false where the clock does not
+/// go back that far.
+#[cfg(test)]
+pub fn long_unused(api: &Api) -> bool {
+    let Some(then) = Instant::now().checked_sub(Duration::from_secs(60)) else { return false };
+    let mut kept = KEPT.lock().unwrap_or_else(|e| e.into_inner());
+    kept.iter_mut().filter(|(c, _)| c.api.base.origin() == api.base.origin()).for_each(|(_, used)| *used = then);
+    kept.sort_by_key(|(_, used)| *used);
+    true
+}
+
 fn failure(code: u16, body: &str) -> Failure {
     let message = serde_json::from_str::<Value>(body).ok().and_then(|v| v["message"].as_str().map(String::from)).unwrap_or_else(|| body.trim().to_string());
     Failure { code, message }
@@ -625,7 +716,7 @@ impl Conn {
             let fresh = self.rd.is_none();
             if fresh {
                 let (_, s) = self.api.open(path)?;
-                self.rd = Some(BufReader::with_capacity(32 << 10, s));
+                self.rd = Some(BufReader::with_capacity(HEAD, s));
             }
             let rd = self.rd.as_mut().expect("connected");
             let u = Url { path: path.to_string(), ..self.api.base.clone() };
@@ -701,7 +792,7 @@ impl Conn {
 
 /// Splits a watch stream into its JSON events.
 pub fn lines(r: Reader) -> impl Iterator<Item = io::Result<Value>> {
-    BufReader::with_capacity(256 << 10, r).lines().filter(|l| l.as_ref().map_or(true, |l| !l.trim().is_empty()))
+    BufReader::with_capacity(RECORD, r).lines().filter(|l| l.as_ref().map_or(true, |l| !l.trim().is_empty()))
         .map(|l| l.and_then(|l| serde_json::from_str(&l).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))))
 }
 

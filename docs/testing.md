@@ -49,6 +49,19 @@ Against a running cluster:
 - `hack/compare.sh`: kib against k3s, k0s, MicroK8s, kubeadm and kind on Azure
   VMs ([compare.md](compare.md)).
 
+What kib costs, on one machine:
+
+- `hack/perf.py --runs 5 old=./kib-old new=./kib-new`: two or more builds measured in turn
+  (A B, then B A), one line of JSON per run: the memory and CPU of the server and the node
+  agent at rest, empty, with 60 idle pods, then with 30 more under probes; what each pod's
+  init and the kernel hold; the time from a pod's creation to Running; writes with `fsync`,
+  reads, lists, a change sent to 200 watchers, 10,000 pods scheduled and running on 100
+  simulated nodes; the binary and its start. `--compare FILE old new` gives the medians and
+  the noise; `--noise FILE NAME` what a build seems to gain on itself, below which nothing is
+  a gain. Two builds five times each take about ten minutes on 16 CPUs. It needs docker, go and
+  openssl, waits for the machine to be quiet and leaves out the times taken while others
+  work on it (`--patience`), and sends nothing out.
+
 The first end-to-end test, recorded with kib 0.1.0 on 2026-12-12:
 `hack/e2e.sh` starts kib on an empty state and drives it with kubectl,
 running real containers. It passes in full (42 checks) on an i7-8700

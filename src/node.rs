@@ -111,7 +111,6 @@ impl Updates {
     }
 
     fn work(&self, api: &Api) {
-        let mut c = api.conn();
         loop {
             let (key, op) = {
                 let mut g = self.q.lock().unwrap_or_else(|e| e.into_inner());
@@ -128,6 +127,7 @@ impl Updates {
             };
             let (ns, name) = obj::split_key(&key);
             let path = format!("/api/v1/namespaces/{ns}/pods/{name}");
+            let mut c = api.lent();
             let res = match &op {
                 Op::Status(st) => c.call("PATCH", &format!("{path}/status"), "application/merge-patch+json", &status_patch(st)).map(drop),
                 Op::Delete(uid) => {
@@ -135,6 +135,7 @@ impl Updates {
                     c.json("DELETE", &path, Some(&body)).map(drop)
                 }
             };
+            drop(c);
             let retry = match res {
                 Ok(()) => {
                     trace!("node: pod {key}: {} sent", if matches!(op, Op::Status(_)) { "status" } else { "deletion" });
@@ -569,7 +570,6 @@ fn holds_the_cluster(cfg: &Cfg, c: &mut Conn) {
 
 /// Renews the Lease every ten seconds and re-posts the Ready condition every minute.
 fn heartbeat(cfg: Arc<Cfg>, runtime_version: String) {
-    let mut c = cfg.api.conn();
     let lease = format!("/apis/coordination.k8s.io/v1/namespaces/kube-node-lease/leases/{}", cfg.name);
     let mut n = 0u64;
     // Since when the lease, or the status, has failed: told once it works again.
@@ -579,6 +579,8 @@ fn heartbeat(cfg: Arc<Cfg>, runtime_version: String) {
     // The server in use when the status was last posted.
     let mut server = client::current();
     loop {
+        // Every ten seconds: the connection the others find open too.
+        let mut c = cfg.api.lent();
         let body = json!({"apiVersion": "coordination.k8s.io/v1", "kind": "Lease", "metadata": {"name": cfg.name, "namespace": "kube-node-lease"},
             "spec": {"holderIdentity": cfg.name, "leaseDurationSeconds": 40, "renewTime": util::now_micro()}});
         let renewed = c.merge_patch(&lease, &json!({"spec": body["spec"]}));
@@ -653,6 +655,8 @@ fn heartbeat(cfg: Arc<Cfg>, runtime_version: String) {
             }
         }
         n += 1;
+        drop(c);
+        crate::heap::rest();
         std::thread::sleep(Duration::from_secs(10));
     }
 }
@@ -705,6 +709,7 @@ pub fn follow_pages(api: &Api, path: &str, mut page: impl FnMut(Vec<(String, Val
         }
         let mut rv = rv.unwrap_or_default();
         debug!("list {path}: done at version {rv}, watching");
+        drop(c); // the watch has its own
         loop {
             let w = format!("{path}{sep}watch=1&allowWatchBookmarks=true&timeoutSeconds=1800&resourceVersion={rv}");
             let stream = match api.stream(&w) {
@@ -936,9 +941,8 @@ pub fn run(cfg: Cfg) -> Result<(), String> {
         let _ = serving(&cfg);
         identity.clone().obtain();
     }
-    let mut c = cfg.api.conn();
     let cidr = loop {
-        match register(&cfg, &mut c, &runtime_version) {
+        match register(&cfg, &mut cfg.api.lent(), &runtime_version) {
             Ok(c) => break c,
             Err(e) => {
                 error!("node {}: cannot register with {}: {e}; retrying", cfg.name, cfg.api.origin());
@@ -948,7 +952,7 @@ pub fn run(cfg: Cfg) -> Result<(), String> {
     };
     info!("node {} registered with {} ({}{})", cfg.name, cfg.api.origin(), if cfg.simulate { "simulated" } else { "pod network " },
         cidr.as_deref().unwrap_or(""));
-    holds_the_cluster(&cfg, &mut c);
+    holds_the_cluster(&cfg, &mut cfg.api.lent());
     {
         let (cfg, v) = (cfg.clone(), runtime_version.clone());
         std::thread::spawn(move || heartbeat(cfg, v));
@@ -979,16 +983,17 @@ pub fn run(cfg: Cfg) -> Result<(), String> {
             let (api, name) = (cfg.api.clone(), cfg.name.clone());
             std::thread::spawn(move || crate::volumes::watch(api, name));
         }
-        if cfg.proxy {
-            let api = cfg.api.clone();
-            let gateway = net.gateway();
-            std::thread::spawn(move || svc::run(api, gateway));
+        let names = own_dns.then(|| Arc::new(crate::dns::Names::new(net.gateway())));
+        match names.clone() {
+            Some(names) => drop(std::thread::spawn(move || crate::dns::run(&names))),
+            None => crate::dns::use_cluster_dns(cfg.api.clone(), cfg.cluster_dns.clone()),
         }
-        if own_dns {
+        // The service proxy, whose watch of the Services and Endpoints is the DNS's too.
+        if cfg.proxy {
             let (api, gateway) = (cfg.api.clone(), net.gateway());
-            std::thread::spawn(move || crate::dns::run(api, gateway));
-        } else {
-            crate::dns::use_cluster_dns(cfg.api.clone(), cfg.cluster_dns.clone());
+            std::thread::spawn(move || svc::run(api, gateway, names.map(|n| n as Arc<dyn svc::Also>)));
+        } else if let Some(names) = names {
+            names.follow(&cfg.api);
         }
         // Routes to the other nodes' pods: kib's network's own; the CNI plugins route theirs.
         if cfg.cni.is_none() {
@@ -1318,7 +1323,7 @@ fn delegated(cfg: &Cfg, who: &Caller, method: &str, path: &str) -> bool {
             return *ok;
         }
     }
-    let mut c = cfg.api.conn();
+    let mut c = cfg.api.lent();
     let user = match who {
         Caller::Token(t) => {
             let review = json!({"apiVersion": "authentication.k8s.io/v1", "kind": "TokenReview", "spec": {"token": t}});

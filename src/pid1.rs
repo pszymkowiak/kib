@@ -3,9 +3,10 @@
 //! only sets the command up and execs it; its parent is `kib pid1-hold`, on the node, one per
 //! such container: it writes the log, holds the terminal, and leaves the exit code where the
 //! init would have, whatever restarts of kib meanwhile.
+use crate::init::{Hold, Output};
 use serde_json::Value;
 use std::fs;
-use std::io::{Read, Write};
+use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::Duration;
@@ -160,18 +161,18 @@ pub fn clear(cdir: &Path) {
     let _ = fs::remove_file(cdir.join(FILE));
 }
 
-/// The runtime's command line run by a holder: `kib pid1-hold DIR STOP CONSOLE RUNTIME ARGS...`,
-/// which ends as the runtime does, the holder staying. CONSOLE: the socket the terminal comes
+/// The runtime's command line run by a holder: `kib pid1-hold DIR STOP PROGRAM CONSOLE RUNTIME ARGS...`,
+/// which ends as the runtime does, the holder staying, then as `program` (src/hold). CONSOLE: the socket the terminal comes
 /// through (`--console-socket` of ARGS), or `-`.
-pub fn held(exe: &Path, cdir: &Path, stop: i32, console: Option<&Path>, runtime: &str) -> Command {
+pub fn held(exe: &Path, cdir: &Path, stop: i32, program: &Path, console: Option<&Path>, runtime: &str) -> Command {
     let mut c = Command::new(exe);
-    c.arg("pid1-hold").arg(cdir).arg(stop.to_string()).arg(console.unwrap_or(Path::new("-"))).arg(runtime);
+    c.arg("pid1-hold").arg(cdir).arg(stop.to_string()).arg(program).arg(console.unwrap_or(Path::new("-"))).arg(runtime);
     c
 }
 
 /// `kib pid1-hold`: its stdin and output are the container's stdin and its log.
 pub fn hold(args: Vec<String>) -> ! {
-    let [cdir, stop, console, runtime, args @ ..] = &args[..] else { std::process::exit(2) };
+    let [cdir, stop, program, console, runtime, args @ ..] = &args[..] else { std::process::exit(2) };
     let cdir = Path::new(cdir);
     let mut ready = [0; 2];
     unsafe {
@@ -183,7 +184,7 @@ pub fn hold(args: Vec<String>) -> ! {
             0 => {
                 libc::close(ready[0]);
                 libc::setsid();
-                run(cdir, console, runtime, args, ready[1])
+                run(cdir, program, console, runtime, args, ready[1])
             }
             child => {
                 libc::close(ready[1]);
@@ -200,7 +201,7 @@ pub fn hold(args: Vec<String>) -> ! {
     }
 }
 
-fn run(cdir: &Path, console: &str, runtime: &str, args: &[String], ready: libc::c_int) -> ! {
+fn run(cdir: &Path, program: &str, console: &str, runtime: &str, args: &[String], ready: libc::c_int) -> ! {
     // What the runtime leaves running when it ends, the container's PID 1, is this process's child.
     unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) };
     let failed = |why: String| -> ! {
@@ -210,7 +211,7 @@ fn run(cdir: &Path, console: &str, runtime: &str, args: &[String], ready: libc::
     };
     let mut cmd = Command::new(runtime);
     cmd.args(args);
-    let (status, pipes, terminal): (_, Vec<(Box<dyn Read + Send>, &'static str)>, bool) = if console != "-" {
+    let (status, output, sizes) = if console != "-" {
         let listener = std::os::unix::net::UnixListener::bind(console).unwrap_or_else(|e| failed(format!("console socket: {e}")));
         // Made before the container can put something else at its path.
         let sizes = crate::init::sizes(&cdir.join("kib"));
@@ -220,10 +221,7 @@ fn run(cdir: &Path, console: &str, runtime: &str, args: &[String], ready: libc::
         let _ = fs::remove_file(console);
         let status = child.wait();
         match master {
-            Ok(master) => {
-                crate::init::on_terminal(&master, sizes);
-                (status, vec![(Box::new(master), "stdout")], true)
-            }
+            Ok(master) => (status, Output::Terminal(master), sizes),
             // The runtime's own reason, when it gave one.
             Err(_) if status.as_ref().is_ok_and(|s| !s.success()) => std::process::exit(1),
             Err(e) => failed(e),
@@ -231,16 +229,15 @@ fn run(cdir: &Path, console: &str, runtime: &str, args: &[String], ready: libc::
     } else {
         let child = cmd.stdin(Stdio::inherit()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn();
         let mut child = child.unwrap_or_else(|e| failed(format!("cannot run {runtime}: {e}")));
-        let pipes: Vec<(Box<dyn Read + Send>, _)> = vec![(Box::new(child.stdout.take().expect("piped")), "stdout"), (Box::new(child.stderr.take().expect("piped")), "stderr")];
+        let output = Output::Pipes(child.stdout.take().expect("piped").into(), child.stderr.take().expect("piped").into());
         // The container's stdin is the container's alone: its end is the container's.
         if let Ok(null) = fs::File::open("/dev/null") {
             unsafe { libc::dup2(std::os::fd::AsRawFd::as_raw_fd(&null), 0) };
         }
-        (child.wait(), pipes, false)
+        (child.wait(), output, None)
     };
     let pid = fs::read_to_string(cdir.join("pid")).ok().and_then(|p| p.trim().parse::<i32>().ok());
     let (Ok(true), Some(pid)) = (status.map(|s| s.success()), pid) else { std::process::exit(1) };
-    crate::init::relays(pipes, terminal);
     unsafe {
         libc::write(ready, [0u8].as_ptr().cast(), 1);
         libc::close(ready);
@@ -248,11 +245,9 @@ fn run(cdir: &Path, console: &str, runtime: &str, args: &[String], ready: libc::
     // As containerd's shim: the last to go when the node is out of memory. Set now, for the
     // container not to have it too.
     let _ = fs::write("/proc/self/oom_score_adj", "-998");
-    let code = crate::init::wait_for(pid);
-    crate::init::drain();
-    // The container writes in that directory too: never through a link it left.
-    let _ = crate::rt::write_fresh(&cdir.join("kib/exit"), code.to_string().as_bytes());
-    std::process::exit(0)
+    // Its exit code is written anew: the container writes in that directory too, and may leave a link there.
+    let e = Hold { program: Path::new(program), name: ["kib", "pid1-hold"], command: pid, stop: 0, passed_on: 0, park: 0, output, sizes, exit: &cdir.join("kib/exit") }.exec();
+    failed(format!("{program}: {e}"))
 }
 
 #[cfg(test)]

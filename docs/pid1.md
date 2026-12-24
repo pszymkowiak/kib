@@ -1,7 +1,8 @@
 # Who is PID 1 in a container
 
 Under kubelet the container's command is PID 1. Under kib, PID 1 is kib's own
-init and the command its child, unless the command needs to be PID 1 itself:
+init and the command its child (once that is started the init is `/.kib/hold`, a
+program of 22 kB that takes kib's place), unless the command needs to be PID 1 itself:
 s6-overlay (every linuxserver.io image) stops with `s6-overlay-suexec: fatal:
 can only run as pid 1`, and systemd, runit-init, openrc-init and busybox's init
 refuse in the same way.
@@ -52,7 +53,8 @@ own place. On the node, `kib pid1-hold` started it (through crun, as its child
 subreaper): it is the command's parent, writes its output to the log in the CRI
 format, holds the terminal of `tty: true`, reaps the command and writes its exit
 code where the init would have (`/.kib/exit`), then ends. It
-outlives kib as the container does. kib sends the container's stop signal itself,
+outlives kib as the container does, and is the same small program as in the other
+containers (`src/hold`): kib starts the command, then executes it in its own place. kib sends the container's stop signal itself,
 with no init to translate SIGTERM. Containers already running keep
 the init they started with.
 
@@ -71,3 +73,6 @@ On 2026-12-19, Linux 6.18 (WSL2), crun 1.21, CRIU 4.1.1, nodes in Docker
   down is written (7).
 - A shell counting, its command as PID 1, with and without a terminal:
   checkpointed, then restored, it counts on.
+
+On 2026-12-23, an init that gives its place to `src/hold`: 0.04 MB of memory at rest
+instead of 0.6 (`hack/perf.py`, 60 pods).

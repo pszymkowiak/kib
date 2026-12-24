@@ -767,7 +767,7 @@ impl<'a> Need<'a> {
 /// 512): in a busy server a pod read or written whole costs the controllers' thread tens of
 /// microseconds, not the few it does alone, and a round under load is of some hundreds.
 fn par_map<T: Sync, U: Send>(items: &[T], f: impl Fn(&T) -> U + Sync) -> Vec<U> {
-    let threads = (items.len() / 32).min(std::thread::available_parallelism().map_or(1, |n| n.get())).min(8);
+    let threads = (items.len() / 32).min(util::threads_for(items.len(), 64));
     if items.len() >= 512 || threads < 2 {
         return util::par_map(items, f);
     }
@@ -780,7 +780,7 @@ fn par_map<T: Sync, U: Send>(items: &[T], f: impl Fn(&T) -> U + Sync) -> Vec<U> 
 
 /// `par_map` taking the items, for work that consumes them.
 fn par_map_into<T: Send, U: Send>(mut items: Vec<T>, f: impl Fn(T) -> U + Sync) -> Vec<U> {
-    let threads = (items.len() / 32).min(std::thread::available_parallelism().map_or(1, |n| n.get())).min(8);
+    let threads = (items.len() / 32).min(util::threads_for(items.len(), 64));
     if items.len() >= 512 || threads < 2 {
         return util::par_map_into(items, f);
     }
@@ -1040,11 +1040,17 @@ impl Ctl {
         }
     }
 
+    /// The rounds, for ever.
     fn run(&mut self) {
+        /// After so many events there is memory worth giving back.
+        const BURST: usize = 1000;
         self.resync();
         let mut tick = Instant::now();
         let mut retried = Instant::now();
         let mut busy = false;
+        // The events taken in since this thread last gave back what it had free, and since the
+        // last tick; the first list is as many.
+        let (mut since, mut lately) = (BURST, 0);
         loop {
             // Under load, a few milliseconds more make a round of many pods instead of many
             // rounds of a few: the parallel parts of a round cost a start of their own.
@@ -1053,6 +1059,7 @@ impl Ctl {
             }
             let batch = self.take(true);
             busy = batch.as_ref().map_or(false, |e| e.len() >= 64);
+            lately += batch.as_ref().map_or(BURST, Vec::len);
             match batch {
                 None => self.resync(),
                 Some(evs) => self.digest(evs),
@@ -1071,6 +1078,11 @@ impl Ctl {
             if tick.elapsed() >= Duration::from_secs(2) {
                 tick = Instant::now();
                 self.tick();
+                since += std::mem::take(&mut lately);
+                if since >= BURST && !busy {
+                    since = 0;
+                    crate::client::rest();
+                }
             }
         }
     }
@@ -2191,7 +2203,7 @@ impl Ctl {
             let mut names: Vec<&String> = self.nodes.keys().collect();
             names.sort_unstable();
             // Threads only for a round worth them: starting them costs more than a few pods.
-            let t = if cands.len() >= 256 { std::thread::available_parallelism().map_or(1, |n| n.get()).clamp(1, 8) } else { 1 };
+            let t = util::threads_for(cands.len(), 256);
             // Each pod looks at kube-scheduler's share of the nodes, whichever thread it is on.
             let want = feasible_to_find(names.len()).max(1);
             let start = self.next_node;

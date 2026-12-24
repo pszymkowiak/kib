@@ -49,6 +49,8 @@ mod kubelet;
 mod init;
 mod join;
 #[cfg(target_os = "linux")]
+mod link;
+#[cfg(target_os = "linux")]
 mod node;
 mod nodeauth;
 mod obj;
@@ -88,6 +90,8 @@ mod update;
 mod userns;
 mod util;
 mod valid;
+#[cfg(target_os = "linux")]
+mod waits;
 mod yaml;
 
 use std::path::PathBuf;
