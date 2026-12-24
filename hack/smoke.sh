@@ -80,6 +80,20 @@ spec:
 ---
 apiVersion: v1
 kind: Pod
+metadata: {name: swap}
+spec:
+  restartPolicy: Never
+  terminationGracePeriodSeconds: 5
+  containers:
+  - name: c
+    image: busybox
+    command: [sh, -c, 'trap "exit 0" TERM; while :; do sleep 0.1; done']
+    lifecycle: {preStop: {exec: {command: [sh, -c, 'echo stopped > /work/told']}}}
+    volumeMounts: [{name: work, mountPath: /work}]
+  volumes: [{name: work, emptyDir: {}}]
+---
+apiVersion: v1
+kind: Pod
 metadata: {name: userns}
 spec:
   hostUsers: false
@@ -104,6 +118,17 @@ if wait_for probed '{.status.containerStatuses[0].ready}' true 60; then ok "exec
 if wait_for crash '{.status.containerStatuses[0].lastState.terminated.exitCode}' 3 60; then ok "OnFailure restarts, lastState kept"; else ko "OnFailure restart" "$(k get pod crash -o jsonpath='{.status.containerStatuses[0]}')"; fi
 # Three restarts: mounts that leak to the node broke the second or the third.
 if wait_for userns '{.status.containerStatuses[0].restartCount}' 3 60; then ok "hostUsers: false restarts"; else ko "hostUsers: false restarts" "$(k get pod userns -o jsonpath='{.status.containerStatuses[0]}')"; fi
+wait_for swap '{.status.phase}' Running 60
+c='{.status.containerStatuses[0]'
+ran=$(k get pod swap -o jsonpath="$c.image} $c.imageID}")
+k patch pod swap -p '{"spec":{"containers":[{"name":"c","image":"alpine:3.22"}]}}' > /dev/null
+if wait_for swap "$c.restartCount}" 1 60 && wait_for swap "$c.ready}" true 20; then ok "a changed image restarts the container, whatever its policy"; else ko "changed image" "$(k get pod swap -o jsonpath="$c}")"; fi
+out="$(k exec swap -- cat /etc/alpine-release /work/told 2>&1)"
+case "$out" in 3.22*stopped) ok "from the new image, once the preStop hook ran" ;; *) ko "the new image, after the preStop hook" "$out" ;; esac
+now=$(k get pod swap -o jsonpath="$c.image} $c.imageID}")
+case "$ran / $now" in "busybox busybox@sha256:"*" / alpine:3.22 alpine:3.22@sha256:"*) ok "the status names the image that runs" ;; *) ko "image in the status" "$ran / $now" ;; esac
+msg=$(k get pod swap -o jsonpath="$c.lastState.terminated.message}")
+[ "$msg" = "Container c definition changed, will be restarted" ] && ok "and says why it was stopped" || ko "why it was stopped" "$msg"
 wait_for watcher '{.status.phase}' Running 60
 k patch configmap cfg -p '{"data":{"greeting":"bonjour"}}' > /dev/null
 seen=""

@@ -24,6 +24,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 pub mod asks;
+mod image;
 
 const BRIDGE: &str = "kib0";
 /// Docker's default capabilities: enough for images that start as root and drop to a user.
@@ -151,6 +152,8 @@ struct CState {
     applied: Value,
     /// To be run again once it ends, whatever the restart policy: a resize that needs it.
     resize_restart: bool,
+    /// Its image changed: it is replaced.
+    swap: image::Swap,
     /// The signal it is stopped with (status.containerStatuses[].stopSignal).
     stop_signal: String,
 }
@@ -245,6 +248,11 @@ impl Sandbox {
     fn settle(&self, pod: &Value) {
         let ephemeral = pod["spec"]["ephemeralContainers"].as_array().is_some_and(|l| !l.is_empty());
         self.settled.store(if ephemeral { 0 } else { api_ready(pod).map_or(NO_READY, |r| if r { 2 } else { 1 }) }, SeqCst);
+        // Asked once the above is said: a container started meanwhile from an image that is not its
+        // any more says so (start_container), or is seen here.
+        if image::changed(self, pod) {
+            self.settled.store(0, SeqCst);
+        }
     }
 }
 
@@ -755,6 +763,10 @@ impl Runtime {
                         let now = lock(&sb.pod).clone(); // the latest, should more have come
                         report(&rt, &sb, &now);
                     });
+                }
+                // Images changed, now or while kib was down.
+                if !deleting && !sb.done.load(SeqCst) && !sb.stop.load(SeqCst) {
+                    image::follow(self, &sb, p);
                 }
                 // The API's Ready is not the one last reported (the controllers marked the pod not
                 // ready while its node was lost, and it is back): reported again, as kubelet's
@@ -2495,14 +2507,15 @@ impl Runner for Arc<Runtime> {
         let not_here = || (404, format!("container {container} is not running in pod {ns}/{name} on this node"));
         let sb = lock(&self.boxes).get(&obj::key("pods", ns, name)).cloned().ok_or_else(not_here)?;
         let pod = lock(&sb.pod).clone();
-        let image = ["containers", "initContainers", "ephemeralContainers"].iter().flat_map(|k| pod["spec"][*k].as_array().into_iter().flatten())
-            .find(|c| c["name"] == container).map_or("", |c| s(&c["image"])).to_string();
         let id = cid(&sb.uid, container);
-        let image_id = [&sb.init, &sb.main, &sb.eph].iter().find_map(|l| lock(l).iter().find(|st| st.id == id).map(|st| st.image_id.clone())).unwrap_or_default();
+        let st = [&sb.init, &sb.main, &sb.eph].iter().find_map(|l| lock(l).iter().find(|st| st.id == id).cloned()).unwrap_or_default();
+        // The one it runs from: its pod may have another by now.
+        let image = image::ran(&st).map(String::from).unwrap_or_else(|| ["containers", "initContainers", "ephemeralContainers"].iter()
+            .flat_map(|k| pod["spec"][*k].as_array().into_iter().flatten()).find(|c| c["name"] == container).map_or("", |c| s(&c["image"])).to_string());
         let cdir = sb.dir.join("c").join(container);
         let pid = lock(&sb.pids).get(container).copied().ok_or_else(not_here)?;
         let log = logdir(&cdir).join("console.log");
-        let t = crate::checkpoint::Target { runtime: &self.runtime, id: &id, ns, pod: name, container, image: &image, image_id: &image_id, cdir: &cdir, pid, log: &log };
+        let t = crate::checkpoint::Target { runtime: &self.runtime, id: &id, ns, pod: name, container, image: &image, image_id: &st.image_id, cdir: &cdir, pid, log: &log };
         let made = crate::checkpoint::checkpoint(&t, &crate::checkpoint::dir());
         if made.is_ok() {
             crate::telemetry::count("checkpoints");
@@ -2781,7 +2794,8 @@ fn over_for_good(sb: &Sandbox, pod: &Value) -> bool {
     let policy = policy_of(pod);
     lock(&sb.main).iter().zip(pod["spec"]["containers"].as_array().into_iter().flatten()).all(|(st, c)| {
         let cdir = sb.dir.join("c").join(s(&c["name"]));
-        st.state["terminated"]["exitCode"].as_i64().or_else(|| ended_unseen(st, &cdir).then(|| exit_code(&cdir).unwrap_or(137)))
+        // Stopped by kib for its new image: to run again.
+        !image::marked(&cdir) && st.state["terminated"]["exitCode"].as_i64().or_else(|| ended_unseen(st, &cdir).then(|| exit_code(&cdir).unwrap_or(137)))
             .is_some_and(|code| !restarts_after(c, policy, code))
     })
 }
@@ -4223,7 +4237,8 @@ fn report(rt: &Runtime, sb: &Sandbox, pod: &Value) {
     let ip = if pod["spec"]["hostNetwork"] == true { rt.host_ip.clone() } else { sb.ip() };
     let statuses = |list: &[CState], specs: &Value| -> Vec<Value> {
         list.iter().zip(specs.as_array().into_iter().flatten()).map(|(st, c)| {
-            let image = s(&c["image"]);
+            // The one it runs, or last ran, from: another the pod has since is not there yet.
+            let image = image::ran(st).unwrap_or(s(&c["image"]));
             let mut v = json!({"name": c["name"], "image": image, "imageID": if st.image_id.is_empty() { String::new() } else { st.image_id.clone() },
                 "ready": st.ready, "started": st.started, "restartCount": st.restarts, "state": st.state});
             if !st.id.is_empty() {
@@ -4479,40 +4494,13 @@ fn start_container(rt: &Runtime, pod: &Value, sb: &Sandbox, c: &Value, kind: Kin
         None => {
             // Pulling, then how long it took, as kubelet's events say it; nothing to fetch, "already
             // present".
-            let always = c["imagePullPolicy"] == "Always";
-            // An image that is a path: a checkpoint archive on this node, to restore (KEP-2008).
-            let local = image.starts_with('/');
-            let quick = local || rt.dir.join("images").join(format!("{}.root", oci::safe_name(image))).exists() && (!always || image.contains("@sha256:"));
+            let quick = image::here(rt, c);
             if !quick {
                 event(pod, Some((list_of(kind), name)), false, "Pulling", &format!("Pulling image \"{image}\""));
             }
             let begun = Instant::now();
             let gone = || sb.stop.load(SeqCst);
-            let pulled = {
-                // Wanted from now on: the pull another pod began goes on though that pod stops
-                // while this one waits its turn.
-                let want = rt.want(image);
-                let turn = (!quick).then(|| rt.pull_gate.enter(critical(pod), &format!("pod {}: {name}: {image}", sb.key), &gone));
-                if matches!(turn, Some(None)) {
-                    Err(GONE.into())
-                } else if local {
-                    let (archive, cache) = (PathBuf::from(image), rt.dir.join("checkpoints"));
-                    want.build(&gone, move |_| crate::checkpoint::unpack(&archive, &cache))
-                } else {
-                    want.pull(image, always, pod, &gone)
-                }
-            };
-            // A checkpoint: restored over the image it was taken from, which is pulled as any
-            // other. Not CRI-O's images of one: CRIU's images are trusted as root's own files are.
-            let pulled = pulled.and_then(|got| match local {
-                false => Ok((got, None)),
-                true => {
-                    let base = crate::checkpoint::base_image(&got)?;
-                    crate::telemetry::count("checkpoint_restores");
-                    info!("pod {}: {name}: {image} is a checkpoint of {base}: restored", sb.key);
-                    rt.want(&base).pull(&base, false, pod, &gone).map(|b| (b, Some(got)))
-                }
-            });
+            let pulled = image::fetch(rt, sb, pod, c, quick, &gone);
             // Stopping: not a pull that failed, whatever the wait for it ended with.
             if gone() {
                 debug!("pod {}: {name}: stopping, {image} not waited for any more", sb.key);
@@ -4539,7 +4527,9 @@ fn start_container(rt: &Runtime, pod: &Value, sb: &Sandbox, c: &Value, kind: Kin
                     debug!("pod {}: {name}: next pull in {wait}s", sb.key);
                     event(pod, Some((list_of(kind), name)), false, "BackOff", &format!("Back-off pulling image \"{image}\""));
                     set(&|st| st.state = waiting("ImagePullBackOff", &format!("Back-off pulling image \"{image}\": {e}")));
-                    nap(sb, wait);
+                    if !image::nap(sb, kind, idx, image, wait) {
+                        lock(&rt.pull_failures).remove(&format!("{}/{name}", sb.uid));
+                    }
                     return None;
                 }
             };
@@ -4559,6 +4549,7 @@ fn start_container(rt: &Runtime, pod: &Value, sb: &Sandbox, c: &Value, kind: Kin
             // anything is mounted or run.
             if cdir.join("config.json").exists() {
                 rt.remove_container(&cdir, &id);
+                image::unmark(&cdir);
             }
             let env = match rt.environment(pod, c, &ip) {
                 Ok(e) => e,
@@ -4891,6 +4882,11 @@ fn start_container(rt: &Runtime, pod: &Value, sb: &Sandbox, c: &Value, kind: Kin
                 st.started = !has_startup;
             }
         });
+    }
+    // Another image since this one was fetched: to be looked at, though its pod was.
+    let current = lock(&sb.pod).clone();
+    if image::changed(sb, &current) {
+        sb.settled.store(0, SeqCst);
     }
     if adopted_pid.is_none() && c["lifecycle"]["postStart"].is_object() && !hook(rt, sb, c, &c["lifecycle"]["postStart"], Duration::from_secs(30)) {
         // A failed postStart hook kills the container, which then restarts per the policy.
@@ -5447,6 +5443,7 @@ fn run_pod(rt_arc: &Arc<Runtime>, pod: &Value, sb_arc: &Arc<Sandbox>, from: From
                 if running.is_none() && unseen.is_none() {
                     lock(&sb.init)[i].state = json!({"running": {"startedAt": util::now()}});
                 }
+                let c = &image::now(&lock(&sb.pod), Kind::Init, i, c);
                 match unseen.take().or_else(|| run_container(rt, pod, sb, c, Kind::Init, i, running.take())) {
                     Some(Exit { code: 0, state }) => {
                         let mut l = lock(&sb.init);
@@ -5480,11 +5477,13 @@ fn run_pod(rt_arc: &Arc<Runtime>, pod: &Value, sb_arc: &Arc<Sandbox>, from: From
                         info!("pod {}: {}: init container restarting in {back_off}s", sb.key, s(&c["name"]));
                         lock(&sb.init)[i].state = json!({"waiting": {"reason": "CrashLoopBackOff", "message": format!("back-off {back_off}s restarting failed container={}", s(&c["name"]))}});
                         report(rt, sb, pod);
-                        nap(sb, back_off);
+                        if !image::nap(sb, Kind::Init, i, s(&c["image"]), back_off) {
+                            lock(&sb.init)[i].streak = 0;
+                        }
                     }
                     None => {
                         report(rt, sb, pod);
-                        nap(sb, 5);
+                        image::nap(sb, Kind::Init, i, s(&c["image"]), 5);
                     }
                 }
             }
@@ -5548,8 +5547,9 @@ fn run_pod(rt_arc: &Arc<Runtime>, pod: &Value, sb_arc: &Arc<Sandbox>, from: From
             }
             // The pod as it is now: its annotations and labels feed the environment and subPathExpr.
             let current = lock(&sb.pod).clone();
-            // The container as the pod has it now (a resize changes its resources).
-            let now_c = current["spec"]["containers"].get(i).filter(|x| x["name"] == c["name"]).cloned().unwrap_or_else(|| c.clone());
+            // The container as the pod has it now (a resize changes its resources, and its image may change).
+            let now_c = image::now(&current, Kind::Main, i, c);
+            let image = s(&now_c["image"]);
             let exit = match unseen.take() {
                 None if alone => {
                     ran.store(true, SeqCst);
@@ -5569,12 +5569,13 @@ fn run_pod(rt_arc: &Arc<Runtime>, pod: &Value, sb_arc: &Arc<Sandbox>, from: From
             }
             let Some(Exit { code, state }) = exit else {
                 report(rt, sb, pod);
-                nap(sb, 5);
+                image::nap(sb, Kind::Main, i, image, 5);
                 continue;
             };
             let for_resize = std::mem::take(&mut lock(&sb.main)[i].resize_restart);
-            let restart = for_resize || restarts_after(&now_c, policy, code);
-            let back_off = if restart { back_off_of(&sb.main, i, &state) } else { 0 };
+            let (for_image, other_image) = image::ended(sb, Kind::Main, i, s(&c["name"]));
+            let restart = for_resize || for_image || restarts_after(&now_c, policy, code);
+            let back_off = if restart && !other_image { back_off_of(&sb.main, i, &state) } else { 0 };
             let restarts = {
                 let mut l = lock(&sb.main);
                 l[i].ready = false;
@@ -5591,13 +5592,21 @@ fn run_pod(rt_arc: &Arc<Runtime>, pod: &Value, sb_arc: &Arc<Sandbox>, from: From
             }
             lock(&sb.main)[i].restarts += 1;
             crate::telemetry::count("container_restarts");
+            if other_image {
+                info!("pod {}: {}: restarting from its new image (restart {})", sb.key, s(&c["name"]), restarts + 1);
+                lock(&sb.main)[i].state = json!({"waiting": {"reason": "ContainerCreating"}});
+                report(rt, sb, pod);
+                continue;
+            }
             crate::telemetry::error("CrashLoopBackOff");
             info!("pod {}: {}: restarting in {back_off}s (restart {})", sb.key, s(&c["name"]), restarts + 1);
             event(pod, Some(("containers", s(&c["name"]))), true, "BackOff", "Back-off restarting failed container");
             lock(&sb.main)[i].state = json!({"waiting": {"reason": "CrashLoopBackOff",
                 "message": format!("back-off {back_off}s restarting failed container={} pod={}", s(&c["name"]), s(&pod["metadata"]["name"]))}});
             report(rt, sb, pod);
-            nap(sb, back_off);
+            if !image::nap(sb, Kind::Main, i, image, back_off) {
+                lock(&sb.main)[i].streak = 0;
+            }
         }
     };
     let started = std::thread::scope(|scope| {
@@ -5761,6 +5770,8 @@ fn sidecar(rt: &Runtime, sb: &Sandbox, c: &Value, i: usize, adopted: bool, mut b
             return;
         }
         let current = lock(&sb.pod).clone();
+        let c = &image::now(&current, Kind::Sidecar, i, c);
+        let image = s(&c["image"]);
         let exit = unseen.take().or_else(|| run_container(rt, &current, sb, c, Kind::Sidecar, i, back.take()));
         if off() {
             // Stopped with the pod: its last state is how it ended.
@@ -5774,10 +5785,11 @@ fn sidecar(rt: &Runtime, sb: &Sandbox, c: &Value, i: usize, adopted: bool, mut b
         }
         let Some(Exit { state, .. }) = exit else {
             report(rt, sb, &current);
-            nap(sb, 5);
+            image::nap(sb, Kind::Sidecar, i, image, 5);
             continue;
         };
-        let back_off = back_off_of(&sb.init, i, &state);
+        let (_, other_image) = image::ended(sb, Kind::Sidecar, i, s(&c["name"]));
+        let back_off = if other_image { 0 } else { back_off_of(&sb.init, i, &state) };
         {
             let mut l = lock(&sb.init);
             l[i].ready = false;
@@ -5787,6 +5799,12 @@ fn sidecar(rt: &Runtime, sb: &Sandbox, c: &Value, i: usize, adopted: bool, mut b
             l[i].restarts += 1;
         }
         crate::telemetry::count("container_restarts");
+        if other_image {
+            info!("pod {}: {}: restarting from its new image", sb.key, s(&c["name"]));
+            lock(&sb.init)[i].state = json!({"waiting": {"reason": "ContainerCreating"}});
+            report(rt, sb, &current);
+            continue;
+        }
         crate::telemetry::error("CrashLoopBackOff");
         info!("pod {}: {}: init container restarting in {back_off}s", sb.key, s(&c["name"]));
         lock(&sb.init)[i].state = json!({"waiting": {"reason": "CrashLoopBackOff", "message": format!("back-off {back_off}s restarting failed container={}", s(&c["name"]))}});
@@ -5794,6 +5812,10 @@ fn sidecar(rt: &Runtime, sb: &Sandbox, c: &Value, i: usize, adopted: bool, mut b
         for _ in 0..back_off * 10 {
             if off() {
                 return;
+            }
+            if !image::still(sb, Kind::Sidecar, i, image) {
+                lock(&sb.init)[i].streak = 0;
+                break;
             }
             std::thread::sleep(Duration::from_millis(100));
         }
@@ -7619,6 +7641,200 @@ mod tests {
         assert_eq!(*lock(&rt.pull_gate.n), (0, OTHER_PULLS));
         assert_eq!(registry.asked.load(SeqCst), 0);
         assert!(!lock(&a.main)[0].state.to_string().contains("Pull"));
+        let _ = fs::remove_dir_all(&rt.dir);
+    }
+
+    /// A pod found running, its container (a `sleep`) from the image `ran`, `image` being the one it
+    /// has for it: the pod's life goes on in a thread. A container started anew goes no further than its pull, as `pulling_pod`'s.
+    struct Swapped {
+        rt: Arc<Runtime>,
+        sb: Arc<Sandbox>,
+        key: String,
+        old: std::process::Child,
+        life: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl Swapped {
+        fn found(rt: &Arc<Runtime>, uid: &str, policy: &str, ran: &str, image: &str) -> Swapped {
+            let dir = rt.dir.join("pods").join(uid);
+            fs::create_dir_all(dir.join("c/c/kib")).unwrap();
+            fs::create_dir_all(dir.join("kib")).unwrap();
+            let pod = Arc::new(json!({"metadata": {"name": uid, "namespace": "ns", "uid": uid},
+                "spec": {"restartPolicy": policy, "hostNetwork": true, "enableServiceLinks": false, "terminationGracePeriodSeconds": 5,
+                    "containers": [{"name": "c", "image": image, "env": [{"name": "X", "valueFrom": {"configMapKeyRef": {"name": "none", "key": "x"}}}]}]},
+                "status": {"phase": "Running", "containerStatuses": [{"name": "c", "image": ran, "imageID": format!("{ran}@sha256:1"), "containerID": "crun://x", "restartCount": 0,
+                    "ready": true, "started": true, "state": {"running": {"startedAt": util::now()}}, "lastState": {}}]}}));
+            let sb = restored(&pod, 0, &dir);
+            sb.initialized.store(true, SeqCst);
+            sb.grace.store(5, SeqCst);
+            let old = Command::new("sleep").arg("100").spawn().unwrap();
+            lock(&sb.pids).insert("c".into(), old.id());
+            let key = sb.key.clone();
+            lock(&rt.boxes).insert(key.clone(), sb.clone());
+            lock(&rt.pods).insert(key.clone(), pod.clone());
+            let (rt2, sb2) = (rt.clone(), sb.clone());
+            let life = Some(std::thread::spawn(move || live_through(&rt2, &pod, &sb2)));
+            let it = Swapped { rt: rt.clone(), sb, key, old, life };
+            assert!(within(LONG, || !it.st().id.is_empty()));
+            it
+        }
+
+        fn st(&self) -> CState {
+            lock(&self.sb.main)[0].clone()
+        }
+
+        /// The pod's image changed, as the API says it.
+        fn image(&self, image: &str) {
+            let mut pod = Value::clone(&lock(&self.sb.pod));
+            pod["spec"]["containers"][0]["image"] = json!(image);
+            lock(&self.rt.pods).insert(self.key.clone(), Arc::new(pod));
+            self.rt.reconcile(&self.key);
+        }
+
+        fn runs(&mut self) -> bool {
+            lock(&self.sb.pids).contains_key("c") && self.old.try_wait().is_ok_and(|st| st.is_none())
+        }
+
+        fn over(mut self) {
+            self.sb.stop.store(true, SeqCst);
+            let _ = self.old.kill();
+            let _ = self.old.wait();
+            self.life.take().unwrap().join().unwrap();
+        }
+    }
+
+    #[test]
+    fn a_changed_image_replaces_the_container_that_runs() {
+        let registry = SlowRegistry::start(20);
+        let (rt, image) = pulling_runtime(&registry);
+        let mut it = Swapped::found(&rt, "swap", "Never", "old:1", "old:1");
+        it.rt.reconcile(&it.key);
+        let pod = lock(&it.sb.pod).clone();
+        assert!(it.sb.unchanged(&pod) && it.st().swap == image::Swap::No, "its own image: nothing to do");
+        // The new one comes in while the container goes on, its image still the one it runs.
+        it.image(&registry.image());
+        assert!(within(LONG, || with(&image, "tmp").join("data").exists()), "pulled");
+        assert!(it.runs() && it.st().restarts == 0);
+        assert_eq!(image::ran(&it.st()), Some("old:1"));
+        let pod = lock(&it.sb.pod).clone();
+        assert!(!it.sb.unchanged(&pod), "looked at until it is done");
+        // Then it is stopped, and one of the new image started at once, though its policy is Never.
+        registry.pause.store(0, SeqCst);
+        assert!(within(LONG, || it.st().state["waiting"]["reason"] == "CreateContainerConfigError"), "{}", it.st().state);
+        assert!(!it.runs());
+        let st = it.st();
+        assert_eq!((st.restarts, st.streak, st.swap == image::Swap::No), (1, 0, true));
+        assert_eq!(st.last["terminated"]["message"], "Container c definition changed, will be restarted");
+        assert_eq!(registry.asked.load(SeqCst), 1, "pulled once");
+        // The next image, asked for while this one cannot start, is tried without waiting; it cannot
+        // be had, and the one after is not made to wait for that.
+        it.image("127.0.0.1:1/none:1");
+        assert!(within(Duration::from_secs(2), || it.st().state["waiting"]["reason"] == "ImagePullBackOff"), "{}", it.st().state);
+        it.image(&registry.image());
+        assert!(within(Duration::from_secs(2), || it.st().state["waiting"]["reason"] == "CreateContainerConfigError"), "{}", it.st().state);
+        assert_eq!(it.st().restarts, 1);
+        assert!(lock(&rt.pull_failures).is_empty());
+        it.over();
+        let _ = fs::remove_dir_all(&rt.dir);
+    }
+
+    #[test]
+    fn an_image_that_cannot_be_had_stops_the_container_all_the_same() {
+        let (rt, _) = pulling_runtime(&SlowRegistry::start(0));
+        // Changed while kib was down: seen as the pod is taken back over.
+        let mut it = Swapped::found(&rt, "bad", "Always", "old:1", "127.0.0.1:1/none:1");
+        it.rt.reconcile(&it.key);
+        assert!(within(LONG, || it.st().state["waiting"]["reason"] == "ImagePullBackOff"), "{}", it.st().state);
+        assert!(!it.runs() && it.st().restarts == 1);
+        assert_eq!(it.st().last["terminated"]["message"], "Container c definition changed, will be restarted");
+        // What the status says ran is what did.
+        assert_eq!(image::ran(&it.st()), Some("old:1"));
+        it.over();
+        let _ = fs::remove_dir_all(&rt.dir);
+    }
+
+    #[test]
+    fn a_container_stopped_for_its_new_image_starts_again_though_kib_stopped_meanwhile() {
+        let (rt, _) = pulling_runtime(&SlowRegistry::start(0));
+        let it = Swapped::found(&rt, "mark", "Never", "old:1", "old:1");
+        let (sb, cdir) = (it.sb.clone(), it.sb.dir.join("c/c"));
+        it.image("127.0.0.1:1/none:1");
+        assert!(within(LONG, || it.st().restarts == 1));
+        assert!(image::marked(&cdir), "until it starts");
+        // As a kib that starts finds it: done with 0, by a kib that is not there any more to say why.
+        fs::write(cdir.join("kib/exit"), "0").unwrap();
+        let pod = lock(&sb.pod).clone();
+        let again = restored(&pod, 0, &sb.dir);
+        assert!(!over_for_good(&again, &pod));
+        assert_eq!(image::ended(&again, Kind::Main, 0, "c"), (true, true));
+        // Not once it has started since: what it ends with is its own.
+        image::unmark(&cdir);
+        assert!(over_for_good(&again, &pod));
+        it.over();
+        let _ = fs::remove_dir_all(&rt.dir);
+    }
+
+    #[test]
+    fn an_image_changed_back_or_a_container_that_ends_meanwhile() {
+        let registry = SlowRegistry::start(50);
+        let (rt, image) = pulling_runtime(&registry);
+        // Its image given back while the other comes in: the container goes on.
+        let mut it = Swapped::found(&rt, "back", "Always", "old:1", "old:1");
+        it.image(&registry.image());
+        assert!(within(LONG, || with(&image, "tmp").join("data").exists()));
+        it.image("old:1");
+        registry.pause.store(0, SeqCst);
+        assert!(within(LONG, || it.st().swap == image::Swap::No));
+        assert!(it.runs() && it.st().restarts == 0);
+        it.rt.reconcile(&it.key);
+        let pod = lock(&it.sb.pod).clone();
+        assert!(it.sb.unchanged(&pod));
+        it.over();
+        // Done by itself while the other image comes in, its policy Never: done, not run again.
+        let _ = fs::remove_dir_all(with(&image, "root"));
+        for e in ["json", "digest"] {
+            let _ = fs::remove_file(with(&image, e));
+        }
+        registry.pause.store(50, SeqCst);
+        let mut it = Swapped::found(&rt, "done", "Never", "old:1", "old:1");
+        it.image(&registry.image());
+        assert!(within(LONG, || with(&image, "tmp").join("data").exists()));
+        fs::write(it.sb.dir.join("c/c/kib/exit"), "0").unwrap();
+        it.old.kill().unwrap();
+        it.life.take().unwrap().join().unwrap();
+        let _ = it.old.wait();
+        assert_eq!((it.st().state["terminated"]["exitCode"].as_i64(), it.st().restarts), (Some(0), 0));
+        assert_eq!(lock(&it.sb.phase).as_str(), "Succeeded");
+        let _ = fs::remove_dir_all(&rt.dir);
+    }
+
+    #[test]
+    fn which_containers_another_image_replaces() {
+        let (rt, _) = pulling_runtime(&SlowRegistry::start(0));
+        let pod = |init: &str, side: &str, main: &str| Arc::new(json!({"metadata": {"name": "p", "namespace": "ns", "uid": "p"}, "spec": {
+            "initContainers": [{"name": "init", "image": init}, {"name": "side", "image": side, "restartPolicy": "Always"}], "containers": [{"name": "main", "image": main}]}}));
+        let sb = new_box("pods/ns/p", &pod("busybox:1", "busybox:1", "busybox:1"), 7, None, rt.dir.join("pods/p"), Some("10.90.0.7".into()));
+        let running = json!({"running": {"startedAt": util::now()}});
+        for (list, i) in [(&sb.init, 0), (&sb.init, 1), (&sb.main, 0)] {
+            let mut l = lock(list);
+            l[i].image_id = "busybox:1@sha256:1".into();
+            l[i].state = running.clone();
+        }
+        assert!(!image::changed(&sb, &pod("busybox:1", "busybox:1", "busybox:1")));
+        // An init container runs to its end, or fails and has the new one then; a sidecar does not end.
+        assert!(!image::changed(&sb, &pod("busybox:2", "busybox:1", "busybox:1")));
+        assert!(image::changed(&sb, &pod("busybox:1", "busybox:2", "busybox:1")) && image::changed(&sb, &pod("busybox:1", "busybox:1", "busybox:2")));
+        // By its name, as kubelet compares it.
+        assert!(image::changed(&sb, &pod("busybox:1", "busybox:1", "docker.io/library/busybox:1")));
+        // One given by its digest; one whose digest is not known, or that is done.
+        let by_digest = "r.example/app@sha256:ab";
+        lock(&sb.main)[0].image_id = format!("{by_digest}@sha256:ab");
+        assert!(!image::changed(&sb, &pod("busybox:1", "busybox:1", by_digest)));
+        lock(&sb.main)[0].image_id = String::new();
+        assert!(!image::changed(&sb, &pod("busybox:1", "busybox:1", "busybox:2")));
+        lock(&sb.main)[0].image_id = "busybox:1@sha256:1".into();
+        lock(&sb.main)[0].state = json!({"terminated": {"exitCode": 0}});
+        assert!(!image::changed(&sb, &pod("busybox:1", "busybox:1", "busybox:2")));
         let _ = fs::remove_dir_all(&rt.dir);
     }
 
