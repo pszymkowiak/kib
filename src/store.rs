@@ -943,9 +943,95 @@ impl Store {
         drop(dropped);
         drop(work);
         drop(packed);
-        if did {
+        // Compact live objects and their BTreeMap onto one thread's pages: after a write burst
+        // across many HTTP threads, live objects stay scattered across half-empty mimalloc pages.
+        let gathered = did && self.gather_live();
+        if did || gathered {
             crate::client::rest();
         }
+    }
+
+    /// Re-allocates `objs` (keys, values, and BTreeMap nodes) contiguously on the calling thread,
+    /// updating live references in `events` to match, so abandoned writer-thread pages can return
+    /// to the OS. Copying runs outside the store lock.
+    fn gather_live(&self) -> bool {
+        let (snap_rv, snap): (u64, Vec<(Arc<str>, O)>) = {
+            let g = self.lock();
+            if g.objs.is_empty() {
+                return false;
+            }
+            (g.rv, g.objs.iter().map(|(k, o)| (k.clone(), o.clone())).collect())
+        };
+        let mut fresh: BTreeMap<Arc<str>, O> = BTreeMap::new();
+        let mut repacked: HashMap<usize, O> = HashMap::with_capacity(snap.len());
+        let mut rekeys: HashMap<usize, Arc<str>> = HashMap::with_capacity(snap.len());
+        for (k, o) in &snap {
+            let nk: Arc<str> = Arc::from(&**k);
+            let labels = std::sync::OnceLock::new();
+            if let Some(l) = o.labels.get() {
+                let _ = labels.set(Box::from(&**l));
+            }
+            let tree = std::sync::OnceLock::new();
+            if let Some(t) = o.tree.get() {
+                let _ = tree.set(Box::new((**t).clone()));
+            }
+            let no: O = Arc::new(Obj {
+                raw: Box::from(&*o.raw),
+                node: o.node.as_deref().map(Box::from),
+                labels,
+                tree,
+            });
+            rekeys.insert(k.as_ptr() as usize, nk.clone());
+            repacked.insert(Arc::as_ptr(o) as usize, no.clone());
+            fresh.insert(nk, no);
+        }
+        let mut old_objs = BTreeMap::new();
+        let mut unused_fresh = None;
+        let mut old_dropped: Vec<O> = Vec::new();
+        let mut old_keys: Vec<Arc<str>> = Vec::new();
+        {
+            let mut g = self.lock();
+            if g.rv == snap_rv {
+                old_objs = std::mem::replace(&mut g.objs, fresh);
+            } else {
+                unused_fresh = Some(fresh);
+                let prev = std::mem::take(&mut g.objs);
+                let mut merged = BTreeMap::new();
+                for (k, cur) in prev {
+                    if let Some(no) = repacked.get(&(Arc::as_ptr(&cur) as usize)) {
+                        let nk = rekeys.get(&(k.as_ptr() as usize)).cloned().unwrap_or_else(|| k.clone());
+                        merged.insert(nk, no.clone());
+                        old_keys.push(k);
+                        old_dropped.push(cur);
+                    } else {
+                        merged.insert(k, cur);
+                    }
+                }
+                g.objs = merged;
+            }
+            for e in &mut g.events {
+                if let Some(nk) = rekeys.get(&(e.key.as_ptr() as usize)) {
+                    old_keys.push(std::mem::replace(&mut e.key, nk.clone()));
+                }
+                for slot in [Some(&mut e.obj), e.prev.as_mut()].into_iter().flatten() {
+                    let Some(o) = slot.live() else { continue };
+                    if let Some(no) = repacked.get(&(Arc::as_ptr(o) as usize)) {
+                        let old = std::mem::replace(slot, Stored::Live(no.clone()));
+                        if let Stored::Live(o) = old {
+                            old_dropped.push(o);
+                        }
+                    }
+                }
+            }
+        }
+        drop(old_objs);
+        drop(unused_fresh);
+        drop(old_dropped);
+        drop(old_keys);
+        drop(snap);
+        drop(repacked);
+        drop(rekeys);
+        true
     }
 }
 
@@ -1436,6 +1522,8 @@ mod tests {
         assert!(matches!(evs[1].obj, Stored::Cold(_)));
         assert!(matches!(evs[2].prev, Some(Stored::Cold(_))));
         assert!(matches!(evs[2].obj, Stored::Live(_)));
+        // The live event entry shares the gathered Arc with `objs`.
+        assert!(Arc::ptr_eq(evs[2].obj.live().unwrap(), g.get("pods/default/p").unwrap()));
         assert_eq!(g.uncooled_bytes, 0);
         // Inflating produces byte-identical JSON, node, and labels.
         let r1 = evs[0].obj();
@@ -1446,6 +1534,41 @@ mod tests {
         assert_eq!((&*r1_prev.raw, r1_prev.node.as_deref(), r1_prev.label("app")), (&*v1, Some("n1"), Some("web")));
         assert_eq!((&*r2.raw, r2.node.as_deref(), r2.label("app")), (&*v2, Some("n2"), Some("api")));
         assert_eq!((&*r3.raw, r3.node.as_deref(), r3.label("app")), (&*v3, Some("n2"), Some("api")));
+        drop(g);
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn gather_live_preserves_concurrent_writes() {
+        let d = tmp();
+        let st = Store::open(&d, None).unwrap();
+        st.write(|g| {
+            for i in 0..40 {
+                g.put(&format!("configmaps/default/c{i}"), json!({"metadata": {"name": format!("c{i}")}, "data": {"v": "0"}}));
+            }
+        }).unwrap();
+        let st2 = st.clone();
+        let writer = std::thread::spawn(move || {
+            for round in 1..=20 {
+                st2.write_async(|g| {
+                    g.put(&format!("configmaps/default/c{}", round % 20), json!({"metadata": {"name": format!("c{}", round % 20)}, "data": {"v": round.to_string()}}));
+                    g.del(&format!("configmaps/default/c{}", 20 + (round - 1)));
+                    g.put(&format!("configmaps/default/new{round}"), json!({"metadata": {"name": format!("new{round}")}}));
+                });
+            }
+        });
+        for _ in 0..10 {
+            assert!(st.gather_live());
+        }
+        writer.join().unwrap();
+        assert!(st.gather_live());
+        let g = st.lock();
+        assert_eq!(g.len(), 40);
+        for round in 1..=20 {
+            assert_eq!(g.value(&format!("configmaps/default/c{}", round % 20)).unwrap()["data"]["v"], round.to_string());
+            assert!(!g.contains(&format!("configmaps/default/c{}", 20 + (round - 1))));
+            assert!(g.contains(&format!("configmaps/default/new{round}")));
+        }
         drop(g);
         fs::remove_dir_all(&d).unwrap();
     }
