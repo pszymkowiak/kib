@@ -3644,8 +3644,10 @@ fn chunk(s: &mut dyn Write, data: &[u8]) -> std::io::Result<()> {
     s.write_all(&b)
 }
 
-/// How often a watch looks at its client and at the time, and how far apart its bookmarks are at least.
+/// How often a watch looks at its client and at the time, how long after sending it returns
+/// its thread's free heap pages, and how far apart its bookmarks are at least.
 const LOOK: Duration = Duration::from_millis(if cfg!(test) { 200 } else { 5000 });
+const WATCH_REST: Duration = Duration::from_millis(if cfg!(test) { 100 } else { 500 });
 const BOOKMARK: Duration = Duration::from_millis(if cfg!(test) { 300 } else { 30_000 });
 
 /// Whether a watch's client left. Nothing is due from it during a watch: anything to read says so,
@@ -3832,13 +3834,12 @@ fn watch(s: &mut dyn Write, raw: &TcpStream, st: &Store, r: &Req, res: &Res, pre
             if left(raw)? {
                 return Ok(false);
             }
-            // Nothing sent for a while: its buffer, as large as the largest changes were, and what
-            // else the thread has free.
-            if !rested && last_send.map_or(true, |t| t.elapsed() >= LOOK) {
-                rested = true;
-                out = Vec::new();
-                crate::client::rest();
-            }
+        }
+        // Nothing sent for a while: drop any burst buffer and return this thread's free heap pages.
+        if !rested && last_send.map_or(true, |t| t.elapsed() >= WATCH_REST) {
+            rested = true;
+            out = Vec::new();
+            crate::client::rest();
         }
         if let Some(t) = last_send {
             let since = t.elapsed();
@@ -3848,7 +3849,11 @@ fn watch(s: &mut dyn Write, raw: &TcpStream, st: &Store, r: &Req, res: &Res, pre
         }
         let mut g = st.lock();
         while g.durable <= cur {
-            let rest = LOOK.saturating_sub(looked.elapsed());
+            let mut rest = LOOK.saturating_sub(looked.elapsed());
+            if !rested {
+                let until = last_send.map_or(Duration::ZERO, |t| WATCH_REST.saturating_sub(t.elapsed()));
+                rest = rest.min(until);
+            }
             if rest.is_zero() {
                 break;
             }
@@ -3903,7 +3908,7 @@ fn watch(s: &mut dyn Write, raw: &TcpStream, st: &Store, r: &Req, res: &Res, pre
             trace!("watch {prefix}: {kind} at {rv}");
             event(&mut out, kind, o, rv, cache);
             sent = true;
-            if out.len() > 1 << 20 {
+            if out.len() >= 64 << 10 {
                 chunk(s, &out)?;
                 out.clear();
             }
@@ -3927,7 +3932,11 @@ fn watch(s: &mut dyn Write, raw: &TcpStream, st: &Store, r: &Req, res: &Res, pre
         }
         chunk(s, &out)?;
         s.flush()?;
-        out.clear();
+        if out.capacity() > 16 << 10 {
+            out = Vec::new();
+        } else {
+            out.clear();
+        }
         if deadline.map_or(false, |d| Instant::now() >= d) {
             s.write_all(b"0\r\n\r\n")?;
             s.flush()?;
@@ -4669,6 +4678,25 @@ mod tests {
         expect(&mut some, "the selection's changes", chunked(json_events(&[("ADDED", &*entered.raw), ("DELETED", &*left.raw)])));
         expect(&mut one, "the named one's end", chunked(json_events(&changes[2..])));
         expect(&mut pb, "the changes, in protobuf", chunked(frames(&changes)));
+        // A live burst larger than the 64 KiB flush threshold streams intact across chunks.
+        let burst: Vec<O> = st.write(|g| (30..55).map(|i| create(g, obj::res("pods"), "", pod(i)).unwrap()).collect()).unwrap();
+        let want: Vec<(&str, &str)> = burst.iter().map(|o| ("ADDED", &*o.raw)).collect();
+        let want_bytes = json_events(&want);
+        assert!(want_bytes.len() > 64 << 10);
+        let mut rd = std::io::BufReader::new(&mut from);
+        let mut got = Vec::new();
+        while got.len() < want_bytes.len() {
+            let mut sz = String::new();
+            std::io::BufRead::read_line(&mut rd, &mut sz).unwrap();
+            let n = usize::from_str_radix(sz.trim(), 16).unwrap();
+            let at = got.len();
+            got.resize(at + n, 0);
+            std::io::Read::read_exact(&mut rd, &mut got[at..]).unwrap();
+            let mut crlf = [0u8; 2];
+            std::io::Read::read_exact(&mut rd, &mut crlf).unwrap();
+            assert_eq!(&crlf, b"\r\n");
+        }
+        assert_eq!(got, want_bytes);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
