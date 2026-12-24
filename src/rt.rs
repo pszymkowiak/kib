@@ -3951,28 +3951,50 @@ fn subpath_problem(base: &Path, sub: &str) -> Option<String> {
 /// The program that stays in a container while its command runs (src/hold), compiled by build.rs.
 pub const HOLD: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/hold"));
 
-/// What containers run as their init (`/.kib/init`): a copy of kib's binary, by its SHA-256; and
-/// what then takes its place (`/.kib/hold`).
+/// What containers run as their init (`/.kib/init`): `hold` directly for ordinary containers, and
+/// a copy of kib's binary (made on demand for containers that need it, such as TTY ones), by SHA-256.
+static BIN_DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
 static INIT: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
 static HOLD_AT: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
 
-/// The copy of kib's binary bound into containers. Bound itself, the binary would be held by
-/// every container's mount (propagated to the node): an upgrade could not replace it (EBUSY).
+/// Copies the small `hold` program into `bin` (bound into every container). `kib` itself is copied
+/// only if a container needs the fallback init (`init_binary`), avoiding an 8+ MiB copy at startup.
 fn init_copy(bin: &Path) {
+    let _ = BIN_DIR.set(bin.to_path_buf());
     match kept_copy(bin, "hold", &mut std::io::Cursor::new(HOLD)) {
         Ok(path) => drop(HOLD_AT.set(path)),
         Err(e) => error!("node: {}: {e}; no container can start", bin.display()),
     }
-    let Ok(exe) = std::env::current_exe() else { return };
-    let Ok(mut own) = fs::File::open(&exe) else { return };
-    match kept_copy(bin, "init", &mut own) {
-        Ok(path) => drop(INIT.set(path)),
-        Err(e) => return warn!("node: {}: {e}; containers bind {} itself", bin.display(), exe.display()),
-    }
-    // Removed when no mount holds them (EBUSY otherwise); one still bound lives on in its mounts.
+    // Remove older hold copies once no mount holds them (EBUSY otherwise).
     for e in fs::read_dir(bin).into_iter().flatten().flatten() {
-        if ![&INIT, &HOLD_AT].iter().any(|kept| kept.get().is_some_and(|k| *k == e.path())) {
+        let name = e.file_name();
+        if name.to_string_lossy().starts_with("hold-") && HOLD_AT.get().is_some_and(|k| *k != e.path()) {
             let _ = fs::remove_file(e.path());
+        }
+    }
+}
+
+/// The copy of kib's binary bound into containers that need the fallback init (e.g. `tty: true`).
+fn init_binary() -> PathBuf {
+    if let Some(p) = INIT.get() {
+        return p.clone();
+    }
+    let Ok(exe) = std::env::current_exe() else { return PathBuf::from("/proc/self/exe") };
+    let Some(bin) = BIN_DIR.get() else { return exe };
+    let Ok(mut own) = fs::File::open(&exe) else { return exe };
+    match kept_copy(bin, "init", &mut own) {
+        Ok(path) => {
+            let _ = INIT.set(path.clone());
+            for e in fs::read_dir(bin).into_iter().flatten().flatten() {
+                if e.file_name().to_string_lossy().starts_with("init-") && e.path() != path {
+                    let _ = fs::remove_file(e.path());
+                }
+            }
+            path
+        }
+        Err(e) => {
+            warn!("node: {}: {e}; containers bind {} itself", bin.display(), exe.display());
+            exe
         }
     }
 }
@@ -4004,7 +4026,15 @@ fn kept_copy(bin: &Path, name: &str, from: &mut (impl std::io::Read + std::io::S
 }
 
 /// The OCI bundle of one container of a pod in `dir`.
+#[cfg(test)]
 fn bundle(dir: &Path, pod: &Value, c: &Value, octet: u8) -> Value {
+    bundle_with(dir, pod, c, octet, false)
+}
+
+/// The OCI bundle of one container of a pod in `dir`; with `direct`, the small `hold` program is
+/// bound straight at `/.kib/init` and starts the command itself (one mount fewer, and kib itself is
+/// never started in the container).
+fn bundle_with(dir: &Path, pod: &Value, c: &Value, octet: u8, direct: bool) -> Value {
     let name = s(&c["name"]);
     let cdir = dir.join("c").join(name);
     let caps_for = |list: &[&str]| -> Vec<String> { list.iter().map(|c| format!("CAP_{c}")).collect() };
@@ -4024,7 +4054,6 @@ fn bundle(dir: &Path, pod: &Value, c: &Value, octet: u8) -> Value {
     }
     let mut resources = cgroup_resources(&c["resources"], false);
     asks::tune(&mut resources, pod, &c["resources"], dir, false);
-    let kib = INIT.get().cloned().or_else(|| std::env::current_exe().ok()).unwrap_or_else(|| PathBuf::from("/proc/self/exe"));
     let hold = HOLD_AT.get().cloned().unwrap_or_default();
     let bind = |dst: &str, src: &str, ro: bool| json!({"destination": dst, "type": "bind", "source": src, "options": ["rbind", if ro { "ro" } else { "rw" }]});
     let kernel = |dst: &str, kind: &str, opts: &[&str]| json!({"destination": dst, "type": kind, "source": kind, "options": opts});
@@ -4045,13 +4074,19 @@ fn bundle(dir: &Path, pod: &Value, c: &Value, octet: u8) -> Value {
         kernel("/sys", "sysfs", &["nosuid", "noexec", "nodev", "ro"]),
         json!({"destination": "/sys/fs/cgroup", "type": "cgroup", "source": "cgroup", "options": ["nosuid", "noexec", "nodev", "relatime", "ro"]}),
         bind("/.kib", &cdir.join("kib").to_string_lossy(), false),
-        bind("/.kib/init", &kib.to_string_lossy(), true),
-        bind(crate::init::HOLD, &hold.to_string_lossy(), true),
+    ];
+    if direct {
+        mounts.push(bind("/.kib/init", &hold.to_string_lossy(), true));
+    } else {
+        mounts.push(bind("/.kib/init", &init_binary().to_string_lossy(), true));
+        mounts.push(bind(crate::init::HOLD, &hold.to_string_lossy(), true));
+    }
+    mounts.extend([
         // A host-network pod sees the node's /etc/hosts, as kubelet leaves it.
         if pod["spec"]["hostNetwork"] == true { bind("/etc/hosts", "/etc/hosts", true) } else { bind("/etc/hosts", &shared("hosts"), false) },
         bind("/etc/hostname", &shared("hostname"), false),
         bind("/etc/resolv.conf", &shared("resolv.conf"), false),
-    ];
+    ]);
     let term = s(&c["terminationMessagePath"]);
     let term = if term.is_empty() { "/dev/termination-log" } else { term };
     mounts.push(bind(term, &cdir.join("termination-log").to_string_lossy(), false));
@@ -4114,17 +4149,15 @@ fn bundle(dir: &Path, pod: &Value, c: &Value, octet: u8) -> Value {
     namespaces.retain(|n| !n.is_null());
     let sysctls: serde_json::Map<String, Value> = pod["spec"]["securityContext"]["sysctls"].as_array().into_iter().flatten()
         .map(|x| (sysctl_dotted(s(&x["name"])), json!(s(&x["value"])))).collect();
-    // A numeric runAsUser is set by the runtime itself, before the capabilities are dropped:
-    // the init then runs as that user, with no need of CAP_SETUID (drop: [ALL] works).
+    // A numeric runAsUser (and runAsGroup / groups) is set by the runtime itself, before the
+    // capabilities are dropped: the init then runs as that user, with no need of CAP_SETUID.
     let sc_id = |k: &str| c["securityContext"][k].as_u64().or(pod["spec"]["securityContext"][k].as_u64());
-    let user = match sc_id("runAsUser") {
-        Some(uid) => {
-            let groups: Vec<u64> = pod["spec"]["securityContext"]["supplementalGroups"].as_array().into_iter().flatten().filter_map(Value::as_u64)
-                .chain(pod["spec"]["securityContext"]["fsGroup"].as_u64()).collect();
-            json!({"uid": uid, "gid": sc_id("runAsGroup").unwrap_or(0), "additionalGids": groups})
-        }
-        None => json!({"uid": 0, "gid": 0}),
-    };
+    let groups: Vec<u64> = pod["spec"]["securityContext"]["supplementalGroups"].as_array().into_iter().flatten().filter_map(Value::as_u64)
+        .chain(pod["spec"]["securityContext"]["fsGroup"].as_u64()).collect();
+    let mut user = json!({"uid": sc_id("runAsUser").unwrap_or(0), "gid": sc_id("runAsGroup").unwrap_or(0)});
+    if !groups.is_empty() {
+        user["additionalGids"] = json!(groups);
+    }
     let mut b = json!({
         "ociVersion": "1.0.2",
         "process": {"terminal": false, "user": user, "args": ["/.kib/init"], "cwd": "/",
@@ -4659,7 +4692,17 @@ fn start_container(rt: &Runtime, pod: &Value, sb: &Sandbox, c: &Value, kind: Kin
                 if pod["spec"]["shareProcessNamespace"] == true && pod["spec"]["hostPID"] != true {
                     ensure_pidns(dir).map_err(std::io::Error::other)?;
                 }
-                let mut b = bundle(dir, pod, c, sb.octet);
+                // Direct start through the small `hold` binary whenever the runtime already sets
+                // user, cwd and environment (all non-TTY containers whose USER and cwd are resolved).
+                let wd_raw = c["workingDir"].as_str().or(image_config["WorkingDir"].as_str()).unwrap_or("");
+                let img_user_str = image_config["User"].as_str().unwrap_or("");
+                let img_ids = (c["securityContext"]["runAsUser"].is_null() && pod["spec"]["securityContext"]["runAsUser"].is_null())
+                    .then(|| image_user(&lower, img_user_str)).flatten();
+                let user_resolved = !c["securityContext"]["runAsUser"].is_null() || !pod["spec"]["securityContext"]["runAsUser"].is_null()
+                    || img_user_str.is_empty() || img_ids.is_some();
+                let old_ckpt = restore.as_ref().is_some_and(|from| fs::read_to_string(from.join("spec.dump")).unwrap_or_default().contains("\"/.kib/hold\""));
+                let direct = !tty && (wd_raw.is_empty() || wd_raw.starts_with('/')) && user_resolved && !old_ckpt && HOLD_AT.get().is_some();
+                let mut b = bundle_with(dir, pod, c, sb.octet, direct);
                 // Up to 0.5.57 what was mounted inside a bind mount of a pod in a user namespace
                 // stayed mounted on the node: kib's init in the container's directory, a subPath
                 // over itself. Undone, or a pod that ran through the upgrade could not restart.
@@ -4673,13 +4716,11 @@ fn start_container(rt: &Runtime, pod: &Value, sb: &Sandbox, c: &Value, kind: Kin
                 }
                 // No runAsUser: the image's USER, set by the runtime too (before it drops the
                 // capabilities, which the init would need to change user itself: drop [ALL]).
-                if c["securityContext"]["runAsUser"].is_null() && pod["spec"]["securityContext"]["runAsUser"].is_null() {
-                    if let Some((uid, gid)) = image_user(&lower, image_config["User"].as_str().unwrap_or("")) {
-                        let groups: Vec<u64> = pod["spec"]["securityContext"]["supplementalGroups"].as_array().into_iter().flatten().filter_map(Value::as_u64)
-                            .chain(pod["spec"]["securityContext"]["fsGroup"].as_u64()).collect();
-                        let gid = c["securityContext"]["runAsGroup"].as_u64().or(pod["spec"]["securityContext"]["runAsGroup"].as_u64()).unwrap_or(gid as u64);
-                        b["process"]["user"] = json!({"uid": uid, "gid": gid, "additionalGids": groups});
-                    }
+                if let Some((uid, gid)) = img_ids {
+                    let groups: Vec<u64> = pod["spec"]["securityContext"]["supplementalGroups"].as_array().into_iter().flatten().filter_map(Value::as_u64)
+                        .chain(pod["spec"]["securityContext"]["fsGroup"].as_u64()).collect();
+                    let gid = c["securityContext"]["runAsGroup"].as_u64().or(pod["spec"]["securityContext"]["runAsGroup"].as_u64()).unwrap_or(gid as u64);
+                    b["process"]["user"] = json!({"uid": uid, "gid": gid, "additionalGids": groups});
                 }
                 // A container run as a user: the capabilities it was given survive kib's init in
                 // between (its exec, as a user, would drop them; and with no_new_privs a binary's
@@ -4697,7 +4738,13 @@ fn start_container(rt: &Runtime, pod: &Value, sb: &Sandbox, c: &Value, kind: Kin
                 if let Some(p) = crate::seccomp::profile(pod, c, &caps, &crate::seccomp::root()).map_err(std::io::Error::other)? {
                     b["linux"]["seccomp"] = p;
                 }
-                let mut full: Vec<String> = vec!["PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".into()];
+                let mut full: Vec<String> = vec![
+                    "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".into(),
+                    format!("HOSTNAME={}", hostname(pod)),
+                ];
+                if tty {
+                    full.push("TERM=xterm".into());
+                }
                 let mut put = |kv: String| {
                     let k = kv.split('=').next().unwrap_or("").to_string();
                     full.retain(|x| x.split('=').next() != Some(k.as_str()));
@@ -4722,8 +4769,26 @@ fn start_container(rt: &Runtime, pod: &Value, sb: &Sandbox, c: &Value, kind: Kin
                 // The runtime enters the working directory, as root before it sets the user (as
                 // runc does): one the user may not enter itself still works. It makes one
                 // the image lacks, after the volumes are mounted.
-                let wd = c["workingDir"].as_str().or(image_config["WorkingDir"].as_str()).filter(|d| d.starts_with('/')).unwrap_or("/");
+                let wd = if wd_raw.starts_with('/') { wd_raw } else { "/" };
                 b["process"]["cwd"] = json!(wd);
+                if direct {
+                    let argv = crate::init::argv(&spec);
+                    let stop = if pid1 { 0 } else { crate::sig::stop_signal(&spec) };
+                    let mut args = vec![
+                        "/.kib/init".to_string(),
+                        "-r".to_string(),
+                        stop.to_string(),
+                        crate::init::passed_on().to_string(),
+                        crate::init::park_signal().to_string(),
+                        "/.kib/exit".to_string(),
+                    ];
+                    if argv.is_empty() {
+                        args.push("/bin/sh".into());
+                    } else {
+                        args.extend(argv);
+                    }
+                    b["process"]["args"] = json!(args);
+                }
                 crate::cdi::apply(&devices, &mut b).map_err(std::io::Error::other)?;
                 if pid1 {
                     crate::pid1::mark(&mut b, tty);
@@ -4732,9 +4797,11 @@ fn start_container(rt: &Runtime, pod: &Value, sb: &Sandbox, c: &Value, kind: Kin
                 if let Some(from) = &restore {
                     crate::checkpoint::apply_diff(from, &cdir.join("upper"))?;
                     // CRIU mounts on the mount points it finds, not making them as the runtime's
-                    // run does: /.kib/init's and /.kib/hold's, in the /.kib bind mount.
+                    // run does: /.kib/init's (and /.kib/hold's for checkpoints made before direct start).
                     fs::write(cdir.join("kib/init"), "")?;
-                    fs::write(cdir.join("kib/hold"), "")?;
+                    if !direct {
+                        fs::write(cdir.join("kib/hold"), "")?;
+                    }
                     // A terminal's init held the FIFO of its sizes, which CRIU opens again by its path.
                     if c["tty"].as_bool() == Some(true) {
                         let fifo = std::ffi::CString::new(cdir.join("kib/resize").as_os_str().as_encoded_bytes()).map_err(std::io::Error::other)?;
@@ -7868,4 +7935,18 @@ mod tests {
         let _ = fs::remove_dir_all(&rt.dir);
     }
 
+    #[test]
+    fn direct_bundle_binds_only_hold_at_init() {
+        let dir = Path::new("/tmp/kib-test-direct-bundle");
+        let pod = json!({"metadata": {"name": "p", "namespace": "default"}, "spec": {"securityContext": {"runAsGroup": 2000, "fsGroup": 3000}}});
+        let c = json!({"name": "a", "image": "pause"});
+        let direct = bundle_with(dir, &pod, &c, 2, true);
+        let fallback = bundle_with(dir, &pod, &c, 2, false);
+        let has = |b: &Value, dst: &str| b["mounts"].as_array().unwrap().iter().any(|m| m["destination"] == dst);
+        assert!(has(&direct, "/.kib/init") && !has(&direct, crate::init::HOLD));
+        assert!(has(&fallback, "/.kib/init") && has(&fallback, crate::init::HOLD));
+        // Even without runAsUser, runAsGroup and fsGroup are passed to the runtime.
+        assert_eq!(direct["process"]["user"]["gid"], 2000);
+        assert_eq!(direct["process"]["user"]["additionalGids"], json!([3000]));
+    }
 }
