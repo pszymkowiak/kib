@@ -26,45 +26,53 @@ enum Phase {
     Done,
 }
 
-/// What the controllers remember of one pod.
+/// Rarely-set fields of an indexed `Pod`, allocated only when at least one is present.
 #[derive(Clone, PartialEq)]
 #[cfg_attr(test, derive(Debug))]
-struct Pod {
-    uid: Box<str>,
-    node: Option<Box<str>>,
+struct PodExtra {
     /// The uid of the controller that owns it, and of every owner.
     owner: Option<Box<str>>,
     owners: Box<[Box<str>]>,
-    phase: Phase,
-    ready: bool,
-    deleting: bool,
-    cpu: u64,
-    mem: u64,
-    ip: Option<Box<str>>,
-    labels: Box<[(Box<str>, Box<str>)]>,
-    created: i64,
     /// Its containers' declared ports: (name, port, protocol), for named target ports.
     ports: Box<[(Box<str>, u16, Box<str>)]>,
-    /// Ended with phase Succeeded (Done covers Failed too).
-    succeeded: bool,
     /// An indexed Job's completion index.
     index: Option<u32>,
-    /// When it last became Ready (epoch seconds), for minReadySeconds.
-    ready_at: i64,
     /// spec.hostname and spec.subdomain: its DNS name behind a headless Service of that name.
     hostname: Option<Box<str>>,
     subdomain: Option<Box<str>>,
     /// The host ports it takes on its node: (protocol, port, hostIP).
     host_ports: Box<[(Box<str>, u16, Box<str>)]>,
-    /// Its priority, and whether it may preempt others (preemptionPolicy not Never).
-    priority: i64,
-    preempts: bool,
     /// Extended resources it asks for (example.com/foo), in thousandths.
     ext: Box<[(Box<str>, u64)]>,
     /// The node a preemption made room on for it, while it waits to be scheduled.
     nominated: Option<Box<str>>,
     /// spec.schedulingGroup.podGroupName: the PodGroup (of its namespace) it is scheduled with.
     group: Option<Box<str>>,
+}
+
+/// What the controllers remember of one pod.
+#[derive(Clone, PartialEq)]
+#[cfg_attr(test, derive(Debug))]
+struct Pod {
+    uid: Box<str>,
+    node: Option<Box<str>>,
+    ip: Option<Box<str>>,
+    /// Its labels packed as `key\0value\0...` in one flat allocation.
+    labels: Box<str>,
+    extra: Option<Box<PodExtra>>,
+    cpu: u64,
+    mem: u64,
+    created: i64,
+    /// When it last became Ready (epoch seconds), for minReadySeconds.
+    ready_at: i64,
+    /// Its priority, and whether it may preempt others (preemptionPolicy not Never).
+    priority: i64,
+    phase: Phase,
+    ready: bool,
+    deleting: bool,
+    /// Ended with phase Succeeded (Done covers Failed too).
+    succeeded: bool,
+    preempts: bool,
 }
 
 impl Pod {
@@ -76,37 +84,80 @@ impl Pod {
             "Running" => Phase::Running,
             _ => Phase::Pending,
         };
-        let owner = m["ownerReferences"].as_array().into_iter().flatten().find(|o| o["controller"] == true).map(|o| s(&o["uid"]).into());
-        let owners = owner_uids(v).into_iter().map(Into::into).collect::<Vec<_>>().into_boxed_slice();
-        let labels = m["labels"].as_object().into_iter().flatten().map(|(k, v)| (k.as_str().into(), s(v).into())).collect::<Vec<_>>().into_boxed_slice();
+        let owner: Option<Box<str>> = m["ownerReferences"].as_array().into_iter().flatten().find(|o| o["controller"] == true).map(|o| s(&o["uid"]).into());
+        let owners = owner_uids(v).into_iter().map(Into::into).collect::<Vec<Box<str>>>().into_boxed_slice();
+        let mut labels = String::new();
+        for (k, lv) in m["labels"].as_object().into_iter().flatten() {
+            labels.push_str(k);
+            labels.push('\0');
+            labels.push_str(s(lv));
+            labels.push('\0');
+        }
+        let index: Option<u32> = m["annotations"]["batch.kubernetes.io/job-completion-index"].as_str().and_then(|i| i.parse().ok());
+        let ports: Box<[(Box<str>, u16, Box<str>)]> = v["spec"]["containers"].as_array().into_iter().flatten().flat_map(|c| c["ports"].as_array().cloned().unwrap_or_default())
+            .filter_map(|p| Some((s(&p["name"]).into(), p["containerPort"].as_u64()? as u16, p["protocol"].as_str().unwrap_or("TCP").into()))).collect();
+        let hostname: Option<Box<str>> = v["spec"]["hostname"].as_str().filter(|h| !h.is_empty()).map(Into::into);
+        let subdomain: Option<Box<str>> = v["spec"]["subdomain"].as_str().filter(|h| !h.is_empty()).map(Into::into);
+        let host_ports = host_ports(v).into_boxed_slice();
+        let ext = extended(&v["spec"]).into_boxed_slice();
+        let nominated: Option<Box<str>> = v["status"]["nominatedNodeName"].as_str().filter(|n| !n.is_empty()).map(Into::into);
+        let group: Option<Box<str>> = v["spec"]["schedulingGroup"]["podGroupName"].as_str().filter(|n| !n.is_empty()).map(Into::into);
+        let has_extra = owner.is_some() || !owners.is_empty() || !ports.is_empty() || index.is_some()
+            || hostname.is_some() || subdomain.is_some() || !host_ports.is_empty() || !ext.is_empty()
+            || nominated.is_some() || group.is_some();
+        let extra = has_extra.then(|| Box::new(PodExtra { owner, owners, ports, index, hostname, subdomain, host_ports, ext, nominated, group }));
         Pod {
             uid: s(&m["uid"]).into(),
             node: v["spec"]["nodeName"].as_str().filter(|n| !n.is_empty()).map(Into::into),
-            owner,
-            owners,
-            phase,
-            ready: v["status"]["conditions"].as_array().into_iter().flatten().any(|c| c["type"] == "Ready" && c["status"] == "True"),
-            ready_at: v["status"]["conditions"].as_array().into_iter().flatten().find(|c| c["type"] == "Ready" && c["status"] == "True")
-                .and_then(|c| c["lastTransitionTime"].as_str()).map(util::epoch).unwrap_or(0),
-            deleting: !m["deletionTimestamp"].is_null(),
+            ip: v["status"]["podIP"].as_str().filter(|i| !i.is_empty()).map(Into::into),
+            labels: labels.into_boxed_str(),
+            extra,
             cpu,
             mem,
-            ip: v["status"]["podIP"].as_str().filter(|i| !i.is_empty()).map(Into::into),
-            labels,
             created: util::epoch(s(&m["creationTimestamp"])),
-            succeeded: s(&v["status"]["phase"]) == "Succeeded",
-            index: m["annotations"]["batch.kubernetes.io/job-completion-index"].as_str().and_then(|i| i.parse().ok()),
-            ports: v["spec"]["containers"].as_array().into_iter().flatten().flat_map(|c| c["ports"].as_array().cloned().unwrap_or_default())
-                .filter_map(|p| Some((s(&p["name"]).into(), p["containerPort"].as_u64()? as u16, p["protocol"].as_str().unwrap_or("TCP").into()))).collect(),
-            hostname: v["spec"]["hostname"].as_str().filter(|h| !h.is_empty()).map(Into::into),
-            subdomain: v["spec"]["subdomain"].as_str().filter(|h| !h.is_empty()).map(Into::into),
-            host_ports: host_ports(v).into_boxed_slice(),
+            ready_at: v["status"]["conditions"].as_array().into_iter().flatten().find(|c| c["type"] == "Ready" && c["status"] == "True")
+                .and_then(|c| c["lastTransitionTime"].as_str()).map(util::epoch).unwrap_or(0),
             priority: v["spec"]["priority"].as_i64().unwrap_or(0),
+            phase,
+            ready: v["status"]["conditions"].as_array().into_iter().flatten().any(|c| c["type"] == "Ready" && c["status"] == "True"),
+            deleting: !m["deletionTimestamp"].is_null(),
+            succeeded: s(&v["status"]["phase"]) == "Succeeded",
             preempts: v["spec"]["preemptionPolicy"] != "Never",
-            ext: extended(&v["spec"]).into_boxed_slice(),
-            nominated: v["status"]["nominatedNodeName"].as_str().filter(|n| !n.is_empty()).map(Into::into),
-            group: v["spec"]["schedulingGroup"]["podGroupName"].as_str().filter(|n| !n.is_empty()).map(Into::into),
         }
+    }
+
+    fn owner(&self) -> Option<&str> {
+        self.extra.as_deref().and_then(|e| e.owner.as_deref())
+    }
+    fn owners(&self) -> &[Box<str>] {
+        self.extra.as_deref().map_or(&[], |e| &e.owners)
+    }
+    fn ports(&self) -> &[(Box<str>, u16, Box<str>)] {
+        self.extra.as_deref().map_or(&[], |e| &e.ports)
+    }
+    pub(super) fn index(&self) -> Option<u32> {
+        self.extra.as_deref().and_then(|e| e.index)
+    }
+    fn hostname(&self) -> Option<&str> {
+        self.extra.as_deref().and_then(|e| e.hostname.as_deref())
+    }
+    fn subdomain(&self) -> Option<&str> {
+        self.extra.as_deref().and_then(|e| e.subdomain.as_deref())
+    }
+    fn host_ports(&self) -> &[(Box<str>, u16, Box<str>)] {
+        self.extra.as_deref().map_or(&[], |e| &e.host_ports)
+    }
+    fn ext(&self) -> &[(Box<str>, u64)] {
+        self.extra.as_deref().map_or(&[], |e| &e.ext)
+    }
+    fn nominated(&self) -> Option<&str> {
+        self.extra.as_deref().and_then(|e| e.nominated.as_deref())
+    }
+    fn group(&self) -> Option<&str> {
+        self.extra.as_deref().and_then(|e| e.group.as_deref())
+    }
+    pub(super) fn label(&self, key: &str) -> Option<&str> {
+        flat_label(&self.labels, key)
     }
 
     /// Counts against its node's capacity.
@@ -117,6 +168,16 @@ impl Pod {
     fn active(&self) -> bool {
         !self.deleting && self.phase != Phase::Done
     }
+}
+
+fn flat_label<'a>(labels: &'a str, key: &str) -> Option<&'a str> {
+    let mut it = labels.split('\0');
+    while let (Some(k), Some(v)) = (it.next(), it.next()) {
+        if k == key {
+            return Some(v);
+        }
+    }
+    None
 }
 
 /// An event as the loop takes it from the store: its version, what it is, its key, its object.
@@ -670,7 +731,7 @@ fn owed<'n>(n: &'n Node, name: &str, k: &str, prio: i64, reserved: &[(Arc<str>, 
         a.pods += 1;
         a.cpu = a.cpu.saturating_add(p.cpu);
         a.mem = a.mem.saturating_add(p.mem);
-        for (r, q) in p.ext.iter() {
+        for (r, q) in p.ext().iter() {
             *a.ext_used.entry(r.to_string()).or_default() += q;
         }
     }
@@ -682,10 +743,10 @@ fn charge(n: &mut Node, p: &Pod) {
     n.pods += 1;
     n.cpu = n.cpu.saturating_add(p.cpu);
     n.mem = n.mem.saturating_add(p.mem);
-    for (r, q) in p.ext.iter() {
+    for (r, q) in p.ext().iter() {
         *n.ext_used.entry(r.to_string()).or_default() += q;
     }
-    n.host_ports.extend(p.host_ports.iter().cloned());
+    n.host_ports.extend(p.host_ports().iter().cloned());
 }
 
 /// A pod's placement constraints, read once from its JSON before its search through the nodes.
@@ -805,8 +866,8 @@ fn constraints(pod: &Value) -> [&Value; 3] {
 
 /// Whether a selector's requirements hold for a pod's labels: `obj::req_matches`, without a
 /// String made for each label looked at (the controllers ask for every pod of a namespace).
-fn selects(reqs: &[Req], labels: &[(Box<str>, Box<str>)]) -> bool {
-    let get = |k: &str| labels.iter().find(|(a, _)| **a == *k).map(|(_, v)| &**v);
+fn selects(reqs: &[Req], labels: &str) -> bool {
+    let get = |k: &str| flat_label(labels, k);
     reqs.iter().all(|r| match r {
         Req::Eq(k, v) => get(k) == Some(v.as_str()),
         Req::Ne(k, v) => get(k) != Some(v.as_str()),
@@ -1168,7 +1229,7 @@ impl Ctl {
         let lost = |owners: &[&str]| !owners.is_empty() && owners.iter().all(|u| !uids.contains(*u));
         let orphaned: std::collections::BTreeSet<Arc<str>> = self.deps.iter().filter(|(u, _)| !uids.contains(&***u)).flat_map(|(_, of)| of.iter())
             .filter(|k| match self.pods.get(*k) {
-                Some(p) => lost(&p.owners.iter().map(|u| &**u).collect::<Vec<_>>()),
+                Some(p) => lost(&p.owners().iter().map(|u| &**u).collect::<Vec<_>>()),
                 None => lost(&self.owners_of.get(*k).into_iter().flatten().map(String::as_str).collect::<Vec<_>>()),
             }).cloned().collect();
         for k in orphaned {
@@ -1490,7 +1551,7 @@ impl Ctl {
         let scaled = |v: &Value| v.as_str().map_or(false, |s| s.ends_with('%'));
         let by_scale = !spec["maxUnavailable"].is_null() || scaled(&spec["minAvailable"]);
         let expected = if by_scale {
-            let owners: HashSet<&str> = pods.iter().filter_map(|p| p.owner.as_deref()).collect();
+            let owners: HashSet<&str> = pods.iter().filter_map(|p| p.owner()).collect();
             let g = self.st.lock();
             let n: i64 = owners.iter().filter_map(|u| self.rs_by_uid.get(*u)).filter_map(|rk| g.value(rk)).map(|o| o["spec"]["replicas"].as_i64().unwrap_or(1)).sum();
             if owners.is_empty() { pods.len() as i64 } else { n }
@@ -1697,12 +1758,12 @@ impl Ctl {
                 tmp.pods = tmp.pods.saturating_sub(1);
                 tmp.cpu = tmp.cpu.saturating_sub(p.cpu);
                 tmp.mem = tmp.mem.saturating_sub(p.mem);
-                for (r, q) in p.ext.iter() {
+                for (r, q) in p.ext().iter() {
                     if let Some(u) = tmp.ext_used.get_mut(&**r) {
                         *u = u.saturating_sub(*q);
                     }
                 }
-                for hp in p.host_ports.iter() {
+                for hp in p.host_ports().iter() {
                     if let Some(i) = tmp.host_ports.iter().position(|x| x == hp) {
                         tmp.host_ports.swap_remove(i);
                     }
@@ -1812,11 +1873,11 @@ impl Ctl {
             f(&mut n.pods, 1);
             f(&mut n.cpu, p.cpu);
             f(&mut n.mem, p.mem);
-            for (r, q) in p.ext.iter() {
+            for (r, q) in p.ext().iter() {
                 let e = n.ext_used.entry(r.to_string()).or_default();
                 f(e, *q);
             }
-            for hp in p.host_ports.iter() {
+            for hp in p.host_ports().iter() {
                 if sign > 0 {
                     n.host_ports.push(hp.clone());
                 } else if let Some(i) = n.host_ports.iter().position(|x| x == hp) {
@@ -1844,7 +1905,7 @@ impl Ctl {
             }
         }
         // A pod without a controller may be one to adopt: its namespace's replica sets look.
-        if p.as_ref().is_some_and(|p| p.owner.is_none()) {
+        if p.as_ref().is_some_and(|p| p.owner().is_none()) {
             for rk in self.rs_by_ns.get(ns).into_iter().flatten() {
                 if !self.dirty_rs.contains(rk) {
                     self.dirty_rs.insert(rk.clone());
@@ -1855,7 +1916,7 @@ impl Ctl {
         if let Some(o) = &old {
             self.account(o, -1);
         }
-        let (was, is) = (old.as_ref().and_then(|o| o.group.as_deref()), p.as_ref().and_then(|p| p.group.as_deref()));
+        let (was, is) = (old.as_ref().and_then(Pod::group), p.as_ref().and_then(Pod::group));
         if was != is {
             if let Some(g) = was {
                 let gk = format!("{ns}/{g}");
@@ -1871,11 +1932,11 @@ impl Ctl {
             }
         }
         let none: &[Box<str>] = &[];
-        let (old_owners, new_owners) = (old.as_ref().map_or(none, |o| &o.owners), p.as_ref().map_or(none, |p| &p.owners));
+        let (old_owners, new_owners) = (old.as_ref().map_or(none, Pod::owners), p.as_ref().map_or(none, Pod::owners));
         if old_owners != new_owners {
             self.index_owners(k, old_owners, new_owners);
         }
-        let old_owner = old.as_ref().and_then(|o| o.owner.as_deref());
+        let old_owner = old.as_ref().and_then(Pod::owner);
         let old_labels = old.as_ref().map(|o| &*o.labels);
         let Some(p) = p else {
             self.queued.remove(k);
@@ -1885,8 +1946,8 @@ impl Ctl {
             return;
         };
         self.account(&p, 1);
-        self.set_loose(k, p.owner.is_none());
-        if p.nominated.is_some() {
+        self.set_loose(k, p.owner().is_none());
+        if p.nominated().is_some() {
             self.nominated.insert(k.clone());
         } else if !self.nominated.is_empty() {
             self.nominated.remove(k);
@@ -1903,7 +1964,7 @@ impl Ctl {
         let changed_for_rs = old.as_ref().map_or(true, |o| o.ready != p.ready || o.deleting != p.deleting || o.phase != p.phase || o.labels != p.labels);
         if changed_for_rs {
             self.touch_owner(old_owner);
-            self.touch_owner(p.owner.as_deref());
+            self.touch_owner(p.owner());
         }
         self.pods.insert(k.clone(), p);
     }
@@ -1944,7 +2005,7 @@ impl Ctl {
 
     /// A pod's labels (or what its services publish of it) changed: the services of its
     /// namespace that selected it or select it now are looked at again, and know it as theirs.
-    fn touch_services(&mut self, k: &Arc<str>, before: Option<&[(Box<str>, Box<str>)]>, after: Option<&[(Box<str>, Box<str>)]>) {
+    fn touch_services(&mut self, k: &Arc<str>, before: Option<&str>, after: Option<&str>) {
         let Some(of_ns) = self.services.get_mut(obj::split_key(k).0) else { return };
         for (sk, svc) in of_ns.iter_mut() {
             if svc.selector.is_empty() {
@@ -2026,7 +2087,7 @@ impl Ctl {
             n.pods = used.len() as u64;
             n.cpu = used.iter().map(|u| u.0).sum();
             n.mem = used.iter().map(|u| u.1).sum();
-            let ext: Vec<(Box<str>, u64)> = self.pods.values().filter(|p| p.holds() && p.node.as_deref() == Some(&name)).flat_map(|p| p.ext.iter().cloned()).collect();
+            let ext: Vec<(Box<str>, u64)> = self.pods.values().filter(|p| p.holds() && p.node.as_deref() == Some(&name)).flat_map(|p| p.ext().iter().cloned()).collect();
             let n = self.nodes.get_mut(&name).expect("just inserted");
             n.ext_used.clear();
             for (r, q) in ext {
@@ -2185,14 +2246,14 @@ impl Ctl {
         }
         // The pods of a group go after the others, group by group (`schedule_groups`).
         let mut grouped = Vec::new();
-        if !self.groups.is_empty() && cands.iter().any(|c| c.p.group.is_some()) {
-            let (g, rest): (Vec<Cand>, Vec<Cand>) = cands.into_iter().partition(|c| c.p.group.is_some());
+        if !self.groups.is_empty() && cands.iter().any(|c| c.p.group().is_some()) {
+            let (g, rest): (Vec<Cand>, Vec<Cand>) = cands.into_iter().partition(|c| c.p.group().is_some());
             (grouped, cands) = (g, rest);
         }
         // The highest priority first; room a preemption made is kept for its pod.
         cands.sort_by_key(|c| std::cmp::Reverse(c.p.priority));
         let reserved: Vec<(Arc<str>, String, Pod)> = self.nominated.iter().filter_map(|k| Some((k, self.pods.get(k)?))).filter(|(_, p)| p.node.is_none() && !p.deleting && p.phase != Phase::Done)
-            .filter_map(|(k, p)| p.nominated.as_deref().map(|n| (k.clone(), n.to_string(), p.clone()))).collect();
+            .filter_map(|(k, p)| p.nominated().map(|n| (k.clone(), n.to_string(), p.clone()))).collect();
         // A large cluster: the nodes are split between a few threads and each pod goes to one of
         // them, which looks through its nodes from where its last search stopped until it has
         // its share of feasible ones, then takes the least loaded (kube-scheduler's
@@ -2376,7 +2437,7 @@ impl Ctl {
     /// The other pods of the groups of the pods to place, still waiting for a node, joined to
     /// them: a group is looked at with every pod it has.
     fn pull_groups(&mut self, todo: &mut Vec<(Arc<str>, crate::store::O)>) {
-        let groups: HashSet<String> = todo.iter().filter_map(|(k, _)| Some(format!("{}/{}", obj::split_key(k).0, self.pods.get(k)?.group.as_deref()?))).collect();
+        let groups: HashSet<String> = todo.iter().filter_map(|(k, _)| Some(format!("{}/{}", obj::split_key(k).0, self.pods.get(k)?.group()?))).collect();
         if groups.is_empty() {
             return;
         }
@@ -2405,7 +2466,7 @@ impl Ctl {
     fn schedule_groups(&mut self, cands: Vec<Cand>, reserved: &[(Arc<str>, String, Pod)]) -> Vec<Vec<(Arc<str>, crate::store::O, Value)>> {
         let mut by: std::collections::BTreeMap<String, Vec<Cand>> = std::collections::BTreeMap::new();
         for c in cands {
-            let gk = format!("{}/{}", obj::split_key(&c.k).0, c.p.group.as_deref().unwrap_or(""));
+            let gk = format!("{}/{}", obj::split_key(&c.k).0, c.p.group().unwrap_or(""));
             by.entry(gk).or_default().push(c);
         }
         let mut out = Vec::new();
@@ -2627,7 +2688,7 @@ impl Ctl {
     }
 
     fn owned_pods(&self, uid: &str) -> Vec<(Arc<str>, &Pod)> {
-        self.deps.get(uid).into_iter().flatten().filter_map(|k| self.pods.get(k).filter(|p| p.owner.as_deref() == Some(uid)).map(|p| (k.clone(), p))).collect()
+        self.deps.get(uid).into_iter().flatten().filter_map(|k| self.pods.get(k).filter(|p| p.owner() == Some(uid)).map(|p| (k.clone(), p))).collect()
     }
 
     /// Pods of the namespace that match the selector and have no controller become this one's;
@@ -2637,12 +2698,12 @@ impl Ctl {
         // every pod of the namespace for each of its controllers.
         let mut changes: Vec<(Arc<str>, bool)> = Vec::new();
         for pk in self.loose.get(ns).into_iter().flatten() {
-            if self.pods.get(pk).is_some_and(|p| p.owner.is_none() && p.active() && selects(selector, &p.labels)) {
+            if self.pods.get(pk).is_some_and(|p| p.owner().is_none() && p.active() && selects(selector, &p.labels)) {
                 changes.push((pk.clone(), true));
             }
         }
         for pk in self.deps.get(uid).into_iter().flatten().filter(|pk| obj::split_key(pk).0 == ns) {
-            if self.pods.get(pk).is_some_and(|p| p.owner.as_deref() == Some(uid) && !selects(selector, &p.labels)) {
+            if self.pods.get(pk).is_some_and(|p| p.owner() == Some(uid) && !selects(selector, &p.labels)) {
                 changes.push((pk.clone(), false));
             }
         }
@@ -3073,7 +3134,7 @@ impl Ctl {
                 let proto = sp["protocol"].as_str().unwrap_or("TCP").to_string();
                 let target = match &sp["targetPort"] {
                     Value::Number(n) => n.as_u64(),
-                    Value::String(t) => t.parse().ok().or_else(|| p.ports.iter().find(|(n, _, pr)| &**n == t && **pr == *proto).map(|(_, port, _)| *port as u64)),
+                    Value::String(t) => t.parse().ok().or_else(|| p.ports().iter().find(|(n, _, pr)| &**n == t && **pr == *proto).map(|(_, port, _)| *port as u64)),
                     _ => sp["port"].as_u64(),
                 }?;
                 Some((sp["name"].as_str().map(String::from), target, proto))
@@ -3089,10 +3150,10 @@ impl Ctl {
             let mut slice_ep = json!({"addresses": [ip], "conditions": {"ready": ready, "serving": p.ready || publish_all, "terminating": p.deleting},
                 "nodeName": p.node.as_deref(), "targetRef": target});
             // A pod whose subdomain is this Service is named in DNS by its hostname.
-            if let (Some(h), Some(d)) = (&p.hostname, &p.subdomain) {
-                if &**d == name {
-                    a["hostname"] = json!(&**h);
-                    slice_ep["hostname"] = json!(&**h);
+            if let (Some(h), Some(d)) = (p.hostname(), p.subdomain()) {
+                if d == name {
+                    a["hostname"] = json!(h);
+                    slice_ep["hostname"] = json!(h);
                 }
             }
             let g = groups.entry(ports).or_default();
@@ -3946,12 +4007,15 @@ mod tests {
             "spec": {"nodeName": "n1", "containers": [{"name": "c", "image": "i", "resources": {"requests": {"cpu": "250m"}}}]},
             "status": {"phase": "Running", "podIP": "10.0.0.2", "conditions": [{"type": "Ready", "status": "True", "lastTransitionTime": "x"}]}});
         let (full, lite) = (Pod::of(&pod), Pod::of(&pod_lite(&pod.to_string())));
-        assert_eq!((full.uid, full.node, full.owner, full.phase, full.ready, full.cpu, full.ip, full.labels, full.created, full.deleting),
-            (lite.uid, lite.node, lite.owner, lite.phase, lite.ready, lite.cpu, lite.ip, lite.labels, lite.created, lite.deleting));
+        assert_eq!((&full.uid, &full.node, full.owner(), full.phase, full.ready, full.cpu, &full.ip, &full.labels, full.created, full.deleting),
+            (&lite.uid, &lite.node, lite.owner(), lite.phase, lite.ready, lite.cpu, &lite.ip, &lite.labels, lite.created, lite.deleting));
         assert_eq!(owner_uids(&pod), owner_uids(&pod_lite(&pod.to_string())));
         let mut grouped = pod.clone();
         grouped["spec"]["schedulingGroup"] = json!({"podGroupName": "g"});
-        assert_eq!((Pod::of(&grouped).group, Pod::of(&pod_lite(&grouped.to_string())).group, lite.group), (Some("g".into()), Some("g".into()), None));
+        assert_eq!((Pod::of(&grouped).group(), Pod::of(&pod_lite(&grouped.to_string())).group(), lite.group()), (Some("g"), Some("g"), None));
+        // A plain pod without optional metadata/scheduling fields allocates no PodExtra.
+        let bare = Pod::of(&json!({"metadata": {"name": "b", "uid": "ub", "labels": {"app": "web"}}, "spec": {"nodeName": "n1"}, "status": {"phase": "Running", "podIP": "10.0.0.3"}}));
+        assert!(bare.extra.is_none() && bare.label("app") == Some("web") && std::mem::size_of::<Pod>() <= 128);
         // A null map (a template without annotations, copied) keeps the pod's owner.
         let mut nulls = pod.clone();
         nulls["metadata"]["annotations"] = Value::Null;
@@ -3967,7 +4031,7 @@ mod tests {
             vec![Req::NotIn("tier".into(), v(&["front"]))], vec![Req::Exists("x".into())], vec![Req::Absent("x".into())], vec![Req::Eq("x".into(), "".into())],
             vec![Req::Eq("app".into(), "web".into()), Req::In("tier".into(), v(&["front"])), Req::Absent("y".into())]];
         for set in sets {
-            let labels: Vec<(Box<str>, Box<str>)> = set.iter().map(|(k, v)| ((*k).into(), (*v).into())).collect();
+            let labels: String = set.iter().flat_map(|(k, v)| [*k, "\0", *v, "\0"]).collect();
             for r in &reqs {
                 let general = obj::req_matches(r, |k| set.iter().find(|(a, _)| *a == k).map(|(_, v)| v.to_string()));
                 assert_eq!(selects(r, &labels), general, "{r:?} on {set:?}");
