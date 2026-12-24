@@ -2827,12 +2827,13 @@ fn new_box(key: &str, pod: &Arc<Value>, octet: u8, userns: Option<u64>, dir: Pat
     // kib's own network: the octet's address; CNI: the one kept, once the plugins gave it.
     let ip = own_ip.unwrap_or_else(|| fs::read_to_string(dir.join("kib/ip")).map(|s| s.trim().to_string()).unwrap_or_default());
     let grace = pod["spec"]["terminationGracePeriodSeconds"].as_u64().unwrap_or(30) as u32;
-    let fresh = |list: &str| -> Vec<CState> {
-        pod["spec"][list].as_array().into_iter().flatten().map(|_| CState { state: json!({"waiting": {"reason": "PodInitializing"}}), ..Default::default() }).collect()
+    let has_inits = pod["spec"]["initContainers"].as_array().is_some_and(|a| !a.is_empty());
+    let fresh = |list: &str, reason: &str| -> Vec<CState> {
+        pod["spec"][list].as_array().into_iter().flatten().map(|_| CState { state: json!({"waiting": {"reason": reason}}), ..Default::default() }).collect()
     };
     let start = pod["status"]["startTime"].as_str().map_or_else(util::now, String::from);
     Arc::new(Sandbox { key: key.to_string(), uid, octet, userns, dir, grace: AtomicU32::new(grace), stop: AtomicBool::new(false), done: AtomicBool::new(false),
-        pids: Mutex::new(HashMap::new()), init: Mutex::new(fresh("initContainers")), main: Mutex::new(fresh("containers")), eph_names: Mutex::new(Vec::new()), eph: Mutex::new(Vec::new()), phase: Mutex::new("Pending".into()),
+        pids: Mutex::new(HashMap::new()), init: Mutex::new(fresh("initContainers", "PodInitializing")), main: Mutex::new(fresh("containers", if has_inits { "PodInitializing" } else { "ContainerCreating" })), eph_names: Mutex::new(Vec::new()), eph: Mutex::new(Vec::new()), phase: Mutex::new("Pending".into()),
         initialized: AtomicBool::new(false), started_at: Mutex::new(start), pod: Mutex::new(pod.clone()), began: Mutex::new(pod.clone()), failure: Mutex::new(None), deadline: Mutex::new(Watch::NotYet), reporting: Mutex::new(()), reported_ready: AtomicU8::new(0), settled: AtomicU8::new(0), sidecars_off: AtomicBool::new(false),
         kill_reasons: Mutex::new(HashMap::new()), ip: Mutex::new(ip), begun: Instant::now(), mains_started: Default::default() })
 }
@@ -4533,10 +4534,11 @@ fn start_container(rt: &Runtime, pod: &Value, sb: &Sandbox, c: &Value, kind: Kin
         crate::telemetry::error(reason);
         json!({"waiting": {"reason": reason, "message": message}})
     };
-    let pid = match adopted_pid {
+    let (pid, new_image_id, stop_signal) = match adopted_pid {
         Some(pid) => {
             debug!("pod {}: {name}: taken back over (pid {pid})", sb.key);
-            pid
+            let given: Value = fs::read(cdir.join("kib/spec")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+            (pid, None, crate::sig::name(crate::sig::stop_signal(&given)))
         }
         None => {
             // Pulling, then how long it took, as kubelet's events say it; nothing to fetch, "already
@@ -4905,8 +4907,7 @@ fn start_container(rt: &Runtime, pod: &Value, sb: &Sandbox, c: &Value, kind: Kin
                     }
                     event(pod, Some((list_of(kind), name)), false, "Created", &format!("Created container: {name}"));
                     event(pod, Some((list_of(kind), name)), false, "Started", &format!("Started container {name}"));
-                    set(&|s| s.image_id = image_id.clone());
-                    pid
+                    (pid, Some(image_id), crate::sig::name(crate::sig::stop_signal(&spec)))
                 }
                 (Ok(_), _) => {
                     let why = fs::read_to_string(cdir.join("runtime.log")).unwrap_or_default();
@@ -4949,10 +4950,10 @@ fn start_container(rt: &Runtime, pod: &Value, sb: &Sandbox, c: &Value, kind: Kin
         let running = running.clone();
         let applied = asked(c);
         let adopted = adopted_pid.is_some();
-        // The signal its init stops it with: its own, its image's, or SIGTERM.
-        let given: Value = fs::read(cdir.join("kib/spec")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
-        let stop_signal = crate::sig::name(crate::sig::stop_signal(&given));
         set(&move |st| {
+            if let Some(img) = &new_image_id {
+                st.image_id = img.clone();
+            }
             st.state = running.clone();
             st.id = id.clone();
             st.applied = applied.clone();
@@ -5358,6 +5359,9 @@ fn run_pod(rt_arc: &Arc<Runtime>, pod: &Value, sb_arc: &Arc<Sandbox>, from: From
     let dir = &sb.dir;
     let policy = policy_of(pod);
     let host = hostname(pod);
+    // Whether anything in the pod's reported status changed since the initial Pending report
+    // (CNI assigning an IP, volume retry messages, or init containers completing).
+    let mut status_changed = adopted || rt.cni.is_some() || !inits_of(pod).is_empty() || lock(&sb.main).is_empty();
     if !adopted && rested.is_none() {
         // Volumes made while the network plugins work (a Calico ADD is some 200 ms).
         let mut early: Option<Result<(), String>> = None;
@@ -5478,6 +5482,7 @@ fn run_pod(rt_arc: &Arc<Runtime>, pod: &Value, sb_arc: &Arc<Sandbox>, from: From
                 Ok(()) => break,
                 Err(e) => {
                     debug!("pod {}: volumes not ready: {e}", sb.key);
+                    status_changed = true;
                     for st in lock(&sb.main).iter_mut() {
                         st.state = json!({"waiting": {"reason": "ContainerCreating", "message": e}});
                     }
@@ -5590,7 +5595,9 @@ fn run_pod(rt_arc: &Arc<Runtime>, pod: &Value, sb_arc: &Arc<Sandbox>, from: From
                 st.state = json!({"waiting": {"reason": "ContainerCreating"}});
             }
         }
-        report(rt, sb, pod);
+        if status_changed {
+            report(rt, sb, pod);
+        }
     }
     // The containers, each with its own life and restarts.
     let containers: Vec<Value> = pod["spec"]["containers"].as_array().cloned().unwrap_or_default();
@@ -7948,5 +7955,16 @@ mod tests {
         // Even without runAsUser, runAsGroup and fsGroup are passed to the runtime.
         assert_eq!(direct["process"]["user"]["gid"], 2000);
         assert_eq!(direct["process"]["user"]["additionalGids"], json!([3000]));
+    }
+
+    #[test]
+    fn initial_container_reason_matches_whether_init_containers_exist() {
+        let plain = Arc::new(json!({"metadata": {"uid": "u1"}, "spec": {"containers": [{"name": "a"}]}}));
+        let sb = new_box("pods/ns/p1", &plain, 2, None, PathBuf::from("/tmp/p1"), Some("10.90.0.2".into()));
+        assert_eq!(lock(&sb.main)[0].state["waiting"]["reason"], "ContainerCreating");
+        let with_init = Arc::new(json!({"metadata": {"uid": "u2"}, "spec": {"initContainers": [{"name": "i"}], "containers": [{"name": "a"}]}}));
+        let sb = new_box("pods/ns/p2", &with_init, 3, None, PathBuf::from("/tmp/p2"), Some("10.90.0.3".into()));
+        assert_eq!(lock(&sb.init)[0].state["waiting"]["reason"], "PodInitializing");
+        assert_eq!(lock(&sb.main)[0].state["waiting"]["reason"], "PodInitializing");
     }
 }
