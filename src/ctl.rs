@@ -2806,7 +2806,7 @@ impl Ctl {
             for (rk, o) in g.list(&format!("replicasets/{ns}/")) {
                 let named = !plain || o.raw.contains(uid.as_str());
                 // Labels that could not be read as a map of strings say nothing: read whole.
-                let adoptable = !sel.is_empty() && (o.labels().is_empty() || selects(&sel, o.labels()));
+                let adoptable = !sel.is_empty() && (!o.has_labels() || obj::req_matches(&sel, |k| o.label(k)));
                 if !named && !adoptable {
                     continue;
                 }

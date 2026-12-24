@@ -1101,8 +1101,7 @@ impl Filter {
         if self.labels.is_empty() {
             return true;
         }
-        let ls = o.labels();
-        obj::req_matches(&self.labels, |k| ls.iter().find(|(a, _)| &**a == k).map(|(_, v)| &**v))
+        obj::req_matches(&self.labels, |k| o.label(k))
     }
 }
 
@@ -3883,14 +3882,21 @@ fn watch(s: &mut dyn Write, raw: &TcpStream, st: &Store, r: &Req, res: &Res, pre
                 continue;
             }
             if all {
-                todo.push((e.kind.name(), e.obj.clone(), e.rv, proto.then(|| e.proto.clone())));
+                todo.push((e.kind.name(), e.obj.clone(), e.rv, proto.then(|| e.proto())));
             } else {
-                mine.push(Event { rv: e.rv, kind: e.kind, key: e.key.clone(), obj: e.obj.clone(), prev: e.prev.clone(), proto: e.proto.clone() });
+                let pc = std::sync::OnceLock::new();
+                if proto {
+                    let _ = pc.set(e.proto());
+                }
+                mine.push(Event { rv: e.rv, kind: e.kind, key: e.key.clone(), obj: e.obj.clone(), prev: e.prev.clone(), proto: pc });
             }
         }
         cur = cur.max(g.durable);
         drop(g);
-        todo.extend(mine.into_iter().filter_map(|e| seen(&e, f).map(|kind| (kind, e.obj, e.rv, proto.then_some(e.proto)))));
+        todo.extend(mine.into_iter().filter_map(|e| seen(&e, f).map(|kind| {
+            let p = proto.then(|| e.proto());
+            (kind, e.obj, e.rv, p)
+        })));
         for (kind, o, rv, cache) in &todo {
             trace!("watch {prefix}: {kind} at {rv}");
             event(&mut out, kind, o, *rv, cache.as_deref());
@@ -4999,7 +5005,7 @@ mod tests {
     fn watch_filters_turn_into_added_and_deleted() {
         let f = Filter { labels: vec![], fields: obj::parse_fields("spec.nodeName=n1") };
         let o = |node: Option<&str>| Arc::new(Obj::new("{}".into(), node.map(Into::into)));
-        let ev = |kind, prev, obj| Event { rv: 1, kind, key: Arc::from("pods/default/p"), obj, prev, proto: Arc::default() };
+        let ev = |kind, prev, obj| Event { rv: 1, kind, key: Arc::from("pods/default/p"), obj, prev, proto: std::sync::OnceLock::new() };
         assert_eq!(seen(&ev(Kind::Modified, Some(o(None)), o(Some("n1"))), &f), Some("ADDED"));
         assert_eq!(seen(&ev(Kind::Modified, Some(o(Some("n1"))), o(Some("n1"))), &f), Some("MODIFIED"));
         assert_eq!(seen(&ev(Kind::Modified, Some(o(Some("n1"))), o(Some("n2"))), &f), Some("DELETED"));

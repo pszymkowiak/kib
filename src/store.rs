@@ -29,8 +29,8 @@ use std::time::Duration;
 pub struct Obj {
     pub raw: Box<str>,
     pub node: Option<Box<str>>,
-    /// Its labels, read from `raw` the first time a label selector asks.
-    labels: std::sync::OnceLock<Box<[(Box<str>, Box<str>)]>>,
+    /// Its labels packed as `key\0value\0...`, read from `raw` the first time a label selector asks.
+    labels: std::sync::OnceLock<Box<str>>,
     /// `raw` parsed, the first time `tree` asks.
     tree: std::sync::OnceLock<Box<Value>>,
 }
@@ -43,8 +43,38 @@ struct LabelsOf {
 
 #[derive(Deserialize)]
 struct MetaOf {
-    #[serde(default)]
-    labels: Option<std::collections::BTreeMap<String, String>>,
+    #[serde(default, deserialize_with = "de_flat_labels")]
+    labels: Option<Box<str>>,
+}
+
+fn de_flat_labels<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Box<str>>, D::Error> {
+    struct Flat;
+    impl<'de> serde::de::Visitor<'de> for Flat {
+        type Value = Option<Box<str>>;
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("a map of string labels or null")
+        }
+        fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            let mut buf = String::new();
+            while let Some((k, v)) = map.next_entry::<std::borrow::Cow<'de, str>, std::borrow::Cow<'de, str>>()? {
+                if k.contains('\0') || v.contains('\0') {
+                    return Err(serde::de::Error::custom("NUL in label"));
+                }
+                buf.push_str(&k);
+                buf.push('\0');
+                buf.push_str(&v);
+                buf.push('\0');
+            }
+            Ok(Some(buf.into_boxed_str()))
+        }
+    }
+    d.deserialize_any(Flat)
 }
 
 impl Obj {
@@ -62,12 +92,26 @@ impl Obj {
         self.tree.get_or_init(|| Box::new(self.value()))
     }
 
-    /// Its labels, read once however many watches filter on them.
-    pub fn labels(&self) -> &[(Box<str>, Box<str>)] {
+    fn labels_raw(&self) -> &str {
         self.labels.get_or_init(|| {
-            let l = serde_json::from_str::<LabelsOf>(&self.raw).ok().and_then(|o| o.metadata?.labels).unwrap_or_default();
-            l.into_iter().map(|(k, v)| (k.into(), v.into())).collect()
+            serde_json::from_str::<LabelsOf>(&self.raw).ok().and_then(|o| o.metadata?.labels).unwrap_or_default()
         })
+    }
+
+    /// Whether the object has any string labels in `metadata.labels`.
+    pub fn has_labels(&self) -> bool {
+        !self.labels_raw().is_empty()
+    }
+
+    /// The value of label `key`, read once however many watches filter on `self`.
+    pub fn label(&self, key: &str) -> Option<&str> {
+        let mut it = self.labels_raw().split('\0');
+        while let (Some(k), Some(v)) = (it.next(), it.next()) {
+            if k == key {
+                return Some(v);
+            }
+        }
+        None
     }
 }
 
@@ -98,8 +142,14 @@ pub struct Event {
     pub obj: O,
     /// The object before the change, for watchers whose selector it left or entered.
     pub prev: Option<O>,
-    /// `obj` in protobuf, made by the first protobuf watcher and shared by the others.
-    pub proto: Arc<std::sync::OnceLock<Option<Box<[u8]>>>>,
+    /// `obj` in protobuf, allocated only when a protobuf watcher asks and shared by the others.
+    pub proto: std::sync::OnceLock<Arc<std::sync::OnceLock<Option<Box<[u8]>>>>>,
+}
+
+impl Event {
+    pub fn proto(&self) -> Arc<std::sync::OnceLock<Option<Box<[u8]>>>> {
+        self.proto.get_or_init(Arc::default).clone()
+    }
 }
 
 pub struct Inner {
@@ -746,7 +796,7 @@ impl Inner {
         self.pending.reserve(key.len() + raw.map_or(4, str::len) + 48);
         let _ = line(&mut self.pending, self.rv, &key, raw);
         let bytes = obj.raw.len() + prev.as_ref().map_or(0, |p| p.raw.len());
-        self.events.push_back(Event { rv: self.rv, kind, key, obj, prev, proto: Arc::default() });
+        self.events.push_back(Event { rv: self.rv, kind, key, obj, prev, proto: std::sync::OnceLock::new() });
         self.event_meta.push_back((std::time::Instant::now(), bytes));
         self.event_bytes += bytes;
         while let Some(&(at, b)) = self.event_meta.front() {
@@ -1178,5 +1228,23 @@ mod tests {
         assert_eq!(st.lock().rv, 4);
         assert!(st.get("namespaces//default").is_some());
         fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn flat_labels_and_lazy_proto_cache() {
+        let empty = Obj::new(r#"{"metadata":{"name":"a"}}"#.into(), None);
+        assert!(!empty.has_labels() && empty.label("app").is_none());
+        let null = Obj::new(r#"{"metadata":{"labels":null}}"#.into(), None);
+        assert!(!null.has_labels());
+        let some = Obj::new(r#"{"metadata":{"labels":{"app":"web","tier":"front","escaped":"a\"b"}}}"#.into(), None);
+        assert!(some.has_labels());
+        assert_eq!((some.label("app"), some.label("tier"), some.label("escaped"), some.label("missing")), (Some("web"), Some("front"), Some("a\"b"), None));
+        let bad = Obj::new(r#"{"metadata":{"labels":{"app":123}}}"#.into(), None);
+        assert!(!bad.has_labels());
+        let e = Event { rv: 1, kind: Kind::Added, key: Arc::from("pods/default/a"), obj: Arc::new(some), prev: None, proto: std::sync::OnceLock::new() };
+        assert!(e.proto.get().is_none());
+        let p1 = e.proto();
+        let p2 = e.proto();
+        assert!(Arc::ptr_eq(&p1, &p2));
     }
 }
