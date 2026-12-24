@@ -123,9 +123,9 @@ kubectl ──HTTP──▶ kib serve ──────────────
   When kib stops a container
   itself, a `Killing` event and the container's terminated state (its
   `message`, unless the container wrote one) say why: a failed liveness or
-  startup probe or postStart hook, the pod's deletion (with the
-  `DisruptionTarget` reason when it was preempted, evicted through the API or
-  by a taint), or its `activeDeadlineSeconds`. Failing probes send
+  startup probe or postStart hook, its image changed, the pod's deletion (with
+  the `DisruptionTarget` reason when it was preempted, evicted through the API
+  or by a taint), or its `activeDeadlineSeconds`. Failing probes send
   `Unhealthy` events, one per run of failures. OOMKilled is reported as such.
 - **Crash loops.** A container that ended runs again at once, then after 10 s
   doubling up to 5 minutes, or the maximum `--crashloop-max-backoff` sets (1 to
@@ -134,6 +134,15 @@ kubectl ──HTTP──▶ kib serve ──────────────
   A container's own `restartPolicy` overrides the pod's, and its
   `restartPolicyRules` (`action: Restart` for exit codes `In` or `NotIn` a
   list) are looked at first, as kubelet's ContainerRestartRules (KEP-5307).
+- **Images changed.** The image of a container may be changed in a pod that runs
+  (`kubectl set image pod/...`), a sidecar's too: the container is stopped as
+  above, its `preStop` hook included, and started again from the new one at
+  once, whatever its restart policy, its restart count one higher. The new image
+  is pulled first, while the old one runs; when it cannot be had the container is
+  stopped all the same, as under kubelet, and waits in `ImagePullBackOff`. One
+  that waits there, or in a crash loop, is tried with its new image at once. The
+  image counts by its name: another name of the same image is another. An init
+  container that is done stays so. The status gives the image that runs.
 - **Restarts.** Containers keep running when kib stops. When it starts again
   it asks the runtime which still run, takes back those whose pods still
   exist and removes the rest. Exit codes survive in the pod's directory: a

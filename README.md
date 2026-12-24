@@ -147,8 +147,9 @@ costs](#the-smallest-cluster-that-grows-against-aks)). With VMs of 2 GiB on a re
 (2026-12-23), one became five in 24 minutes of load and was one again 49 minutes after it, 4
 requests failed of two a second; on a real Google Cloud, in 3 and 13 minutes, and none failed.
 
-The new machines run pods; the control plane stays on the first. Three control planes are
-chosen when the cluster is made ([docs/ha.md](docs/ha.md)): one does not become three yet.
+The new machines run pods; the control plane stays on the first. To have three, with the objects
+there are and the pods left running: `sudo kib promote` on it, then on two of the others
+([docs/ha.md](docs/ha.md#growing-from-one-server-to-several)).
 
 ## Works with your Kubernetes
 

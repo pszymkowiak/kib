@@ -3091,9 +3091,16 @@ fn change_of(res: &Res, cur: &Value, b: &Value, r: &Req, sub: &str, n: &str) -> 
     if res.store() == "pods" && sub.is_empty() {
         // Only a few fields of a pod's spec change after it is made.
         let mut spec = cur["spec"].clone();
-        for (i, c) in new["spec"]["containers"].as_array().into_iter().flatten().enumerate() {
-            if spec["containers"][i].is_object() {
-                spec["containers"][i]["image"] = c["image"].clone();
+        for list in ["containers", "initContainers"] {
+            for (i, c) in new["spec"][list].as_array().into_iter().flatten().enumerate() {
+                if !spec[list][i].is_object() {
+                    continue;
+                }
+                // The node starts the container again from it.
+                if s(&c["image"]).is_empty() && !s(&spec[list][i]["image"]).is_empty() {
+                    return Err(fail(422, "Invalid", &format!("Pod \"{n}\" is invalid: spec.{list}[{i}].image: Required value")));
+                }
+                spec[list][i]["image"] = c["image"].clone();
             }
         }
         spec["activeDeadlineSeconds"] = new["spec"]["activeDeadlineSeconds"].clone();
@@ -4789,6 +4796,15 @@ mod tests {
         }));
         assert_eq!(change(res, &cur, &with(&|v| v["metadata"]["resourceVersion"] = json!("4")), &put, "", "d").unwrap_err().0, 409);
         assert_eq!(change(res, &cur, &json!({"metadata": "x"}), &put, "", "d").unwrap_err().0, 422);
+        // Of a pod's containers their image only, an init container's too.
+        let pod = |init: &str, main: &str, run: &str| json!({"apiVersion": "v1", "kind": "Pod", "metadata": {"name": "p", "namespace": "default", "generation": 1},
+            "spec": {"initContainers": [{"name": "i", "image": init}], "containers": [{"name": "c", "image": main, "command": [run]}]}});
+        let changed = change(obj::res("pods"), &pod("a:1", "b:1", "x"), &pod("a:2", "b:2", "y"), &put, "", "p").unwrap();
+        assert_eq!(changed["spec"], pod("a:2", "b:2", "x")["spec"]);
+        assert_eq!(changed["metadata"]["generation"], 2);
+        for (init, main) in [("a:1", ""), ("", "b:1")] {
+            assert_eq!(change(obj::res("pods"), &pod("a:1", "b:1", "x"), &pod(init, main, "x"), &put, "", "p").unwrap_err().0, 422);
+        }
         // Through the status subresource only the status changes.
         let sent = with(&|v| {
             v["status"] = json!({"replicas": 3});

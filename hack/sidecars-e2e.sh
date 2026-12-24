@@ -98,6 +98,15 @@ soon "it is restarted when it ends" 15 says side lives restartCount 1
 is "with its exit code" "$(side lives lastState.terminated.exitCode)" 7
 soon "and is ready again" 15 says side lives ready true
 
+# Another name of the same image is another image, as under kubelet.
+kubectl patch pod lives -p '{"spec":{"initContainers":[{"name":"side","image":"docker.io/library/alpine:3.22"}]}}' > /dev/null
+soon "a sidecar whose image is changed is restarted" 15 says side lives restartCount 2
+is "told to stop first" "$(told lives) $(side lives lastState.terminated.exitCode)" "TERM 0"
+is "and why" "$(side lives lastState.terminated.message)" "Init container side definition changed"
+soon "from the new one" 15 says side lives image docker.io/library/alpine:3.22
+soon "ready again" 15 says side lives ready true
+is "the main container is the same process" "$(pid_of lives main) $(main lives restartCount)" "${before#* } 0"
+
 soon "one that ended while kib was down is restarted" 15 says side ends restartCount 1
 is "with its exit code" "$(side ends lastState.terminated.exitCode)" 7
 soon "and is ready again" 15 says side ends ready true
@@ -118,8 +127,19 @@ is "with SIGTERM" "$(told 'done')" TERM
 # Deleted once kib is back.
 kubectl delete pod gone > /dev/null
 is "a deleted pod's sidecar gets SIGTERM" "$(told gone)" TERM
+
+# An image changed, and kib killed while the container stops for it: it ends with 0 by its policy
+# Never, and is not done.
+kubectl run late --image=alpine:3.22 --restart=Never --command -- sh -c "trap 'sleep 2; exit 0' TERM; while :; do sleep 0.1; done" > /dev/null
+soon "a pod whose container takes 2 s to stop" 15 phase late Running
+kubectl set image pod/late late=docker.io/library/alpine:3.22 > /dev/null
+soon "is told to, for its new image" 15 sh -c "kubectl get events -o 'jsonpath={.items[*].message}' | grep -q 'Container late definition changed, will be restarted'"
+docker exec "$NODE" sh -c "echo 1 > /hold; pkill -KILL -f '^/usr/local/bin/kib serve'; sleep 3; echo 0 > /hold"
+within 20 kubectl get --raw /readyz || bad "kib did not come back"
+soon "ended while kib was down: started again from the new one" 15 says main late image docker.io/library/alpine:3.22
+is "once, its exit code told" "$(main late restartCount) $(main late lastState.terminated.exitCode)" "1 0"
 docker logs "$NODE" > "$WORK/node.log" 2>&1
-is "no pod was started anew" "$(grep -c 'pods/default/.*: starting' "$WORK/node.log")" 6
+is "no pod was started anew" "$(grep -c 'pods/default/.*: starting' "$WORK/node.log")" 7
 if [ $fails != 0 ]; then
   echo "$fails failed (the node's log: $WORK/node.log)"
   exit 1
