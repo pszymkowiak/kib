@@ -539,7 +539,25 @@ impl Runtime {
         if EVENTS.set(Mutex::new(tx)).is_ok() {
             let api = rt.api.clone();
             std::thread::spawn(move || {
-                for ev in rx {
+                let mut rested = true;
+                loop {
+                    let ev = if !rested {
+                        match rx.recv_timeout(Duration::from_secs(2)) {
+                            Ok(ev) => ev,
+                            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                                crate::heap::rest();
+                                rested = true;
+                                continue;
+                            }
+                            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                        }
+                    } else {
+                        match rx.recv() {
+                            Ok(ev) => ev,
+                            Err(_) => break,
+                        }
+                    };
+                    rested = false;
                     let path = format!("/api/v1/namespaces/{}/events", s(&ev["metadata"]["namespace"]));
                     let _ = api.lent().json("POST", &path, Some(&ev));
                 }
@@ -578,6 +596,7 @@ impl Runtime {
                 found.insert(sb.uid.clone(), d);
             }
             *lock(&DISK) = found;
+            crate::heap::rest();
             std::thread::sleep(Duration::from_secs(60));
         });
         let r = rt.clone();
