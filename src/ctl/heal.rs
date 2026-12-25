@@ -314,7 +314,7 @@ impl Ctl {
                     }
                 });
             }
-            if released || phase == "Released" {
+            if released || claim_gone && phase == "Released" {
                 // Its data first, on each node that has some; the volume says which until then.
                 let left: Vec<String> = data_to_remove(&pv).into_iter().filter(|n| self.nodes.contains_key(*n)).map(String::from).collect();
                 if !left.is_empty() {

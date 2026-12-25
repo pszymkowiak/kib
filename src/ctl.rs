@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 
 mod apps;
 mod batch;
+mod claims;
 mod config;
 mod heal;
 pub(crate) use heal::{PVC_PROTECTION, PV_PROTECTION};
@@ -258,6 +259,8 @@ pub struct Ctl {
     /// The pod garbage collector's memory, and the volume controllers'.
     gc: heal::Gc,
     vols: heal::Storage,
+    /// The volumes and claims not bound yet.
+    unbound: claims::Unbound,
     /// The pods of each PodGroup (`namespace/name`) that some pod names in spec.schedulingGroup:
     /// empty but for gang scheduling, which nothing else pays for.
     groups: HashMap<Box<str>, HashSet<Arc<str>>>,
@@ -1011,7 +1014,7 @@ impl Ctl {
         Ctl { st, next_node: 0, retry_unschedulable: false, crds: crd::Seen::default(), pods_by_ns: HashMap::new(), loose: HashMap::new(), nominated: HashSet::new(), quotas_by_ns: HashMap::new(), pdbs_by_ns: HashMap::new(), recheck: HashSet::new(), rs_by_ns: HashMap::new(), cursor: 0, pods: HashMap::new(), ahead: HashMap::new(), deps: HashMap::new(), owners_of: HashMap::new(), rs_by_uid: HashMap::new(), nodes: HashMap::new(),
             services: HashMap::new(), slice_names: HashMap::new(), own_slices: HashMap::new(), pending: VecDeque::new(), queued: HashSet::new(), unschedulable: HashSet::new(), dirty_rs: HashSet::new(),
             dirty_deploy: HashSet::new(), dirty_svc: HashSet::new(), dirty_ns: HashSet::new(), dirty_ns_later: HashSet::new(), retry_ss: HashSet::new(),
-            cfg_users: HashMap::new(), cfg_index: HashMap::new(), dirty_cfg: HashSet::new(), gc: heal::Gc::default(), vols: heal::Storage::default(), groups: HashMap::new(), job_backoff: HashMap::new() }
+            cfg_users: HashMap::new(), cfg_index: HashMap::new(), dirty_cfg: HashSet::new(), gc: heal::Gc::default(), vols: heal::Storage::default(), unbound: claims::Unbound::default(), groups: HashMap::new(), job_backoff: HashMap::new() }
     }
 
     /// The next events of the store, at most 20,000, after waiting for some when there is
@@ -1136,6 +1139,7 @@ impl Ctl {
         self.cfg_users.clear();
         self.cfg_index.clear();
         self.groups.clear();
+        self.unbound = claims::Unbound::default();
         // Read once: the uids that are there go by, and what has owners is in the index after.
         let mut uids: HashSet<String> = HashSet::new();
         for chunk in all.chunks(20_000) {
@@ -1364,22 +1368,13 @@ impl Ctl {
                 // A Job of a CronJob: the CronJob looks again.
                 self.touch_owners(&owner_uids(v));
             }
-            "persistentvolumeclaims" if !gone && v["status"]["phase"] != "Bound" => self.bind_claim(k, v),
+            "persistentvolumeclaims" => self.observe_claim(kind, k, v),
+            "persistentvolumes" => self.observe_volume(kind, k, v),
             "certificatesigningrequests" if !gone => {
                 crate::join::approve(&self.st, k, v);
                 self.sign_csr(k, v);
             }
             "validatingadmissionpolicies" if !gone && v["status"]["observedGeneration"] != v["metadata"]["generation"] => self.type_check(k, v),
-            // A new volume no claim holds is Available, as the PV controller makes it.
-            "persistentvolumes" if !gone && v["status"]["phase"] == "Pending" && v["spec"]["claimRef"].is_null() => {
-                let k = k.to_string();
-                self.st.clone().write_async(move |g| {
-                    if let Some(mut pv) = g.value(&k).filter(|pv| pv["status"]["phase"] == "Pending" && pv["spec"]["claimRef"].is_null()) {
-                        pv["status"]["phase"] = json!("Available");
-                        g.put(&k, pv);
-                    }
-                });
-            }
             "customresourcedefinitions" => self.crds_changed(),
             // A PodGroup made or changed (its minCount): its pods waiting for it are looked at again.
             "podgroups" if !gone => {
@@ -1738,7 +1733,7 @@ impl Ctl {
 
     fn bind_claim(&mut self, k: &str, v: &Value) {
         // Only claims of the default class, or of none given; not one naming its volume,
-        // nor one asking for no class (""), which wait for a volume made by hand.
+        // nor one asking for no class (""), which wait for a volume made by hand (claims.rs).
         let class = &v["spec"]["storageClassName"];
         if v["spec"]["volumeName"].as_str().map_or(false, |n| !n.is_empty()) || !(class.is_null() || class == "standard") {
             return;
