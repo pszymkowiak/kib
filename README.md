@@ -12,7 +12,7 @@
 **Kubernetes for your homelab and small clusters, in one static binary.** The same API
 (kubectl, Helm, operators all work), without the stack of components and the memory they eat.
 
-One static binary for Linux, x86-64 and arm64 (8 MB at 0.5.65, against 133 MB for kubelet,
+One static binary for Linux, x86-64 and arm64 (9 MB at 0.5.70, against 133 MB for kubelet,
 containerd and its shim) · Kubernetes v1.37.3 conformance: **462 of 462** tests
 passed · runs a whole cluster, or joins your kubeadm cluster in place of kubelet and containerd · Apache-2.0.
 
@@ -226,7 +226,7 @@ running with the init of the release that started them
 | **Memory saved per pod** | **−92 %** | **−91 %** | **−88 %** | **−86 %** | **−91 %** |  |
 | Agent CPU (average; kib's over its first 2 hours) | 1.4 % of a core | 2.5 % | 2.8 % | 3.6 % | 1.9 % | 69 % (kubelet 10 %, containerd 59 %, over 20 days) |
 | **CPU saved** | **−98 %** | **−96 %** | **−96 %** | **−95 %** | **−97 %** |  |
-| Binaries | 8 MB |  |  |  |  | 133 MB (kubelet, containerd, shim): **−93 %** |
+| Binaries | 9 MB |  |  |  |  | 133 MB (kubelet, containerd, shim): **−93 %** |
 
 A busybox pod (image already on the node), from `kubectl apply` to Running as kubectl sees
 it, polled every 50 ms from another node; measured on 2026-12-16, recorded at kib 0.5.21:
