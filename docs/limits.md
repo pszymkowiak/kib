@@ -119,6 +119,8 @@ the pod-resources socket, the CSI items):
 - A pod's own `resources` (pod-level, beta since 1.34) are taken and ignored: **its limits do not hold**.
   Set them on the containers.
 - An environment variable from `fileKeyRef` (beta since 1.35) is empty.
+- A node short of memory or disk says so (`MemoryPressure`, `DiskPressure`) and evicts no pod for it.
+  A pod past its own disk limits is evicted ([architecture.md](architecture.md)).
 
 What these versions removed (the `gitRepo` volume, the beta versions of APIs now stable) kib never had.
 
