@@ -12,7 +12,7 @@
 **Kubernetes for your homelab and small clusters, in one static binary.** The same API
 (kubectl, Helm, operators all work), without the stack of components and the memory they eat.
 
-One static binary for Linux, x86-64 and arm64 (8 MB at 0.5.65, against 133 MB for kubelet,
+One static binary for Linux, x86-64 and arm64 (9 MB at 0.5.70, against 133 MB for kubelet,
 containerd and its shim) · Kubernetes v1.37.3 conformance: **462 of 462** tests
 passed · runs a whole cluster, or joins your kubeadm cluster in place of kubelet and containerd · Apache-2.0.
 
@@ -47,9 +47,9 @@ Kubernetes is too heavy and too complex for a homelab. A kubeadm cluster is etcd
 kube-apiserver, kube-controller-manager, kube-scheduler and CoreDNS, plus on every node
 kubelet, kube-proxy and containerd, which keeps a shim and a pause process per pod. On a real
 homelab node of a kubeadm cluster, kubelet, containerd and their shims took **1,616 MiB for 38
-pods**. That cluster has since moved to kib, and its five nodes take **182 to 254 MiB for 33 to 44
-pods** each: **86 % less per pod**, kib's own process in every container included (kib 0.5.65,
-2026-12-22; [figures below](#numbers)).
+pods**. That cluster has since moved to kib, and its five nodes take **144 to 204 MiB for 34 to 46
+pods** each: **90 % less per pod**, kib's own process in every container included (kib 0.5.70,
+2026-12-25; [figures below](#numbers)).
 
 kib is all of it in one binary (one process with `kib serve`): API server, store (no etcd), scheduler, controllers, node
 agent, service proxy and cluster DNS. Pods are containers run by
@@ -174,7 +174,7 @@ there are and the pods left running: `sudo kib promote` on it, then on two of th
 
 | Compatibility | Result |
 |---|---|
-| Kubernetes v1.37.3 conformance suite (`hack/conformance.sh`: every `[Conformance]` test, 433 parallel and 29 serial, none skipped, RBAC enforced) | **462 / 462 passed (100 %)**, on every release from kib 0.5.28 to 0.5.69 (2026-12-17 to 25) |
+| Kubernetes v1.37.3 conformance suite (`hack/conformance.sh`: every `[Conformance]` test, 433 parallel and 29 serial, none skipped, RBAC enforced) | **462 / 462 passed (100 %)**, on every release from kib 0.5.28 to 0.5.70 (2026-12-17 to 25) |
 | Ten widely used Helm charts (`hack/helm-bench.sh`: argo-cd, ingress-nginx, kube-prometheus-stack, cert-manager, external-secrets, keda, kyverno, cloudnative-pg, vault, headlamp), each installed and checked to work, cold and with images cached | **10 / 10 charts, 20 / 20 installs** |
 
 ## Numbers
@@ -213,20 +213,20 @@ the next table, on real nodes, and all of them on cloud machines [further down](
 
 The five nodes of a homelab, each running `kib node`, against a kubelet node of the same cluster
 before it moved (38 pods, 81 shims); Debian 13, kubeadm 1.35. Kubelet's figures are of
-2026-12-16; kib's of 2026-12-22, at 0.5.65, 9 to 20 minutes after the update from 0.5.64, which
-left the containers running with their 0.5.64 init
+2026-12-16; kib's of 2026-12-25, at 0.5.70, 2 hours after the update, which left the containers
+running with the init of the release that started them
 ([docs/benchmarks.md](docs/benchmarks.md#in-place-of-kubelet-on-a-real-cluster)):
 
-| | kib, 44 pods | kib, 39 pods | kib, 37 pods | kib, 33 pods | kib, control plane, 41 pods | kubelet + containerd, 38 pods |
+| | kib, 46 pods | kib, 39 pods | kib, 36 pods | kib, 34 pods | kib, control plane, 39 pods | kubelet + containerd, 38 pods |
 |---|---|---|---|---|---|---|
-| Node agent | 42 MiB | 45 MiB | 57 MiB | 41 MiB | 56 MiB | 427 MiB (kubelet 188, containerd 239) |
-| In the containers: kib's init, containerd's shims | 140 MiB | 143 MiB | 165 MiB | 213 MiB | 181 MiB | 1,147 MiB (81 shims) |
-| Together, as measured | 182 MiB | 188 MiB | 222 MiB | 254 MiB | 237 MiB | 1,616 MiB |
-| Per pod | 4.1 MiB | 4.8 MiB | 6.0 MiB | 7.7 MiB | 5.8 MiB | 42 MiB |
-| **Memory saved per pod** | **−90 %** | **−88 %** | **−85 %** | **−81 %** | **−86 %** |  |
-| Agent CPU (average; kib's over 26 hours of 0.5.64) | 3.2 % of a core | 3.4 % | 2.5 % | 3.2 % | 2.7 % | 69 % (kubelet 10 %, containerd 59 %, over 20 days) |
-| **CPU saved** | **−95 %** | **−95 %** | **−96 %** | **−95 %** | **−96 %** |  |
-| Binaries | 8 MB |  |  |  |  | 133 MB (kubelet, containerd, shim): **−93 %** |
+| Node agent | 24 MiB | 22 MiB | 27 MiB | 22 MiB | 29 MiB | 427 MiB (kubelet 188, containerd 239) |
+| In the containers: kib's init, containerd's shims | 135 MiB | 126 MiB | 156 MiB | 182 MiB | 115 MiB | 1,147 MiB (81 shims) |
+| Together, as measured | 159 MiB | 148 MiB | 183 MiB | 204 MiB | 144 MiB | 1,616 MiB |
+| Per pod | 3.5 MiB | 3.8 MiB | 5.1 MiB | 6.0 MiB | 3.7 MiB | 42 MiB |
+| **Memory saved per pod** | **−92 %** | **−91 %** | **−88 %** | **−86 %** | **−91 %** |  |
+| Agent CPU (average; kib's over its first 2 hours) | 1.4 % of a core | 2.5 % | 2.8 % | 3.6 % | 1.9 % | 69 % (kubelet 10 %, containerd 59 %, over 20 days) |
+| **CPU saved** | **−98 %** | **−96 %** | **−96 %** | **−95 %** | **−97 %** |  |
+| Binaries | 9 MB |  |  |  |  | 133 MB (kubelet, containerd, shim): **−93 %** |
 
 A busybox pod (image already on the node), from `kubectl apply` to Running as kubectl sees
 it, polled every 50 ms from another node; measured on 2026-12-16, recorded at kib 0.5.21:
