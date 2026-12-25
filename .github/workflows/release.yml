@@ -131,7 +131,8 @@ jobs:
     # Signed APT and YUM repositories on the gh-pages branch:
     #   echo "deb [signed-by=/usr/share/keyrings/kib.gpg] https://<owner>.github.io/kib/apt stable main"
     #   dnf config-manager --add-repo https://<owner>.github.io/kib/rpm/kib.repo
-    needs: [darwin, packages]
+    # After the release: an unsound one is offered nowhere.
+    needs: [darwin, packages, release]
     if: inputs.publish && !inputs.prerelease
     runs-on: ubuntu-24.04
     permissions:
@@ -182,7 +183,7 @@ jobs:
           keep_files: true
 
   image:
-    needs: [binaries, darwin, packages]
+    needs: [binaries, darwin, packages, release]
     if: inputs.publish && !inputs.prerelease
     runs-on: ubuntu-24.04
     permissions:
@@ -215,7 +216,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
-        with: {path: dist, merge-multiple: true}
+        # Named: a release's run holds the test binaries of ci.yml too, and conformance's reports.
+        with: {pattern: '{bin-*,darwin-*,packages}', path: dist, merge-multiple: true}
       - name: Every file is there, checksums
         run: |
           cd dist && rm -f kib-linux-*
@@ -224,7 +226,7 @@ jobs:
           want="linux-amd64.tar.gz linux-arm64.tar.gz amd64.deb arm64.deb x86_64.rpm aarch64.rpm x86_64.apk aarch64.apk x86_64.pkg.tar.zst aarch64.pkg.tar.zst"
           if [ "${{ inputs.prerelease }}" = false ]; then want="$want darwin-amd64.tar.gz darwin-arm64.tar.gz"; fi
           for end in $want; do ls -- *"$end"; done
-          [ "$(ls | wc -l)" = "$(wc -w <<< "$want")" ]
+          if [ "$(ls | wc -l)" != "$(wc -w <<< "$want")" ]; then echo "::error::files that no release has:"; ls -l; exit 1; fi
           sha256sum -- * > SHA256SUMS && cat SHA256SUMS
       - name: Notes
         run: |

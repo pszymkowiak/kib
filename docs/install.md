@@ -61,7 +61,7 @@ All are environment variables, all optional. With `curl … | sudo sh`, put them
 | Variable | Default | |
 |---|---|---|
 | `KIB_ROLE` | `serve` | `serve`: control plane and node on this host; `server`: control plane only; `node`: join a control plane |
-| `KIB_VERSION` | latest | a release, `0.5.70` or `v0.5.70` |
+| `KIB_VERSION` | latest | a release, `0.5.71` or `v0.5.71` |
 | `KIB_BIN_DIR` | `/usr/local/bin` | where the binary goes |
 | `KIB_SKIP_DEPS` | | `1`: install no package, only say what lacks |
 | `KIB_ISCSI` | | `1`: also install and start `iscsid` (`open-iscsi`), for CSI drivers such as Longhorn |
@@ -84,7 +84,9 @@ All are environment variables, all optional. With `curl … | sudo sh`, put them
 kib refuses to serve its API beyond loopback without TLS and a token (anyone who reaches it
 could run code on the host). `KIB_TLS=self-signed` makes both with openssl in `/etc/kib`:
 a CA (`ca.pem`, kept on later runs so the nodes keep trusting it), a server certificate for
-the host's names and addresses plus `KIB_SANS`, and a token. On the first machine:
+the host's names and addresses, those of the `kubernetes` Service (`10.96.0.1`,
+`kubernetes.default.svc`…, by which pods reach the API) and `KIB_SANS`, and a token. On the first
+machine:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/pszymkowiak/kib/main/install.sh | sudo KIB_TLS=self-signed sh
@@ -106,6 +108,14 @@ off it.
 A node without `KIB_SERVER` is refused; with an `https://` server it needs a key. Without
 a CA it checks the server's certificate against the system's CAs (a certificate of your own,
 from a public CA).
+
+**Installed with 0.5.70 or before.** The certificate did not name the `kubernetes` Service: a pod
+that checks it, as the clients of operators and controllers do, refuses the API (`x509: certificate is
+valid for …, not 10.96.0.1`). kib's updates do not change certificates; the server's log says it as
+it starts. Run the same line again on the server, `KIB_TLS=self-signed` included (and `KIB_ROLE=server`
+if it was given): the certificate is made again, signed by the same CA, with every name it had. The
+token, the configuration and the nodes stay as they are, and running pods keep running while kib
+restarts. After a change of `service-network` or `cluster-domain`, the same.
 
 A server installed without TLS is opened later with
 `KIB_TLS=self-signed KIB_RECONFIGURE=1`. With a certificate of your own, set `tls-cert`,

@@ -42,7 +42,8 @@ What leaves objects stuck in Kubernetes, and what kib does instead:
   finalizers, and kib removes them as upstream: a claim goes once no pod that
   has not ended uses it, a volume once it is no longer Bound. A volume whose
   claim is gone is Released, then reclaimed: `Retain` keeps it, `Delete`
-  deletes kib's own volumes at once and leaves another provisioner's to it;
+  deletes kib's own volumes once their nodes have removed the data
+  ([running.md](running.md)) and leaves another provisioner's to it;
   when that provisioner is not running (no CSIDriver, no node registers it)
   for a minute, a `ProvisionerMissing` warning event and the volume's
   `status.reason`/`message` say so, whether it waits Released or held by the

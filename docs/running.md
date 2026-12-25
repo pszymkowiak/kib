@@ -133,14 +133,34 @@ plugins it is theirs to set (Calico's `veth_mtu`).
 claims-dir: /data/kib-claims
 ```
 
-By default a claim's data is on its pod's node, in `claims/<namespace>/<claim>` of that node's
-`--dir`; the PersistentVolume says `/var/lib/kib/claims/...` whatever that `--dir` is. With
+By default a claim's data is on its pod's node, in `claims/<namespace>/<claim>_<volume>` of that
+node's `--dir`; the PersistentVolume says `/var/lib/kib/claims/...` whatever that `--dir` is. With
 `claims-dir`, a volume made from then on is in that directory of the node (another disk), and its
 PersistentVolume says so. Each node must have the directory: where it is missing the pod waits and
 says why, so that a disk not mounted is not written beside. Make it below the mount point, not the
 mount point itself. The volumes that exist stay where they are, now and if the setting changes
 again. The nodes must be of the server's release first: up to 0.5.67 a node does not read where the
 volume says it is.
+
+**What becomes of the data when a claim is deleted.** It is removed, as the volume's reclaim policy
+(`Delete`) says: from every node that has some, once no container has it mounted; the volume stays
+`Released` until then, and its annotation `kib.io/data-on` names those nodes. To keep it, before the
+claim is deleted:
+
+```
+kubectl patch pv <volume> -p '{"spec":{"persistentVolumeReclaimPolicy":"Retain"}}'
+```
+
+A node that is down removes it once it is back. If its machine is gone for good, delete its Node
+(`kubectl delete node`), and the volume goes. After a minute of waiting an event of the volume says
+which node it is (`DataNotRemoved`).
+
+Up to 0.5.70 the data stayed on the node, in `claims/<namespace>/<claim>`, and a claim made again
+under the same name found it there. That does not change for the volumes made then: kib never
+removes their data, and its log says where it is when their claim is deleted. A volume made since has
+a directory no other has, so a claim made again starts empty. This begins once every node of the
+cluster runs a later release than 0.5.70; until then volumes are made as before, and the log says
+which node it is. A node taken back to 0.5.70 or before does not find the data of the later ones.
 
 ## Several control planes, with election and self-repair
 
