@@ -3233,7 +3233,13 @@ fn priority_admission(g: &Inner, o: &mut Value) -> Result<(), Fail> {
     Ok(())
 }
 
-/// The API server's own admission plugins: ServiceAccount, RuntimeClass and LimitRanger.
+/// The class of a claim that says none.
+pub fn default_class(g: &Inner) -> Option<Value> {
+    let all: Vec<Value> = g.list("storageclasses/").map(|(_, o)| o.value()).collect();
+    obj::default_class(&all).cloned()
+}
+
+/// The API server's own admission plugins: ServiceAccount, RuntimeClass, LimitRanger, DefaultStorageClass.
 fn builtin_admission(g: &Inner, res: &Res, ns: &str, o: &mut Value) -> Result<(), Fail> {
     if res.store() == "pods" {
         service_account_admission(g, ns, o)?;
@@ -3242,6 +3248,12 @@ fn builtin_admission(g: &Inner, res: &Res, ns: &str, o: &mut Value) -> Result<()
     }
     if res.store() == "pods" || res.store() == "persistentvolumeclaims" {
         limit_range_admission(g, res, ns, o)?;
+    }
+    // DefaultStorageClass: a claim that says no class is of the default one, if there is one.
+    if res.store() == "persistentvolumeclaims" && obj::class_of(o).is_none() {
+        if let Some(c) = default_class(g) {
+            o["spec"]["storageClassName"] = c["metadata"]["name"].clone();
+        }
     }
     // CertificateSubjectRestriction: no request for a certificate that may do all.
     if res.store() == "certificatesigningrequests" {

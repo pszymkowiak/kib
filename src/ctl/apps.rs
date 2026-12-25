@@ -321,18 +321,15 @@ fn update_claim(g: &mut crate::store::Inner, pk: &str, tmpl: &Value) -> Option<(
         if want < have {
             blocked = Some(("ShrinkNotSupported", format!("claim {name} requests {}: a claim is not shrunk to {}", s(have_q), s(want_q))));
         } else if want > have {
-            // Its class, or the default one when it names none.
-            let class = match pvc["spec"]["storageClassName"].as_str() {
-                Some(c) => g.value(&super::key("storageclasses", "", c)),
-                None => g.list("storageclasses/").map(|(_, o)| o.value())
-                    .find(|c| c["metadata"]["annotations"]["storageclass.kubernetes.io/is-default-class"] == "true"),
-            };
+            // Its class: a claim bound before kib wrote it there has its volume's.
+            let its = obj::class_of(&pvc).map(String::from).or_else(|| g.value(&super::key("persistentvolumes", "", s(&pvc["spec"]["volumeName"]))).map(|pv| super::claims::class_of(&pv).into()));
+            let class = its.as_ref().and_then(|c| g.value(&super::key("storageclasses", "", c)));
             if class.as_ref().map_or(false, |c| c["allowVolumeExpansion"] == true) {
                 pvc["spec"]["resources"]["requests"]["storage"] = want_q.clone();
                 changed = true;
                 info!("{pk}: storage request {} to {}", s(have_q), s(want_q));
             } else {
-                let c = pvc["spec"]["storageClassName"].as_str().unwrap_or("(default)").to_string();
+                let c = its.unwrap_or_default();
                 blocked = Some(("ExpansionNotAllowed", format!("claim {name} cannot grow to {}: its StorageClass {c} does not allow volume expansion", s(want_q))));
             }
         }

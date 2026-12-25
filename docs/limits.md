@@ -27,8 +27,9 @@
 - **Volumes made by hand** (kib's own API server). A claim is bound to the volume it names
   (`volumeName`), else to one kept for it (`claimRef`), else to the smallest Available one of its
   class that is large enough and has its access modes, volume mode and labels, as Kubernetes does;
-  an event of the claim says why it waits. A claim that names no class is of the class `standard`:
-  for a volume without a class it must say `storageClassName: ""`. Two differences: a claim is bound
+  an event of the claim says why it waits. A claim that names no class gets the default one
+  (`standard`, until another is marked so; [how](running.md)): for a volume without a class it must
+  say `storageClassName: ""`. Two differences: a claim is bound
   at once, whether or not its class says `WaitForFirstConsumer`, and the scheduler does not look at a
   volume's `nodeAffinity`: a pod whose volume is on one node needs a `nodeSelector` for it.
 - **Terminals and streams**: `kubectl exec -it` gets a terminal from the

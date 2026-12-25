@@ -127,6 +127,19 @@ jumbo frames end to end. Up to 0.5.67 pods had 1500 everywhere: on a narrower ne
 ICMP messages "fragmentation needed" are filtered, what a pod downloaded never came. With CNI
 plugins it is theirs to set (Calico's `veth_mtu`).
 
+**Which storage a claim gets** when it names no class: the class marked default, `standard` (kib's
+own, on the pod's node) until you choose another. As in Kubernetes, the latest made wins when
+several are marked, so a provisioner installed with its class as the default (Longhorn's chart does
+it) takes the new claims from then on. To choose:
+
+```bash
+kubectl patch storageclass standard -p '{"metadata":{"annotations":{"storageclass.kubernetes.io/is-default-class":"false"}}}'
+kubectl patch storageclass longhorn -p '{"metadata":{"annotations":{"storageclass.kubernetes.io/is-default-class":"true"}}}'
+```
+
+The class is written in the claim when it is made, and does not change after: claims that have
+their volume keep it. With no default class at all, such a claim waits until there is one.
+
 **Where the volumes of the `standard` class are** (`kib server`, in `kib.toon`):
 
 ```
