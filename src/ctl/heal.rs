@@ -6,8 +6,9 @@ use super::{Ctl, Phase, Pod};
 use crate::api::{self, DelOpts};
 use crate::obj::{self, key, s};
 use crate::util;
+use crate::volumes::{DATA_ON, TO_REMOVE};
 use serde_json::{json, Value};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 /// The taint that declares a node shut down for good (non-graceful node shutdown).
@@ -203,6 +204,8 @@ pub(super) struct Storage {
     /// Volumes released and waiting for their provisioner, since when; those already reported.
     waiting: HashMap<String, i64>,
     told: HashSet<String>,
+    /// The nodes asked to remove volumes' data (volumes::TO_REMOVE); none before the first look.
+    asked: Option<BTreeSet<String>>,
 }
 
 /// A pod's claims: its `persistentVolumeClaim` volumes and its ephemeral ones (`<pod>-<volume>`).
@@ -231,6 +234,12 @@ fn record(g: &mut crate::store::Inner, kind: &str, apiv: &str, name: &str, uid: 
     if let Err((_, e)) = api::create(g, obj::res("events"), "default", ev) {
         debug!("event {reason} about {kind} {name} not recorded: {}", e["message"]);
     }
+}
+
+/// The nodes a released volume's data is to be removed from: none when its policy keeps it.
+fn data_to_remove(pv: &Value) -> Vec<&str> {
+    let delete = pv["spec"]["persistentVolumeReclaimPolicy"] == "Delete" && pv["metadata"]["annotations"]["pv.kubernetes.io/provisioned-by"] == "kib.io/local";
+    if delete { crate::volumes::data_on(pv) } else { Vec::new() }
 }
 
 /// Without its finalizer `f`, in place.
@@ -287,6 +296,7 @@ impl Ctl {
         // Volumes whose claim is gone: Released, then reclaimed as their policy says.
         let volumes: Vec<(String, Value)> = st.lock().list("persistentvolumes/").map(|(k, o)| (k.to_string(), o.value())).collect();
         let mut live = HashSet::new();
+        let mut ask: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         for (k, pv) in volumes {
             let name = s(&pv["metadata"]["name"]).to_string();
             let cref = &pv["spec"]["claimRef"];
@@ -294,7 +304,8 @@ impl Ctl {
             // Pre-bound to a claim not made yet (no uid): it waits for it, as upstream.
             let claim_gone = !s(&cref["uid"]).is_empty() && st.lock().value(&key("persistentvolumeclaims", s(&cref["namespace"]), s(&cref["name"])))
                 .map_or(true, |c| c["metadata"]["uid"] != cref["uid"]);
-            if claim_gone && !matches!(phase.as_str(), "Released" | "Failed") {
+            let released = claim_gone && !matches!(phase.as_str(), "Released" | "Failed");
+            if released {
                 info!("persistentvolume {name}: its claim {}/{} is gone, Released", s(&cref["namespace"]), s(&cref["name"]));
                 st.write_async(|g| {
                     if let Some(mut v) = g.value(&k) {
@@ -302,8 +313,21 @@ impl Ctl {
                         g.put(&k, v);
                     }
                 });
-                self.reclaim(&k, now, &mut live);
-            } else if phase == "Released" {
+            }
+            if released || phase == "Released" {
+                // Its data first, on each node that has some; the volume says which until then.
+                let left: Vec<String> = data_to_remove(&pv).into_iter().filter(|n| self.nodes.contains_key(*n)).map(String::from).collect();
+                if !left.is_empty() {
+                    live.insert(name.clone());
+                    let since = *self.vols.waiting.entry(name.clone()).or_insert(now);
+                    if now - since >= PROVISIONER_WAIT && self.vols.told.insert(name.clone()) {
+                        self.say_data_left(&pv, &left);
+                    }
+                    for n in left {
+                        ask.entry(n).or_default().insert(name.clone());
+                    }
+                    continue;
+                }
                 self.reclaim(&k, now, &mut live);
             }
             // Being deleted: pv-protection holds it only while it is Bound.
@@ -338,6 +362,54 @@ impl Ctl {
         }
         self.vols.waiting.retain(|n, _| live.contains(n));
         self.vols.told.retain(|n| live.contains(n));
+        self.ask(ask);
+    }
+
+    /// Each node asked, in its Node, to remove the data of these volumes, and of no other: it
+    /// takes itself off the volume once that is done (volumes::DATA_ON).
+    fn ask(&mut self, ask: BTreeMap<String, BTreeSet<String>>) {
+        let now: BTreeSet<String> = ask.keys().cloned().collect();
+        // Those asked before too: there is less, or nothing more, to ask them. At first any may be.
+        let look: BTreeSet<String> = match self.vols.asked.replace(now.clone()) {
+            Some(before) => before.union(&now).cloned().collect(),
+            None => self.nodes.keys().cloned().collect(),
+        };
+        if look.is_empty() {
+            return;
+        }
+        self.st.clone().write_async(|g| {
+            for n in look {
+                let k = key("nodes", "", &n);
+                // (A few at a time: what an object's annotations may hold has an end.)
+                let want = ask.get(&n).map(|l| l.iter().take(1000).cloned().collect::<Vec<_>>().join(","));
+                if want.is_none() && g.get(&k).is_none_or(|o| !o.raw.contains(TO_REMOVE)) {
+                    continue;
+                }
+                let Some(mut node) = g.value(&k).filter(|v| v["metadata"]["annotations"][TO_REMOVE].as_str() != want.as_deref()) else { continue };
+                match want {
+                    Some(l) => node["metadata"]["annotations"][TO_REMOVE] = json!(l),
+                    None => drop(node["metadata"]["annotations"].as_object_mut().and_then(|a| a.remove(TO_REMOVE))),
+                }
+                g.put(&k, node);
+            }
+        });
+    }
+
+    /// A released volume whose data a node does not remove: said, in its status and an event.
+    fn say_data_left(&self, pv: &Value, on: &[String]) {
+        let (name, uid) = (s(&pv["metadata"]["name"]).to_string(), s(&pv["metadata"]["uid"]).to_string());
+        let nodes = on.join(", ");
+        let msg = format!("waiting for its data to be removed from {nodes}: kib's log there says why if the node runs; if a machine is gone for good, delete its Node (kubectl delete node)");
+        warn!("persistentvolume {name}: {msg}");
+        self.st.clone().write_async(|g| {
+            let k = key("persistentvolumes", "", &name);
+            if let Some(mut v) = g.value(&k) {
+                v["status"]["reason"] = json!("DataNotRemoved");
+                v["status"]["message"] = json!(msg);
+                g.put(&k, v);
+            }
+            record(g, "PersistentVolume", "v1", &name, &uid, true, "DataNotRemoved", &msg);
+        });
     }
 
     /// A released volume reclaimed as its policy says: Retain keeps it; Delete deletes it,
@@ -365,7 +437,11 @@ impl Ctl {
         };
         match pv["spec"]["persistentVolumeReclaimPolicy"].as_str().unwrap_or("Retain") {
             "Delete" if prov == "kib.io/local" => {
-                info!("persistentvolume {name}: released, deleted (reclaim policy Delete)");
+                match pv["metadata"]["annotations"][DATA_ON].as_str() {
+                    Some("") => info!("persistentvolume {name}: released, deleted (reclaim policy Delete)"),
+                    Some(gone) => info!("persistentvolume {name}: released, deleted (reclaim policy Delete); {gone} had its data and is no longer a node of the cluster"),
+                    None => info!("persistentvolume {name}: released, deleted (reclaim policy Delete); made as up to kib 0.5.68, its data stays on its node, in {}", s(&pv["spec"]["local"]["path"])),
+                }
                 self.remove(k, &DelOpts::default());
             }
             "Delete" if prov.is_empty() => fail("VolumeFailedDelete", "error getting deleter volume plugin for volume: no deletable volume plugin matched (it was not provisioned: delete its storage and the volume by hand)".into()),
@@ -764,6 +840,103 @@ mod tests {
         c.storage_now(now + 10);
         pump(&mut c);
         assert!(exists(&st, &pvk).is_none(), "{:?}", exists(&st, &pvk));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Released, a volume waits for its nodes to remove its data, and goes once none has any.
+    #[test]
+    fn a_volumes_data_goes_before_the_volume() {
+        let (st, dir) = bench_store();
+        let mut c = Ctl::new(st.clone());
+        c.resync();
+        let version = |name: &str, runs: &str| st.write_async(|g| {
+            let mut n = g.value(&key("nodes", "", name)).unwrap();
+            n["metadata"]["annotations"][crate::volumes::OWN_DIRS] = json!("1.2.3");
+            n["status"]["nodeInfo"]["kubeletVersion"] = json!(format!("v1.37.0-kib.{runs}"));
+            g.put(&key("nodes", "", name), n);
+        });
+        // Bound: its volume's name and what it says.
+        let bound = |c: &mut Ctl, claim: &str| {
+            st.write_async(|g| drop(api::create(g, obj::res("persistentvolumeclaims"), "default", json!({"metadata": {"name": claim},
+                "spec": {"accessModes": ["ReadWriteOnce"], "resources": {"requests": {"storage": "1Gi"}}}})).unwrap()));
+            pump(c);
+            let name = s(&exists(&st, &format!("persistentvolumeclaims/default/{claim}")).unwrap()["spec"]["volumeName"]).to_string();
+            (name.clone(), exists(&st, &key("persistentvolumes", "", &name)).unwrap())
+        };
+        let delete = |k: &str| st.write_async(|g| drop(api::delete(g, obj::res(k.split('/').next().unwrap()), k, &DelOpts::default()).unwrap()));
+        let has_data = |pv: &str, on: &str| st.write_async(|g| {
+            let mut v = g.value(&key("persistentvolumes", "", pv)).unwrap();
+            v["metadata"]["annotations"][DATA_ON] = json!(on);
+            g.put(&key("persistentvolumes", "", pv), v);
+        });
+        let asked = |node: &str| exists(&st, &key("nodes", "", node)).unwrap()["metadata"]["annotations"][TO_REMOVE].clone();
+        node(&st, "a", true, json!([]));
+        node(&st, "b", true, json!([]));
+        version("a", "1.2.3");
+        pump(&mut c);
+
+        // One node does not know the volumes' own directories, or no longer (it went back to an
+        // older version): the volume is made as before, and its data stays.
+        let (old, pv) = bound(&mut c, "old");
+        assert_eq!((s(&pv["spec"]["local"]["path"]), &pv["metadata"]["annotations"][DATA_ON]), ("/var/lib/kib/claims/default/old", &Value::Null));
+        version("b", "1.2.2");
+        pump(&mut c);
+        assert_eq!(bound(&mut c, "back").1["spec"]["local"]["path"], "/var/lib/kib/claims/default/back");
+        let mut now = util::unix();
+        let mut look = |c: &mut Ctl, after: i64| {
+            now += after;
+            c.storage_now(now);
+            pump(c);
+        };
+        delete("persistentvolumeclaims/default/old");
+        look(&mut c, 0); // its protection off
+        look(&mut c, 5);
+        assert!(exists(&st, &key("persistentvolumes", "", &old)).is_none());
+        assert!(asked("a").is_null() && asked("b").is_null());
+
+        // Every node knows: a directory no other volume has, that says who has data in it.
+        version("b", "1.2.3");
+        pump(&mut c);
+        let (name, pv) = bound(&mut c, "db");
+        let pvk = key("persistentvolumes", "", &name);
+        assert_eq!(pv["spec"]["local"]["path"], json!(format!("/var/lib/kib/claims/default/db_{name}")));
+        assert_eq!(pv["metadata"]["annotations"][DATA_ON], "");
+        has_data(&name, "a,b,left-the-cluster");
+        let (kept, _) = bound(&mut c, "kept");
+        has_data(&kept, "a");
+        st.write_async(|g| {
+            let mut v = g.value(&key("persistentvolumes", "", &kept)).unwrap();
+            v["spec"]["persistentVolumeReclaimPolicy"] = json!("Retain");
+            g.put(&key("persistentvolumes", "", &kept), v);
+        });
+        delete("persistentvolumeclaims/default/db");
+        delete("persistentvolumeclaims/default/kept");
+        look(&mut c, 5);
+        look(&mut c, 5);
+        // Nothing is asked of a volume that is kept, and the other is there until its data is not:
+        // deleted by hand too.
+        assert_eq!((asked("a"), asked("b")), (json!(name), json!(name)));
+        delete(&pvk);
+        look(&mut c, 5);
+        assert_eq!(exists(&st, &pvk).unwrap()["status"]["phase"], "Released");
+        assert!(events_about(&st, &name).is_empty());
+        // A claim made again meanwhile has nothing of it.
+        let (again, pv) = bound(&mut c, "db");
+        assert_eq!(pv["spec"]["local"]["path"], json!(format!("/var/lib/kib/claims/default/db_{again}")));
+        // One node has removed it; the other does not, which is said once.
+        has_data(&name, "a,left-the-cluster");
+        look(&mut c, 5);
+        assert_eq!((asked("a"), asked("b")), (json!(name), Value::Null));
+        look(&mut c, PROVISIONER_WAIT);
+        look(&mut c, 5);
+        let ev = events_about(&st, &name);
+        assert!(ev.len() == 1 && ev[0].0 == "DataNotRemoved" && ev[0].1.contains("removed from a:"), "{ev:?}");
+        has_data(&name, "left-the-cluster");
+        look(&mut c, 5);
+        assert!(exists(&st, &pvk).is_none());
+        assert!(asked("a").is_null());
+        assert_eq!(exists(&st, &key("persistentvolumes", "", &kept)).unwrap()["status"]["phase"], "Released");
+        assert_eq!(exists(&st, &key("persistentvolumes", "", &again)).unwrap()["status"]["phase"], "Bound");
         let _ = std::fs::remove_dir_all(dir);
     }
 

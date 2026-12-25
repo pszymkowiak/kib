@@ -188,6 +188,8 @@ struct Node {
     /// Extended resources: what it has and what its pods use, in thousandths.
     ext_cap: HashMap<String, u64>,
     ext_used: HashMap<String, u64>,
+    /// It gives each volume a directory of its own, and removes it (volumes::knows_own_dirs).
+    own_dirs: bool,
 }
 
 struct Svc {
@@ -1748,15 +1750,30 @@ impl Ctl {
         let modes = v["spec"]["accessModes"].clone();
         let uid = s(&v["metadata"]["uid"]).to_string();
         let k = k.to_string();
+        // A directory of its own, that goes with it, once every node knows how: a node up to
+        // 0.5.68 would put the data in the directory of the claim's name whatever the volume says,
+        // and not find it once updated.
+        let older = self.nodes.iter().find(|(_, n)| !n.own_dirs).map(|(n, _)| n.clone());
         self.st.clone().write_async(|g| {
             let pvk = key("persistentvolumes", "", &pv_name);
             if !g.contains(&pvk) {
                 // Said in the volume, once for all: another --claims-dir later moves none.
                 let class = g.value(&key("storageclasses", "", "standard")).unwrap_or_default();
-                let dir = class["parameters"][CLAIMS_PARAM].as_str().unwrap_or("/var/lib/kib/claims");
-                let pv = json!({"metadata": {"name": pv_name, "annotations": {"pv.kubernetes.io/provisioned-by": "kib.io/local"}},
+                let dir = class["parameters"][CLAIMS_PARAM].as_str().unwrap_or(crate::volumes::CLAIMS);
+                let mut notes = json!({"pv.kubernetes.io/provisioned-by": "kib.io/local"});
+                let own = match &older {
+                    None => {
+                        notes[crate::volumes::DATA_ON] = json!("");
+                        crate::volumes::own_name(&name, &pv_name)
+                    }
+                    Some(n) => {
+                        info!("persistentvolumeclaim {ns}/{name}: its data will stay on its node when it is deleted, as up to kib 0.5.68: node {n} runs an older version");
+                        name.clone()
+                    }
+                };
+                let pv = json!({"metadata": {"name": pv_name, "annotations": notes},
                     "spec": {"capacity": {"storage": if size.is_null() { json!("1Gi") } else { size }}, "accessModes": modes, "persistentVolumeReclaimPolicy": "Delete",
-                        "storageClassName": v["spec"]["storageClassName"], "local": {"path": format!("{dir}/{ns}/{name}")},
+                        "storageClassName": v["spec"]["storageClassName"], "local": {"path": format!("{dir}/{ns}/{own}")},
                         "claimRef": {"apiVersion": "v1", "kind": "PersistentVolumeClaim", "namespace": ns, "name": name, "uid": uid},
                         "nodeAffinity": {"required": {"nodeSelectorTerms": [{"matchExpressions": [{"key": "kubernetes.io/os", "operator": "In", "values": ["linux"]}]}]}}}});
                 match api::create(g, obj::res("persistentvolumes"), "", pv) {
@@ -1985,6 +2002,7 @@ impl Ctl {
         let was = (n.ready, n.unschedulable, n.taints.clone(), n.labels.clone());
         n.ready = cond["status"] == "True";
         n.unschedulable = v["spec"]["unschedulable"] == true;
+        n.own_dirs = crate::volumes::knows_own_dirs(v);
         n.labels = obj::labels_of(v);
         n.taints = v["spec"]["taints"].as_array().cloned().unwrap_or_default();
         n.max_pods = alloc("pods").map_or(110, |x| x as u64);
@@ -3920,7 +3938,7 @@ mod tests {
         let node = |labels: &[(&str, &str)], taints: Value, pods: u64| Node {
             ready: true, unschedulable: false, labels: labels.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
             taints: taints.as_array().cloned().unwrap_or_default(), pods, cpu: 0, mem: 0, max_pods: 10, max_cpu: u64::MAX, max_mem: u64::MAX,
-            seen: 0, host_ports: Vec::new(), ext_cap: HashMap::new(), ext_used: HashMap::new(),
+            seen: 0, host_ports: Vec::new(), ext_cap: HashMap::new(), ext_used: HashMap::new(), own_dirs: false,
         };
         let fake = json!([{"key": "kwok.x-k8s.io/node", "value": "fake", "effect": "NoSchedule"}]);
         let nodes = [node(&[("type", "kwok")], fake.clone(), 0), node(&[("type", "kwok")], json!([]), 0), node(&[("type", "real")], json!([]), 0),
@@ -5068,7 +5086,8 @@ mod tests {
             st.write_async(|g| drop(api::create(g, obj::res("persistentvolumeclaims"), "default", claim).unwrap()));
             pump(&mut c);
             let volume = st.get(&format!("persistentvolumeclaims/default/{name}")).unwrap().value()["spec"]["volumeName"].clone();
-            st.get(&key("persistentvolumes", "", s(&volume))).unwrap().value()["spec"]["local"]["path"].clone()
+            let path = s(&st.get(&key("persistentvolumes", "", s(&volume))).unwrap().value()["spec"]["local"]["path"]).to_string();
+            path.strip_suffix(&format!("_{}", s(&volume))).expect("a directory of its own").to_string()
         };
         let class = || st.get(&key("storageclasses", "", "standard")).unwrap().value();
         // Not set: as ever, and nothing written in the class.
@@ -5080,7 +5099,7 @@ mod tests {
         assert_eq!(class()["parameters"][CLAIMS_PARAM], "/data/claims");
         assert_eq!(path("b"), "/data/claims/default/b");
         let first = st.get("persistentvolumeclaims/default/a").unwrap().value()["spec"]["volumeName"].clone();
-        assert_eq!(st.get(&key("persistentvolumes", "", s(&first))).unwrap().value()["spec"]["local"]["path"], "/var/lib/kib/claims/default/a");
+        assert_eq!(st.get(&key("persistentvolumes", "", s(&first))).unwrap().value()["spec"]["local"]["path"], json!(format!("/var/lib/kib/claims/default/a_{}", s(&first))));
         // Taken back.
         claims_in(&st, None);
         assert_eq!(path("c"), "/var/lib/kib/claims/default/c");

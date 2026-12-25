@@ -501,6 +501,7 @@ fn private_state(dir: &Path) -> Result<(), String> {
 impl Runtime {
     pub fn new(dir: PathBuf, runtime: String, net: Net, host_ip: String, up: Arc<Updates>, api: Api, cni: Option<crate::cni::Cni>) -> Result<Arc<Runtime>, String> {
         private_state(&dir)?;
+        crate::volumes::claims_are_in(&dir);
         init_copy(&dir.join("bin"));
         // Containers' inits become our children once the runtime exits, so we can reap them.
         unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1) };
@@ -5941,6 +5942,7 @@ pub fn routes(api: Api, me: String) {
             Some((cidr, ip))
         });
         if name == me {
+            v.into_iter().for_each(crate::volumes::asked);
             return;
         }
         match (r.get(name).cloned(), want) {

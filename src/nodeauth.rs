@@ -23,7 +23,7 @@ pub const GROUP: &str = "system:nodes";
 const REGISTERED_TAINTS: &str = "kib.io/registered-taints";
 
 /// What a Node says of itself that the node may not write: the server does.
-const NOT_ITS_OWN: [&str; 2] = [REGISTERED_TAINTS, "kib.io/raft-join"];
+const NOT_ITS_OWN: [&str; 3] = [REGISTERED_TAINTS, "kib.io/raft-join", crate::volumes::TO_REMOVE];
 
 /// The node a user is, by its certificate's name and group.
 pub fn name(user: &Value) -> Option<&str> {
@@ -84,7 +84,8 @@ pub fn allows(g: &Inner, node: &str, a: &Attrs) -> bool {
         ("", "secrets") => read && uses_secret(g, node, &a.ns, &a.name),
         ("", "configmaps") => read && names_it(g, node, &a.ns, &a.name, false),
         ("", "persistentvolumeclaims") => (read || change && a.sub == "status") && uses_claim(g, node, &a.ns, &a.name),
-        ("", "persistentvolumes") => read && uses_volume(g, node, &a.name),
+        // Read, and written among those that have its data or taken off (`update`).
+        ("", "persistentvolumes") => (read || a.verb == "patch" && a.sub.is_empty()) && (uses_volume(g, node, &a.name) || has_data(g, node, &a.name)),
         ("", "serviceaccounts") => (read || a.verb == "create" && a.sub == "token") && pods_naming(g, node, &a.ns, &a.name).any(|p| p["spec"]["serviceAccountName"] == a.name.as_str()),
         ("coordination.k8s.io", "leases") => a.ns == "kube-node-lease" && own(a, node),
         ("storage.k8s.io", "csinodes") => own(a, node),
@@ -169,6 +170,11 @@ fn uses_volume(g: &Inner, node: &str, volume: &str) -> bool {
     let Some(pv) = g.value(&obj::key("persistentvolumes", "", volume)) else { return false };
     let (ns, claim) = (s(&pv["spec"]["claimRef"]["namespace"]), s(&pv["spec"]["claimRef"]["name"]));
     !claim.is_empty() && g.value(&obj::key("persistentvolumeclaims", ns, claim)).is_some_and(|c| c["spec"]["volumeName"] == volume) && uses_claim(g, node, ns, claim)
+}
+
+/// Whether the node has data of this volume, which it removes when the volume is released.
+fn has_data(g: &Inner, node: &str, volume: &str) -> bool {
+    g.value(&obj::key("persistentvolumes", "", volume)).is_some_and(|pv| crate::volumes::data_on(&pv).contains(&node))
 }
 
 /// Whether a pod of the node uses this Secret: by its name, or through a volume whose driver
@@ -351,6 +357,17 @@ pub fn update(node: &str, store: &str, sub: &str, cur: &Value, new: &Value) -> R
             }
             Ok(())
         }
+        // Whether it has the volume's data itself, on a volume that says who has.
+        "persistentvolumes" => {
+            use crate::volumes::{data_on, DATA_ON};
+            let mut as_it_was = new.clone();
+            as_it_was["metadata"]["annotations"][DATA_ON] = cur["metadata"]["annotations"][DATA_ON].clone();
+            let others = |v: &Value| data_on(v).into_iter().filter(|n| *n != node).map(String::from).collect::<Vec<_>>();
+            if !cur["metadata"]["annotations"][DATA_ON].is_string() || as_it_was != *cur || others(new) != others(cur) {
+                return Err(format!("node \"{node}\" can only write in {DATA_ON} whether it has the volume's data"));
+            }
+            Ok(())
+        }
         // What growing a volume changes: its size and how far that is.
         "persistentvolumeclaims" if sub == "status" => {
             let rest = |v: &Value| {
@@ -467,6 +484,8 @@ mod tests {
             }
             // Bound to a claim that is another volume's.
             g.put("persistentvolumes//pv-liar", json!({"metadata": {"name": "pv-liar"}, "spec": {"claimRef": {"namespace": "app", "name": "disk"}, "csi": {"driver": "d", "nodeStageSecretRef": {"name": "lie", "namespace": "data"}}}}));
+            // Released: its claim is gone, the data still on n1 (and not on n2).
+            g.put("persistentvolumes//pvc-gone", json!({"metadata": {"name": "pvc-gone", "annotations": {crate::volumes::DATA_ON: "n0,n1"}}, "spec": {"claimRef": {"namespace": "app", "name": "gone"}}}));
             g.put("csidrivers//csi.example", json!({"metadata": {"name": "csi.example"}, "spec": {"tokenRequests": [{"audience": "storage"}]}}));
             g.put("volumeattachments//a1", json!({"metadata": {"name": "a1"}, "spec": {"nodeName": "n1"}}));
             g.put("volumeattachments//a2", json!({"metadata": {"name": "a2"}, "spec": {"nodeName": "n2"}}));
@@ -497,7 +516,7 @@ mod tests {
             ("GET", "/api/v1/namespaces/app/secrets?watch=true&fieldSelector=metadata.name=env"),
             ("GET", "/api/v1/namespaces/app/configmaps/from"), ("GET", "/api/v1/namespaces/app/configmaps/root-ca"),
             ("GET", "/api/v1/namespaces/app/persistentvolumeclaims/disk"), ("GET", "/api/v1/namespaces/app/persistentvolumeclaims/web-scratch"), ("PATCH", "/api/v1/namespaces/app/persistentvolumeclaims/disk/status"),
-            ("GET", "/api/v1/persistentvolumes/pv-app"), ("GET", "/api/v1/namespaces/app/serviceaccounts/web"), ("POST", "/api/v1/namespaces/app/serviceaccounts/web/token"),
+            ("GET", "/api/v1/persistentvolumes/pv-app"), ("PATCH", "/api/v1/persistentvolumes/pv-app"), ("GET", "/api/v1/persistentvolumes/pvc-gone"), ("PATCH", "/api/v1/persistentvolumes/pvc-gone"), ("GET", "/api/v1/namespaces/app/serviceaccounts/web"), ("POST", "/api/v1/namespaces/app/serviceaccounts/web/token"),
             ("GET", "/apis/storage.k8s.io/v1/volumeattachments/a1"), ("PUT", "/apis/storage.k8s.io/v1/csinodes/n1"), ("PATCH", "/apis/coordination.k8s.io/v1/namespaces/kube-node-lease/leases/n1"),
             ("GET", "/api/v1/services"), ("GET", "/apis/discovery.k8s.io/v1/endpointslices?watch=1"), ("POST", "/api/v1/namespaces/app/events"), ("GET", "/raft/v1/status"),
             ("POST", "/apis/authentication.k8s.io/v1/tokenreviews"), ("POST", "/apis/certificates.k8s.io/v1/certificatesigningrequests"),
@@ -514,6 +533,7 @@ mod tests {
             ("PATCH", "/api/v1/namespaces/app/secrets/env"), ("DELETE", "/api/v1/namespaces/app/secrets/env"), ("POST", "/api/v1/namespaces/app/secrets"),
             ("GET", "/api/v1/namespaces/data/configmaps/from"), ("GET", "/api/v1/namespaces/app/configmaps/env"), ("GET", "/api/v1/namespaces/app/secrets/from"),
             ("GET", "/api/v1/namespaces/data/persistentvolumeclaims/disk"), ("PATCH", "/api/v1/namespaces/app/persistentvolumeclaims/disk"), ("GET", "/api/v1/persistentvolumes/pv-data"), ("GET", "/api/v1/persistentvolumes/pv-liar"), ("GET", "/api/v1/persistentvolumes"),
+            ("PATCH", "/api/v1/persistentvolumes/pv-data"), ("PATCH", "/api/v1/persistentvolumes/pv-liar"), ("PATCH", "/api/v1/persistentvolumes/pv-app/status"), ("PUT", "/api/v1/persistentvolumes/pv-app"), ("DELETE", "/api/v1/persistentvolumes/pvc-gone"),
             ("POST", "/api/v1/namespaces/data/serviceaccounts/db/token"), ("POST", "/api/v1/namespaces/kube-system/serviceaccounts/etcd-n1/token"), ("GET", "/api/v1/namespaces/app/serviceaccounts"),
             ("GET", "/apis/storage.k8s.io/v1/volumeattachments/a2"), ("PUT", "/apis/storage.k8s.io/v1/csinodes/n2"), ("PATCH", "/apis/coordination.k8s.io/v1/namespaces/kube-node-lease/leases/n2"),
             ("PATCH", "/apis/coordination.k8s.io/v1/namespaces/kube-system/leases/n1"),
@@ -625,6 +645,15 @@ mod tests {
         update("n1", "persistentvolumeclaims", "status", &claim, &grown).unwrap();
         grown["status"]["phase"] = json!("Lost");
         assert!(update("n1", "persistentvolumeclaims", "status", &claim, &grown).is_err());
+        // A volume: whether the node itself has its data, on one that says who has; nothing else.
+        let volume = |on: Value, path: &str| json!({"metadata": {"name": "pvc-1", "annotations": {"a": "b", crate::volumes::DATA_ON: on}}, "spec": {"local": {"path": path}}});
+        let cur = volume(json!("n0"), "/v");
+        update("n1", "persistentvolumes", "", &cur, &volume(json!("n0,n1"), "/v")).unwrap();
+        update("n0", "persistentvolumes", "", &cur, &volume(json!(""), "/v")).unwrap();
+        for new in [volume(json!("n0,n2"), "/v"), volume(json!(""), "/v"), volume(json!("n1"), "/v"), volume(json!("n0,n1"), "/etc"), volume(Value::Null, "/v")] {
+            assert!(update("n1", "persistentvolumes", "", &cur, &new).is_err(), "{new}");
+        }
+        assert!(update("n1", "persistentvolumes", "", &volume(Value::Null, "/v"), &volume(json!("n1"), "/v")).is_err());
         // Its Lease, its CSINode and its own certificate, no other's.
         assert!(create(&g, "n1", "leases", "kube-node-lease", &mut json!({"metadata": {"name": "n1"}})).is_ok());
         assert!(create(&g, "n1", "leases", "kube-node-lease", &mut json!({"metadata": {"name": "n2"}})).is_err());

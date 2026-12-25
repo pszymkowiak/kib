@@ -454,6 +454,9 @@ fn disk_pressure(cond: &dyn Fn(&str, &str, &str, &str) -> Value, dir: &std::path
 fn post_status(cfg: &Cfg, c: &mut Conn, runtime_version: &str, before: &Value) -> Result<Value, client::Failure> {
     ask_version(cfg, c);
     let mut node = c.strategic_patch(&format!("/api/v1/nodes/{}/status", cfg.name), &json!({"status": cfg.status(runtime_version, before)}))?;
+    if !cfg.simulate {
+        crate::volumes::asked(&node);
+    }
     Ok(node["status"]["conditions"].take())
 }
 
@@ -505,11 +508,14 @@ fn register(cfg: &Cfg, c: &mut Conn, runtime_version: &str) -> Result<Option<Str
     }
     // The node server's certificate, by its SHA-256: the API server reaches the node over TLS
     // only to that certificate, so whatever else listens on the node's port gets nothing.
-    let annotations = match (cfg.simulate, serving(cfg)) {
+    let mut annotations = match (cfg.simulate, serving(cfg)) {
         // Volumes attached by the cluster's attach/detach controller (VolumeAttachments), as kubelet asks.
         (false, Some((_, sha))) => json!({SERVING_ANNOTATION: sha, "volumes.kubernetes.io/controller-managed-attach-detach": "true"}),
         _ => json!({}),
     };
+    if !cfg.simulate {
+        annotations[crate::volumes::OWN_DIRS] = json!(env!("CARGO_PKG_VERSION"));
+    }
     let before = match c.json("GET", &path, None) {
         Ok(node) => {
             debug!("node {}: the Node exists, taken over", cfg.name);

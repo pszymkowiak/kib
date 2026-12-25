@@ -21,6 +21,24 @@ static IN_USE: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
 /// The node's name, once the watch of the plugins started.
 static NODE: std::sync::OnceLock<(Api, String)> = std::sync::OnceLock::new();
 
+/// A PersistentVolume's annotation: the nodes that have its data, separated by commas. Each
+/// writes itself there before it makes the volume's directory, and takes itself off once it has
+/// removed it. A volume with a directory of its own has it from the start, empty. One without it
+/// was made by kib up to 0.5.68, in the directory of its claim's name: the next claim of that
+/// name finds what is there again, and kib never removes it.
+pub const DATA_ON: &str = "kib.io/data-on";
+/// A Node's annotation: the volumes whose data the API server asks the node to remove.
+pub const TO_REMOVE: &str = "kib.io/volumes-to-remove";
+/// A Node's annotation: it knows the two above, says the version of kib that wrote it.
+pub const OWN_DIRS: &str = "kib.io/volume-directories";
+/// Where the volumes of the `standard` class say they are without `--claims-dir`, whatever the
+/// `--dir` of their node.
+pub const CLAIMS: &str = "/var/lib/kib/claims";
+/// `claims` in this node's `--dir`, once that is known.
+static HERE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+/// The volumes whose data this node is to remove; none while no thread is at it.
+static TO_GO: Mutex<Option<BTreeSet<String>>> = Mutex::new(None);
+
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -62,11 +80,11 @@ pub fn claim(get: &Get, pod: &Value, v: &Value) -> Result<Source, String> {
     let pvc = get(&format!("/api/v1/namespaces/{ns}/persistentvolumeclaims/{}", crate::client::q(name)))?
         .ok_or_else(|| format!("persistentvolumeclaim \"{name}\" not found"))?;
     let pv_name = s(&pvc["spec"]["volumeName"]);
-    // Not bound: kib's own local storage when its class is kib's (kib's API server binds those
-    // at once); any other waits to be bound, as kubelet waits, never an empty directory in place
-    // of the volume (a pod given its node by nodeName reaches a node before its claim is bound).
+    // Not bound: it waits to be, as kubelet waits, never an empty directory in place of the
+    // volume (a pod given its node by nodeName reaches a node before its claim is bound). But for
+    // a class of kib's storage that someone made: kib's API server binds those of `standard` only.
     if pv_name.is_empty() || pvc["status"]["phase"] != "Bound" {
-        if let Some(class) = class_of(get, &pvc).filter(|c| c["provisioner"] == "kib.io/local") {
+        if let Some(class) = class_of(get, &pvc).filter(|c| c["provisioner"] == "kib.io/local" && c["metadata"]["name"] != "standard") {
             debug!("claim {ns}/{name}: not bound yet, kib's local storage");
             // Where its volume will say it is.
             return match class["parameters"][crate::ctl::CLAIMS_PARAM].as_str() {
@@ -80,7 +98,10 @@ pub fn claim(get: &Get, pod: &Value, v: &Value) -> Result<Source, String> {
     let pv = get(&format!("/api/v1/persistentvolumes/{}", crate::client::q(pv_name)))?.ok_or_else(|| format!("persistentvolume \"{pv_name}\" not found"))?;
     let spec = &pv["spec"];
     if pv["metadata"]["annotations"]["pv.kubernetes.io/provisioned-by"] == "kib.io/local" {
-        return local_claim(s(&spec["local"]["path"]));
+        let Some(dir) = own_dir(&pv, here()) else { return local_claim(s(&spec["local"]["path"])) };
+        on_disk(&dir)?;
+        hold(&pv, s(&pod["spec"]["nodeName"]))?;
+        return make(&dir).map(|()| Source::Path(dir));
     }
     let read_only = v["persistentVolumeClaim"]["readOnly"] == true;
     if spec["hostPath"].is_object() {
@@ -128,13 +149,23 @@ pub fn claim(get: &Get, pod: &Value, v: &Value) -> Result<Source, String> {
 fn local_claim(path: &str) -> Result<Source, String> {
     let p = Path::new(path);
     let plain = p.is_absolute() && !path.split('/').any(|c| c == "..");
-    let (Some(ns), Some(base)) = (p.parent(), p.ancestors().nth(2)) else { return Ok(Source::Kib) };
-    if !plain || p.starts_with("/var/lib/kib/claims") {
+    if !plain || p.starts_with(CLAIMS) || p.ancestors().nth(2).is_none() {
         return Ok(Source::Kib);
     }
-    if !base.is_dir() {
-        return Err(format!("{} does not exist on this node: the server's --claims-dir puts this volume there", base.display()));
+    on_disk(p)?;
+    make(p).map(|()| Source::Path(p.to_path_buf()))
+}
+
+/// Whether the directory all claims are in, two above the volume's, is there.
+fn on_disk(p: &Path) -> Result<(), String> {
+    match p.ancestors().nth(2) {
+        Some(base) if !base.is_dir() => Err(format!("{} does not exist on this node: the server's --claims-dir puts this volume there", base.display())),
+        _ => Ok(()),
     }
+}
+
+/// A volume's directory and that of its namespace, made if they are not there.
+fn make(p: &Path) -> Result<(), String> {
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
     let made = |d: &Path, mode: u32| match fs::DirBuilder::new().mode(mode).create(d) {
         // The mode whatever the umask; that of one already there is its pods' business.
@@ -142,8 +173,177 @@ fn local_claim(path: &str) -> Result<Source, String> {
         Err(_) if d.is_dir() => Ok(()),
         Err(e) => Err(e),
     };
-    made(ns, 0o700).and_then(|()| made(p, 0o777)).map_err(|e| format!("{path}: {e}"))?;
-    Ok(Source::Path(p.to_path_buf()))
+    p.parent().map_or(Ok(()), |ns| made(ns, 0o700)).and_then(|()| made(p, 0o777)).map_err(|e| format!("{}: {e}", p.display()))
+}
+
+/// Where this node keeps the claims: in its `--dir`.
+pub fn claims_are_in(dir: &Path) {
+    let _ = HERE.set(dir.join("claims"));
+}
+
+fn here() -> &'static Path {
+    HERE.get().map_or(Path::new(CLAIMS), PathBuf::as_path)
+}
+
+/// The name of a volume's own directory: its claim's, to be found by eye (cut: a file's name has
+/// 255 bytes at most), and the volume's, which no other volume ever has.
+pub fn own_name(claim: &str, volume: &str) -> String {
+    format!("{}_{volume}", claim.chars().take(200).collect::<String>())
+}
+
+/// The directory a volume of kib's storage has of its own on this node, whose claims are in
+/// `here`. None for one that has none, and for a path that kib does not make: nothing but such a
+/// directory is ever removed.
+fn own_dir(pv: &Value, here: &Path) -> Option<PathBuf> {
+    let (name, notes) = (s(&pv["metadata"]["name"]), &pv["metadata"]["annotations"]);
+    if notes["pv.kubernetes.io/provisioned-by"] != "kib.io/local" || !notes[DATA_ON].is_string() || !name.starts_with("pvc-") {
+        return None;
+    }
+    let path = Path::new(s(&pv["spec"]["local"]["path"]));
+    let plain = path.is_absolute() && !path.components().any(|c| c == std::path::Component::ParentDir) && path.components().count() > 3;
+    let its = path.file_name()?.to_str()?.strip_suffix(name)?;
+    if !plain || its.len() < 2 || !its.ends_with('_') {
+        return None;
+    }
+    Some(path.strip_prefix(CLAIMS).map_or_else(|_| path.to_path_buf(), |rest| here.join(rest)))
+}
+
+/// The nodes that have a volume's data.
+pub fn data_on(pv: &Value) -> Vec<&str> {
+    s(&pv["metadata"]["annotations"][DATA_ON]).split(',').filter(|n| !n.is_empty()).collect()
+}
+
+/// This node written among those that have the volume's data, before it has any.
+fn hold(pv: &Value, node: &str) -> Result<(), String> {
+    let mut on = data_on(pv);
+    if on.contains(&node) {
+        return Ok(());
+    }
+    on.push(node);
+    let (api, _) = NODE.get().ok_or("the node is still starting")?;
+    say_data_on(api, pv, &on)
+}
+
+/// Written as it was read or not at all: another node may write itself at the same time.
+fn say_data_on(api: &Api, pv: &Value, on: &[&str]) -> Result<(), String> {
+    let name = s(&pv["metadata"]["name"]);
+    let change = json!({"metadata": {"resourceVersion": pv["metadata"]["resourceVersion"], "annotations": {DATA_ON: on.join(",")}}});
+    api.lent().merge_patch_quiet(&format!("/api/v1/persistentvolumes/{}", crate::client::q(name)), &change).map_err(|e| format!("persistentvolume \"{name}\": {e}"))
+}
+
+/// Whether a node gives volumes directories of their own and removes them: it says so, and still
+/// runs the version that said it (one gone back to an older version does not know them).
+pub fn knows_own_dirs(node: &Value) -> bool {
+    node["metadata"]["annotations"][OWN_DIRS].as_str().is_some_and(|v| s(&node["status"]["nodeInfo"]["kubeletVersion"]).ends_with(&format!("-kib.{v}")))
+}
+
+/// This node's own Node, as it was just read: removes the data of the volumes it is asked to,
+/// in a thread that is there only for that.
+pub fn asked(node: &Value) {
+    let names: Vec<String> = s(&node["metadata"]["annotations"][TO_REMOVE]).split(',').filter(|n| !n.is_empty()).map(String::from).collect();
+    let Some((api, me)) = NODE.get().filter(|_| !names.is_empty()) else { return };
+    let mut to_go = lock(&TO_GO);
+    if let Some(l) = to_go.as_mut() {
+        l.extend(names);
+        return;
+    }
+    *to_go = Some(names.into_iter().collect());
+    let removes = || {
+        // What was last said of each that waits: said again only when it is something else.
+        let mut said: BTreeMap<String, String> = BTreeMap::new();
+        loop {
+            let names = lock(&TO_GO).clone().unwrap_or_default();
+            for name in names {
+                match remove_data(api, me, &name) {
+                    Ok(()) => drop(lock(&TO_GO).as_mut().map(|l| l.remove(&name))),
+                    Err(e) if said.get(&name) == Some(&e) => {}
+                    Err(e) => {
+                        warn!("volume {name}: its data is not removed yet: {e}");
+                        said.insert(name, e);
+                    }
+                }
+            }
+            {
+                let mut left = lock(&TO_GO);
+                if left.as_ref().is_none_or(BTreeSet::is_empty) {
+                    *left = None;
+                    return;
+                }
+            }
+            std::thread::sleep(Duration::from_secs(5));
+        }
+    };
+    if let Err(e) = std::thread::Builder::new().name("volume-removal".into()).spawn(removes) {
+        warn!("volumes to remove: no thread: {e}");
+        *to_go = None;
+    }
+}
+
+/// The data of a released volume removed from this node, and the volume told so. The volume is
+/// read now: one kept since (`Retain`), or that this node has nothing of, is left as it is.
+fn remove_data(api: &Api, me: &str, name: &str) -> Result<(), String> {
+    let pv = match api.lent().json("GET", &format!("/api/v1/persistentvolumes/{}", crate::client::q(name)), None) {
+        Ok(pv) => pv,
+        // A node may read only the volumes that name it.
+        Err(e) if matches!(e.code, 403 | 404) => return Ok(()),
+        Err(e) => return Err(e.to_string()),
+    };
+    let left: Vec<&str> = data_on(&pv).into_iter().filter(|n| *n != me).collect();
+    if left.len() == data_on(&pv).len() || pv["status"]["phase"] != "Released" || pv["spec"]["persistentVolumeReclaimPolicy"] != "Delete" {
+        debug!("volume {name}: nothing to remove from this node");
+        return Ok(());
+    }
+    match own_dir(&pv, here()) {
+        Some(dir) => remove_dir(&dir)?,
+        None => warn!("volume {name}: {} is not a directory kib made for it: left as it is", s(&pv["spec"]["local"]["path"])),
+    }
+    say_data_on(api, &pv, &left)
+}
+
+/// Removes a volume's own directory, once nothing has it mounted. A link in its place is removed,
+/// not what it leads to.
+fn remove_dir(dir: &Path) -> Result<(), String> {
+    on_disk(dir)?;
+    let at = |e: std::io::Error| format!("{}: {e}", dir.display());
+    let kind = match fs::symlink_metadata(dir) {
+        Ok(m) => m.file_type(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(at(e)),
+    };
+    if kind.is_symlink() {
+        warn!("{}: a link to {}: the link is removed, what it leads to is left", dir.display(), fs::read_link(dir).unwrap_or_default().display());
+        return fs::remove_file(dir).map_err(at);
+    }
+    if let Some(pid) = mounted_by(dir) {
+        return Err(format!("{} is still mounted (process {pid})", dir.display()));
+    }
+    fs::remove_dir_all(dir).map_err(at)?;
+    info!("{}: removed, its claim was deleted", dir.display());
+    Ok(())
+}
+
+/// A process that has the directory mounted, or something mounted in it, whatever its mount
+/// namespace: a container's, whatever the API says of its pod.
+fn mounted_by(dir: &Path) -> Option<u32> {
+    let mut seen = BTreeSet::new();
+    for p in fs::read_dir("/proc").into_iter().flatten().flatten() {
+        let Some(pid) = p.file_name().to_str().and_then(|n| n.parse::<u32>().ok()) else { continue };
+        let Ok(space) = fs::read_link(p.path().join("ns/mnt")) else { continue };
+        if seen.insert(space) && fs::read_to_string(p.path().join("mountinfo")).is_ok_and(|m| mounts(&m, dir)) {
+            return Some(pid);
+        }
+    }
+    None
+}
+
+/// Whether a mountinfo has a mount of the directory, on it or in it. It is looked for by its last
+/// two names, the namespace's and its own that no other has: the root of a mount is told from the
+/// root of its filesystem, which is not the node's when the claims are on another disk.
+fn mounts(mountinfo: &str, dir: &Path) -> bool {
+    let names: Vec<_> = dir.iter().rev().take(2).map(|n| n.to_string_lossy()).collect();
+    let [own, ns] = &names[..] else { return true };
+    let tail = format!("/{ns}/{own}");
+    mountinfo.lines().any(|l| l.split(' ').skip(3).take(2).any(|p| p.ends_with(&tail) || p.contains(&format!("{tail}/"))))
 }
 
 /// A pod's volume as the claim it stands for: an ephemeral one is the claim made for it,
@@ -826,6 +1026,8 @@ mod tests {
             ("/apis/storage.k8s.io/v1/storageclasses", json!({"items": [{"metadata": {"name": "standard", "annotations": {"storageclass.kubernetes.io/is-default-class": "true"}}, "provisioner": "kib.io/local"}]})),
             ("/apis/storage.k8s.io/v1/storageclasses/longhorn", json!({"metadata": {"name": "longhorn"}, "provisioner": "driver.longhorn.io"})),
             ("/api/v1/namespaces/db/persistentvolumeclaims/pending-lh", json!({"spec": {"storageClassName": "longhorn"}, "status": {"phase": "Pending"}})),
+            ("/apis/storage.k8s.io/v1/storageclasses/fast", json!({"metadata": {"name": "fast"}, "provisioner": "kib.io/local"})),
+            ("/api/v1/namespaces/db/persistentvolumeclaims/pending-fast", json!({"spec": {"storageClassName": "fast"}, "status": {"phase": "Pending"}})),
             ("/api/v1/namespaces/db/persistentvolumeclaims/pending-static", json!({"spec": {"storageClassName": ""}, "status": {"phase": "Pending"}})),
             ("/api/v1/namespaces/db/persistentvolumeclaims/gone", json!({"spec": {"volumeName": "nope"}, "status": {"phase": "Bound"}})),
             ("/api/v1/namespaces/db/persistentvolumeclaims/iscsi", json!({"spec": {"volumeName": "pv-i"}, "status": {"phase": "Bound"}})),
@@ -837,8 +1039,9 @@ mod tests {
         // local-path's: the PV's own directory, made when its type says so; never kib's empty one.
         assert_eq!(claim(&get, &pod(), &vol("lp")), Ok(Source::Path(hp.clone())));
         assert!(hp.is_dir());
-        // Not bound: kib's storage for kib's class (here the default); any other waits.
-        assert_eq!(claim(&get, &pod(), &vol("pending")), Ok(Source::Kib));
+        // Not bound: each waits, but for a class of kib's storage that someone made.
+        assert_eq!(claim(&get, &pod(), &vol("pending")), Err("persistentvolumeclaim \"pending\" is not bound".into()));
+        assert_eq!(claim(&get, &pod(), &vol("pending-fast")), Ok(Source::Kib));
         assert_eq!(claim(&get, &pod(), &vol("pending-lh")), Err("persistentvolumeclaim \"pending-lh\" is not bound".into()));
         assert_eq!(claim(&get, &pod(), &vol("pending-static")), Err("persistentvolumeclaim \"pending-static\" is not bound".into()));
         assert_eq!(claim(&get, &pod(), &vol("missing")), Err("persistentvolumeclaim \"missing\" not found".into()));
@@ -873,8 +1076,8 @@ mod tests {
             ("/api/v1/persistentvolumes/pvc-old", volume(Path::new("/var/lib/kib/claims/db/old"))),
             ("/api/v1/namespaces/db/persistentvolumeclaims/new", bound("pvc-new")),
             ("/api/v1/persistentvolumes/pvc-new", volume(&base.join("db/new"))),
-            ("/api/v1/namespaces/db/persistentvolumeclaims/soon", json!({"spec": {"storageClassName": "standard"}, "status": {"phase": "Pending"}})),
-            ("/apis/storage.k8s.io/v1/storageclasses/standard", json!({"provisioner": "kib.io/local", "parameters": {crate::ctl::CLAIMS_PARAM: base}})),
+            ("/api/v1/namespaces/db/persistentvolumeclaims/soon", json!({"spec": {"storageClassName": "fast"}, "status": {"phase": "Pending"}})),
+            ("/apis/storage.k8s.io/v1/storageclasses/fast", json!({"metadata": {"name": "fast"}, "provisioner": "kib.io/local", "parameters": {crate::ctl::CLAIMS_PARAM: base}})),
             ("/api/v1/namespaces/db/persistentvolumeclaims/out", bound("pvc-out")),
             ("/api/v1/persistentvolumes/pvc-out", volume(&base.join("../db/out"))),
         ]);
@@ -894,6 +1097,92 @@ mod tests {
         // Volumes made without the option: in the node's own directory, as before.
         assert_eq!(claim(&get, &pod(), &vol("old")), Ok(Source::Kib));
         assert_eq!(claim(&get, &pod(), &vol("out")), Ok(Source::Kib));
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    /// Nothing but a directory kib made for a volume is taken for one.
+    #[test]
+    fn a_volumes_own_directory_is_no_other() {
+        let id = "pvc-0a";
+        let pv = |name: &str, path: &str, by: &str, on: Value| json!({"metadata": {"name": name, "annotations": {"pv.kubernetes.io/provisioned-by": by, DATA_ON: on}}, "spec": {"local": {"path": path}}});
+        let own = |v: Value| own_dir(&v, Path::new("/srv/kib/claims")).map(|p| p.to_string_lossy().into_owned());
+        let path = format!("{CLAIMS}/db/{}", own_name("data", id));
+        // In the node's own --dir when the volume says the usual place, else where it says.
+        assert_eq!(own(pv(id, &path, "kib.io/local", json!(""))).as_deref(), Some("/srv/kib/claims/db/data_pvc-0a"));
+        assert_eq!(own(pv(id, "/data/claims/db/data_pvc-0a", "kib.io/local", json!("a"))).as_deref(), Some("/data/claims/db/data_pvc-0a"));
+        for (name, path, by, on) in [
+            (id, path.as_str(), "kib.io/local", Value::Null), (id, &path, "someone.else", json!("a")), ("byhand", "/data/claims/db/data_byhand", "kib.io/local", json!("a")),
+            (id, "/var/lib/kib/claims/db/data", "kib.io/local", json!("a")), (id, "/var/lib/kib/claims/db/data_pvc-0b", "kib.io/local", json!("a")), (id, "/data/claims/db/pvc-0a", "kib.io/local", json!("a")),
+            (id, "/data/claims/db/_pvc-0a", "kib.io/local", json!("a")), (id, "/data/../etc/x_pvc-0a", "kib.io/local", json!("a")), (id, "/etc/x_pvc-0a", "kib.io/local", json!("a")), (id, "data/claims/db/x_pvc-0a", "kib.io/local", json!("a")), (id, "", "kib.io/local", json!("a")),
+        ] {
+            assert_eq!(own(pv(name, path, by, on)), None, "{name} {path}");
+        }
+        assert!(own_name(&"a".repeat(253), &format!("pvc-{}", "0".repeat(36))).len() <= 255);
+        // Mounted: whole or a part of it, by a container or with a disk on it; not its neighbours.
+        let dir = Path::new("/srv/kib/claims/db/data_pvc-0a");
+        let line = |root: &str, at: &str| format!("36 35 8:1 / / rw - ext4 /dev/sda1 rw\n98 0 8:1 {root} {at} rw,noatime - ext4 /dev/sda1 rw\n");
+        for (root, at) in [("/srv/kib/claims/db/data_pvc-0a", "/v"), ("/claims/db/data_pvc-0a", "/v"), ("/claims/db/data_pvc-0a/sub", "/v"), ("/", "/srv/kib/claims/db/data_pvc-0a"), ("/", "/srv/kib/claims/db/data_pvc-0a/disk")] {
+            assert!(mounts(&line(root, at), dir), "{root} {at}");
+        }
+        for (root, at) in [("/srv/kib/claims/db/data_pvc-0b", "/v"), ("/srv/kib/claims/app/data_pvc-0a", "/v"), ("/srv/kib/claims/db", "/v"), ("/srv/kib/claims/db/data_pvc-0a2", "/v")] {
+            assert!(!mounts(&line(root, at), dir), "{root} {at}");
+        }
+    }
+
+    /// A node asked to remove a volume's data, by an API server over HTTP.
+    #[test]
+    fn a_node_removes_the_data_of_a_released_volume_only() {
+        let tmp = std::env::temp_dir().join(format!("kib-gone-{}", crate::util::hex(&crate::util::random(6))));
+        let st = crate::store::Store::open(&tmp.join("state"), None).unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let api = Api { base: crate::client::Url::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap(), token: Some("t".into()), tls: None };
+        let sv = crate::api::Server { st: st.clone(), tls: None, token: Some("t".into()) };
+        std::thread::spawn(move || crate::api::serve(sv, listener));
+        let claims = tmp.join("claims");
+        fs::create_dir_all(claims.join("db/data")).unwrap();
+        fs::write(claims.join("db/data/older"), "x").unwrap();
+        // The volume `id` of the claim db/data, with a file in it.
+        let volume = |id: &str, on: &str, phase: &str, policy: &str| {
+            let dir = claims.join("db").join(own_name("data", id));
+            fs::create_dir_all(dir.join("deep/er")).unwrap();
+            fs::write(dir.join("deep/er/file"), "x").unwrap();
+            let pv = json!({"apiVersion": "v1", "kind": "PersistentVolume", "metadata": {"name": id, "uid": id, "annotations": {"pv.kubernetes.io/provisioned-by": "kib.io/local", DATA_ON: on}},
+                "spec": {"local": {"path": dir}, "persistentVolumeReclaimPolicy": policy}, "status": {"phase": phase}});
+            st.write(|g| drop(g.put(&crate::obj::key("persistentvolumes", "", id), pv))).unwrap();
+            dir
+        };
+        let on = |id: &str| s(&st.get(&crate::obj::key("persistentvolumes", "", id)).unwrap().value()["metadata"]["annotations"][DATA_ON]).to_string();
+        let gone = volume("pvc-1", "a,me,b", "Released", "Delete");
+        assert_eq!(remove_data(&api, "me", "pvc-1"), Ok(()));
+        assert!(!gone.exists());
+        assert_eq!(on("pvc-1"), "a,b", "the others still have it");
+        // Asked twice, or of a volume that is no more: nothing to do.
+        assert_eq!(remove_data(&api, "me", "pvc-1"), Ok(()));
+        assert_eq!(remove_data(&api, "me", "pvc-none"), Ok(()));
+        // Kept by its policy, in use, or not this node's: left as it is.
+        for (id, on_, phase, policy) in [("pvc-2", "me", "Released", "Retain"), ("pvc-3", "me", "Bound", "Delete"), ("pvc-4", "a", "Released", "Delete")] {
+            let dir = volume(id, on_, phase, policy);
+            assert_eq!(remove_data(&api, "me", id), Ok(()));
+            assert!(dir.join("deep/er/file").exists(), "{id}");
+            assert_eq!(on(id), on_, "{id}");
+        }
+        // Moved to another disk, a link in its place: what it leads to is not kib's to remove.
+        let dir = volume("pvc-5", "me", "Released", "Delete");
+        fs::rename(&dir, tmp.join("elsewhere")).unwrap();
+        std::os::unix::fs::symlink(tmp.join("elsewhere"), &dir).unwrap();
+        assert_eq!(remove_data(&api, "me", "pvc-5"), Ok(()));
+        assert!(fs::symlink_metadata(&dir).is_err() && tmp.join("elsewhere/deep/er/file").exists());
+        assert_eq!(on("pvc-5"), "");
+        // The disk not there: its data may be on it, the volume still says so.
+        let dir = volume("pvc-6", "me", "Released", "Delete");
+        fs::rename(&claims, tmp.join("unplugged")).unwrap();
+        assert!(remove_data(&api, "me", "pvc-6").unwrap_err().contains("does not exist on this node"));
+        assert_eq!(on("pvc-6"), "me");
+        fs::rename(tmp.join("unplugged"), &claims).unwrap();
+        assert_eq!(remove_data(&api, "me", "pvc-6"), Ok(()));
+        assert!(!dir.exists());
+        // What was there before volumes had directories of their own.
+        assert!(claims.join("db/data/older").exists());
         let _ = fs::remove_dir_all(&tmp);
     }
 
