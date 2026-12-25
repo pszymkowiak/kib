@@ -1,8 +1,9 @@
 # Who is PID 1 in a container
 
 Under kubelet the container's command is PID 1. Under kib, PID 1 is kib's own
-init and the command its child (once that is started the init is `/.kib/hold`, a
-program of 22 kB that takes kib's place), unless the command needs to be PID 1 itself:
+init and the command its child (the init is `src/hold`, a program of 30 kB that
+starts the command and stays; with `tty: true` kib itself starts it, then gives it its
+place), unless the command needs to be PID 1 itself:
 s6-overlay (every linuxserver.io image) stops with `s6-overlay-suexec: fatal:
 can only run as pid 1`, and systemd, runit-init, openrc-init and busybox's init
 refuse in the same way.

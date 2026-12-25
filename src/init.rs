@@ -373,7 +373,7 @@ mod tests {
             .current_dir(&d).stdin(std::process::Stdio::null())
             .stdout(std::fs::File::create(d.join("log127")).unwrap()).status().unwrap();
         assert_eq!((st.code(), std::fs::read_to_string(d.join("exit127")).unwrap().as_str()), (Some(127), "127"));
-        assert!(std::fs::read_to_string(d.join("log127")).unwrap().contains("cannot run /no/such/program"));
+        assert!(std::fs::read_to_string(d.join("log127")).unwrap().contains("cannot run /no/such/program: No such file or directory\n"));
         let _ = std::fs::remove_dir_all(&d);
     }
 }

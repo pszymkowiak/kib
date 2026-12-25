@@ -145,6 +145,26 @@ fn say(text: &[u8]) {
     unsafe { c::write(2, text.as_ptr(), text.len()) };
 }
 
+/// Why the command did not start, as the C library words it for what an image or a pod gets wrong.
+fn cannot_run(command: *const u8, why: i32) {
+    say(b"kib-init: cannot run ");
+    say_cstr(command);
+    let mut other = *b": error 000";
+    for (at, by) in [(8, 100), (9, 10), (10, 1)] {
+        other[at] += (why / by % 10) as u8;
+    }
+    say(match why {
+        2 => b": No such file or directory",
+        7 => b": Argument list too long",
+        8 => b": Exec format error (another architecture's program, or a script without #!)",
+        12 => b": Cannot allocate memory",
+        13 => b": Permission denied",
+        20 => b": Not a directory",
+        _ => &other,
+    });
+    say(b"\n");
+}
+
 fn say_cstr(mut s: *const u8) {
     let start = s;
     while unsafe { *s } != 0 {
@@ -311,9 +331,7 @@ fn start_and_hold(args: &[*const u8], exit_buf: &mut [u8; 512]) -> i32 {
     if stop == 0 {
         capabilities_not_inherited();
         unsafe { c::execvp(cmd[0], cmd.as_ptr()) };
-        say(b"kib-init: cannot run ");
-        say_cstr(cmd[0]);
-        say(b"\n");
+        cannot_run(cmd[0], errno());
         return 127;
     }
     let exit = copy_exit(args[5], exit_buf);
@@ -342,9 +360,7 @@ fn start_and_hold(args: &[*const u8], exit_buf: &mut [u8; 512]) -> i32 {
             c::sigprocmask(c::SIG_SETMASK, &before, null_mut());
             capabilities_not_inherited();
             c::execvp(cmd[0], cmd.as_ptr());
-            say(b"kib-init: cannot run ");
-            say_cstr(cmd[0]);
-            say(b"\n");
+            cannot_run(cmd[0], errno());
             c::_exit(127);
         }
         c::close(out_p[1]);
