@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # The Kubernetes conformance suite (the e2e tests that certify a distribution)
 # against the cluster of hack/cluster.sh, from the official conformance image.
-# Results (JUnit and the log) in .kib/conformance/.
+# Results (JUnit and the log) in .kib/conformance/. Fails if a test does.
 #
 #   hack/conformance.sh                 every [Conformance] test: in parallel, then the [Serial] ones
 #   FOCUS='Pods should get a host IP' hack/conformance.sh    only those matching FOCUS
@@ -57,4 +57,7 @@ for f in glob.glob(sys.argv[1] + "/*/junit_01.xml"):
 print(f"passed {passed}, failed {failed}, skipped {skipped}")
 with open(sys.argv[1] + "/failed.txt", "w") as out:
     out.write("\n".join(sorted(fails)) + "\n")
+for name in sorted(fails):
+    print("FAILED", name)
+sys.exit(1 if failed or not passed else 0)
 PY

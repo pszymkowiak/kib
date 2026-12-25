@@ -1,6 +1,7 @@
 # Packaging and releases
 
-A tag `vX.Y.Z` runs `.github/workflows/release.yml`, as Terraform and kubectl publish theirs:
+Merging `dev` into `main` publishes a release (`.github/workflows/cd.yml`, [CONTRIBUTING.md](../CONTRIBUTING.md)),
+as Terraform and kubectl publish theirs:
 
 | What | Where | How users get it |
 |---|---|---|

@@ -102,6 +102,13 @@ command line win. In the configuration files, each key is a flag without its das
 - What it protects against is a forged release; not against the key's owner signing a bad
   one: health checks and the rollback cover a release that does not run.
 
+## Pre-releases
+
+Each change merged into `dev` is published as `vX.Y.Z-rc.N`, to try it before its release. No node
+updates itself to one, whatever its channel. One is installed by its name
+(`KIB_VERSION=X.Y.Z-rc.N`, [install.md](install.md)), and a kib installed so no longer updates
+itself: put a release back the same way.
+
 ## The release key
 
 Made once by the owner:

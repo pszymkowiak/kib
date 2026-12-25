@@ -1,13 +1,14 @@
-# Every push and pull request: build, unit tests, static binaries for x86_64 and arm64,
+# Every pull request and push to dev, and main before a release (cd.yml): build, unit tests, static binaries for x86_64 and arm64,
 # the macOS build (client and control plane) run against itself,
-# a 3-node cluster in Docker with the pod smoke test. Nightly (or by hand): the Kubernetes
-# conformance suite against that cluster.
+# a 3-node cluster in Docker with the pod smoke test. Every night on dev (or by hand): the
+# Kubernetes conformance suite against that cluster; the run fails if one test does.
 name: ci
 
 on:
   push:
-    branches: [main]
+    branches: [dev]
   pull_request:
+  workflow_call:
   schedule:
     - cron: "0 2 * * *"
   workflow_dispatch:
@@ -22,12 +23,16 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
+  # GitHub starts the nightly run on the default branch, main: what is to be released is on dev.
+  REF: ${{ github.event_name == 'schedule' && 'dev' || '' }}
 
 jobs:
   test:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.REF }}
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: x86_64-unknown-linux-musl
@@ -51,6 +56,8 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.REF }}
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-unknown-linux-musl
@@ -72,6 +79,8 @@ jobs:
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.REF }}
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Build, tests compiled
@@ -97,6 +106,8 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.REF }}
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: x86_64-unknown-linux-musl
@@ -117,6 +128,8 @@ jobs:
     timeout-minutes: 350
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.REF }}
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: x86_64-unknown-linux-musl
@@ -124,11 +137,14 @@ jobs:
       - uses: azure/setup-kubectl@v4
       - run: hack/cluster.sh up 3
       - name: Kubernetes conformance (e2e [Conformance])
-        run: PROCS=8 TIMEOUT=5h hack/conformance.sh | tail -5 | tee -a "$GITHUB_STEP_SUMMARY"
+        shell: bash # with pipefail
+        run: |
+          PROCS=8 TIMEOUT=5h hack/conformance.sh | tail -12 | tee -a "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: conformance
           path: |
-            .kib/conformance/*.xml
+            .kib/conformance/*/junit_01.xml
+            .kib/conformance/*.log
             .kib/conformance/failed.txt
