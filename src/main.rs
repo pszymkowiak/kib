@@ -81,6 +81,7 @@ mod staticpods;
 mod store;
 #[cfg(target_os = "linux")]
 mod svc;
+mod table;
 mod telemetry;
 mod toml;
 mod toon;

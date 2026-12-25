@@ -1830,7 +1830,7 @@ impl Ctl {
                 };
                 let pv = json!({"metadata": {"name": pv_name, "annotations": notes},
                     "spec": {"capacity": {"storage": if size.is_null() { json!("1Gi") } else { size }}, "accessModes": modes, "persistentVolumeReclaimPolicy": "Delete",
-                        "storageClassName": v["spec"]["storageClassName"], "local": {"path": format!("{dir}/{ns}/{own}")},
+                        "storageClassName": "standard", "local": {"path": format!("{dir}/{ns}/{own}")},
                         "claimRef": {"apiVersion": "v1", "kind": "PersistentVolumeClaim", "namespace": ns, "name": name, "uid": uid},
                         "nodeAffinity": {"required": {"nodeSelectorTerms": [{"matchExpressions": [{"key": "kubernetes.io/os", "operator": "In", "values": ["linux"]}]}]}}}});
                 match api::create(g, obj::res("persistentvolumes"), "", pv) {
@@ -1845,6 +1845,7 @@ impl Ctl {
             if let Some(mut c) = g.value(&k) {
                 info!("persistentvolumeclaim {ns}/{name} bound to {pv_name}");
                 c["spec"]["volumeName"] = json!(pv_name);
+                c["spec"]["storageClassName"] = json!("standard");
                 c["status"] = json!({"phase": "Bound", "accessModes": c["spec"]["accessModes"], "capacity": {"storage": c["spec"]["resources"]["requests"]["storage"]}});
                 g.put(&k, c);
             }
