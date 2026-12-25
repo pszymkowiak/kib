@@ -793,8 +793,7 @@ impl Runtime {
                     let (rt, sb) = (self.clone(), sb.clone());
                     std::thread::spawn(move || {
                         resize(&rt, &sb);
-                        let now = lock(&sb.pod).clone(); // the latest, should more have come
-                        report(&rt, &sb, &now);
+                        report(&rt, &sb);
                     });
                 }
                 // Images changed, now or while kib was down.
@@ -809,8 +808,7 @@ impl Runtime {
                     if r != (ours == 2) {
                         let (rt, sb) = (self.clone(), sb.clone());
                         std::thread::spawn(move || {
-                            let now = lock(&sb.pod).clone();
-                            report(&rt, &sb, &now);
+                            report(&rt, &sb);
                         });
                     }
                 }
@@ -2572,8 +2570,7 @@ impl Runner for Arc<Runtime> {
     fn report(&self, key: &str) {
         let sb = lock(&self.boxes).get(key).cloned();
         if let Some(sb) = sb {
-            let pod = lock(&sb.pod).clone();
-            report(self, &sb, &pod);
+            report(self, &sb);
         }
     }
 }
@@ -3001,7 +2998,7 @@ fn resize(rt: &Runtime, sb: &Sandbox) {
         changed = true;
     }
     if changed {
-        report(rt, sb, &pod);
+        report(rt, sb);
     }
 }
 
@@ -4299,8 +4296,12 @@ fn ask_stop(sb: &Sandbox, name: &str, pid: u32) {
 }
 
 /// Sends the pod's status as the agent knows it.
-fn report(rt: &Runtime, sb: &Sandbox, pod: &Value) {
+fn report(rt: &Runtime, sb: &Sandbox) {
     let _one = lock(&sb.reporting);
+    // The pod as it is now, not as the caller has it: a container's life goes on with the pod it
+    // began with, and its next exit would take back what was said since of a newer generation.
+    let pod = lock(&sb.pod).clone();
+    let pod: &Value = &pod;
     let now = util::now();
     let truth = |b: bool| if b { "True" } else { "False" };
     let prev: HashMap<String, Value> = pod["status"]["conditions"].as_array().into_iter().flatten().map(|c| (s(&c["type"]).to_string(), c.clone())).collect();
@@ -4475,8 +4476,7 @@ fn run_ephemeral(rt: &Arc<Runtime>, sb: &Arc<Sandbox>, p: &Value, c: &Value, idx
     std::thread::spawn(move || {
         if let Some(exit) = run_container(&rt, &pod, &sb, &c, Kind::Ephemeral, idx, pid) {
             lock(&sb.eph)[idx].state = exit.state;
-            let pod = lock(&sb.pod).clone();
-            report(&rt, &sb, &pod);
+            report(&rt, &sb);
         }
     });
 }
@@ -4550,8 +4550,7 @@ fn start_container(rt: &Runtime, pod: &Value, sb: &Sandbox, c: &Value, kind: Kin
         if let Some(st) = lock(list).get_mut(idx) {
             f(st);
         }
-        let pod = lock(&sb.pod).clone();
-        report(rt, sb, &pod);
+        report(rt, sb);
     };
     let dir = &sb.dir;
     let cdir = dir.join("c").join(name);
@@ -5229,8 +5228,7 @@ impl Prober {
             if let Some(st) = lock(list).get_mut(self.idx) {
                 f(st);
             }
-            let pod = lock(&sb.pod).clone();
-            report(rt, sb, &pod);
+            report(rt, sb);
         };
         let clist = if self.sidecar { "initContainers" } else { "containers" };
         let kill = |probe: &str| {
@@ -5392,7 +5390,7 @@ fn run_pod(rt_arc: &Arc<Runtime>, pod: &Value, sb_arc: &Arc<Sandbox>, from: From
     if !adopted && rested.is_none() {
         // Volumes made while the network plugins work (a Calico ADD is some 200 ms).
         let mut early: Option<Result<(), String>> = None;
-        report(rt, sb, pod);
+        report(rt, sb);
         if Path::new(&format!("/run/netns/kib{}", sb.octet)).exists() {
             rt.teardown(dir, &sb.uid, Some(sb.octet)); // what an earlier pod on this address left
         }
@@ -5486,7 +5484,7 @@ fn run_pod(rt_arc: &Arc<Runtime>, pod: &Value, sb_arc: &Arc<Sandbox>, from: From
             for st in lock(&sb.main).iter_mut() {
                 st.state = json!({"waiting": {"reason": "ContainerCreating", "message": e}});
             }
-            report(rt, sb, pod);
+            report(rt, sb);
             rt.teardown(dir, &sb.uid, Some(sb.octet));
             // 5 s, then twice as long each time, up to 5 min, as kubelet backs off.
             let n = {
@@ -5513,7 +5511,7 @@ fn run_pod(rt_arc: &Arc<Runtime>, pod: &Value, sb_arc: &Arc<Sandbox>, from: From
                     for st in lock(&sb.main).iter_mut() {
                         st.state = json!({"waiting": {"reason": "ContainerCreating", "message": e}});
                     }
-                    report(rt, sb, pod);
+                    report(rt, sb);
                     nap(sb, 2);
                     if sb.stop.load(SeqCst) {
                         rt.teardown(dir, &sb.uid, Some(sb.octet));
@@ -5580,7 +5578,7 @@ fn run_pod(rt_arc: &Arc<Runtime>, pod: &Value, sb_arc: &Arc<Sandbox>, from: From
                             for st in lock(&sb.main).iter_mut() {
                                 st.state = json!({"waiting": {"reason": "PodInitializing"}});
                             }
-                            report(rt, sb, pod);
+                            report(rt, sb);
                             rt.teardown(dir, &sb.uid, Some(sb.octet));
                             return None;
                         }
@@ -5589,13 +5587,13 @@ fn run_pod(rt_arc: &Arc<Runtime>, pod: &Value, sb_arc: &Arc<Sandbox>, from: From
                         crate::telemetry::error("CrashLoopBackOff");
                         info!("pod {}: {}: init container restarting in {back_off}s", sb.key, s(&c["name"]));
                         lock(&sb.init)[i].state = json!({"waiting": {"reason": "CrashLoopBackOff", "message": format!("back-off {back_off}s restarting failed container={}", s(&c["name"]))}});
-                        report(rt, sb, pod);
+                        report(rt, sb);
                         if !image::nap(sb, Kind::Init, i, s(&c["image"]), back_off) {
                             lock(&sb.init)[i].streak = 0;
                         }
                     }
                     None => {
-                        report(rt, sb, pod);
+                        report(rt, sb);
                         image::nap(sb, Kind::Init, i, s(&c["image"]), 5);
                     }
                 }
@@ -5623,7 +5621,7 @@ fn run_pod(rt_arc: &Arc<Runtime>, pod: &Value, sb_arc: &Arc<Sandbox>, from: From
             }
         }
         if status_changed {
-            report(rt, sb, pod);
+            report(rt, sb);
         }
     }
     // The containers, each with its own life and restarts.
@@ -5683,7 +5681,7 @@ fn run_pod(rt_arc: &Arc<Runtime>, pod: &Value, sb_arc: &Arc<Sandbox>, from: From
                 return None;
             }
             let Some(Exit { code, state }) = exit else {
-                report(rt, sb, pod);
+                report(rt, sb);
                 image::nap(sb, Kind::Main, i, image, 5);
                 continue;
             };
@@ -5702,7 +5700,7 @@ fn run_pod(rt_arc: &Arc<Runtime>, pod: &Value, sb_arc: &Arc<Sandbox>, from: From
                 l[i].restarts
             };
             if !restart {
-                settle(rt, sb, pod);
+                settle(rt, sb);
                 return None;
             }
             lock(&sb.main)[i].restarts += 1;
@@ -5710,7 +5708,7 @@ fn run_pod(rt_arc: &Arc<Runtime>, pod: &Value, sb_arc: &Arc<Sandbox>, from: From
             if other_image {
                 info!("pod {}: {}: restarting from its new image (restart {})", sb.key, s(&c["name"]), restarts + 1);
                 lock(&sb.main)[i].state = json!({"waiting": {"reason": "ContainerCreating"}});
-                report(rt, sb, pod);
+                report(rt, sb);
                 continue;
             }
             crate::telemetry::error("CrashLoopBackOff");
@@ -5718,7 +5716,7 @@ fn run_pod(rt_arc: &Arc<Runtime>, pod: &Value, sb_arc: &Arc<Sandbox>, from: From
             event(pod, Some(("containers", s(&c["name"]))), true, "BackOff", "Back-off restarting failed container");
             lock(&sb.main)[i].state = json!({"waiting": {"reason": "CrashLoopBackOff",
                 "message": format!("back-off {back_off}s restarting failed container={} pod={}", s(&c["name"]), s(&pod["metadata"]["name"]))}});
-            report(rt, sb, pod);
+            report(rt, sb);
             if !image::nap(sb, Kind::Main, i, image, back_off) {
                 lock(&sb.main)[i].streak = 0;
             }
@@ -5755,10 +5753,9 @@ fn run_pod(rt_arc: &Arc<Runtime>, pod: &Value, sb_arc: &Arc<Sandbox>, from: From
             st.started = false;
             st.state = json!({"terminated": {"exitCode": 137, "reason": "Error", "startedAt": started, "finishedAt": util::now()}});
         }
-        let now = lock(&sb.pod).clone();
-        report(rt, sb, &now);
+        report(rt, sb);
     } else if !sb.stop.load(SeqCst) {
-        settle(rt, sb, pod);
+        settle(rt, sb);
     }
     // The containers done, the sidecars go: SIGTERM, then SIGKILL after the grace period.
     if !sidecars.is_empty() {
@@ -5782,8 +5779,7 @@ fn run_pod(rt_arc: &Arc<Runtime>, pod: &Value, sb_arc: &Arc<Sandbox>, from: From
         for h in sidecars {
             let _ = h.join();
         }
-        let now = lock(&sb.pod).clone();
-        report(rt, sb, &now);
+        report(rt, sb);
     }
     // Nothing of it ran since kib started: cleared away as the other pods of before are.
     rt.teardown_with(dir, &sb.uid, Some(sb.octet), adopted && !ran.load(SeqCst));
@@ -5899,7 +5895,7 @@ fn sidecar(rt: &Runtime, sb: &Sandbox, c: &Value, i: usize, adopted: bool, mut b
             return;
         }
         let Some(Exit { state, .. }) = exit else {
-            report(rt, sb, &current);
+            report(rt, sb);
             image::nap(sb, Kind::Sidecar, i, image, 5);
             continue;
         };
@@ -5917,13 +5913,13 @@ fn sidecar(rt: &Runtime, sb: &Sandbox, c: &Value, i: usize, adopted: bool, mut b
         if other_image {
             info!("pod {}: {}: restarting from its new image", sb.key, s(&c["name"]));
             lock(&sb.init)[i].state = json!({"waiting": {"reason": "ContainerCreating"}});
-            report(rt, sb, &current);
+            report(rt, sb);
             continue;
         }
         crate::telemetry::error("CrashLoopBackOff");
         info!("pod {}: {}: init container restarting in {back_off}s", sb.key, s(&c["name"]));
         lock(&sb.init)[i].state = json!({"waiting": {"reason": "CrashLoopBackOff", "message": format!("back-off {back_off}s restarting failed container={}", s(&c["name"]))}});
-        report(rt, sb, &current);
+        report(rt, sb);
         for _ in 0..back_off * 10 {
             if off() {
                 return;
@@ -5938,14 +5934,14 @@ fn sidecar(rt: &Runtime, sb: &Sandbox, c: &Value, i: usize, adopted: bool, mut b
 }
 
 /// The pod's phase once a container ended for good: Succeeded or Failed when all have.
-fn settle(rt: &Runtime, sb: &Sandbox, pod: &Value) {
+fn settle(rt: &Runtime, sb: &Sandbox) {
     let main = lock(&sb.main).clone();
     let all_done = main.iter().all(|c| c.state["terminated"].is_object());
     if all_done {
         let ok = main.iter().all(|c| c.state["terminated"]["exitCode"] == 0);
         *lock(&sb.phase) = if ok { "Succeeded" } else { "Failed" }.into();
     }
-    report(rt, sb, pod);
+    report(rt, sb);
 }
 
 /// The docker-link variables of services, as kubelet sets them: FOO_SERVICE_HOST,
