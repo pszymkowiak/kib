@@ -49,6 +49,7 @@ mod kubelet;
 #[cfg(target_os = "linux")]
 mod init;
 mod join;
+mod jsonpath;
 #[cfg(target_os = "linux")]
 mod link;
 #[cfg(target_os = "linux")]

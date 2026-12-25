@@ -1,5 +1,6 @@
 //! What `kubectl get` prints: the API server renders the rows, with the columns Kubernetes gives
 //! each built-in kind (pkg/printers/internalversion/printers.go).
+use crate::jsonpath::{self, Step};
 use crate::obj::{class_of, default_class, s, Res};
 use crate::util;
 use serde_json::{json, Value};
@@ -66,17 +67,73 @@ fn columns(store: &str) -> &'static str {
     }
 }
 
+/// A column a CRD declares for a version of its resource, its path read once for all.
+pub struct Column {
+    name: Box<str>,
+    kind: Box<str>,
+    format: Box<str>,
+    description: Box<str>,
+    priority: i64,
+    path: Vec<Step>,
+}
+
+/// The columns of a CRD's version, up to the first whose path is none, as the API server; none
+/// declared, the age.
+pub fn columns_of(declared: &Value) -> Vec<Column> {
+    let age = json!([{"name": "Age", "type": "date", "jsonPath": ".metadata.creationTimestamp"}]);
+    let declared = if len(declared) == 0 { &age } else { declared };
+    list(declared).map_while(|c| {
+        let path = s(&c["jsonPath"]);
+        let description = match s(&c["description"]) { "" => format!("Custom resource definition column (in JSONPath format): {path}"), d => d.into() };
+        Some(Column { name: s(&c["name"]).into(), kind: s(&c["type"]).into(), format: s(&c["format"]).into(), description: description.into(), priority: n(&c["priority"]), path: jsonpath::parse(path)? })
+    }).collect()
+}
+
+/// What a declared column shows of an object: the first value its path leads to, in the column's
+/// type; nothing when there is none, or one of another type.
+fn declared(c: &Column, o: &Value) -> Value {
+    let Some(v) = jsonpath::follow(&c.path, o).and_then(|l| l.first().copied()) else { return Value::Null };
+    match (&*c.kind, v) {
+        ("string", Value::Null) => json!("<no value>"),
+        ("string", Value::String(_)) | ("boolean", Value::Bool(_)) | ("number", Value::Number(_)) => v.clone(),
+        // As Go writes JSON.
+        ("string", Value::Array(_) | Value::Object(_)) => json!(v.to_string().replace('&', "\\u0026").replace('<', "\\u003c").replace('>', "\\u003e")),
+        ("string", _) => json!(v.to_string()),
+        ("integer", Value::Number(x)) => x.as_i64().or(x.as_f64().map(|f| f as i64)).map_or(Value::Null, Value::from),
+        ("date", Value::String(t)) => json!(if t.is_empty() { "<unknown>".into() } else { moment(t).map_or("<invalid>".into(), |at| human(util::unix() - at)) }),
+        _ => Value::Null,
+    }
+}
+
+/// An RFC 3339 time, in seconds since 1970.
+fn moment(t: &str) -> Option<i64> {
+    let zone = t.find(['Z', '+']).or_else(|| t.rfind('-').filter(|i| *i > 10))?;
+    let shape = t.get(..19)?.bytes().zip(*b"0000-00-00T00:00:00").all(|(c, want)| if want == b'0' { c.is_ascii_digit() } else { c == want });
+    let ahead = match &t[zone..] {
+        "Z" => 0,
+        z => {
+            let (h, m) = z[1..].split_once(':')?;
+            (h.parse::<i64>().ok()? * 60 + m.parse::<i64>().ok()?) * if z.starts_with('-') { -60 } else { 60 }
+        }
+    };
+    (shape && zone >= 19).then(|| util::epoch(t) - ahead)
+}
+
 /// The Table of `items`, as the API server answers `kubectl get`. `include` is what the client asked
 /// for beside each row: the whole `Object` (kubectl's --sort-by), `None`, or its metadata.
 pub fn table(res: &Res, items: &[Value], rv: u64, include: Option<&str>) -> Value {
     let store = res.store();
-    let defs: Vec<Value> = columns(store).split('|').map(|c| {
+    let mut defs: Vec<Value> = columns(if res.custom.is_some() { "" } else { store }).split('|').map(|c| {
         let (c, kind) = c.split_once(':').unwrap_or((c, ""));
         let name = c.trim_end_matches('*');
         let format = if name == "Name" || kind == "n" { "name" } else { "" };
         let kind = match kind { "i" => "integer", "b" => "boolean", "d" => "date", _ => "string" };
         json!({"name": name, "type": kind, "format": format, "description": name, "priority": (name.len() < c.len()) as u8})
     }).collect();
+    if let Some(custom) = res.custom {
+        defs.truncate(1);
+        defs.extend(custom.columns.iter().map(|c| json!({"name": c.name, "type": c.kind, "format": c.format, "description": c.description, "priority": c.priority})));
+    }
     let default = if store == "storageclasses" { default_class(items).map_or("", |c| s(&c["metadata"]["name"])) } else { "" };
     let mut items: Vec<&Value> = items.iter().collect();
     if store == "flowschemas" {
@@ -88,7 +145,11 @@ pub fn table(res: &Res, items: &[Value], rv: u64, include: Option<&str>) -> Valu
             Some("None") => Value::Null,
             _ => json!({"kind": "PartialObjectMetadata", "apiVersion": "meta.k8s.io/v1", "metadata": o["metadata"]}),
         };
-        let mut row = json!({"cells": cells(store, o, default), "object": object});
+        let mut row = json!({"object": object});
+        row["cells"] = match res.custom {
+            Some(custom) => std::iter::once(o["metadata"]["name"].clone()).chain(custom.columns.iter().map(|c| declared(c, o))).collect(),
+            None => cells(store, o, default),
+        };
         let done = match s(&o["status"]["phase"]) { "Succeeded" => "The pod has completed successfully.", "Failed" => "The pod failed.", _ => "" };
         if store == "pods" && !done.is_empty() {
             row["conditions"] = json!([{"type": "Completed", "status": "True", "reason": o["status"]["phase"], "message": done}]);
@@ -717,6 +778,46 @@ mod tests {
         let classes = [("old", "2026-01-01T00:00:00Z"), ("new", "2026-02-01T00:00:00Z")].map(|(name, at)| json!({"provisioner": "p", "metadata": {"name": name, "creationTimestamp": at, "annotations": {"storageclass.kubernetes.io/is-default-class": "true"}}}));
         let t = table(obj::res("storageclasses"), &classes, 1, None);
         assert_eq!((&t["rows"][0]["cells"][0], &t["rows"][1]["cells"][0]), (&json!("old"), &json!("new (default)")));
+    }
+
+    fn custom(columns: Value) -> &'static Res {
+        let c = obj::Custom { store: "certs.e.io".into(), schema: Value::Null, storage: "v1".into(), conversion: Value::Null, versions: 1, columns: columns_of(&columns) };
+        Box::leak(Box::new(Res { group: "e.io", name: "certs", kind: "Cert", custom: Some(Box::leak(Box::new(c))), ..*obj::res("pods") }))
+    }
+
+    #[test]
+    fn a_custom_resource_shows_the_columns_its_definition_declares() {
+        let ago = |s: i64| util::stamp(util::unix() - s);
+        let res = custom(json!([
+            {"name": "Ready", "type": "string", "jsonPath": ".status.conditions[?(@.type==\"Ready\")].status"},
+            {"name": "Hosts", "type": "string", "jsonPath": ".spec.hosts", "description": "Its names", "priority": 1},
+            {"name": "Days", "type": "integer", "format": "int32", "jsonPath": ".spec.days"},
+            {"name": "Share", "type": "number", "jsonPath": ".spec.share"},
+            {"name": "Paused", "type": "boolean", "jsonPath": ".spec.paused"},
+            {"name": "Renewed", "type": "date", "jsonPath": ".status.renewed"},
+            {"name": "Age", "type": "date", "jsonPath": ".metadata.creationTimestamp"}]));
+        let one = json!({"metadata": {"name": "a", "creationTimestamp": ago(7300)}, "spec": {"hosts": ["a.e.io", "<b>"], "days": 90.7, "share": 0.5, "paused": false},
+            "status": {"renewed": "yesterday", "conditions": [{"type": "Issuing", "status": "False"}, {"type": "Ready", "status": "True"}]}});
+        let two = json!({"metadata": {"name": "b"}, "spec": {"days": "90", "hosts": null, "paused": "no"}, "status": {"renewed": "", "conditions": []}});
+        let t = table(res, &[one, two], 1, None);
+        assert_eq!(t["rows"][0]["cells"], json!(["a", "True", "[\"a.e.io\",\"\\u003cb\\u003e\"]", 90, 0.5, false, "<invalid>", "121m"]));
+        assert_eq!(t["rows"][1]["cells"], json!(["b", null, "<no value>", null, null, null, "<unknown>", null]));
+        assert_eq!(t["columnDefinitions"][0]["format"], "name");
+        assert_eq!(t["columnDefinitions"][2], json!({"name": "Hosts", "type": "string", "format": "", "description": "Its names", "priority": 1}));
+        assert_eq!(t["columnDefinitions"][3], json!({"name": "Days", "type": "integer", "format": "int32", "description": "Custom resource definition column (in JSONPath format): .spec.days", "priority": 0}));
+        // None declared: its age. One whose path is none: those before it.
+        let names = |columns: Value| table(custom(columns), &[], 1, None)["columnDefinitions"].as_array().unwrap().iter().map(|c| s(&c["name"]).to_string()).collect::<Vec<_>>();
+        assert_eq!(names(Value::Null), ["Name", "Age"]);
+        assert_eq!(names(json!([{"name": "A", "type": "string", "jsonPath": ".a"}, {"name": "B", "type": "string", "jsonPath": ".b["}, {"name": "C", "type": "string", "jsonPath": ".c"}])), ["Name", "A"]);
+    }
+
+    #[test]
+    fn a_moment_is_read_with_its_zone() {
+        let at = util::epoch("2026-12-25T12:00:00Z");
+        for (t, want) in [("2026-12-25T12:00:00Z", Some(at)), ("2026-12-25T12:00:00.123456Z", Some(at)), ("2026-12-25T14:00:00+02:00", Some(at)), ("2026-12-25T06:30:00-05:30", Some(at)),
+            ("2026-12-25", None), ("2026-12-25T12:00:00", None), ("2026-12-25 12:00:00Z", None), ("soon", None), ("2026-12-25T12:00:00+2", None)] {
+            assert_eq!(moment(t), want, "{t}");
+        }
     }
 
     #[test]

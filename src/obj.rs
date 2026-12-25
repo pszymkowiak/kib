@@ -33,6 +33,8 @@ pub struct Custom {
     pub conversion: Value,
     /// How many versions the CRD has: with more than one, what is stored may be of any of them.
     pub versions: usize,
+    /// What `kubectl get` shows of it beside its name (additionalPrinterColumns).
+    pub columns: Vec<crate::table::Column>,
 }
 
 const fn r(group: &'static str, name: &'static str, kind: &'static str, namespaced: bool, short: &'static [&'static str], status: bool) -> Res {
