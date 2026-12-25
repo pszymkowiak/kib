@@ -440,7 +440,7 @@ impl Ctl {
                 match pv["metadata"]["annotations"][DATA_ON].as_str() {
                     Some("") => info!("persistentvolume {name}: released, deleted (reclaim policy Delete)"),
                     Some(gone) => info!("persistentvolume {name}: released, deleted (reclaim policy Delete); {gone} had its data and is no longer a node of the cluster"),
-                    None => info!("persistentvolume {name}: released, deleted (reclaim policy Delete); made as up to kib 0.5.68, its data stays on its node, in {}", s(&pv["spec"]["local"]["path"])),
+                    None => info!("persistentvolume {name}: released, deleted (reclaim policy Delete); made as up to kib 0.5.70, its data stays on its node, in {}", s(&pv["spec"]["local"]["path"])),
                 }
                 self.remove(k, &DelOpts::default());
             }

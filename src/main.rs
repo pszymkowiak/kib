@@ -362,7 +362,7 @@ fn server(a: &Args, dir: &std::path::Path) -> (Arc<store::Store>, String) {
     };
     let missing = a.given("--tls-cert").map(|c| not_named(&c)).unwrap_or_default();
     if !missing.is_empty() {
-        warn!("the server's certificate does not name {}: pods that check it, as they should, cannot use the API. One made by install.sh up to 0.5.68: \
+        warn!("the server's certificate does not name {}: pods that check it, as they should, cannot use the API. One made by install.sh up to 0.5.70: \
             run install.sh again with KIB_TLS=self-signed (docs/install.md)", missing.join(", "));
     }
     let token = a.token();

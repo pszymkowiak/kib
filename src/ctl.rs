@@ -1808,7 +1808,7 @@ impl Ctl {
         let uid = s(&v["metadata"]["uid"]).to_string();
         let k = k.to_string();
         // A directory of its own, that goes with it, once every node knows how: a node up to
-        // 0.5.68 would put the data in the directory of the claim's name whatever the volume says,
+        // 0.5.70 would put the data in the directory of the claim's name whatever the volume says,
         // and not find it once updated.
         let older = self.nodes.iter().find(|(_, n)| !n.own_dirs).map(|(n, _)| n.clone());
         self.st.clone().write_async(|g| {
@@ -1824,7 +1824,7 @@ impl Ctl {
                         crate::volumes::own_name(&name, &pv_name)
                     }
                     Some(n) => {
-                        info!("persistentvolumeclaim {ns}/{name}: its data will stay on its node when it is deleted, as up to kib 0.5.68: node {n} runs an older version");
+                        info!("persistentvolumeclaim {ns}/{name}: its data will stay on its node when it is deleted, as up to kib 0.5.70: node {n} runs an older version");
                         name.clone()
                     }
                 };

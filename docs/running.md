@@ -155,12 +155,12 @@ A node that is down removes it once it is back. If its machine is gone for good,
 (`kubectl delete node`), and the volume goes. After a minute of waiting an event of the volume says
 which node it is (`DataNotRemoved`).
 
-Up to 0.5.68 the data stayed on the node, in `claims/<namespace>/<claim>`, and a claim made again
+Up to 0.5.70 the data stayed on the node, in `claims/<namespace>/<claim>`, and a claim made again
 under the same name found it there. That does not change for the volumes made then: kib never
 removes their data, and its log says where it is when their claim is deleted. A volume made since has
 a directory no other has, so a claim made again starts empty. This begins once every node of the
-cluster runs a later release than 0.5.68; until then volumes are made as before, and the log says
-which node it is. A node taken back to 0.5.68 or before does not find the data of the later ones.
+cluster runs a later release than 0.5.70; until then volumes are made as before, and the log says
+which node it is. A node taken back to 0.5.70 or before does not find the data of the later ones.
 
 ## Several control planes, with election and self-repair
 

@@ -109,7 +109,7 @@ A node without `KIB_SERVER` is refused; with an `https://` server it needs a key
 a CA it checks the server's certificate against the system's CAs (a certificate of your own,
 from a public CA).
 
-**Installed with 0.5.68 or before.** The certificate did not name the `kubernetes` Service: a pod
+**Installed with 0.5.70 or before.** The certificate did not name the `kubernetes` Service: a pod
 that checks it, as the clients of operators and controllers do, refuses the API (`x509: certificate is
 valid for …, not 10.96.0.1`). kib's updates do not change certificates; the server's log says it as
 it starts. Run the same line again on the server, `KIB_TLS=self-signed` included (and `KIB_ROLE=server`

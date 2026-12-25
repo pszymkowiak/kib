@@ -24,7 +24,7 @@ static NODE: std::sync::OnceLock<(Api, String)> = std::sync::OnceLock::new();
 /// A PersistentVolume's annotation: the nodes that have its data, separated by commas. Each
 /// writes itself there before it makes the volume's directory, and takes itself off once it has
 /// removed it. A volume with a directory of its own has it from the start, empty. One without it
-/// was made by kib up to 0.5.68, in the directory of its claim's name: the next claim of that
+/// was made by kib up to 0.5.70, in the directory of its claim's name: the next claim of that
 /// name finds what is there again, and kib never removes it.
 pub const DATA_ON: &str = "kib.io/data-on";
 /// A Node's annotation: the volumes whose data the API server asks the node to remove.
