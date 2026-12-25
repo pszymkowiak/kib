@@ -2617,7 +2617,7 @@ fn view(st: &Store, r: &Req, res: &Res, ns: &str, name: Option<&str>, sub: &str,
                     return Ok((200, obj::view_text(to, &new.to_string())));
                 }
                 let stored = st.write(|g| match g.get(&k) {
-                    Some(now) if Arc::ptr_eq(now, &cur_o) => Some(save(g, core, &k, new).raw.to_string()),
+                    Some(now) if crate::store::same(now, &cur_o) => Some(save(g, core, &k, new).raw.to_string()),
                     _ => None,
                 }).map_err(|e| fail(500, "InternalError", &e))?;
                 if let Some(out) = stored {
@@ -2754,7 +2754,7 @@ fn act_core(st: &Store, r: &Req, res: &Res, ns: &str, name: Option<&str>, sub: &
                     }
                     let ready = crate::store::ready(&k, cur);
                     let stored = st.write(|g| match g.get(&k) {
-                        Some(now) if Arc::ptr_eq(now, &cur_o) => Some(g.put_ready(&k, ready).0),
+                        Some(now) if crate::store::same(now, &cur_o) => Some(g.put_ready(&k, ready).0),
                         _ => None,
                     }).map_err(|e| fail(500, "InternalError", &e))?;
                     if let Some(o) = stored {
@@ -2781,7 +2781,7 @@ fn act_core(st: &Store, r: &Req, res: &Res, ns: &str, name: Option<&str>, sub: &
                         .map_err(|(code, msg)| fail(code, crate::admission::reason_of(code), &msg))?;
                     let ready = crate::store::ready(&k, new);
                     let stored = st.write(|g| match g.get(&k) {
-                        Some(now) if Arc::ptr_eq(now, &cur_o) => Some(g.put_ready(&k, ready).0),
+                        Some(now) if crate::store::same(now, &cur_o) => Some(g.put_ready(&k, ready).0),
                         _ => None,
                     }).map_err(|e| fail(500, "InternalError", &e))?;
                     if let Some(o) = stored {

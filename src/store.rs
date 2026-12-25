@@ -118,6 +118,12 @@ impl Obj {
 
 pub type O = Arc<Obj>;
 
+/// Whether two are the same version of an object. Not told by where they are in memory alone:
+/// `gather_live` moves what the store holds. Their text says it (the version is part of it).
+pub fn same(a: &O, b: &O) -> bool {
+    Arc::ptr_eq(a, b) || a.raw == b.raw
+}
+
 /// A superseded object in the event ring, its JSON text deflated to keep watch history small.
 #[derive(Debug)]
 pub struct ColdObj {
@@ -236,6 +242,10 @@ pub struct Inner {
     event_bytes: usize,
     /// Approximate bytes of superseded objects in `events` not yet deflated.
     uncooled_bytes: usize,
+    /// Bytes of objects deflated since the live ones were last put together (`gather_live`).
+    cooled_bytes: u64,
+    /// How many times the whole state was replaced (`restore`).
+    restores: u64,
     /// The last version given out, and the last one on disk.
     pub rv: u64,
     pub durable: u64,
@@ -648,7 +658,7 @@ impl Store {
         sync_dir(dir);
         let live_bytes = objs.values().map(|o| o.raw.len() as u64).sum();
         info!("store: {} objects ({} kB) at version {rv} in {}{}", objs.len(), live_bytes / 1024, dir.display(), if raft > 0 { format!(", raft applied up to {raft}") } else { String::new() });
-        let inner = Inner { objs, events: VecDeque::new(), event_meta: VecDeque::new(), event_bytes: 0, uncooled_bytes: 0, rv, durable: rv, pending: Vec::new(), live_bytes, orphans: HashSet::new(), failed: None, raft_applied: raft, rotate: None };
+        let inner = Inner { objs, events: VecDeque::new(), event_meta: VecDeque::new(), event_bytes: 0, uncooled_bytes: 0, cooled_bytes: 0, restores: 0, rv, durable: rv, pending: Vec::new(), live_bytes, orphans: HashSet::new(), failed: None, raft_applied: raft, rotate: None };
         let st = Arc::new(Store { replicate: std::sync::OnceLock::new(), inner: Mutex::new(inner), changed: Condvar::new(), work: Condvar::new(), dir: dir.to_path_buf(),
             on_disk: std::sync::atomic::AtomicU64::new(rv), disk_lock: Mutex::new(()), disk: Condvar::new() });
         let s = st.clone();
@@ -922,7 +932,7 @@ impl Store {
             }
         }
         let mut dropped: Vec<O> = Vec::new();
-        {
+        let scattered = {
             let mut g = self.lock();
             if !packed.is_empty() {
                 for e in &mut g.events {
@@ -938,14 +948,22 @@ impl Store {
                 }
             }
             g.uncooled_bytes = young_bytes + g.uncooled_bytes.saturating_sub(before);
-        }
+            g.cooled_bytes += work.iter().filter(|(ptr, _)| packed.contains_key(ptr)).map(|(_, o)| o.raw.len() as u64).sum::<u64>();
+            // Copying every live object is worth it once a good part of them was replaced: a large
+            // store with a few writes a second would be copied whole every few seconds otherwise.
+            let scattered = g.cooled_bytes >= g.live_bytes / 4;
+            if scattered {
+                g.cooled_bytes = 0;
+            }
+            scattered
+        };
         let did = !dropped.is_empty();
         drop(dropped);
         drop(work);
         drop(packed);
         // Compact live objects and their BTreeMap onto one thread's pages: after a write burst
         // across many HTTP threads, live objects stay scattered across half-empty mimalloc pages.
-        let gathered = did && self.gather_live();
+        let gathered = did && scattered && self.gather_live();
         if did || gathered {
             crate::client::rest();
         }
@@ -955,12 +973,12 @@ impl Store {
     /// updating live references in `events` to match, so abandoned writer-thread pages can return
     /// to the OS. Copying runs outside the store lock.
     fn gather_live(&self) -> bool {
-        let (snap_rv, snap): (u64, Vec<(Arc<str>, O)>) = {
+        let (snap_rv, restores, snap): (u64, u64, Vec<(Arc<str>, O)>) = {
             let g = self.lock();
             if g.objs.is_empty() {
                 return false;
             }
-            (g.rv, g.objs.iter().map(|(k, o)| (k.clone(), o.clone())).collect())
+            (g.rv, g.restores, g.objs.iter().map(|(k, o)| (k.clone(), o.clone())).collect())
         };
         let mut fresh: BTreeMap<Arc<str>, O> = BTreeMap::new();
         let mut repacked: HashMap<usize, O> = HashMap::with_capacity(snap.len());
@@ -985,30 +1003,24 @@ impl Store {
             repacked.insert(Arc::as_ptr(o) as usize, no.clone());
             fresh.insert(nk, no);
         }
-        let mut old_objs = BTreeMap::new();
-        let mut unused_fresh = None;
+        let old_objs;
         let mut old_dropped: Vec<O> = Vec::new();
         let mut old_keys: Vec<Arc<str>> = Vec::new();
         {
             let mut g = self.lock();
-            if g.rv == snap_rv {
-                old_objs = std::mem::replace(&mut g.objs, fresh);
-            } else {
-                unused_fresh = Some(fresh);
-                let prev = std::mem::take(&mut g.objs);
-                let mut merged = BTreeMap::new();
-                for (k, cur) in prev {
-                    if let Some(no) = repacked.get(&(Arc::as_ptr(&cur) as usize)) {
-                        let nk = rekeys.get(&(k.as_ptr() as usize)).cloned().unwrap_or_else(|| k.clone());
-                        merged.insert(nk, no.clone());
-                        old_keys.push(k);
-                        old_dropped.push(cur);
-                    } else {
-                        merged.insert(k, cur);
-                    }
-                }
-                g.objs = merged;
+            // What was written meanwhile, by its events: their keys alone are looked at again, so
+            // that the lock is not held for the whole map. Without them all, the map stays as it is.
+            let known = g.rv == snap_rv || g.events.front().is_some_and(|e| e.rv <= snap_rv + 1);
+            if g.restores != restores || !known {
+                return false;
             }
+            for e in g.events.iter().rev().take_while(|e| e.rv > snap_rv) {
+                match g.objs.get_key_value(&e.key) {
+                    Some((k, o)) => drop(fresh.insert(k.clone(), o.clone())),
+                    None => drop(fresh.remove(&e.key)),
+                }
+            }
+            old_objs = std::mem::replace(&mut g.objs, fresh);
             for e in &mut g.events {
                 if let Some(nk) = rekeys.get(&(e.key.as_ptr() as usize)) {
                     old_keys.push(std::mem::replace(&mut e.key, nk.clone()));
@@ -1025,7 +1037,6 @@ impl Store {
             }
         }
         drop(old_objs);
-        drop(unused_fresh);
         drop(old_dropped);
         drop(old_keys);
         drop(snap);
@@ -1250,6 +1261,7 @@ impl Store {
         g.event_meta.clear();
         g.event_bytes = 0;
         g.uncooled_bytes = 0;
+        g.restores += 1;
         g.pending.clear();
         g.rv = rv;
         g.durable = rv;
@@ -1535,6 +1547,39 @@ mod tests {
         assert_eq!((&*r2.raw, r2.node.as_deref(), r2.label("app")), (&*v2, Some("n2"), Some("api")));
         assert_eq!((&*r3.raw, r3.node.as_deref(), r3.label("app")), (&*v3, Some("n2"), Some("api")));
         drop(g);
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn an_object_put_elsewhere_in_memory_is_the_same_version() {
+        let d = tmp();
+        let st = Store::open(&d, None).unwrap();
+        st.write(|g| g.put("pods/default/p", json!({"metadata": {"name": "p"}}))).unwrap();
+        let read = st.get("pods/default/p").unwrap();
+        assert!(st.gather_live());
+        let now = st.get("pods/default/p").unwrap();
+        // Moved, not changed: a write based on what was read still goes through.
+        assert!(!Arc::ptr_eq(&read, &now) && same(&read, &now));
+        st.write(|g| g.put("pods/default/p", json!({"metadata": {"name": "p"}}))).unwrap();
+        assert!(!same(&read, &st.get("pods/default/p").unwrap()));
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn a_few_writes_do_not_copy_a_large_store() {
+        let d = tmp();
+        let st = Store::open(&d, None).unwrap();
+        let pad = "a".repeat(4096);
+        st.write(|g| (0..40).for_each(|i| drop(g.put(&format!("configmaps/default/c{i}"), json!({"data": pad}))))).unwrap();
+        let read = st.get("configmaps/default/c0").unwrap();
+        let again = |n: usize| {
+            st.write(|g| (0..n).for_each(|_| drop(g.put("configmaps/default/c39", json!({"data": pad}))))).unwrap();
+            st.cool_events(Duration::ZERO);
+        };
+        again(5);
+        assert!(Arc::ptr_eq(&read, &st.get("configmaps/default/c0").unwrap()), "copied for 5 of 40");
+        again(8);
+        assert!(!Arc::ptr_eq(&read, &st.get("configmaps/default/c0").unwrap()), "not put together after 13 of 40");
         fs::remove_dir_all(&d).unwrap();
     }
 

@@ -2603,7 +2603,7 @@ impl Ctl {
             // A group's pods: all bound, or none (one changed meanwhile). Those not written
             // are taken back into the index as the store has them, waiting again.
             let mut g = st.lock();
-            let all = readies.iter().all(|(k, o, _, _)| g.get(k).is_some_and(|now| Arc::ptr_eq(now, o)));
+            let all = readies.iter().all(|(k, o, _, _)| g.get(k).is_some_and(|now| crate::store::same(now, o)));
             let mut back = Vec::new();
             for (k, o, r, (ns, ev)) in readies {
                 if all {
@@ -2640,7 +2640,7 @@ impl Ctl {
                 // A pod that changed meanwhile is left alone: its change comes back as an
                 // event, which queues it again if it still needs a node. (Later than what
                 // `ahead` has of it, as it came after: it is taken in.)
-                if g.get(&k).map_or(false, |now| Arc::ptr_eq(now, &o)) {
+                if g.get(&k).map_or(false, |now| crate::store::same(now, &o)) {
                     let (now, rv) = g.put_ready(&k, r);
                     if now.node.is_some() {
                         self.mark_ahead(&k, rv);
