@@ -988,11 +988,19 @@ impl Runtime {
             add[2] = "-I";
             let _ = Command::new("iptables").args(&add).status();
         }
-        let masq = ["-t", "nat", "-C", "POSTROUTING", "-s", "127.0.0.0/8", "!", "-d", "127.0.0.0/8", "-j", "MASQUERADE"];
-        if !has(&masq) {
-            let mut add = masq.to_vec();
-            add[2] = "-A";
-            let _ = Command::new("iptables").args(&add).status();
+        // A pod that asks for a host port of its own node: the pod behind it would answer it
+        // straight, on the network they share, from an address it did not ask. Masqueraded, the
+        // answer comes back through the node (as the portmap plugin does); its own port works too.
+        let own = format!("{}.0/24", self.net.prefix);
+        for masq in [
+            &["-t", "nat", "-C", "POSTROUTING", "-s", "127.0.0.0/8", "!", "-d", "127.0.0.0/8", "-j", "MASQUERADE"][..],
+            &["-t", "nat", "-C", "POSTROUTING", "-s", &own, "-d", &own, "-m", "conntrack", "--ctstate", "DNAT", "-j", "MASQUERADE"][..],
+        ] {
+            if !has(masq) {
+                let mut add = masq.to_vec();
+                add[2] = "-A";
+                let _ = Command::new("iptables").args(&add).status();
+            }
         }
         *last = rules;
     }

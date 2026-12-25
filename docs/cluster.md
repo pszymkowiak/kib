@@ -19,7 +19,7 @@ kib cluster delete dev
 runs detached (a session of its own; its output in `kib.log`) on a free port of
 127.0.0.1, with the state in the cluster's directory. Pods are containers of this
 host, as with `kib serve` by hand: root is needed (namespaces, cgroups, the
-`kib0` bridge, iptables), and so is `crun`. Without root, kib says so and offers
+`kib0` interface, iptables), and so is `crun`. Without root, kib says so and offers
 `sudo` or the containers below. Only one such cluster runs at a time: they would
 share the pod bridge and the service rules.
 
@@ -90,7 +90,7 @@ and removes what is left of its pods' containers. It never touches another
 cluster, nor `hack/cluster.sh`'s (label `kib.cluster=1`, network `kib`). Deleting
 a cluster that is not there says so and succeeds.
 
-Not removed for a cluster on this host: the `kib0` bridge and kib's iptables
+Not removed for a cluster on this host: the `kib0` and `kib0-net` interfaces and kib's iptables
 chains (kept by the kernel until reboot, and taken over by the next `kib serve`).
 
 ## Measured

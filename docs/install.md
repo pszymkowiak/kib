@@ -123,7 +123,7 @@ curl -fsSL https://raw.githubusercontent.com/pszymkowiak/kib/main/install.sh | s
 (or `KIB_UNINSTALL=1`) stops and removes the units, the binary and `/etc/kib`. It keeps
 `/var/lib/kib` (the state, images and pod data) and the pods' containers, which outlive the
 node agent: `KIB_PURGE=1` also stops those, unmounts what is mounted under `/var/lib/kib`,
-deletes it, and removes the pods' network namespaces, the `kib0` bridge and the iptables rules
+deletes it, and removes the pods' network namespaces, the `kib0` and `kib0-net` interfaces and the iptables rules
 kib made. Without it the rules stay, as the pods do.
 
 ## Windows

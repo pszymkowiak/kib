@@ -79,11 +79,15 @@ kubectl ──HTTP──▶ kib serve ──────────────
   no pod for them. Memory available is the kernel's `MemAvailable` (and, for a
   node in a container, what its cgroup limit leaves), so the page cache, which
   the kernel reclaims, is never counted as used (kubernetes#43916).
-- **Network.** By default kib's own: on each node a bridge `kib0`, the
+- **Network.** By default kib's own: on each node an interface `kib0`, the
   gateway of the node's /24 (`A.B.N.0/24` of the server's `--pod-network A.B`,
   10.90 by default, or the node's `--pod-cidr`); per pod a network
-  namespace and a veth pair, with a MAC fixed per address so a new pod on a
-  reused IP is reachable at once. Their MTU is that of the node's network, 1500
+  namespace and a macvlan interface in bridge mode, with a MAC fixed per address
+  so a new pod on a reused IP is reachable at once. They and `kib0` share a dummy
+  interface, `kib0-net`: pods of one node talk without going through the node's
+  firewall. A node whose `kib0` is a bridge (made by 0.5.68 or before) keeps it,
+  with a veth pair per pod, until it restarts; so does one whose kernel has no
+  macvlan. Their MTU is that of the node's network, 1500
   at most, or `--mtu`. NAT to the outside with one iptables rule.
   With `--cni-conf-dir`, the cluster's CNI plugins (Calico...) make the pod's
   network instead (see [limits.md](limits.md)).

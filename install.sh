@@ -766,6 +766,7 @@ drop_rules() {
   iptables-save -t nat 2> /dev/null | awk -v net="$net" '
     /^-A [A-Z]+ .*-j KIB-(SERVICES|DNS|HOSTPORTS)$/ ||
     $0 == "-A POSTROUTING -s 127.0.0.0/8 ! -d 127.0.0.0/8 -j MASQUERADE" ||
+    (net != "" && $0 == "-A POSTROUTING -s " net " -d " net " -m conntrack --ctstate DNAT -j MASQUERADE") ||
     (net != "" && $1 == "-A" && $2 == "POSTROUTING" && $3 == "-s" && $4 == net && $5 == "!" && $6 == "-d" && $8 == "-j" && $9 == "MASQUERADE" && NF == 9) {
       sub(/^-A/, "-D"); print }' | while read -r rule; do
     # shellcheck disable=SC2086 # a rule is words
@@ -821,12 +822,13 @@ uninstall() {
       fi
     fi
     drop_rules
-    # The pods' network namespaces (kib<N>, their veths with them) and the bridge.
+    # The pods' network namespaces (kib<N>, their interfaces with them), the bridge or its
+    # stand-in kib0, and the interface that one is on (kib0-net).
     if has ip; then
       for ns in $(ip netns list 2> /dev/null | awk '$1 ~ /^kib[0-9]+$/ { print $1 }'); do
         run ip netns delete "$ns" || true
       done
-      for l in $(ip -o link show 2> /dev/null | awk -F': ' '{ sub(/@.*/, "", $2); if ($2 ~ /^kib[0-9]+$/) print $2 }'); do
+      for l in $(ip -o link show 2> /dev/null | awk -F': ' '{ sub(/@.*/, "", $2); if ($2 ~ /^kib[0-9]+(-net)?$/) print $2 }'); do
         run ip link delete "$l" || true
       done
     fi
