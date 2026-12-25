@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 
 mod apps;
 mod batch;
+mod claims;
 mod config;
 mod heal;
 pub(crate) use heal::{PVC_PROTECTION, PV_PROTECTION};
@@ -249,6 +250,8 @@ struct Node {
     /// Extended resources: what it has and what its pods use, in thousandths.
     ext_cap: HashMap<String, u64>,
     ext_used: HashMap<String, u64>,
+    /// It gives each volume a directory of its own, and removes it (volumes::knows_own_dirs).
+    own_dirs: bool,
 }
 
 struct Svc {
@@ -317,6 +320,8 @@ pub struct Ctl {
     /// The pod garbage collector's memory, and the volume controllers'.
     gc: heal::Gc,
     vols: heal::Storage,
+    /// The volumes and claims not bound yet.
+    unbound: claims::Unbound,
     /// The pods of each PodGroup (`namespace/name`) that some pod names in spec.schedulingGroup:
     /// empty but for gang scheduling, which nothing else pays for.
     groups: HashMap<Box<str>, HashSet<Arc<str>>>,
@@ -1070,7 +1075,7 @@ impl Ctl {
         Ctl { st, next_node: 0, retry_unschedulable: false, crds: crd::Seen::default(), pods_by_ns: HashMap::new(), loose: HashMap::new(), nominated: HashSet::new(), quotas_by_ns: HashMap::new(), pdbs_by_ns: HashMap::new(), recheck: HashSet::new(), rs_by_ns: HashMap::new(), cursor: 0, pods: HashMap::new(), ahead: HashMap::new(), deps: HashMap::new(), owners_of: HashMap::new(), rs_by_uid: HashMap::new(), nodes: HashMap::new(),
             services: HashMap::new(), slice_names: HashMap::new(), own_slices: HashMap::new(), pending: VecDeque::new(), queued: HashSet::new(), unschedulable: HashSet::new(), dirty_rs: HashSet::new(),
             dirty_deploy: HashSet::new(), dirty_svc: HashSet::new(), dirty_ns: HashSet::new(), dirty_ns_later: HashSet::new(), retry_ss: HashSet::new(),
-            cfg_users: HashMap::new(), cfg_index: HashMap::new(), dirty_cfg: HashSet::new(), gc: heal::Gc::default(), vols: heal::Storage::default(), groups: HashMap::new(), job_backoff: HashMap::new() }
+            cfg_users: HashMap::new(), cfg_index: HashMap::new(), dirty_cfg: HashSet::new(), gc: heal::Gc::default(), vols: heal::Storage::default(), unbound: claims::Unbound::default(), groups: HashMap::new(), job_backoff: HashMap::new() }
     }
 
     /// The next events of the store, at most 20,000, after waiting for some when there is
@@ -1196,6 +1201,7 @@ impl Ctl {
         self.cfg_users.clear();
         self.cfg_index.clear();
         self.groups.clear();
+        self.unbound = claims::Unbound::default();
         // Read once: the uids that are there go by, and what has owners is in the index after.
         let mut uids: HashSet<String> = HashSet::new();
         for chunk in all.chunks(20_000) {
@@ -1424,22 +1430,13 @@ impl Ctl {
                 // A Job of a CronJob: the CronJob looks again.
                 self.touch_owners(&owner_uids(v));
             }
-            "persistentvolumeclaims" if !gone && v["status"]["phase"] != "Bound" => self.bind_claim(k, v),
+            "persistentvolumeclaims" => self.observe_claim(kind, k, v),
+            "persistentvolumes" => self.observe_volume(kind, k, v),
             "certificatesigningrequests" if !gone => {
                 crate::join::approve(&self.st, k, v);
                 self.sign_csr(k, v);
             }
             "validatingadmissionpolicies" if !gone && v["status"]["observedGeneration"] != v["metadata"]["generation"] => self.type_check(k, v),
-            // A new volume no claim holds is Available, as the PV controller makes it.
-            "persistentvolumes" if !gone && v["status"]["phase"] == "Pending" && v["spec"]["claimRef"].is_null() => {
-                let k = k.to_string();
-                self.st.clone().write_async(move |g| {
-                    if let Some(mut pv) = g.value(&k).filter(|pv| pv["status"]["phase"] == "Pending" && pv["spec"]["claimRef"].is_null()) {
-                        pv["status"]["phase"] = json!("Available");
-                        g.put(&k, pv);
-                    }
-                });
-            }
             "customresourcedefinitions" => self.crds_changed(),
             // A PodGroup made or changed (its minCount): its pods waiting for it are looked at again.
             "podgroups" if !gone => {
@@ -1798,7 +1795,7 @@ impl Ctl {
 
     fn bind_claim(&mut self, k: &str, v: &Value) {
         // Only claims of the default class, or of none given; not one naming its volume,
-        // nor one asking for no class (""), which wait for a volume made by hand.
+        // nor one asking for no class (""), which wait for a volume made by hand (claims.rs).
         let class = &v["spec"]["storageClassName"];
         if v["spec"]["volumeName"].as_str().map_or(false, |n| !n.is_empty()) || !(class.is_null() || class == "standard") {
             return;
@@ -1810,15 +1807,30 @@ impl Ctl {
         let modes = v["spec"]["accessModes"].clone();
         let uid = s(&v["metadata"]["uid"]).to_string();
         let k = k.to_string();
+        // A directory of its own, that goes with it, once every node knows how: a node up to
+        // 0.5.68 would put the data in the directory of the claim's name whatever the volume says,
+        // and not find it once updated.
+        let older = self.nodes.iter().find(|(_, n)| !n.own_dirs).map(|(n, _)| n.clone());
         self.st.clone().write_async(|g| {
             let pvk = key("persistentvolumes", "", &pv_name);
             if !g.contains(&pvk) {
                 // Said in the volume, once for all: another --claims-dir later moves none.
                 let class = g.value(&key("storageclasses", "", "standard")).unwrap_or_default();
-                let dir = class["parameters"][CLAIMS_PARAM].as_str().unwrap_or("/var/lib/kib/claims");
-                let pv = json!({"metadata": {"name": pv_name, "annotations": {"pv.kubernetes.io/provisioned-by": "kib.io/local"}},
+                let dir = class["parameters"][CLAIMS_PARAM].as_str().unwrap_or(crate::volumes::CLAIMS);
+                let mut notes = json!({"pv.kubernetes.io/provisioned-by": "kib.io/local"});
+                let own = match &older {
+                    None => {
+                        notes[crate::volumes::DATA_ON] = json!("");
+                        crate::volumes::own_name(&name, &pv_name)
+                    }
+                    Some(n) => {
+                        info!("persistentvolumeclaim {ns}/{name}: its data will stay on its node when it is deleted, as up to kib 0.5.68: node {n} runs an older version");
+                        name.clone()
+                    }
+                };
+                let pv = json!({"metadata": {"name": pv_name, "annotations": notes},
                     "spec": {"capacity": {"storage": if size.is_null() { json!("1Gi") } else { size }}, "accessModes": modes, "persistentVolumeReclaimPolicy": "Delete",
-                        "storageClassName": v["spec"]["storageClassName"], "local": {"path": format!("{dir}/{ns}/{name}")},
+                        "storageClassName": v["spec"]["storageClassName"], "local": {"path": format!("{dir}/{ns}/{own}")},
                         "claimRef": {"apiVersion": "v1", "kind": "PersistentVolumeClaim", "namespace": ns, "name": name, "uid": uid},
                         "nodeAffinity": {"required": {"nodeSelectorTerms": [{"matchExpressions": [{"key": "kubernetes.io/os", "operator": "In", "values": ["linux"]}]}]}}}});
                 match api::create(g, obj::res("persistentvolumes"), "", pv) {
@@ -2047,6 +2059,7 @@ impl Ctl {
         let was = (n.ready, n.unschedulable, n.taints.clone(), n.labels.clone());
         n.ready = cond["status"] == "True";
         n.unschedulable = v["spec"]["unschedulable"] == true;
+        n.own_dirs = crate::volumes::knows_own_dirs(v);
         n.labels = obj::labels_of(v);
         n.taints = v["spec"]["taints"].as_array().cloned().unwrap_or_default();
         n.max_pods = alloc("pods").map_or(110, |x| x as u64);
@@ -3982,7 +3995,7 @@ mod tests {
         let node = |labels: &[(&str, &str)], taints: Value, pods: u64| Node {
             ready: true, unschedulable: false, labels: labels.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
             taints: taints.as_array().cloned().unwrap_or_default(), pods, cpu: 0, mem: 0, max_pods: 10, max_cpu: u64::MAX, max_mem: u64::MAX,
-            seen: 0, host_ports: Vec::new(), ext_cap: HashMap::new(), ext_used: HashMap::new(),
+            seen: 0, host_ports: Vec::new(), ext_cap: HashMap::new(), ext_used: HashMap::new(), own_dirs: false,
         };
         let fake = json!([{"key": "kwok.x-k8s.io/node", "value": "fake", "effect": "NoSchedule"}]);
         let nodes = [node(&[("type", "kwok")], fake.clone(), 0), node(&[("type", "kwok")], json!([]), 0), node(&[("type", "real")], json!([]), 0),
@@ -5133,7 +5146,8 @@ mod tests {
             st.write_async(|g| drop(api::create(g, obj::res("persistentvolumeclaims"), "default", claim).unwrap()));
             pump(&mut c);
             let volume = st.get(&format!("persistentvolumeclaims/default/{name}")).unwrap().value()["spec"]["volumeName"].clone();
-            st.get(&key("persistentvolumes", "", s(&volume))).unwrap().value()["spec"]["local"]["path"].clone()
+            let path = s(&st.get(&key("persistentvolumes", "", s(&volume))).unwrap().value()["spec"]["local"]["path"]).to_string();
+            path.strip_suffix(&format!("_{}", s(&volume))).expect("a directory of its own").to_string()
         };
         let class = || st.get(&key("storageclasses", "", "standard")).unwrap().value();
         // Not set: as ever, and nothing written in the class.
@@ -5145,7 +5159,7 @@ mod tests {
         assert_eq!(class()["parameters"][CLAIMS_PARAM], "/data/claims");
         assert_eq!(path("b"), "/data/claims/default/b");
         let first = st.get("persistentvolumeclaims/default/a").unwrap().value()["spec"]["volumeName"].clone();
-        assert_eq!(st.get(&key("persistentvolumes", "", s(&first))).unwrap().value()["spec"]["local"]["path"], "/var/lib/kib/claims/default/a");
+        assert_eq!(st.get(&key("persistentvolumes", "", s(&first))).unwrap().value()["spec"]["local"]["path"], json!(format!("/var/lib/kib/claims/default/a_{}", s(&first))));
         // Taken back.
         claims_in(&st, None);
         assert_eq!(path("c"), "/var/lib/kib/claims/default/c");
