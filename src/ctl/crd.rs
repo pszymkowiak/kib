@@ -30,7 +30,7 @@ impl Seen {
         let mut before = std::mem::take(&mut self.0);
         for (k, o) in now {
             let kinds = match before.remove(&k) {
-                Some((was, kinds)) if Arc::ptr_eq(&was, &o) => kinds,
+                Some((was, kinds)) if crate::store::same(&was, &o) => kinds,
                 _ => {
                     let crd = o.value();
                     let kinds = if crd["metadata"]["deletionTimestamp"].is_null() { kinds_of(&crd["spec"]) } else { &[] };

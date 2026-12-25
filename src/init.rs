@@ -126,18 +126,17 @@ mod tests {
     /// A stream to its end, read by `sizes`, over and over.
     fn relayed(mut data: &[u8], sizes: &[usize], eager: bool) -> Written {
         let (mut relay, mut entries, mut log) = (Box::new(Relay::new()), Box::new(Entries::new()), Written::default());
-        relay.eager = eager;
         for size in sizes.iter().cycle() {
             let (read, rest) = data.split_at((*size).min(data.len()));
             if read.is_empty() {
                 break;
             }
-            relay.take(read, &mut entries, &mut log);
+            relay.take(read, false, eager, &mut entries, &mut log);
             // After each read, whole entries.
             assert!(log.0.is_empty() || log.0.ends_with(b"\n"));
             data = rest;
         }
-        relay.end(&mut entries, &mut log);
+        relay.end(false, &mut entries, &mut log);
         log
     }
 
@@ -338,6 +337,45 @@ mod tests {
             assert!(anonymous < if cfg!(target_env = "musl") { 100 } else { 200 }, "{anonymous} KiB");
         });
     }
+
+    #[test]
+    fn direct_start_runs_the_command_without_kib() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = std::env::temp_dir().join(format!("kib-hold-direct-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let hold = d.join("hold");
+        std::fs::write(&hold, crate::rt::HOLD).unwrap();
+        std::fs::set_permissions(&hold, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let passed = super::passed_on();
+        let script = "trap 'echo got-usr1' USR1; trap 'echo stopped; exit 9' USR2; echo out; echo err >&2; echo > ready; while :; do sleep 0.02; done";
+        let mut child = std::process::Command::new(&hold)
+            .args(["-r", &libc::SIGUSR2.to_string(), &passed.to_string(), "0", "exit", "sh", "-c", script])
+            .current_dir(&d).stdin(std::process::Stdio::null())
+            .stdout(std::fs::File::create(d.join("log")).unwrap()).spawn().unwrap();
+        let pid = child.id() as i32;
+        until("direct command ready", || d.join("ready").exists());
+        // Command line is hidden down to argv[0] alone.
+        let cmdline = std::fs::read_to_string(format!("/proc/{pid}/cmdline")).unwrap();
+        assert_eq!(cmdline.trim_end_matches('\0'), hold.to_string_lossy());
+        unsafe { libc::kill(pid, libc::SIGUSR1) };
+        until("USR1 passed on", || std::fs::read_to_string(d.join("log")).unwrap().contains("got-usr1"));
+        unsafe { libc::kill(pid, libc::SIGTERM) };
+        let code = child.wait().unwrap().code().unwrap();
+        assert_eq!((code, std::fs::read_to_string(d.join("exit")).unwrap().as_str()), (9, "9"));
+        assert_eq!(said(&std::fs::read_to_string(d.join("log")).unwrap()), ["stderr F err", "stdout F out", "stdout F got-usr1", "stdout F stopped"]);
+        // pid1 mode (stop == 0): execs the command in place.
+        let out = std::process::Command::new(&hold).args(["-r", "0", "0", "0", "exit", "sh", "-c", "echo pid1-ok; exit 5"]).output().unwrap();
+        assert_eq!((out.status.code(), String::from_utf8_lossy(&out.stdout).as_ref()), (Some(5), "pid1-ok\n"));
+        // Missing command: exit 127 recorded in exit file and log.
+        let st = std::process::Command::new(&hold)
+            .args(["-r", &libc::SIGTERM.to_string(), &passed.to_string(), "0", "exit127", "/no/such/program"])
+            .current_dir(&d).stdin(std::process::Stdio::null())
+            .stdout(std::fs::File::create(d.join("log127")).unwrap()).status().unwrap();
+        assert_eq!((st.code(), std::fs::read_to_string(d.join("exit127")).unwrap().as_str()), (Some(127), "127"));
+        assert!(std::fs::read_to_string(d.join("log127")).unwrap().contains("cannot run /no/such/program: No such file or directory\n"));
+        let _ = std::fs::remove_dir_all(&d);
+    }
 }
 
 fn exit(code: i32) -> ! {
@@ -461,7 +499,7 @@ pub fn run() -> ! {
     // PID 1 of a namespace gets only the signals it handles: every one a program may be sent
     // (kib.io/signal, kubectl's users), passed on to the command. Not the checkpoint's own
     // signal: kib sends it only to an init that handles it, which must never mean the command.
-    let passed_on = (1..=crate::sig::RTMAX).filter(|s| crate::sig::passed_on(*s) && *s != park_signal()).fold(0u64, |set, s| set | 1 << (s - 1));
+    let passed_on = passed_on();
     // What comes from now on waits for the program that takes them: not for the command, which
     // must not find them blocked.
     let before = blocked(passed_on | 1 << (park_signal() - 1));
@@ -588,6 +626,11 @@ impl Hold<'_> {
 /// again to give its log back (crate::checkpoint).
 pub fn park_signal() -> libc::c_int {
     libc::SIGRTMIN() + 6
+}
+
+/// The bitmask of signals a container's init passes on to its command.
+pub fn passed_on() -> u64 {
+    (1..=crate::sig::RTMAX).filter(|s| crate::sig::passed_on(*s) && *s != park_signal()).fold(0u64, |set, s| set | 1 << (s - 1))
 }
 
 /// The socket kib listens on meanwhile, in the container's /.kib.

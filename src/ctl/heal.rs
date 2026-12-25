@@ -561,7 +561,7 @@ mod tests {
         if let Some(evs) = g.since(before) {
             for e in evs {
                 if &*e.key == "pods/default/orphan" && e.kind == crate::store::Kind::Modified {
-                    last = e.obj.value();
+                    last = e.obj().value();
                 }
             }
         }

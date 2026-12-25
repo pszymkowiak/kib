@@ -77,8 +77,6 @@ impl Entries {
 /// goes at once, the line it starts in parts (a prompt shows without its line's end). A
 /// command that writes much costs a write for many lines, not one a line.
 pub struct Relay {
-    pub stderr: bool,
-    pub eager: bool,
     /// The start of a line whose end has not come yet: less than a part, and then one read.
     pending: [u8; 2 * PART],
     len: usize,
@@ -86,29 +84,29 @@ pub struct Relay {
 
 impl Relay {
     pub const fn new() -> Relay {
-        Relay { stderr: false, eager: false, pending: [0; 2 * PART], len: 0 }
+        Relay { pending: [0; 2 * PART], len: 0 }
     }
 
     /// What one read gave: a part at most.
-    pub fn take(&mut self, read: &[u8], entries: &mut Entries, log: &mut impl Log) {
+    pub fn take(&mut self, read: &[u8], stderr: bool, eager: bool, entries: &mut Entries, log: &mut impl Log) {
         let mut rest = read;
         while let Some(i) = rest.iter().position(|b| *b == b'\n') {
-            entries.put(log, self.stderr, true, &self.pending[..self.len], &rest[..i]);
+            entries.put(log, stderr, true, &self.pending[..self.len], &rest[..i]);
             self.len = 0;
             rest = &rest[i + 1..];
         }
         self.pending[self.len..][..rest.len()].copy_from_slice(rest);
         self.len += rest.len();
-        if self.len >= PART || self.eager {
-            self.end(entries, log);
+        if self.len >= PART || eager {
+            self.end(stderr, entries, log);
         }
         entries.flush(log);
     }
 
     /// The stream is over: the line it ended in.
-    pub fn end(&mut self, entries: &mut Entries, log: &mut impl Log) {
+    pub fn end(&mut self, stderr: bool, entries: &mut Entries, log: &mut impl Log) {
         if self.len > 0 {
-            entries.put(log, self.stderr, false, &self.pending[..self.len], b"");
+            entries.put(log, stderr, false, &self.pending[..self.len], b"");
             self.len = 0;
             entries.flush(log);
         }

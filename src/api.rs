@@ -1101,8 +1101,7 @@ impl Filter {
         if self.labels.is_empty() {
             return true;
         }
-        let ls = o.labels();
-        obj::req_matches(&self.labels, |k| ls.iter().find(|(a, _)| &**a == k).map(|(_, v)| &**v))
+        obj::req_matches(&self.labels, |k| o.label(k))
     }
 }
 
@@ -2618,7 +2617,7 @@ fn view(st: &Store, r: &Req, res: &Res, ns: &str, name: Option<&str>, sub: &str,
                     return Ok((200, obj::view_text(to, &new.to_string())));
                 }
                 let stored = st.write(|g| match g.get(&k) {
-                    Some(now) if Arc::ptr_eq(now, &cur_o) => Some(save(g, core, &k, new).raw.to_string()),
+                    Some(now) if crate::store::same(now, &cur_o) => Some(save(g, core, &k, new).raw.to_string()),
                     _ => None,
                 }).map_err(|e| fail(500, "InternalError", &e))?;
                 if let Some(out) = stored {
@@ -2755,7 +2754,7 @@ fn act_core(st: &Store, r: &Req, res: &Res, ns: &str, name: Option<&str>, sub: &
                     }
                     let ready = crate::store::ready(&k, cur);
                     let stored = st.write(|g| match g.get(&k) {
-                        Some(now) if Arc::ptr_eq(now, &cur_o) => Some(g.put_ready(&k, ready).0),
+                        Some(now) if crate::store::same(now, &cur_o) => Some(g.put_ready(&k, ready).0),
                         _ => None,
                     }).map_err(|e| fail(500, "InternalError", &e))?;
                     if let Some(o) = stored {
@@ -2782,7 +2781,7 @@ fn act_core(st: &Store, r: &Req, res: &Res, ns: &str, name: Option<&str>, sub: &
                         .map_err(|(code, msg)| fail(code, crate::admission::reason_of(code), &msg))?;
                     let ready = crate::store::ready(&k, new);
                     let stored = st.write(|g| match g.get(&k) {
-                        Some(now) if Arc::ptr_eq(now, &cur_o) => Some(g.put_ready(&k, ready).0),
+                        Some(now) if crate::store::same(now, &cur_o) => Some(g.put_ready(&k, ready).0),
                         _ => None,
                     }).map_err(|e| fail(500, "InternalError", &e))?;
                     if let Some(o) = stored {
@@ -3606,20 +3605,25 @@ fn table(res: &Res, items: &[Value], rv: u64) -> Value {
 }
 
 /// What a watcher with filter `f` sees of one event: ADDED and DELETED when an object enters or leaves its selection.
-fn seen(e: &Event, f: &Filter) -> Option<&'static str> {
+fn seen_objs(kind: Kind, key: &str, obj: &Obj, prev: Option<&Obj>, f: &Filter) -> Option<&'static str> {
     if f.all() {
-        return Some(e.kind.name());
+        return Some(kind.name());
     }
-    let now = f.matches(&e.key, &e.obj);
-    let before = e.prev.as_ref().map_or(false, |p| f.matches(&e.key, p));
-    match (e.kind, before, now) {
+    let now = f.matches(key, obj);
+    let before = prev.map_or(false, |p| f.matches(key, p));
+    match (kind, before, now) {
         (Kind::Deleted, _, true) => Some("DELETED"),
         (Kind::Deleted, _, false) => None,
-        (_, true, true) => Some(e.kind.name()),
+        (_, true, true) => Some(kind.name()),
         (_, false, true) => Some("ADDED"),
         (_, true, false) => Some("DELETED"),
         (_, false, false) => None,
     }
+}
+
+#[cfg(test)]
+fn seen(e: &Event, f: &Filter) -> Option<&'static str> {
+    seen_objs(e.kind, &e.key, &e.obj(), e.prev().as_deref(), f)
 }
 
 fn chunk(s: &mut dyn Write, data: &[u8]) -> std::io::Result<()> {
@@ -3640,8 +3644,10 @@ fn chunk(s: &mut dyn Write, data: &[u8]) -> std::io::Result<()> {
     s.write_all(&b)
 }
 
-/// How often a watch looks at its client and at the time, and how far apart its bookmarks are at least.
+/// How often a watch looks at its client and at the time, how long after sending it returns
+/// its thread's free heap pages, and how far apart its bookmarks are at least.
 const LOOK: Duration = Duration::from_millis(if cfg!(test) { 200 } else { 5000 });
+const WATCH_REST: Duration = Duration::from_millis(if cfg!(test) { 100 } else { 500 });
 const BOOKMARK: Duration = Duration::from_millis(if cfg!(test) { 300 } else { 30_000 });
 
 /// Whether a watch's client left. Nothing is due from it during a watch: anything to read says so,
@@ -3828,13 +3834,12 @@ fn watch(s: &mut dyn Write, raw: &TcpStream, st: &Store, r: &Req, res: &Res, pre
             if left(raw)? {
                 return Ok(false);
             }
-            // Nothing sent for a while: its buffer, as large as the largest changes were, and what
-            // else the thread has free.
-            if !rested && last_send.map_or(true, |t| t.elapsed() >= LOOK) {
-                rested = true;
-                out = Vec::new();
-                crate::client::rest();
-            }
+        }
+        // Nothing sent for a while: drop any burst buffer and return this thread's free heap pages.
+        if !rested && last_send.map_or(true, |t| t.elapsed() >= WATCH_REST) {
+            rested = true;
+            out = Vec::new();
+            crate::client::rest();
         }
         if let Some(t) = last_send {
             let since = t.elapsed();
@@ -3844,7 +3849,11 @@ fn watch(s: &mut dyn Write, raw: &TcpStream, st: &Store, r: &Req, res: &Res, pre
         }
         let mut g = st.lock();
         while g.durable <= cur {
-            let rest = LOOK.saturating_sub(looked.elapsed());
+            let mut rest = LOOK.saturating_sub(looked.elapsed());
+            if !rested {
+                let until = last_send.map_or(Duration::ZERO, |t| WATCH_REST.saturating_sub(t.elapsed()));
+                rest = rest.min(until);
+            }
             if rest.is_zero() {
                 break;
             }
@@ -3874,7 +3883,7 @@ fn watch(s: &mut dyn Write, raw: &TcpStream, st: &Store, r: &Req, res: &Res, pre
         // are matched after it is let go: a dozen watches filtering every event under it
         // would hold it a good part of the time. A watch that selects nothing takes only what
         // it sends: every reference taken here is a count the other watches' threads take too.
-        let mut todo: Vec<(&'static str, O, u64, Option<Arc<std::sync::OnceLock<Option<Box<[u8]>>>>>)> = Vec::new();
+        let mut todo: Vec<(&'static str, crate::store::Stored, u64, Option<Arc<std::sync::OnceLock<Option<Box<[u8]>>>>>)> = Vec::new();
         let mut mine: Vec<Event> = Vec::new();
         let all = f.all();
         for e in events {
@@ -3883,29 +3892,51 @@ fn watch(s: &mut dyn Write, raw: &TcpStream, st: &Store, r: &Req, res: &Res, pre
                 continue;
             }
             if all {
-                todo.push((e.kind.name(), e.obj.clone(), e.rv, proto.then(|| e.proto.clone())));
+                todo.push((e.kind.name(), e.obj.clone(), e.rv, proto.then(|| e.proto())));
             } else {
-                mine.push(Event { rv: e.rv, kind: e.kind, key: e.key.clone(), obj: e.obj.clone(), prev: e.prev.clone(), proto: e.proto.clone() });
+                let pc = std::sync::OnceLock::new();
+                if proto {
+                    let _ = pc.set(e.proto());
+                }
+                mine.push(Event { rv: e.rv, kind: e.kind, key: e.key.clone(), obj: e.obj.clone(), prev: e.prev.clone(), proto: pc });
             }
         }
         cur = cur.max(g.durable);
         drop(g);
-        todo.extend(mine.into_iter().filter_map(|e| seen(&e, f).map(|kind| (kind, e.obj, e.rv, proto.then_some(e.proto)))));
-        for (kind, o, rv, cache) in &todo {
+        let mut sent = false;
+        let mut send = |kind: &str, o: &Obj, rv: u64, cache: Option<&std::sync::OnceLock<Option<Box<[u8]>>>>| -> std::io::Result<()> {
             trace!("watch {prefix}: {kind} at {rv}");
-            event(&mut out, kind, o, *rv, cache.as_deref());
-            if out.len() > 1 << 20 {
+            event(&mut out, kind, o, rv, cache);
+            sent = true;
+            if out.len() >= 64 << 10 {
                 chunk(s, &out)?;
                 out.clear();
             }
+            Ok(())
+        };
+        for (kind, o, rv, cache) in todo {
+            let o = o.to_obj();
+            send(kind, &o, rv, cache.as_deref())?;
         }
-        if !out.is_empty() {
+        for e in mine {
+            let o = e.obj();
+            let prev = e.prev();
+            if let Some(kind) = seen_objs(e.kind, &e.key, &o, prev.as_deref(), f) {
+                let cache = proto.then(|| e.proto());
+                send(kind, &o, e.rv, cache.as_deref())?;
+            }
+        }
+        if sent {
             last_send = Some(Instant::now());
             rested = false;
         }
         chunk(s, &out)?;
         s.flush()?;
-        out.clear();
+        if out.capacity() > 16 << 10 {
+            out = Vec::new();
+        } else {
+            out.clear();
+        }
         if deadline.map_or(false, |d| Instant::now() >= d) {
             s.write_all(b"0\r\n\r\n")?;
             s.flush()?;
@@ -4647,6 +4678,25 @@ mod tests {
         expect(&mut some, "the selection's changes", chunked(json_events(&[("ADDED", &*entered.raw), ("DELETED", &*left.raw)])));
         expect(&mut one, "the named one's end", chunked(json_events(&changes[2..])));
         expect(&mut pb, "the changes, in protobuf", chunked(frames(&changes)));
+        // A live burst larger than the 64 KiB flush threshold streams intact across chunks.
+        let burst: Vec<O> = st.write(|g| (30..55).map(|i| create(g, obj::res("pods"), "", pod(i)).unwrap()).collect()).unwrap();
+        let want: Vec<(&str, &str)> = burst.iter().map(|o| ("ADDED", &*o.raw)).collect();
+        let want_bytes = json_events(&want);
+        assert!(want_bytes.len() > 64 << 10);
+        let mut rd = std::io::BufReader::new(&mut from);
+        let mut got = Vec::new();
+        while got.len() < want_bytes.len() {
+            let mut sz = String::new();
+            std::io::BufRead::read_line(&mut rd, &mut sz).unwrap();
+            let n = usize::from_str_radix(sz.trim(), 16).unwrap();
+            let at = got.len();
+            got.resize(at + n, 0);
+            std::io::Read::read_exact(&mut rd, &mut got[at..]).unwrap();
+            let mut crlf = [0u8; 2];
+            std::io::Read::read_exact(&mut rd, &mut crlf).unwrap();
+            assert_eq!(&crlf, b"\r\n");
+        }
+        assert_eq!(got, want_bytes);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -4998,8 +5048,8 @@ mod tests {
     #[test]
     fn watch_filters_turn_into_added_and_deleted() {
         let f = Filter { labels: vec![], fields: obj::parse_fields("spec.nodeName=n1") };
-        let o = |node: Option<&str>| Arc::new(Obj::new("{}".into(), node.map(Into::into)));
-        let ev = |kind, prev, obj| Event { rv: 1, kind, key: Arc::from("pods/default/p"), obj, prev, proto: Arc::default() };
+        let o = |node: Option<&str>| crate::store::Stored::Live(Arc::new(Obj::new("{}".into(), node.map(Into::into))));
+        let ev = |kind, prev, obj| Event { rv: 1, kind, key: Arc::from("pods/default/p"), obj, prev, proto: std::sync::OnceLock::new() };
         assert_eq!(seen(&ev(Kind::Modified, Some(o(None)), o(Some("n1"))), &f), Some("ADDED"));
         assert_eq!(seen(&ev(Kind::Modified, Some(o(Some("n1"))), o(Some("n1"))), &f), Some("MODIFIED"));
         assert_eq!(seen(&ev(Kind::Modified, Some(o(Some("n1"))), o(Some("n2"))), &f), Some("DELETED"));

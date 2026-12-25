@@ -111,6 +111,7 @@ impl Updates {
     }
 
     fn work(&self, api: &Api) {
+        let mut rested = true;
         loop {
             let (key, op) = {
                 let mut g = self.q.lock().unwrap_or_else(|e| e.into_inner());
@@ -118,11 +119,23 @@ impl Updates {
                     if let Some(k) = g.order.pop_front() {
                         if let Some(op) = g.ops.remove(&k) {
                             g.flying.insert(k.clone());
+                            rested = false;
                             break (k, op);
                         }
                         continue;
                     }
-                    g = self.cond.wait(g).unwrap_or_else(|e| e.into_inner());
+                    if !rested {
+                        let (ng, waited) = self.cond.wait_timeout(g, Duration::from_secs(2)).unwrap_or_else(|e| e.into_inner());
+                        g = ng;
+                        if waited.timed_out() && g.order.is_empty() {
+                            drop(g);
+                            client::rest();
+                            rested = true;
+                            g = self.q.lock().unwrap_or_else(|e| e.into_inner());
+                        }
+                    } else {
+                        g = self.cond.wait(g).unwrap_or_else(|e| e.into_inner());
+                    }
                 }
             };
             let (ns, name) = obj::split_key(&key);
@@ -1887,6 +1900,56 @@ mod tests {
         assert_eq!(next(), ("ADDED".into(), "pods/ns/c".into(), pod("c", "8")));
         assert_eq!(next(), ("MODIFIED".into(), "pods/ns/a".into(), pod("a", "10")));
         assert_eq!(next(), ("DELETED".into(), "pods/ns/b".into(), pod("b", "11")));
+    }
+
+    #[test]
+    fn updates_worker_serves_again_after_resting() {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let (tx, rx) = std::sync::mpsc::channel::<String>();
+        std::thread::spawn(move || {
+            for mut c in l.incoming().flatten() {
+                let tx = tx.clone();
+                std::thread::spawn(move || {
+                    loop {
+                        let mut rd = BufReader::new(c.try_clone().unwrap());
+                        let mut head = String::new();
+                        let mut len = 0usize;
+                        loop {
+                            let mut line = String::new();
+                            if rd.read_line(&mut line).unwrap_or(0) == 0 {
+                                return;
+                            }
+                            if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                                len = v.trim().parse().unwrap_or(0);
+                            }
+                            head.push_str(&line);
+                            if line == "\r\n" {
+                                break;
+                            }
+                        }
+                        let mut body = vec![0u8; len];
+                        if rd.read_exact(&mut body).is_err() {
+                            return;
+                        }
+                        let _ = tx.send(head.lines().next().unwrap_or("").to_string());
+                        if write!(c, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{{}}").is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        let api = Api { base: client::Url::parse(&format!("http://127.0.0.1:{port}")).unwrap(), token: None, tls: None };
+        let up = Arc::new(Updates::new());
+        let (up2, api2) = (up.clone(), api.clone());
+        std::thread::spawn(move || up2.work(&api2));
+        up.status("pods/ns/first", json!({"phase": "Running"}));
+        assert!(rx.recv_timeout(Duration::from_secs(5)).unwrap().starts_with("PATCH /api/v1/namespaces/ns/pods/first/status "));
+        // Wait past the 2 s idle rest timeout, then send a second update.
+        std::thread::sleep(Duration::from_millis(2200));
+        up.status("pods/ns/second", json!({"phase": "Running"}));
+        assert!(rx.recv_timeout(Duration::from_secs(5)).unwrap().starts_with("PATCH /api/v1/namespaces/ns/pods/second/status "));
     }
 }
 

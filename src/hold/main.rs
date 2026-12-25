@@ -87,6 +87,16 @@ mod c {
     pub const MSG_CMSG_CLOEXEC: i32 = 0x4000_0000;
     pub const REALTIME: i32 = 0;
     pub const MONOTONIC: i32 = 1;
+    pub const PR_CAP_AMBIENT: i32 = 47;
+    pub const PR_CAP_AMBIENT_CLEAR_ALL: usize = 4;
+    #[cfg(target_arch = "x86_64")]
+    pub const SYS_CAPGET: isize = 125;
+    #[cfg(target_arch = "x86_64")]
+    pub const SYS_CAPSET: isize = 126;
+    #[cfg(target_arch = "aarch64")]
+    pub const SYS_CAPGET: isize = 90;
+    #[cfg(target_arch = "aarch64")]
+    pub const SYS_CAPSET: isize = 91;
 
     #[link(name = "c")]
     extern "C" {
@@ -97,6 +107,11 @@ mod c {
         pub fn open(path: *const u8, flags: i32, ...) -> i32;
         pub fn close(fd: i32) -> i32;
         pub fn dup2(from: i32, to: i32) -> i32;
+        pub fn pipe2(fds: *mut i32, flags: i32) -> i32;
+        pub fn fork() -> i32;
+        pub fn execvp(file: *const u8, argv: *const *const u8) -> i32;
+        pub fn prctl(option: i32, arg2: usize, arg3: usize, arg4: usize, arg5: usize) -> i32;
+        pub fn syscall(number: isize, ...) -> isize;
         pub fn unlink(path: *const u8) -> i32;
         pub fn fcntl(fd: i32, cmd: i32, ...) -> i32;
         pub fn ioctl(fd: i32, request: u64, ...) -> i32;
@@ -128,6 +143,52 @@ fn errno() -> i32 {
 
 fn say(text: &[u8]) {
     unsafe { c::write(2, text.as_ptr(), text.len()) };
+}
+
+/// Why the command did not start, as the C library words it for what an image or a pod gets wrong.
+fn cannot_run(command: *const u8, why: i32) {
+    say(b"kib-init: cannot run ");
+    say_cstr(command);
+    let mut other = *b": error 000";
+    for (at, by) in [(8, 100), (9, 10), (10, 1)] {
+        other[at] += (why / by % 10) as u8;
+    }
+    say(match why {
+        2 => b": No such file or directory",
+        7 => b": Argument list too long",
+        8 => b": Exec format error (another architecture's program, or a script without #!)",
+        12 => b": Cannot allocate memory",
+        13 => b": Permission denied",
+        20 => b": Not a directory",
+        _ => &other,
+    });
+    say(b"\n");
+}
+
+fn say_cstr(mut s: *const u8) {
+    let start = s;
+    while unsafe { *s } != 0 {
+        s = unsafe { s.add(1) };
+    }
+    let len = s as usize - start as usize;
+    unsafe { c::write(2, start, len) };
+}
+
+/// Empties inheritable (and with them ambient) capabilities so the container's command does not
+/// inherit what the init held to survive its own start as a non-root user.
+fn capabilities_not_inherited() {
+    let mut head = [0x2008_0522u32, 0];
+    let mut sets = [[0u32; 3]; 2];
+    unsafe {
+        if c::syscall(c::SYS_CAPGET, head.as_mut_ptr(), sets.as_mut_ptr()) != 0 || (sets[0][2] == 0 && sets[1][2] == 0) {
+            return;
+        }
+        sets[0][2] = 0;
+        sets[1][2] = 0;
+        if c::syscall(c::SYS_CAPSET, head.as_mut_ptr(), sets.as_ptr()) != 0 {
+            c::prctl(c::PR_CAP_AMBIENT, c::PR_CAP_AMBIENT_CLEAR_ALL, 0, 0, 0);
+        }
+    }
 }
 
 /// Milliseconds of the clock that only goes forward.
@@ -192,42 +253,144 @@ struct Buffers {
 
 static mut BUFFERS: Buffers = Buffers { read: [0; PART], entries: Entries::new(), streams: [Relay::new(), Relay::new()], input: [0; 4096] };
 
-/// Where the exit code goes.
+/// Where the exit code goes when its path is longer than a stack buffer.
 static mut EXIT: [u8; 4096] = [0; 4096];
 
-/// How it is run, all in decimal: `NAME NAME COMMAND STOP_SIGNAL PASSED_ON PARK_SIGNAL STDOUT STDERR
-/// TERMINAL SIZES EXIT`. The command's PID; the signal it is stopped with (0: none is passed on, nor
-/// is this program's end the command's); the set of those passed on, a bit each; the one kib parks
-/// it with (0: none); the command's output, its terminal's other side, the FIFO of the terminal's
-/// sizes, each a file descriptor or -1; the file the exit code goes to. Of all this only the names
-/// stay in its command line, which users see (ps, /proc/1/cmdline).
+/// Copies a NUL-terminated path into `stack` (avoiding a fault of `EXIT` for short paths), else `EXIT`.
+fn copy_exit(src: *const u8, stack: &mut [u8; 512]) -> *const u8 {
+    let mut len = 0;
+    while unsafe { *src.add(len) } != 0 {
+        len += 1;
+    }
+    let dst: &mut [u8] = if len < stack.len() { stack } else { unsafe { &mut *(&raw mut EXIT) } };
+    let n = len.min(dst.len() - 1);
+    for i in 0..n {
+        dst[i] = unsafe { *src.add(i) };
+    }
+    dst[n] = 0;
+    dst.as_ptr()
+}
+
+/// Zeroes arguments in place so only the program's name stays in `/proc/self/cmdline`.
+fn hide(args: &[*const u8]) {
+    for &a in args {
+        let mut p = a as *mut u8;
+        while unsafe { *p } != 0 {
+            unsafe { *p = 0 };
+            p = unsafe { p.add(1) };
+        }
+    }
+}
+
+/// How it is run:
+/// - Direct start (as `/.kib/init`, without starting kib itself):
+///   `NAME -r STOP_SIGNAL PASSED_ON PARK_SIGNAL EXIT CMD [ARG...]`
+///   Starts `CMD [ARG...]` with its output piped and stays to relay it, pass signals on, reap
+///   orphans and write `EXIT`. With `STOP_SIGNAL == 0` (`pid1`), execs `CMD` in place.
+/// - Hold an already started command (`kib pid1-hold`, or `kib` init for a TTY):
+///   `NAME NAME COMMAND STOP_SIGNAL PASSED_ON PARK_SIGNAL STDOUT STDERR TERMINAL SIZES EXIT`
 #[no_mangle]
 extern "C" fn main(argc: i32, argv: *const *const u8) -> i32 {
     let args = unsafe { core::slice::from_raw_parts(argv, argc.max(0) as usize) };
+    let mut exit_buf = [0u8; 512];
+    if args.len() >= 7 && unsafe { *args[1] == b'-' && *args[1].add(1) == b'r' && *args[1].add(2) == 0 } {
+        return start_and_hold(args, &mut exit_buf);
+    }
     let mut n = [0i64; 8];
-    if args.len() != 11 || !n.iter_mut().zip(&args[2..10]).all(|(n, a)| number(*a).map(|v| *n = v).is_some()) {
+    if args.len() != 11
+        || !n[..2].iter_mut().zip(&args[2..4]).all(|(n, a)| number(*a).map(|v| *n = v).is_some())
+        || !n[3..].iter_mut().zip(&args[5..10]).all(|(n, a)| number(*a).map(|v| *n = v).is_some())
+    {
         say(b"kib-init: hold: run by kib alone\n");
         return 2;
     }
-    let [command, stop, passed, park, stdout, stderr, terminal, sizes] = n;
-    let exit = unsafe { &mut *(&raw mut EXIT) };
-    for (at, a) in args.iter().enumerate().skip(2) {
-        let mut a = *a as *mut u8;
-        let mut i = 0;
-        while unsafe { *a } != 0 {
-            if at == 10 && i + 1 < exit.len() {
-                exit[i] = unsafe { *a };
-            }
-            unsafe { *a = 0 };
-            (a, i) = (unsafe { a.add(1) }, i + 1);
-        }
-    }
+    let Some(passed) = mask(args[4]) else {
+        say(b"kib-init: hold: run by kib alone\n");
+        return 2;
+    };
+    let [command, stop, _, park, stdout, stderr, terminal, sizes] = n;
+    let exit = copy_exit(args[10], &mut exit_buf);
+    hide(&args[2..]);
     COMMAND.store(command as i32, Relaxed);
     STOP_SIGNAL.store(stop as i32, Relaxed);
-    let mut hold = Hold { command: command as i32, waiting: signals(passed as u64, park as i32), out: [stdout as i32, stderr as i32], terminal: Terminal::new(terminal as i32, sizes as i32) };
+    let (waiting, _) = signals(passed, park as i32);
+    let mut hold = Hold { command: command as i32, waiting, out: [stdout as i32, stderr as i32], terminal: Terminal::new(terminal as i32, sizes as i32) };
     let code = hold.until_the_end();
-    leave(exit.as_ptr(), code);
+    leave(exit, code);
     if stop == 0 { 0 } else { code }
+}
+
+/// Direct start mode: spawns the container's command (or execs it in place when `stop == 0`), then
+/// holds it until its end without execing a second binary.
+fn start_and_hold(args: &[*const u8], exit_buf: &mut [u8; 512]) -> i32 {
+    let (Some(stop), Some(passed), Some(park)) = (number(args[2]), mask(args[3]), number(args[4])) else {
+        say(b"kib-init: hold: run by kib alone\n");
+        return 2;
+    };
+    let cmd = &args[6..];
+    if stop == 0 {
+        capabilities_not_inherited();
+        unsafe { c::execvp(cmd[0], cmd.as_ptr()) };
+        cannot_run(cmd[0], errno());
+        return 127;
+    }
+    let exit = copy_exit(args[5], exit_buf);
+    let (waiting, before) = signals(passed, park as i32);
+    let (mut out_p, mut err_p) = ([-1i32; 2], [-1i32; 2]);
+    unsafe {
+        if c::pipe2(out_p.as_mut_ptr(), c::O_CLOEXEC) != 0 || c::pipe2(err_p.as_mut_ptr(), c::O_CLOEXEC) != 0 {
+            say(b"kib-init: pipe failed\n");
+            leave(exit, 127);
+            return 127;
+        }
+        let pid = c::fork();
+        if pid < 0 {
+            say(b"kib-init: fork failed\n");
+            leave(exit, 127);
+            return 127;
+        }
+        if pid == 0 {
+            c::dup2(out_p[1], 1);
+            c::dup2(err_p[1], 2);
+            for fd in [out_p[0], out_p[1], err_p[0], err_p[1]] {
+                if fd > 2 {
+                    c::close(fd);
+                }
+            }
+            c::sigprocmask(c::SIG_SETMASK, &before, null_mut());
+            capabilities_not_inherited();
+            c::execvp(cmd[0], cmd.as_ptr());
+            cannot_run(cmd[0], errno());
+            c::_exit(127);
+        }
+        c::close(out_p[1]);
+        c::close(err_p[1]);
+        hide(&args[1..]);
+        COMMAND.store(pid, Relaxed);
+        STOP_SIGNAL.store(stop as i32, Relaxed);
+        let mut hold = Hold { command: pid, waiting, out: [out_p[0], err_p[0]], terminal: Terminal::new(-1, -1) };
+        let code = hold.until_the_end();
+        leave(exit, code);
+        code
+    }
+}
+
+fn mask(at: *const u8) -> Option<u64> {
+    if unsafe { *at == b'-' } {
+        return number(at).map(|n| n as u64);
+    }
+    let digit = |b: u8| b.is_ascii_digit().then(|| (b - b'0') as u64);
+    unsafe {
+        let mut p = at;
+        let mut n = digit(*p)?;
+        loop {
+            p = p.add(1);
+            match *p {
+                0 => return Some(n),
+                b => n = n.checked_mul(10)?.checked_add(digit(b)?)?,
+            }
+        }
+    }
 }
 
 fn number(mut at: *const u8) -> Option<i64> {
@@ -246,11 +409,11 @@ fn number(mut at: *const u8) -> Option<i64> {
     }
 }
 
-/// Takes the signals, blocked but while it waits for something (kib blocked them before it
-/// started the command): none is missed between a look at what came and the sleep after it. What
-/// is blocked while waiting is returned.
-fn signals(passed: u64, park: i32) -> c::SigSet {
-    let (mut ours, mut waiting) = (c::SigSet([0; 128]), c::SigSet([0; 128]));
+/// Takes the signals, blocked but while it waits for something: none is missed between a look at
+/// what came and the sleep after it. Returns `(waiting, before)`: what is blocked while waiting,
+/// and the mask that was in force before (restored in a child spawned directly).
+fn signals(passed: u64, park: i32) -> (c::SigSet, c::SigSet) {
+    let (mut ours, mut before) = (c::SigSet([0; 128]), c::SigSet([0; 128]));
     unsafe {
         c::sigemptyset(&mut ours);
         for sig in 1..=64 {
@@ -262,12 +425,13 @@ fn signals(passed: u64, park: i32) -> c::SigSet {
             c::sigaddset(&mut ours, sig);
             c::signal(sig, handler);
         }
-        c::sigprocmask(c::SIG_BLOCK, &ours, &mut waiting);
+        c::sigprocmask(c::SIG_BLOCK, &ours, &mut before);
+        let mut waiting = c::SigSet(before.0);
         for sig in (1..=64).filter(|s| *s == c::SIGCHLD || *s == park || passed >> (s - 1) & 1 == 1) {
             c::sigdelset(&mut waiting, sig);
         }
+        (waiting, before)
     }
-    waiting
 }
 
 /// The exit code for kib outside, in a file made anew: never through a link the container left.
@@ -326,8 +490,9 @@ impl Hold {
     /// Follows the command until its end: its exit code, or 128 and the signal that ended it.
     fn until_the_end(&mut self) -> i32 {
         // The only reference there is: nothing else runs, and the signals' handlers do not use it.
+        // Untouched until the command actually writes, so an idle container faults none of BUFFERS.
         let Buffers { read, entries, streams, input } = unsafe { &mut *(&raw mut BUFFERS) };
-        (streams[0].eager, streams[1].stderr) = (self.terminal.fd >= 0, true);
+        let tty = self.terminal.fd >= 0;
         let mut code = None;
         // What the command wrote last is in the log before the exit is known (a moment at most:
         // what it left running may hold its output open).
@@ -344,7 +509,9 @@ impl Hold {
             }
             if let Some(code) = code {
                 if self.out == [-1; 2] || until.is_some_and(|t| t <= now()) {
-                    streams.iter_mut().for_each(|s| s.end(entries, &mut Output));
+                    for i in 0..2 {
+                        streams[i].end(i == 1, entries, &mut Output);
+                    }
                     return code;
                 }
             }
@@ -360,10 +527,10 @@ impl Hold {
                     continue;
                 }
                 match unsafe { c::read(self.out[i], read.as_mut_ptr(), PART) } {
-                    n if n > 0 => streams[i].take(&read[..n as usize], entries, &mut Output),
+                    n if n > 0 => streams[i].take(&read[..n as usize], i == 1, i == 0 && tty, entries, &mut Output),
                     n if n < 0 && matches!(errno(), c::EINTR | c::EAGAIN) => {}
                     _ => {
-                        streams[i].end(entries, &mut Output);
+                        streams[i].end(i == 1, entries, &mut Output);
                         self.out[i] = -1;
                     }
                 }

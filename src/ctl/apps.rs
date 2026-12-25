@@ -209,7 +209,7 @@ impl Ctl {
 
     /// The revision label of a pod.
     pub(super) fn pod_hash(&self, pk: &str) -> Option<String> {
-        self.pods.get(pk).and_then(|p| p.labels.iter().find(|(k, _)| &**k == "controller-revision-hash").map(|(_, v)| v.to_string()))
+        self.pods.get(pk).and_then(|p| p.label("controller-revision-hash").map(String::from))
     }
 
     /// Sets a workload's status when it changed.

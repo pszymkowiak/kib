@@ -32,6 +32,6 @@ Limits: only containers started by kib 0.5.26 or later (their init lets go of
 the node's log file while CRIU dumps, and takes the new one after a restore;
 older ones get a 500 until they restart), and since kib was last updated on the node (the
 same 500: their init is no longer there to restore them with); a restore checked with the same kib
-binary only (the init's executable is part of the dump: `/.kib/hold`, which a kib
-without it cannot give a restored container); `stdin: true`
+binary only (the init's executable is part of the dump: `src/hold`, bound at `/.kib/init`, or at
+`/.kib/hold` up to 0.5.68 and with a terminal; an older kib cannot give a restored container the first); `stdin: true`
 containers cannot be dumped (their stdin is a FIFO of the node's); kubelet's `timeout` parameter is not applied.

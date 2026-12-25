@@ -10,8 +10,8 @@
   own writes only once it has applied what the leader committed (Raft's
   ReadIndex, as etcd's quorum reads); watches and reads at a resourceVersion
   are served from its copy as they are.
-- **CNI and CSI.** A node uses kib's own pod network (a bridge and
-  routes), or with `--cni-conf-dir` the cluster's CNI plugins (Calico checked:
+- **CNI and CSI.** A node uses kib's own pod network (macvlan
+  interfaces and routes), or with `--cni-conf-dir` the cluster's CNI plugins (Calico checked:
   `hack/join-kind.sh` joins a kib node to a kind cluster running Calico and
   kube-proxy, with `--kubeconfig` and a node certificate). A joined node mounts
   a claim's bound PV as kubelet does: hostPath, local, NFS, and CSI drivers

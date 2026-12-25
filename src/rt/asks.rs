@@ -60,8 +60,7 @@ fn reset_restarts(rt: &Runtime, sb: &Sandbox, pod: &Value) {
     let said = if were.is_empty() { "none had restarted".to_string() } else { were.join(", ") };
     info!("pod {}: restart counts set back to 0 ({said})", sb.key);
     event(pod, None, false, "RestartCountReset", &format!("Restart counts set back to 0 ({said}), as kib.io/reset-restarts asked"));
-    let now = lock(&sb.pod).clone();
-    report(rt, sb, &now);
+    report(rt, sb);
 }
 
 /// Seconds between two liveness restarts of containers of pods with the same controller on

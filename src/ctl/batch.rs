@@ -47,14 +47,14 @@ impl Ctl {
             let mut last_success: std::collections::HashMap<Option<u32>, i64> = std::collections::HashMap::new();
             for (pk, p) in &succeeded {
                 let at = g.value(pk).map_or(0, |v| finished_at(&v));
-                let e = last_success.entry(p.index.filter(|_| per_index.is_some())).or_default();
+                let e = last_success.entry(p.index().filter(|_| per_index.is_some())).or_default();
                 *e = (*e).max(at);
             }
             for (pk, p) in &failed_pods {
                 let pod = g.value(pk).unwrap_or(Value::Null);
                 let action = failure_action(&spec["podFailurePolicy"], &pod);
                 if !matches!(action, Action::Ignore) {
-                    let (at, by) = (finished_at(&pod), p.index.filter(|_| per_index.is_some()));
+                    let (at, by) = (finished_at(&pod), p.index().filter(|_| per_index.is_some()));
                     if at > last_success.get(&by).copied().unwrap_or(0) {
                         let e = since_success.entry(by).or_default();
                         *e = (e.0 + 1, e.1.max(at));
@@ -64,17 +64,17 @@ impl Ctl {
                     Action::Ignore => continue,
                     Action::FailJob(msg) => {
                         failed += 1;
-                        fail_job.get_or_insert(format!("{msg} matching FailJob rule at index {}", p.index.map_or(0, |i| i)));
+                        fail_job.get_or_insert(format!("{msg} matching FailJob rule at index {}", p.index().map_or(0, |i| i)));
                     }
                     Action::FailIndex => {
                         failed += 1;
-                        if let (Some(i), Some(_)) = (p.index, per_index) {
+                        if let (Some(i), Some(_)) = (p.index(), per_index) {
                             failed_indexes.insert(i);
                         }
                     }
                     Action::Count => {
                         failed += 1;
-                        if let Some(i) = p.index {
+                        if let Some(i) = p.index() {
                             *failures_at.entry(i).or_default() += 1;
                         }
                     }
@@ -108,7 +108,7 @@ impl Ctl {
                 None => conds.push(json!({"type": t, "status": st, "reason": reason, "message": msg, "lastProbeTime": now, "lastTransitionTime": now})),
             }
         };
-        let done_indexes: std::collections::BTreeSet<u32> = succeeded.iter().filter_map(|(_, p)| p.index).collect();
+        let done_indexes: std::collections::BTreeSet<u32> = succeeded.iter().filter_map(|(_, p)| p.index()).collect();
         failed_indexes.retain(|i| !done_indexes.contains(i));
         let succeeded_n = if indexed { done_indexes.len() as i64 } else { succeeded.len() as i64 };
         let success_rule = if indexed { success_policy(&spec["successPolicy"], &done_indexes) } else { None };
@@ -177,7 +177,7 @@ impl Ctl {
                 let mut wait_until: Option<i64> = None;
                 let mut later = |at: i64| if at > unix { wait_until = Some(wait_until.map_or(at, |w: i64| w.min(at))); false } else { true };
                 if indexed {
-                    let busy: std::collections::BTreeSet<u32> = active.iter().filter_map(|(_, p)| p.index).collect();
+                    let busy: std::collections::BTreeSet<u32> = active.iter().filter_map(|(_, p)| p.index()).collect();
                     let c = completions.unwrap_or(0).max(0) as u32;
                     let all_clear = per_index.is_some() || later(due(None));
                     to_create.extend((0..c).filter(|i| !done_indexes.contains(i) && !busy.contains(i) && !failed_indexes.contains(i))

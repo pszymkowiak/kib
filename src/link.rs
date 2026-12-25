@@ -1,17 +1,22 @@
-//! A pod's network, asked of the kernel itself (rtnetlink): its namespace, a veth pair with one end
-//! on the node's bridge, its MTU, its address and its route. What `ip` does, without starting it
-//! twice for each pod.
+//! A pod's network, asked of the kernel itself (rtnetlink): its namespace, an interface on the
+//! node's network (a macvlan in bridge mode on the node's dummy bus, or a veth pair on a bridge
+//! when one was made before), its MTU, its address and its route. What `ip` does, without starting
+//! it twice for each pod.
 use std::ffi::CString;
 use std::fs::{self, File};
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
+use std::time::Duration;
 
 /// Where the named network namespaces are, `ip netns`'s own place.
 const NETNS: &str = "/run/netns";
 /// In a veth's data: the other end.
 const VETH_INFO_PEER: u16 = 1;
+/// In a macvlan's data: its mode, and bridge mode (peers on the same bus talk directly).
+const IFLA_MACVLAN_MODE: u16 = 1;
+const MACVLAN_MODE_BRIDGE: u32 = 4;
 
 /// One request, its attributes as they are added.
 struct Request(Vec<u8>);
@@ -138,14 +143,18 @@ pub fn wire(w: &Wire) -> Result<(), String> {
     aside(|| wire_here(w))
 }
 
-/// Gives both ends of the pair of a pod that runs another MTU: its own first, then the node's.
+/// Gives a pod that runs another MTU: its own interface first, then the node's end if it is a veth.
 pub fn set_mtu(name: &str, mtu: u32) -> Result<(), String> {
     let to = |interface_there: u32| Request::new(libc::RTM_NEWLINK, 0, &interface(interface_there, false)).with(libc::IFLA_MTU, &mtu.to_ne_bytes());
     aside(|| {
-        let (node, link) = (Kernel::open().map_err(failed("netlink"))?, index_of(name)?);
+        let node = Kernel::open().map_err(failed("netlink"))?;
+        let link = index_of(name).ok();
         enter(name)?;
         Kernel::open().map_err(failed("netlink"))?.ask(vec![("eth0's MTU", to(index_of("eth0")?))])?;
-        node.ask(vec![("its MTU", to(link))])
+        match link {
+            Some(link) => node.ask(vec![("its MTU", to(link))]),
+            None => Ok(()),
+        }
     })
 }
 
@@ -170,33 +179,68 @@ fn enter(name: &str) -> Result<File, String> {
     Ok(ns)
 }
 
+/// The dummy bus behind `bridge`, when the node uses macvlan instead of a Linux bridge: looked up
+/// in this network namespace by name, never through /sys (which may be another namespace's).
+fn bus_of(bridge: &str) -> Option<u32> {
+    index_of(&format!("{bridge}-net")).ok()
+}
+
 fn wire_here(w: &Wire) -> Result<(), String> {
     let node = Kernel::open().map_err(failed("netlink"))?;
-    let bridge = index_of(w.bridge)?;
+    let bus = bus_of(w.bridge);
+    let parent = match bus {
+        Some(i) => i,
+        None => index_of(w.bridge)?,
+    };
     let path = Path::new(NETNS).join(w.name);
     let ns = if path.exists() { enter(w.name)? } else { new_namespace(&path).map_err(failed("a new namespace"))? };
-    // One queue each way, all that a veth uses unless told otherwise: not said, the kernel sets
-    // aside room for one per CPU the machine may have, at both ends.
-    let queues = |b: &mut Vec<u8>| {
-        put(b, libc::IFLA_NUM_TX_QUEUES, |b| b.extend_from_slice(&1u32.to_ne_bytes()));
-        put(b, libc::IFLA_NUM_RX_QUEUES, |b| b.extend_from_slice(&1u32.to_ne_bytes()));
-    };
-    let mut pair = Request::new(libc::RTM_NEWLINK, libc::NLM_F_CREATE | libc::NLM_F_EXCL, &interface(0, true))
-        .with(libc::IFLA_IFNAME, &name(w.name)).with(libc::IFLA_MASTER, &bridge.to_ne_bytes()).with(libc::IFLA_MTU, &w.mtu.to_ne_bytes());
-    queues(&mut pair.0);
-    pair.add(libc::IFLA_LINKINFO, |b| {
-        put(b, libc::IFLA_INFO_KIND, |b| b.extend_from_slice(b"veth"));
-        put(b, libc::IFLA_INFO_DATA, |b| put(b, VETH_INFO_PEER, |b| {
-            b.extend_from_slice(&interface(0, false));
-            put(b, libc::IFLA_IFNAME, |b| b.extend_from_slice(&name("eth0")));
+    if bus.is_some() {
+        // One macvlan in bridge mode on the node's bus, made straight in the pod's namespace: no
+        // second interface on the node, no bridge port.
+        let mut link = Request::new(libc::RTM_NEWLINK, libc::NLM_F_CREATE | libc::NLM_F_EXCL, &interface(0, false))
+            .with(libc::IFLA_LINK, &parent.to_ne_bytes())
+            .with(libc::IFLA_IFNAME, &name("eth0"))
             // Fixed per address: a later pod on the same IP needs no fresh ARP from the node.
-            put(b, libc::IFLA_ADDRESS, |b| b.extend_from_slice(&w.mac));
-            put(b, libc::IFLA_MTU, |b| b.extend_from_slice(&w.mtu.to_ne_bytes()));
-            put(b, libc::IFLA_NET_NS_FD, |b| b.extend_from_slice(&ns.as_raw_fd().to_ne_bytes()));
-            queues(b);
-        }));
-    });
-    node.ask(vec![("the pair of interfaces", pair)])?;
+            .with(libc::IFLA_ADDRESS, &w.mac)
+            .with(libc::IFLA_MTU, &w.mtu.to_ne_bytes())
+            .with(libc::IFLA_NET_NS_FD, &ns.as_raw_fd().to_ne_bytes());
+        link.add(libc::IFLA_LINKINFO, |b| {
+            put(b, libc::IFLA_INFO_KIND, |b| b.extend_from_slice(b"macvlan"));
+            put(b, libc::IFLA_INFO_DATA, |b| put(b, IFLA_MACVLAN_MODE, |b| b.extend_from_slice(&MACVLAN_MODE_BRIDGE.to_ne_bytes())));
+        });
+        let raw = link.done();
+        // A namespace removed without deleting eth0 first frees its MAC asynchronously (cleanup_net).
+        for i in 0..20 {
+            match node.one(&raw) {
+                Ok(()) => break,
+                Err(e) if e.raw_os_error() == Some(libc::EADDRINUSE) && i < 19 => std::thread::sleep(Duration::from_millis(5)),
+                Err(e) => return Err(format!("network: the interface: {e}")),
+            }
+        }
+    } else {
+        // One queue each way, all that a veth uses unless told otherwise: not said, the kernel sets
+        // aside room for one per CPU the machine may have, at both ends.
+        let queues = |b: &mut Vec<u8>| {
+            put(b, libc::IFLA_NUM_TX_QUEUES, |b| b.extend_from_slice(&1u32.to_ne_bytes()));
+            put(b, libc::IFLA_NUM_RX_QUEUES, |b| b.extend_from_slice(&1u32.to_ne_bytes()));
+        };
+        let mut pair = Request::new(libc::RTM_NEWLINK, libc::NLM_F_CREATE | libc::NLM_F_EXCL, &interface(0, true))
+            .with(libc::IFLA_IFNAME, &name(w.name)).with(libc::IFLA_MASTER, &parent.to_ne_bytes()).with(libc::IFLA_MTU, &w.mtu.to_ne_bytes());
+        queues(&mut pair.0);
+        pair.add(libc::IFLA_LINKINFO, |b| {
+            put(b, libc::IFLA_INFO_KIND, |b| b.extend_from_slice(b"veth"));
+            put(b, libc::IFLA_INFO_DATA, |b| put(b, VETH_INFO_PEER, |b| {
+                b.extend_from_slice(&interface(0, false));
+                put(b, libc::IFLA_IFNAME, |b| b.extend_from_slice(&name("eth0")));
+                // Fixed per address: a later pod on the same IP needs no fresh ARP from the node.
+                put(b, libc::IFLA_ADDRESS, |b| b.extend_from_slice(&w.mac));
+                put(b, libc::IFLA_MTU, |b| b.extend_from_slice(&w.mtu.to_ne_bytes()));
+                put(b, libc::IFLA_NET_NS_FD, |b| b.extend_from_slice(&ns.as_raw_fd().to_ne_bytes()));
+                queues(b);
+            }));
+        });
+        node.ask(vec![("the pair of interfaces", pair)])?;
+    }
     // From here on in the pod's namespace.
     let pod = Kernel::open().map_err(failed("netlink"))?;
     let eth0 = index_of("eth0")?;
@@ -214,7 +258,8 @@ fn wire_here(w: &Wire) -> Result<(), String> {
 }
 
 /// A new network namespace named `path`, the thread in it: as `ip netns add` makes one, its
-/// directory a shared mount, so that every mount namespace sees it come and go.
+/// directory a shared mount of its own peer group, so that every mount namespace sees it come and
+/// go without propagating duplicate mounts back onto its parent.
 fn new_namespace(path: &Path) -> io::Result<File> {
     fs::create_dir_all(NETNS)?;
     let dir = CString::new(NETNS)?;
@@ -224,7 +269,10 @@ fn new_namespace(path: &Path) -> io::Result<File> {
         static MAKING: std::sync::Mutex<()> = std::sync::Mutex::new(());
         let _one = MAKING.lock().unwrap_or_else(|e| e.into_inner());
         if !shared() {
-            if unsafe { libc::mount(dir.as_ptr(), dir.as_ptr(), c"none".as_ptr(), libc::MS_BIND | libc::MS_REC, std::ptr::null()) } != 0 || !shared() {
+            if unsafe { libc::mount(dir.as_ptr(), dir.as_ptr(), c"none".as_ptr(), libc::MS_BIND | libc::MS_REC, std::ptr::null()) } != 0
+                || unsafe { libc::mount(c"".as_ptr(), dir.as_ptr(), c"none".as_ptr(), libc::MS_PRIVATE, std::ptr::null()) } != 0
+                || !shared()
+            {
                 return Err(io::Error::last_os_error());
             }
         }
@@ -243,17 +291,24 @@ fn new_namespace(path: &Path) -> io::Result<File> {
     File::open(path)
 }
 
-/// Takes a pod's network away: its namespace's name (the namespace goes with its last process),
-/// and the node's end of the pair, which takes the other with it.
+/// Takes a pod's network away: its interface (synchronously, so its MAC on the bus is free at once
+/// for the next pod on that address), its namespace's name, and the node's end of a veth if any.
 pub fn unwire(ns: &str, link: bool) {
     let path = Path::new(NETNS).join(ns);
+    let host_link = link && index_of(ns).is_ok();
+    if link && !host_link && path.exists() {
+        let _ = aside(|| {
+            enter(ns)?;
+            Kernel::open().map_err(failed("netlink"))?.ask(vec![("eth0's removal", Request::new(libc::RTM_DELLINK, 0, &interface(0, false)).with(libc::IFLA_IFNAME, &name("eth0")))])
+        });
+    }
     if path.exists() {
         if let Ok(p) = CString::new(path.as_os_str().as_encoded_bytes()) {
             unsafe { libc::umount2(p.as_ptr(), libc::MNT_DETACH) };
         }
         let _ = fs::remove_file(&path);
     }
-    if link {
+    if host_link {
         let _ = Kernel::open().map(|k| k.ask(vec![("its removal", Request::new(libc::RTM_DELLINK, 0, &interface(0, false)).with(libc::IFLA_IFNAME, &name(ns)))]));
     }
 }
@@ -329,6 +384,33 @@ mod tests {
             unwire(n, true);
         }
         let (_, left) = sh("ip netns list; ip link; ls /run/netns");
+        assert!(!left.contains("kib7") && !left.contains("kib8"), "{left}");
+        // The macvlan bus: one interface per pod, no host-side peer, rapid reuse of the same MAC,
+        // and only one mount per namespace in /proc/self/mountinfo.
+        assert!(sh("ip link add mv9-net type dummy && ip link set mv9-net mtu 65535 up && ip link add link mv9-net name mv9 address 06:00:0a:5b:00:01 type macvlan mode bridge && ip addr add 10.91.9.1/24 dev mv9 && ip link set mv9 up").0);
+        let mw = |ip: [u8; 4], name: &'static str| Wire { name, bridge: "mv9", mac: [6, 0, 10, 91, 0, ip[3]], ip: ip.into(), prefix: 24, gateway: [10, 91, 9, 1].into(), mtu: 1400 };
+        for _ in 0..5 {
+            wire(&mw([10, 91, 9, 7], "kib7")).unwrap();
+            let mounts = fs::read_to_string("/proc/self/mountinfo").unwrap().lines().filter(|l| l.contains("/run/netns/kib7")).count();
+            assert_eq!(mounts, 1, "expected one mount for /run/netns/kib7, got {mounts}");
+            unwire("kib7", true);
+        }
+        wire(&mw([10, 91, 9, 7], "kib7")).unwrap();
+        wire(&mw([10, 91, 9, 8], "kib8")).unwrap();
+        let (_, seen) = sh("ip -n kib7 -d addr; ip -n kib7 route; ip link");
+        for want in ["link/ether 06:00:0a:5b:00:07", "inet 10.91.9.7/24 scope global eth0", "default via 10.91.9.1 dev eth0", "macvlan mode bridge"] {
+            assert!(seen.contains(want), "{want}: {seen}");
+        }
+        assert!(!seen.contains("kib7@"), "no host-side veth expected: {seen}");
+        for m in [1300, 9000] {
+            set_mtu("kib7", m).unwrap();
+            assert_eq!(sh("ip -n kib7 link show eth0").1.split(" mtu ").nth(1).and_then(|x| x.split(' ').next()?.parse::<u32>().ok()), Some(m));
+        }
+        assert!(sh("ip netns exec kib7 sh -c 'command -v ping >/dev/null && ping -c1 -W2 10.91.9.1 && ping -c1 -W2 10.91.9.8 || true'").0);
+        for n in ["kib7", "kib8", "kib8"] {
+            unwire(n, true);
+        }
+        let (_, left) = sh("ip netns list; ls /run/netns");
         assert!(!left.contains("kib7") && !left.contains("kib8"), "{left}");
     }
 }
