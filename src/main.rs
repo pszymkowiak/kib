@@ -298,6 +298,17 @@ fn tls(cert: &str, key: &str, client_ca: Option<&str>) -> Result<Arc<rustls::Ser
     Ok(Arc::new(config))
 }
 
+/// How pods reach the API server (the `kubernetes` Service's address and names) that its
+/// certificate does not say: their clients check it, and refuse the server then.
+fn not_named(cert: &str) -> Vec<String> {
+    use rustls::pki_types::{pem::PemObject, CertificateDer, ServerName};
+    let Ok(der) = CertificateDer::from_pem_file(cert) else { return Vec::new() };
+    let Ok(its) = webpki::EndEntityCert::try_from(&der) else { return Vec::new() };
+    let of_service = util::api_names(util::cluster_domain()).into_iter().filter(|n| n.contains(".svc"));
+    std::iter::once(format!("{}.0.1", api::net().services)).chain(of_service)
+        .filter(|n| ServerName::try_from(n.as_str()).is_ok_and(|n| its.verify_is_valid_for_subject_name(&n).is_err())).collect()
+}
+
 struct Args(Vec<String>);
 
 impl Args {
@@ -349,6 +360,11 @@ fn server(a: &Args, dir: &std::path::Path) -> (Arc<store::Store>, String) {
         (None, None) => None,
         _ => die("--tls-cert and --tls-key go together".into()),
     };
+    let missing = a.given("--tls-cert").map(|c| not_named(&c)).unwrap_or_default();
+    if !missing.is_empty() {
+        warn!("the server's certificate does not name {}: pods that check it, as they should, cannot use the API. One made by install.sh up to 0.5.68: \
+            run install.sh again with KIB_TLS=self-signed (docs/install.md)", missing.join(", "));
+    }
     let token = a.token();
     let loopback = listen.starts_with("127.") || listen.starts_with("localhost:") || listen.starts_with("[::1]:");
     if !loopback && (tls.is_none() || token.is_none()) {
@@ -977,6 +993,48 @@ mod tests {
         assert_eq!(heredoc(script, "unit_node"), include_str!("../packaging/systemd/kib-node.service"));
         assert_eq!(heredoc(script, "toon_server"), include_str!("../packaging/kib.toon"));
         assert_eq!(heredoc(script, "toon_node"), include_str!("../packaging/node.toon"));
+    }
+
+    /// The certificate install.sh makes names what pods reach the API server by, whatever the
+    /// network and the domain; and, made again, every name it had.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn install_sh_names_the_kubernetes_service_in_its_certificate() {
+        let d = std::env::temp_dir().join(format!("kib-sans-{}", crate::util::hex(&crate::util::random(6))));
+        std::fs::create_dir_all(&d).unwrap();
+        // The functions of the script, without the line that runs it.
+        let script = include_str!("../install.sh").strip_suffix("\nmain \"$@\"\n").expect("install.sh ends with main \"$@\"");
+        std::fs::write(d.join("sans.sh"), format!("{script}\nETC=$1\nsans\n")).unwrap();
+        let sans = |more: &str| -> Vec<String> {
+            let o = std::process::Command::new("sh").arg(d.join("sans.sh")).arg(&d).env("KIB_SANS", more).output().unwrap();
+            assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+            String::from_utf8(o.stdout).unwrap().lines().map(String::from).collect()
+        };
+        let has = |names: &[String], all: &[String]| all.iter().for_each(|n| assert!(names.contains(n), "no {n} in {names:?}"));
+        let first = sans("kib.example.com, 192.0.2.7");
+        has(&first, &crate::util::api_names(crate::util::DOMAIN));
+        has(&first, &["10.96.0.1", "127.0.0.1", "kib.example.com", "192.0.2.7"].map(String::from));
+        std::fs::write(d.join("kib.toon"), "listen: 0.0.0.0:6443\nservice-network: \"10.55\"\ncluster-domain: k8s.example.com # ours\n").unwrap();
+        // The server's certificate, as it was made: its names are kept without KIB_SANS.
+        let (ca, ca_key) = crate::pki::tests::ca();
+        let made = |ips: &[&str], names: &[&str]| {
+            let ips: Vec<std::net::IpAddr> = ips.iter().map(|i| i.parse().unwrap()).collect();
+            let names: Vec<String> = names.iter().map(|n| n.to_string()).collect();
+            std::fs::write(d.join("server.pem"), crate::pki::issue_server(ca, ca_key, "kib-server", &ips, &names, 3600).unwrap().0).unwrap();
+            super::not_named(d.join("server.pem").to_str().unwrap())
+        };
+        // What the server says of it as it starts.
+        assert_eq!(made(&["127.0.0.1", "192.0.2.7"], &["localhost", "kib.example.com"]), ["10.96.0.1", "kubernetes.default.svc", "kubernetes.default.svc.cluster.local"]);
+        let again = sans("");
+        has(&again, &crate::util::api_names("k8s.example.com"));
+        has(&again, &["10.96.0.1", "10.55.0.1", "kubernetes.default.svc.cluster.local"].map(String::from));
+        if std::process::Command::new("openssl").arg("version").output().is_ok() {
+            has(&again, &["kib.example.com", "192.0.2.7"].map(String::from));
+        }
+        assert_eq!(again.iter().collect::<std::collections::HashSet<_>>().len(), again.len(), "each once: {again:?}");
+        let (ips, names): (Vec<&str>, Vec<&str>) = first.iter().map(String::as_str).partition(|n| n.parse::<std::net::IpAddr>().is_ok());
+        assert_eq!(made(&ips, &names), [""; 0]);
+        std::fs::remove_dir_all(&d).unwrap();
     }
 
     #[test]
