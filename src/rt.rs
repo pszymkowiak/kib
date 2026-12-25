@@ -390,9 +390,9 @@ static DISK: Mutex<BTreeMap<String, crate::metrics::PodDisk>> = Mutex::new(BTree
 
 /// What a pod has on the node's disk, as kubelet counts its ephemeral storage: each
 /// container's writable layer (its overlay's upper directory) and logs, and each emptyDir not
-/// in memory. A million entries looked at, at most, per pod.
+/// in memory. Ten million entries looked at, at most, per pod.
 fn measure_disk(dir: &Path, pod: &Value) -> (Vec<(String, u64, u64)>, Vec<(String, u64)>) {
-    let mut budget = 1_000_000u64;
+    let mut budget = 10_000_000u64;
     let mut containers = Vec::new();
     let mut entries: Vec<fs::DirEntry> = fs::read_dir(dir.join("c")).into_iter().flatten().flatten().collect();
     entries.sort_by_key(|e| e.file_name());
@@ -413,6 +413,36 @@ fn measure_disk(dir: &Path, pod: &Value) -> (Vec<(String, u64, u64)>, Vec<(Strin
         .filter(|v| v["emptyDir"].is_object() && v["emptyDir"]["medium"] != "Memory")
         .map(|v| (s(&v["name"]).to_string(), crate::metrics::du(&dir.join("vol").join(s(&v["name"])), &mut budget))).collect();
     (containers, volumes)
+}
+
+/// How long a pod's disk is left alone after a count that took `took`: a minute, and as much
+/// as it takes for the counts to cost about 1 % of a core at most (a runner's docker data, a
+/// million files, takes seconds), half an hour at most.
+fn disk_rest(took: Duration) -> Duration {
+    (took * 100).clamp(Duration::from_secs(60), Duration::from_secs(30 * 60))
+}
+
+/// One round over the pods (key, UID, directory, object), each counted when its rest is over
+/// (`due`). Until then its last figure stands, under the time of this round: Prometheus drops
+/// a sample older than five minutes, and it is still what is known of the pod.
+fn disk_round(pods: impl Iterator<Item = (String, String, PathBuf, Arc<Value>)>, last: &BTreeMap<String, crate::metrics::PodDisk>,
+    due: &mut BTreeMap<String, Instant>) -> BTreeMap<String, crate::metrics::PodDisk> {
+    let mut found = BTreeMap::new();
+    for (key, uid, dir, pod) in pods {
+        let from = Instant::now();
+        let d = match last.get(&uid) {
+            Some(d) if due.get(&uid).is_some_and(|t| *t > from) => crate::metrics::PodDisk { at: util::unix(), ..d.clone() },
+            _ => {
+                let (ns, name) = obj::split_key(&key);
+                let (containers, volumes) = measure_disk(&dir, &pod);
+                due.insert(uid.clone(), Instant::now() + disk_rest(from.elapsed()));
+                crate::metrics::PodDisk { ns: ns.into(), pod: name.into(), uid: uid.clone(), at: util::unix(), containers, volumes }
+            }
+        };
+        found.insert(uid, d);
+    }
+    due.retain(|uid, _| found.contains_key(uid));
+    found
 }
 
 /// kib about to stop a container itself: why, kept for its terminated state's message, and
@@ -580,21 +610,18 @@ impl Runtime {
                 rotate_log(&c.path(), LOG_MAX.load(SeqCst), LOG_FILES.load(SeqCst));
             }
         });
-        // Each pod's ephemeral storage, measured every minute by this thread alone: a page or
-        // the Summary API reads what it found, never waits on a walk of the disk.
+        // Each pod's ephemeral storage, measured by this thread alone, every minute unless that
+        // takes long (disk_rest): a page or the Summary API reads what it found, never waits on
+        // a walk of the disk.
         let w = Arc::downgrade(&rt);
+        let mut due = BTreeMap::new();
         std::thread::spawn(move || loop {
             let Some(r) = w.upgrade() else { return };
             let boxes: Vec<Arc<Sandbox>> = lock(&r.boxes).values().cloned().collect();
             drop(r);
-            let mut found = BTreeMap::new();
-            for sb in boxes {
-                let pod = lock(&sb.pod).clone();
-                let (ns, name) = obj::split_key(&sb.key);
-                let (containers, volumes) = measure_disk(&sb.dir, &pod);
-                let d = crate::metrics::PodDisk { ns: ns.into(), pod: name.into(), uid: sb.uid.clone(), at: util::unix(), containers, volumes };
-                found.insert(sb.uid.clone(), d);
-            }
+            let last = lock(&DISK).clone();
+            let pods = boxes.into_iter().map(|sb| (sb.key.clone(), sb.uid.clone(), sb.dir.clone(), lock(&sb.pod).clone()));
+            let found = disk_round(pods, &last, &mut due);
             *lock(&DISK) = found;
             crate::heap::rest();
             std::thread::sleep(Duration::from_secs(60));
@@ -6692,6 +6719,35 @@ mod tests {
         assert!((50_000..70_000).contains(upper) && (20_000..30_000).contains(log), "{upper} {log}");
         assert_eq!(volumes.iter().map(|v| v.0.as_str()).collect::<Vec<_>>(), vec!["scratch"]);
         assert!((30_000..40_000).contains(&volumes[0].1));
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_long_count_of_a_disk_rests_longer() {
+        let secs = |ms| disk_rest(Duration::from_millis(ms)).as_secs();
+        // A small pod every minute; two seconds of counting every 200 s; never over half an hour.
+        assert_eq!((secs(0), secs(500), secs(2_000), secs(60_000)), (60, 60, 200, 1800));
+        let d = std::env::temp_dir().join(format!("kib-disk-round-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(d.join("vol/scratch")).unwrap();
+        let pod = Arc::new(json!({"spec": {"volumes": [{"name": "scratch", "emptyDir": {}}]}}));
+        let round = |uid: &str, last: &_, due: &mut _| disk_round([("pods/ns/p".to_string(), uid.to_string(), d.clone(), pod.clone())].into_iter(), last, due);
+        let mut due = BTreeMap::new();
+        let mut first = round("u1", &BTreeMap::new(), &mut due);
+        assert_eq!((first["u1"].ns.as_str(), first["u1"].pod.as_str()), ("ns", "p"));
+        first.get_mut("u1").unwrap().at = 1;
+        fs::write(d.join("vol/scratch/x"), vec![0u8; 300_000]).unwrap();
+        // Resting: its last figure, under this round's time.
+        let resting = round("u1", &first, &mut due);
+        assert_eq!(resting["u1"].used(), first["u1"].used());
+        assert!(resting["u1"].at > 1);
+        // Its rest over: counted again.
+        due.insert("u1".into(), Instant::now());
+        assert!(round("u1", &resting, &mut due)["u1"].used() >= first["u1"].used() + 300_000);
+        // Another pod in its place: counted at once, and the one that left is forgotten.
+        let next = round("u2", &resting, &mut due);
+        assert!(next["u2"].used() >= 300_000 && next.len() == 1);
+        assert_eq!(due.keys().collect::<Vec<_>>(), ["u2"]);
         let _ = fs::remove_dir_all(&d);
     }
 

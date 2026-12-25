@@ -510,30 +510,34 @@ impl PodDisk {
 }
 
 /// The disk used under `p` as du counts it (blocks allocated, a hard link once), on its own
-/// filesystem only and following no link; at most `budget` entries looked at, so that a
-/// volume of millions of files costs a bounded time (what is beyond is not counted).
+/// filesystem only and following no link; at most `budget` entries looked at, so that no
+/// volume keeps the thread for ever (what is beyond is not counted). Only the directories
+/// still to read are kept: a million files in one take no memory here.
 pub fn du(p: &std::path::Path, budget: &mut u64) -> u64 {
     use std::os::unix::fs::MetadataExt;
     let Ok(top) = std::fs::symlink_metadata(p) else { return 0 };
+    if *budget == 0 {
+        return 0;
+    }
+    *budget -= 1;
     let dev = top.dev();
     let mut seen = std::collections::HashSet::new();
-    let (mut total, mut stack) = (0, vec![(p.to_path_buf(), top)]);
-    while let Some((path, m)) = stack.pop() {
-        if *budget == 0 {
-            break;
-        }
-        *budget -= 1;
-        if m.nlink() > 1 && !m.is_dir() && !seen.insert(m.ino()) {
-            continue;
-        }
-        total += m.blocks() * 512;
-        if m.is_dir() {
-            for e in std::fs::read_dir(&path).into_iter().flatten().flatten() {
-                // A DirEntry's metadata is the entry's own: a link is not followed.
-                match e.metadata() {
-                    Ok(em) if em.dev() == dev && (stack.len() as u64) < *budget => stack.push((e.path(), em)),
-                    _ => {}
-                }
+    let mut total = top.blocks() * 512;
+    let mut dirs = if top.is_dir() { vec![p.to_path_buf()] } else { Vec::new() };
+    while let Some(dir) = dirs.pop() {
+        for e in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+            if *budget == 0 {
+                return total;
+            }
+            *budget -= 1;
+            // A DirEntry's metadata is the entry's own: a link is not followed.
+            let Ok(m) = e.metadata() else { continue };
+            if m.dev() != dev || (m.nlink() > 1 && !m.is_dir() && !seen.insert(m.ino())) {
+                continue;
+            }
+            total += m.blocks() * 512;
+            if m.is_dir() {
+                dirs.push(e.path());
             }
         }
     }

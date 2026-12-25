@@ -7,9 +7,12 @@ serves kubelet's pages on its port 10250: `/metrics`, `/metrics/cadvisor`
 `/metrics/probes` and `/metrics/resource` (what metrics-server reads), and the
 Summary API `/stats/summary`. Each pod's ephemeral storage (each container's
 writable layer and logs, its emptyDir volumes on disk) is measured every minute
-by a thread of its own, as kubelet's: in the Summary API (`ephemeral-storage`,
-`rootfs`, `logs`, `volume`), as cAdvisor's `container_fs_usage_bytes`, and in
-`/metrics/resource` as `pod_ephemeral_storage_used_bytes` and
+by a thread of its own, as kubelet's, and less often when a pod has so many files
+that a count takes long: a pod's counts take about 1 % of a core at most, with
+half an hour at most between two, and its last figure is given in the meantime
+(ten million files a pod are counted, at most). It is in the Summary API
+(`ephemeral-storage`, `rootfs`, `logs`, `volume`), as cAdvisor's
+`container_fs_usage_bytes`, and in `/metrics/resource` as `pod_ephemeral_storage_used_bytes` and
 `container_ephemeral_storage_used_bytes` (kib's own: kubelet has no such
 metric). The Summary API has no `usageNanoCores` (a rate kib does not keep). A bearer
 token is checked as kubelet checks it: a TokenReview, then a
