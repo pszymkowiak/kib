@@ -30,6 +30,11 @@ Against a running cluster:
   client writes: the three servers' lists of every kind the same, the first server killed, a
   new leader with every object and every acknowledged write, the pods' containers the same,
   that server back, then taken out and joined again. Under two minutes ([ha.md](ha.md)).
+- `hack/update-e2e.sh [versioned|replace]`: kib updating itself, on a machine with systemd: a pod's
+  container stays the same process, a version that does not start is rolled back and not tried
+  again, an archive changed, signed by another key or unsigned is refused ([update.md](update.md)).
+- `hack/telemetry-e2e.sh KIB`: what the usage statistics hold and what turns them off, posted to a
+  sink on this machine alone ([TELEMETRY.md](../TELEMETRY.md)).
 - `hack/pid1-e2e.sh`: an s6-overlay image (linuxserver/openssh-server) in a cluster
   of its own, in a user namespace too, and what a command that is PID 1 keeps:
   exit codes, log, terminal, signals, kib killed and back ([pid1.md](pid1.md)).
@@ -62,15 +67,16 @@ What kib costs, on one machine:
   openssl, waits for the machine to be quiet and leaves out the times taken while others
   work on it (`--patience`), and sends nothing out.
 
-The first end-to-end test, recorded with kib 0.1.0 on 2026-12-12:
+The first end-to-end test, recorded with kib 0.1.0 on 2026-12-12 (the same 42 checks pass
+on 2026-12-25, before 0.5.70):
 `hack/e2e.sh` starts kib on an empty state and drives it with kubectl,
 running real containers. It passes in full (42 checks) on an i7-8700
 (Debian 13, kernel 6.12, crun 1.8.1), inside a privileged container:
 
 - A 2-replica nginx Deployment with a readiness probe becomes ready;
   8.3 s including the image pull.
-- A pod answers on its IP, the Service answers on its host port and spreads
-  requests over both pods.
+- A pod answers on its IP, the Service answers at its cluster address (in 0.1.0 on
+  a port of the host) and spreads requests over both pods.
 - `kubectl logs` and `--tail`.
 - Exit codes (`exit 7` ends as Failed with code 7, `exit 0` as Succeeded),
   restarts of a crashing pod, env, a writable root filesystem.

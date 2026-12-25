@@ -25,9 +25,9 @@ busybox() { # name, restartPolicy, shell command
 cleanup() {
   kill $KPID 2> /dev/null
   for c in $(crun list 2> /dev/null | awk -v d="$DIR" 'index($4, d) {print $1}'); do crun delete -f "$c" > /dev/null 2>&1; done
-  for m in "$DIR"/pods/*/rootfs; do umount -l "$m" 2> /dev/null; done
+  grep -o " ${DIR}[^ ]*" /proc/mounts | sort -r | while read -r m; do umount -l "$m" 2> /dev/null; done
   for n in $(ip netns list | grep -o '^kib[0-9]*'); do ip netns del "$n"; done
-  for t in $(ip -br link | grep -o '^kib[0-9]*'); do ip link del "$t" 2> /dev/null; done
+  for t in $(ip -br link | grep -oE '^kib[0-9]+(-net)?' | sort -ru); do ip link del "$t" 2> /dev/null; done
   rm -rf "$DIR"
 }
 trap cleanup EXIT
@@ -63,10 +63,10 @@ spec:
 Y
 t=$(date +%s%N); $K apply -f "$DIR/web.yaml" > /dev/null
 eventually "2 pods become ready (first pull of the image)" 120 $K rollout status deploy/web --timeout=1s; echo "      took $(ms $t) ms with the image pull"
-IP=$(field pods "{.items[0].status.podIP}")
+IP=$(field pods "{.items[0].status.podIP}"); SVC=http://$(field svc/web "{.spec.clusterIP}"):18080
 is "a pod answers on its own IP" 200 "$(curl -s -m 3 -o /dev/null -w '%{http_code}' "http://$IP/")"
-is "the service answers on the host port" 200 "$(curl -s -m 3 -o /dev/null -w '%{http_code}' http://127.0.0.1:18080/)"
-for _ in $(seq 20); do curl -s -m 3 -o /dev/null http://127.0.0.1:18080/spread; done
+is "the service answers at its cluster address, from the node" 200 "$(curl -s -m 3 -o /dev/null -w '%{http_code}' "$SVC/")"
+for _ in $(seq 20); do curl -s -m 3 -o /dev/null "$SVC/spread"; done
 served=0; for p in $($K get pods -l app=web -o name); do [ "$($K logs "$p" | grep -c 'GET /spread')" -gt 0 ] && served=$((served + 1)); done
 is "the service spreads 20 requests over both pods" 2 "$served"
 P=$($K get pods -l app=web -o name | head -1)
@@ -76,7 +76,7 @@ is "logs --tail=2 returns 2 lines" 2 "$($K logs "$P" --tail=2 | wc -l)"
 echo "# exit codes, restarts, environment, network"
 busybox seven Never 'exit 7'; busybox fine Never 'echo FOO=$FOO; id -u; touch /written && echo WROTE'
 busybox crash Always 'exit 3'
-busybox out Never 'nslookup example.com > /dev/null && echo DNS_OK; wget -q -T 5 -O /dev/null http://example.com && echo OUT_OK; wget -q -T 5 -O - http://10.90.0.1:18080/ | grep -c "<title>"'
+busybox out Never "nslookup example.com > /dev/null && echo DNS_OK; wget -q -T 5 -O /dev/null http://example.com && echo OUT_OK; wget -q -T 5 -O - $SVC/ | grep -c '<title>'"
 eventually "the pod that exits 7 is Failed" 60 sh -c "[ \"\$($K get pod seven -o jsonpath='{.status.phase}')\" = Failed ]"
 is "its exit code is 7" 7 "$(field pod/seven '{.status.containerStatuses[0].state.terminated.exitCode}')"
 eventually "the pod that exits 0 is Succeeded" 30 sh -c "[ \"\$($K get pod fine -o jsonpath='{.status.phase}')\" = Succeeded ]"
@@ -92,10 +92,10 @@ eventually "a pod failing its liveness probe is restarted" 30 sh -c "[ \"\$($K g
 $K delete pod sick > /dev/null
 
 echo "# graceful stop"
-busybox polite Always 'trap "wget -q -T 2 -O /dev/null http://10.90.0.1:18080/goodbye; exit 0" TERM; while true; do sleep 0.1; done'
+busybox polite Always "trap 'wget -q -T 2 -O /dev/null $SVC/goodbye; exit 0' TERM; while true; do sleep 0.1; done"
 eventually "the pod with a TERM handler runs" 30 sh -c "[ \"\$($K get pod polite -o jsonpath='{.status.phase}')\" = Running ]"
-sleep 0.5; PID=$(cat "$DIR/pods/$(field pod/polite '{.metadata.uid}')/pid"); t=$(date +%s%N); $K delete pod polite > /dev/null
-eventually "its container is gone well before the 10 s grace period" 5 sh -c "! kill -0 $PID"; echo "      gone after $(ms $t) ms"
+sleep 0.5; PID=$(cat "$DIR/pods/$(field pod/polite '{.metadata.uid}')/c/c/pid"); t=$(date +%s%N); $K delete pod polite > /dev/null
+eventually "its container is gone well before the 10 s grace period" 5 sh -c "[ -n '$PID' ] && ! kill -0 $PID"; echo "      gone after $(ms $t) ms"
 said=0; for p in $($K get pods -l app=web -o name); do said=$((said + $($K logs "$p" | grep 'GET /goodbye' | grep -vc 'request:'))); done
 is "the container got its signal and ran its handler" 1 "$said"
 
@@ -105,7 +105,7 @@ eventually "6 pods ready" 60 sh -c "[ \"\$($K get deploy web -o jsonpath='{.stat
 is "6 containers run" 6 "$(ctrs)"
 
 echo "# rolling update under load"
-( n=0; bad=0; while [ ! -e "$DIR/stop" ]; do n=$((n + 1)); [ "$(curl -s -m 2 -o /dev/null -w '%{http_code}' http://127.0.0.1:18080/)" = 200 ] || bad=$((bad + 1)); done; echo "$n $bad" > "$DIR/load" ) &
+( n=0; bad=0; while [ ! -e "$DIR/stop" ]; do n=$((n + 1)); [ "$(curl -s -m 2 -o /dev/null -w '%{http_code}' "$SVC/")" = 200 ] || bad=$((bad + 1)); done; echo "$n $bad" > "$DIR/load" ) &
 LOAD=$!
 sleep 0.5; t=$(date +%s%N); $K set env deploy/web RELEASE=2 > /dev/null
 eventually "the new template is rolled out" 90 sh -c "$K rollout status deploy/web --timeout=1s && [ \"\$($K get pods -l app=web --no-headers | wc -l)\" = 6 ]"; echo "      rollout of 6 took $(ms $t) ms"
@@ -121,7 +121,7 @@ start; eventually "kib answers again" 10 curl -sf http://127.0.0.1:8080/healthz;
 is "the same containers are still running, none restarted" "$before" "$(pids)"
 is "the deployment is still there and ready" 6 "$(field deploy/web '{.status.readyReplicas}')"
 is "no pod was restarted" 0 "$($K get pods -l app=web -o jsonpath='{range .items[*]}{.status.containerStatuses[0].restartCount}{"\n"}{end}' | grep -vc '^0$')"
-eventually "the service answers again" 10 curl -sf -m 2 -o /dev/null http://127.0.0.1:18080/
+eventually "the service answers again" 10 curl -sf -m 2 -o /dev/null "$SVC/"
 
 echo "# delete"
 $K delete deploy web > /dev/null; $K delete svc web > /dev/null
@@ -129,7 +129,7 @@ eventually "all containers are gone" 20 ctrs_are 0
 eventually "all veth devices are gone" 10 sh -c "! ip -br link | grep -q '^kib[1-9]'"
 eventually "all network namespaces are gone" 10 sh -c "! ip netns list | grep -q '^kib'"
 eventually "all root mounts are gone" 10 sh -c "! grep -q '$DIR' /proc/mounts"
-eventually "the service port is closed" 10 sh -c "! curl -s -m 1 -o /dev/null http://127.0.0.1:18080/"
+eventually "the service answers no more" 10 sh -c "! curl -s -m 1 -o /dev/null $SVC/"
 is "no pod is left" 0 "$($K get pods --no-headers 2> /dev/null | wc -l)"
 
 echo "# TLS and token"

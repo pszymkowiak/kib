@@ -7,6 +7,7 @@
 # Usage: hack/telemetry-e2e.sh [path/to/kib]   (needs python3 and curl)
 # KEEP=FILE keeps the posted report there (pretty JSON).
 set -u
+unset DO_NOT_TRACK KIB_TELEMETRY # someone's own opt-out: this test posts to its own sink alone
 KIB=${1:-target/release/kib}
 D=$(mktemp -d)
 API=$((20000 + RANDOM % 10000)); SINK=$((API + 1)); LOGS=$((API + 2))
@@ -25,7 +26,7 @@ class H(http.server.BaseHTTPRequestHandler):
 http.server.HTTPServer(('127.0.0.1', int(sys.argv[1])), H).serve_forever()
 PY
 python3 -I "$D/sink.py" $SINK "$D/posted" & sink=$!
-env -u DO_NOT_TRACK -u KIB_TELEMETRY "$KIB" serve --simulate --dir "$D/kib" --listen 127.0.0.1:$API --port $LOGS \
+"$KIB" serve --simulate --dir "$D/kib" --listen 127.0.0.1:$API --port $LOGS \
   --telemetry-endpoint http://127.0.0.1:$SINK/i/v0/e/ --telemetry-key phc_e2e > "$D/log" 2>&1 & kib=$!
 trap 'kill $kib $sink 2> /dev/null; wait 2> /dev/null; rm -rf "$D"' EXIT
 for _ in $(seq 50); do curl -sf http://127.0.0.1:$API/readyz > /dev/null && break; sleep 0.2; done
@@ -172,7 +173,7 @@ PY
 DO_NOT_TRACK=1 "$KIB" telemetry show --dir "$D/kib" | grep -q '^telemetry: off (DO_NOT_TRACK' && ok "DO_NOT_TRACK turns it off" || ko "DO_NOT_TRACK turns it off"
 # `kib telemetry off` without a configuration, as on a laptop: kept for this user, and a kib
 # already running stops, here before its first report (10 s after its start).
-export HOME="$D/home" XDG_STATE_HOME='' XDG_DATA_HOME=''; mkdir -p "$HOME"; unset DO_NOT_TRACK KIB_TELEMETRY SUDO_USER
+export HOME="$D/home" XDG_STATE_HOME='' XDG_DATA_HOME=''; mkdir -p "$HOME"; unset SUDO_USER
 if [ -e /etc/kib/kib.toon ] || [ -e /etc/kib/node.toon ]; then
   echo "skip kib telemetry off (kib is installed here: it would change its configuration)"
 else

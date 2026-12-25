@@ -6,11 +6,13 @@
 #   2. a broken 0.9.2 (exits at start): health fails, rollback to 0.9.1, 0.9.2 skipped;
 #   3. 0.9.3 tampered, signed by another key, unsigned: each refused.
 # The builds compile in a TEST public key (KIB_UPDATE_PUBKEY), never the release key.
+# Each check prints OK or FAIL; it exits 1 if one failed. It sends no usage statistics.
 #
 #   hack/update-e2e.sh [versioned|replace]   (default versioned: /usr/local/bin/kib-0.9.0 named
 #                                             by the units; replace: /usr/bin/kib, as packaged,
 #                                             and the daily check rather than `update --now`)
-# Env: TAG (image, default kib-update-e2e:local), NAME (container), WORK (scratch dir).
+# Env: TAG (image, default kib-update-e2e:local), NAME (container), WORK (scratch dir, whose
+# builds are used again), KEEP=1 (leaves the container there).
 set -euo pipefail
 LAYOUT=${1:-versioned}
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
@@ -20,6 +22,11 @@ WORK=${WORK:-$(mktemp -d)}
 TARGET=x86_64-unknown-linux-musl
 rm -rf "$WORK/rel"; mkdir -p "$WORK/bin" "$WORK/rel"
 say() { printf '\n=== %s\n' "$*"; }
+failed=0
+check() { # what, command...
+  local what=$1; shift
+  if "$@"; then echo "OK    $what"; else echo "FAIL  $what"; failed=$((failed + 1)); fi
+}
 
 # A TEST key pair, made here: never the release key.
 [ -f "$WORK/test-key.pem" ] || "$ROOT/hack/sign-release.sh" keygen "$WORK/test-key.pem" > /dev/null 2>&1
@@ -72,11 +79,16 @@ say "image $TAG: debian:trixie with systemd as init"
 docker build -q -t "$TAG" - > /dev/null <<'EOF'
 FROM debian:trixie
 RUN apt-get update -q && apt-get install -yq --no-install-recommends systemd systemd-sysv crun iproute2 iptables ca-certificates procps curl python3 && rm -rf /var/lib/apt/lists/*
+# Under WSL a privileged systemd that touches binfmt_misc takes the Windows interoperability of the host away.
+RUN ln -s /dev/null /etc/systemd/system/systemd-binfmt.service && ln -s /dev/null /etc/systemd/system/proc-sys-fs-binfmt_misc.automount
+RUN mkdir -p /etc/systemd/system/kib-.service.d && printf '[Service]\nEnvironment=DO_NOT_TRACK=1\n' > /etc/systemd/system/kib-.service.d/test.conf
+ENV DO_NOT_TRACK=1
 STOPSIGNAL SIGRTMIN+3
 CMD ["/sbin/init"]
 EOF
-docker rm -f "$NAME" > /dev/null 2>&1 || true
-docker volume rm -f "$NAME-state" > /dev/null 2>&1 || true
+remove() { docker rm -f "$NAME" > /dev/null 2>&1 || true; docker volume rm -f "$NAME-state" > /dev/null 2>&1 || true; }
+remove
+[ -n "${KEEP:-}" ] || trap remove EXIT
 # The state directory on a volume: kib's must not sit on the container's overlayfs.
 docker run -d --name "$NAME" --privileged --cgroupns=private --tmpfs /run --tmpfs /run/lock -v "$NAME-state:/var/lib/kib" "$TAG" > /dev/null
 ctr() { docker exec -i "$NAME" bash -c "$*"; }
@@ -123,6 +135,7 @@ ctr "kib apply -f /tmp/pod.yaml --server http://127.0.0.1:6443"
 for _ in $(seq 90); do ctr 'curl -s http://127.0.0.1:6443/api/v1/namespaces/default/pods/keep | grep -q "\"phase\": *\"Running\""' && break; sleep 2; done
 pod() { ctr 'curl -s http://127.0.0.1:6443/api/v1/namespaces/default/pods/keep | python3 -c "import json,sys; p=json.load(sys.stdin); print(\"pod keep:\", p[\"status\"][\"phase\"], \"restarts\", p[\"status\"][\"containerStatuses\"][0][\"restartCount\"])"'; echo "container process: $(ctr 'pgrep -x sleep')"; }
 pod; PID0=$(ctr 'pgrep -x sleep')
+same_container() { [ "$(ctr 'pgrep -x sleep')" = "$PID0" ]; }
 state() {
   ctr 'for u in kib-server kib-node; do echo "$u: $(systemctl is-active $u) pid $(systemctl show -p MainPID --value $u) ExecStart $(systemctl show -p ExecStart --value $u | sed "s/.*path=\([^ ;]*\).*/\1/") running $(readlink /proc/$(systemctl show -p MainPID --value $u)/exe)"; done'
   ctr 'for f in /run/kib/health/*.json; do python3 -c "import json,sys; h=json.load(open(sys.argv[1])); print(\"health:\", h[\"role\"], h[\"version\"], \"pid\", h[\"pid\"], \"ok\" if h[\"ok\"] else \"NOT ok: \"+h[\"why\"])" $f; done'
@@ -137,10 +150,22 @@ guard_wait() {
 }
 
 healthy() { for _ in $(seq 60); do [ "$(ctr 'grep -l "\"ok\":true" /run/kib/health/*.json | wc -l')" = 2 ] && return; sleep 2; done; }
-healthy
+on_version() { # both services healthy, on this version
+  healthy; ctr "python3 - $1" << 'EOF'
+import glob, json, sys
+h = [json.load(open(f)) for f in glob.glob("/run/kib/health/*.json")]
+sys.exit(sorted((x["role"], x["version"], x["ok"]) for x in h) != [("node", sys.argv[1], True), ("server", sys.argv[1], True)])
+EOF
+}
+refused() { # why, as kib says it: an update that must not be made
+  local out r=0; out=$(ctr "kib update --now 2>&1") || r=$?
+  echo "$out" | tail -n 2
+  [ $r != 0 ] && grep -q "$1" <<< "$out"
+}
+check "the services on 0.9.0" on_version 0.9.0
 T0=$(ctr 'date +%s')
 say "kib update --check"
-ctr "kib update --check"
+check "0.9.1 found" ctr "kib update --check | tee /dev/stderr | grep -q 'would update 0.9.0 -> 0.9.1'"
 if [ "$LAYOUT" = replace ]; then
   say "waiting for the daily check (in two minutes)"
   for _ in $(seq 120); do ctr 'ls /run/kib/health/*.json | xargs grep -l "\"version\":\"0.9.1\"" | grep -q .' 2>/dev/null && break; sleep 3; done
@@ -152,33 +177,36 @@ else
 fi
 guard_wait
 state; pod
-[ "$(ctr 'pgrep -x sleep')" = "$PID0" ] && echo "OK: the pod's container is the same process ($PID0)" || echo "FAIL: the container process changed"
+check "the services on 0.9.1" on_version 0.9.1
+check "the pod's container is the same process ($PID0)" same_container
 ctr "ls -l $(dirname $BIN) | grep kib; cat /var/lib/kib/update/history"
 
 say "a broken 0.9.2: update, health fails, rollback"
-healthy; T0=$(ctr 'date +%s')
+T0=$(ctr 'date +%s')
 release 0.9.2 "$WORK/bin/kib-0.9.2-broken" "$WORK/test-key.pem"
 ctr "kib update --now" || true
 guard_wait
 state; pod
-[ "$(ctr 'pgrep -x sleep')" = "$PID0" ] && echo "OK: the pod's container is the same process ($PID0)" || echo "FAIL: the container process changed"
+check "the services back on 0.9.1" on_version 0.9.1
+check "the pod's container is the same process ($PID0)" same_container
 ctr "cat /var/lib/kib/update/state.json; echo; cat /var/lib/kib/update/history"
-ctr "kib update --check"
+check "0.9.2 is not tried again" ctr "kib update --check | tee /dev/stderr | grep -q '0.9.2 is skipped here'"
 
 say "0.9.3 tampered (archive changed after SHA256SUMS was signed)"
-healthy; release 0.9.3 "$WORK/bin/kib-0.9.1" "$WORK/test-key.pem" tamper
-ctr "kib update --now" || true
+release 0.9.3 "$WORK/bin/kib-0.9.1" "$WORK/test-key.pem" tamper
+check "refused: not what was signed" refused 'SHA256SUMS says .*: refused'
 say "0.9.3 signed by another key"
-healthy; release 0.9.3 "$WORK/bin/kib-0.9.1" "$WORK/other-key.pem"
-ctr "kib update --now" || true
+release 0.9.3 "$WORK/bin/kib-0.9.1" "$WORK/other-key.pem"
+check "refused: another key" refused 'bad signature: refused'
 say "0.9.3 unsigned"
-healthy; release 0.9.3 "$WORK/bin/kib-0.9.1" ""
-ctr "kib update --now" || true
+release 0.9.3 "$WORK/bin/kib-0.9.1" ""
+check "refused: no signature" refused 'unsigned, refused'
 state; pod
+check "the services still on 0.9.1" on_version 0.9.1
+check "the pod's container is the same process ($PID0)" same_container
 
 say "auto-update: off"
-ctr "echo 'auto-update: off' >> /etc/kib/node.toon && systemctl restart kib-node && sleep 3 && journalctl --no-pager -o cat -u kib-node | grep auto-update | tail -2"
+check "off once restarted" ctr "echo 'auto-update: off' >> /etc/kib/node.toon && systemctl restart kib-node && sleep 3 && journalctl --no-pager -o cat -u kib-node | grep auto-update | tail -n 1 | tee /dev/stderr | grep -q 'auto-update: off'"
 
-if [ -z "${KEEP:-}" ]; then
-  docker rm -f "$NAME" > /dev/null; docker volume rm -f "$NAME-state" > /dev/null
-fi
+echo
+[ $failed = 0 ] && echo PASS || { echo "$failed failed"; exit 1; }
