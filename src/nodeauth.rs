@@ -23,7 +23,7 @@ pub const GROUP: &str = "system:nodes";
 const REGISTERED_TAINTS: &str = "kib.io/registered-taints";
 
 /// What a Node says of itself that the node may not write: the server does.
-const NOT_ITS_OWN: [&str; 3] = [REGISTERED_TAINTS, "kib.io/raft-join", crate::volumes::TO_REMOVE];
+const NOT_ITS_OWN: [&str; 3] = [REGISTERED_TAINTS, "kib.io/raft-join", crate::voldata::TO_REMOVE];
 
 /// The node a user is, by its certificate's name and group.
 pub fn name(user: &Value) -> Option<&str> {
@@ -174,7 +174,7 @@ fn uses_volume(g: &Inner, node: &str, volume: &str) -> bool {
 
 /// Whether the node has data of this volume, which it removes when the volume is released.
 fn has_data(g: &Inner, node: &str, volume: &str) -> bool {
-    g.value(&obj::key("persistentvolumes", "", volume)).is_some_and(|pv| crate::volumes::data_on(&pv).contains(&node))
+    g.value(&obj::key("persistentvolumes", "", volume)).is_some_and(|pv| crate::voldata::data_on(&pv).contains(&node))
 }
 
 /// Whether a pod of the node uses this Secret: by its name, or through a volume whose driver
@@ -359,7 +359,7 @@ pub fn update(node: &str, store: &str, sub: &str, cur: &Value, new: &Value) -> R
         }
         // Whether it has the volume's data itself, on a volume that says who has.
         "persistentvolumes" => {
-            use crate::volumes::{data_on, DATA_ON};
+            use crate::voldata::{data_on, DATA_ON};
             let mut as_it_was = new.clone();
             as_it_was["metadata"]["annotations"][DATA_ON] = cur["metadata"]["annotations"][DATA_ON].clone();
             let others = |v: &Value| data_on(v).into_iter().filter(|n| *n != node).map(String::from).collect::<Vec<_>>();
@@ -485,7 +485,7 @@ mod tests {
             // Bound to a claim that is another volume's.
             g.put("persistentvolumes//pv-liar", json!({"metadata": {"name": "pv-liar"}, "spec": {"claimRef": {"namespace": "app", "name": "disk"}, "csi": {"driver": "d", "nodeStageSecretRef": {"name": "lie", "namespace": "data"}}}}));
             // Released: its claim is gone, the data still on n1 (and not on n2).
-            g.put("persistentvolumes//pvc-gone", json!({"metadata": {"name": "pvc-gone", "annotations": {crate::volumes::DATA_ON: "n0,n1"}}, "spec": {"claimRef": {"namespace": "app", "name": "gone"}}}));
+            g.put("persistentvolumes//pvc-gone", json!({"metadata": {"name": "pvc-gone", "annotations": {crate::voldata::DATA_ON: "n0,n1"}}, "spec": {"claimRef": {"namespace": "app", "name": "gone"}}}));
             g.put("csidrivers//csi.example", json!({"metadata": {"name": "csi.example"}, "spec": {"tokenRequests": [{"audience": "storage"}]}}));
             g.put("volumeattachments//a1", json!({"metadata": {"name": "a1"}, "spec": {"nodeName": "n1"}}));
             g.put("volumeattachments//a2", json!({"metadata": {"name": "a2"}, "spec": {"nodeName": "n2"}}));
@@ -646,7 +646,7 @@ mod tests {
         grown["status"]["phase"] = json!("Lost");
         assert!(update("n1", "persistentvolumeclaims", "status", &claim, &grown).is_err());
         // A volume: whether the node itself has its data, on one that says who has; nothing else.
-        let volume = |on: Value, path: &str| json!({"metadata": {"name": "pvc-1", "annotations": {"a": "b", crate::volumes::DATA_ON: on}}, "spec": {"local": {"path": path}}});
+        let volume = |on: Value, path: &str| json!({"metadata": {"name": "pvc-1", "annotations": {"a": "b", crate::voldata::DATA_ON: on}}, "spec": {"local": {"path": path}}});
         let cur = volume(json!("n0"), "/v");
         update("n1", "persistentvolumes", "", &cur, &volume(json!("n0,n1"), "/v")).unwrap();
         update("n0", "persistentvolumes", "", &cur, &volume(json!(""), "/v")).unwrap();

@@ -5,6 +5,7 @@
 //! What is mounted is told by kubelet's own records (vol_data.json), so that kib takes over
 //! what kubelet left, and kubelet what kib left.
 use crate::client::Api;
+pub use crate::voldata::*;
 use crate::{csi, kubelet};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -21,19 +22,6 @@ static IN_USE: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
 /// The node's name, once the watch of the plugins started.
 static NODE: std::sync::OnceLock<(Api, String)> = std::sync::OnceLock::new();
 
-/// A PersistentVolume's annotation: the nodes that have its data, separated by commas. Each
-/// writes itself there before it makes the volume's directory, and takes itself off once it has
-/// removed it. A volume with a directory of its own has it from the start, empty. One without it
-/// was made by kib up to 0.5.70, in the directory of its claim's name: the next claim of that
-/// name finds what is there again, and kib never removes it.
-pub const DATA_ON: &str = "kib.io/data-on";
-/// A Node's annotation: the volumes whose data the API server asks the node to remove.
-pub const TO_REMOVE: &str = "kib.io/volumes-to-remove";
-/// A Node's annotation: it knows the two above, says the version of kib that wrote it.
-pub const OWN_DIRS: &str = "kib.io/volume-directories";
-/// Where the volumes of the `standard` class say they are without `--claims-dir`, whatever the
-/// `--dir` of their node.
-pub const CLAIMS: &str = "/var/lib/kib/claims";
 /// `claims` in this node's `--dir`, once that is known.
 static HERE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
 /// The volumes whose data this node is to remove; none while no thread is at it.
@@ -185,12 +173,6 @@ fn here() -> &'static Path {
     HERE.get().map_or(Path::new(CLAIMS), PathBuf::as_path)
 }
 
-/// The name of a volume's own directory: its claim's, to be found by eye (cut: a file's name has
-/// 255 bytes at most), and the volume's, which no other volume ever has.
-pub fn own_name(claim: &str, volume: &str) -> String {
-    format!("{}_{volume}", claim.chars().take(200).collect::<String>())
-}
-
 /// The directory a volume of kib's storage has of its own on this node, whose claims are in
 /// `here`. None for one that has none, and for a path that kib does not make: nothing but such a
 /// directory is ever removed.
@@ -206,11 +188,6 @@ fn own_dir(pv: &Value, here: &Path) -> Option<PathBuf> {
         return None;
     }
     Some(path.strip_prefix(CLAIMS).map_or_else(|_| path.to_path_buf(), |rest| here.join(rest)))
-}
-
-/// The nodes that have a volume's data.
-pub fn data_on(pv: &Value) -> Vec<&str> {
-    s(&pv["metadata"]["annotations"][DATA_ON]).split(',').filter(|n| !n.is_empty()).collect()
 }
 
 /// This node written among those that have the volume's data, before it has any.
@@ -229,12 +206,6 @@ fn say_data_on(api: &Api, pv: &Value, on: &[&str]) -> Result<(), String> {
     let name = s(&pv["metadata"]["name"]);
     let change = json!({"metadata": {"resourceVersion": pv["metadata"]["resourceVersion"], "annotations": {DATA_ON: on.join(",")}}});
     api.lent().merge_patch_quiet(&format!("/api/v1/persistentvolumes/{}", crate::client::q(name)), &change).map_err(|e| format!("persistentvolume \"{name}\": {e}"))
-}
-
-/// Whether a node gives volumes directories of their own and removes them: it says so, and still
-/// runs the version that said it (one gone back to an older version does not know them).
-pub fn knows_own_dirs(node: &Value) -> bool {
-    node["metadata"]["annotations"][OWN_DIRS].as_str().is_some_and(|v| s(&node["status"]["nodeInfo"]["kubeletVersion"]).ends_with(&format!("-kib.{v}")))
 }
 
 /// This node's own Node, as it was just read: removes the data of the volumes it is asked to,

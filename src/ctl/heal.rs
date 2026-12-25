@@ -6,7 +6,7 @@ use super::{Ctl, Phase, Pod};
 use crate::api::{self, DelOpts};
 use crate::obj::{self, key, s};
 use crate::util;
-use crate::volumes::{DATA_ON, TO_REMOVE};
+use crate::voldata::{DATA_ON, TO_REMOVE};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
@@ -204,7 +204,7 @@ pub(super) struct Storage {
     /// Volumes released and waiting for their provisioner, since when; those already reported.
     waiting: HashMap<String, i64>,
     told: HashSet<String>,
-    /// The nodes asked to remove volumes' data (volumes::TO_REMOVE); none before the first look.
+    /// The nodes asked to remove volumes' data (voldata::TO_REMOVE); none before the first look.
     asked: Option<BTreeSet<String>>,
 }
 
@@ -239,7 +239,7 @@ fn record(g: &mut crate::store::Inner, kind: &str, apiv: &str, name: &str, uid: 
 /// The nodes a released volume's data is to be removed from: none when its policy keeps it.
 fn data_to_remove(pv: &Value) -> Vec<&str> {
     let delete = pv["spec"]["persistentVolumeReclaimPolicy"] == "Delete" && pv["metadata"]["annotations"]["pv.kubernetes.io/provisioned-by"] == "kib.io/local";
-    if delete { crate::volumes::data_on(pv) } else { Vec::new() }
+    if delete { crate::voldata::data_on(pv) } else { Vec::new() }
 }
 
 /// Without its finalizer `f`, in place.
@@ -366,7 +366,7 @@ impl Ctl {
     }
 
     /// Each node asked, in its Node, to remove the data of these volumes, and of no other: it
-    /// takes itself off the volume once that is done (volumes::DATA_ON).
+    /// takes itself off the volume once that is done (voldata::DATA_ON).
     fn ask(&mut self, ask: BTreeMap<String, BTreeSet<String>>) {
         let now: BTreeSet<String> = ask.keys().cloned().collect();
         // Those asked before too: there is less, or nothing more, to ask them. At first any may be.
@@ -851,7 +851,7 @@ mod tests {
         c.resync();
         let version = |name: &str, runs: &str| st.write_async(|g| {
             let mut n = g.value(&key("nodes", "", name)).unwrap();
-            n["metadata"]["annotations"][crate::volumes::OWN_DIRS] = json!("1.2.3");
+            n["metadata"]["annotations"][crate::voldata::OWN_DIRS] = json!("1.2.3");
             n["status"]["nodeInfo"]["kubeletVersion"] = json!(format!("v1.37.0-kib.{runs}"));
             g.put(&key("nodes", "", name), n);
         });

@@ -25,6 +25,7 @@ mod cluster;
 mod cni;
 #[cfg(target_os = "linux")]
 mod csi;
+mod voldata;
 #[cfg(target_os = "linux")]
 mod volumes;
 #[cfg(target_os = "linux")]

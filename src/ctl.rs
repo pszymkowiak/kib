@@ -250,7 +250,7 @@ struct Node {
     /// Extended resources: what it has and what its pods use, in thousandths.
     ext_cap: HashMap<String, u64>,
     ext_used: HashMap<String, u64>,
-    /// It gives each volume a directory of its own, and removes it (volumes::knows_own_dirs).
+    /// It gives each volume a directory of its own, and removes it (voldata::knows_own_dirs).
     own_dirs: bool,
 }
 
@@ -1816,12 +1816,12 @@ impl Ctl {
             if !g.contains(&pvk) {
                 // Said in the volume, once for all: another --claims-dir later moves none.
                 let class = g.value(&key("storageclasses", "", "standard")).unwrap_or_default();
-                let dir = class["parameters"][CLAIMS_PARAM].as_str().unwrap_or(crate::volumes::CLAIMS);
+                let dir = class["parameters"][CLAIMS_PARAM].as_str().unwrap_or(crate::voldata::CLAIMS);
                 let mut notes = json!({"pv.kubernetes.io/provisioned-by": "kib.io/local"});
                 let own = match &older {
                     None => {
-                        notes[crate::volumes::DATA_ON] = json!("");
-                        crate::volumes::own_name(&name, &pv_name)
+                        notes[crate::voldata::DATA_ON] = json!("");
+                        crate::voldata::own_name(&name, &pv_name)
                     }
                     Some(n) => {
                         info!("persistentvolumeclaim {ns}/{name}: its data will stay on its node when it is deleted, as up to kib 0.5.70: node {n} runs an older version");
@@ -2059,7 +2059,7 @@ impl Ctl {
         let was = (n.ready, n.unschedulable, n.taints.clone(), n.labels.clone());
         n.ready = cond["status"] == "True";
         n.unschedulable = v["spec"]["unschedulable"] == true;
-        n.own_dirs = crate::volumes::knows_own_dirs(v);
+        n.own_dirs = crate::voldata::knows_own_dirs(v);
         n.labels = obj::labels_of(v);
         n.taints = v["spec"]["taints"].as_array().cloned().unwrap_or_default();
         n.max_pods = alloc("pods").map_or(110, |x| x as u64);
