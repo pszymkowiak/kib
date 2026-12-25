@@ -68,34 +68,35 @@ Measured on 2026-12-22 with kib 0.5.65, on one machine (Ryzen 9 7940HS, WSL2, Do
 
 The five nodes of a homelab (Debian 13, kubeadm 1.35, Calico, Longhorn, CloudNativePG) run
 `kib node` in place of kubelet and containerd, the control plane among them: kib runs its etcd,
-kube-apiserver, controller-manager and scheduler as static pods. Measured on 2026-12-22 (all five
-at kib 0.5.65), each node against kubelet's stack on a node of the same cluster before it moved
+kube-apiserver, controller-manager and scheduler as static pods. Measured on 2026-12-25 (all five
+at kib 0.5.70), each node against kubelet's stack on a node of the same cluster before it moved
 (38 pods, 81 shims, on 2026-12-16):
 
-| | kib, 44 pods | kib, 39 pods | kib, 37 pods | kib, 33 pods | kib, control plane, 41 pods | kubelet + containerd, 38 pods |
+| | kib, 46 pods | kib, 39 pods | kib, 36 pods | kib, 34 pods | kib, control plane, 39 pods | kubelet + containerd, 38 pods |
 |---|---|---|---|---|---|---|
-| Node agent | 42 MiB | 45 MiB | 57 MiB | 41 MiB | 56 MiB | 427 MiB (kubelet 188, containerd 239) |
-| In the containers: kib's init, containerd's shims | 140 MiB | 143 MiB | 165 MiB | 213 MiB | 181 MiB | 1,147 MiB (81 shims) |
-| Together, as measured | 182 MiB | 188 MiB | 222 MiB | 254 MiB | 237 MiB | 1,616 MiB |
-| Per pod | 4.1 MiB | 4.8 MiB | 6.0 MiB | 7.7 MiB | 5.8 MiB | 42 MiB |
-| **Memory saved per pod** | **−90 %** | **−88 %** | **−85 %** | **−81 %** | **−86 %** |  |
-| Agent CPU (average; kib's over 26 hours of 0.5.64) | 3.2 % of a core | 3.4 % | 2.5 % | 3.2 % | 2.7 % | 69 % (kubelet 10 %, containerd 59 %, over 20 days) |
-| **CPU saved** | **−95 %** | **−95 %** | **−96 %** | **−95 %** | **−96 %** |  |
+| Node agent | 24 MiB | 22 MiB | 27 MiB | 22 MiB | 29 MiB | 427 MiB (kubelet 188, containerd 239) |
+| In the containers: kib's init, containerd's shims | 135 MiB | 126 MiB | 156 MiB | 182 MiB | 115 MiB | 1,147 MiB (81 shims) |
+| Together, as measured | 159 MiB | 148 MiB | 183 MiB | 204 MiB | 144 MiB | 1,616 MiB |
+| Per pod | 3.5 MiB | 3.8 MiB | 5.1 MiB | 6.0 MiB | 3.7 MiB | 42 MiB |
+| **Memory saved per pod** | **−92 %** | **−91 %** | **−88 %** | **−86 %** | **−91 %** |  |
+| Agent CPU (average; kib's over its first 2 hours) | 1.4 % of a core | 2.5 % | 2.8 % | 3.6 % | 1.9 % | 69 % (kubelet 10 %, containerd 59 %, over 20 days) |
+| **CPU saved** | **−98 %** | **−96 %** | **−96 %** | **−95 %** | **−97 %** |  |
 | Binaries | 8 MB |  |  |  |  | 133 MB (kubelet, containerd, shim): **−93 %** |
 
-Over the five nodes: 1,083 MiB for 194 pods, 5.6 MiB per pod, 86 % less than kubelet's stack. How to read it:
+Over the five nodes: 838 MiB for 194 pods, 4.3 MiB per pod, 90 % less than kubelet's stack. How to read it:
 
 - **Memory** is the resident memory (RSS) of the processes, added up, on both sides. It counts the
-  pages they share once for each: the 842 MiB of kib's inits are 578 MiB with those pages split
+  pages they share once for each: the 713 MiB of kib's inits are 557 MiB with those pages split
   between them (PSS). kubelet's shims were not measured that way.
 - **kubelet's stack** was recorded as 1,616 MiB in all; its three parts, as recorded, add up to 1,574.
-  Against that sum kib's saving is the same 86 %.
-- **The agent had started 9 to 20 minutes before.** After 25 hours the version before, 0.5.64,
-  took 109 to 236 MiB, 24 to 162 of them in transparent huge pages, which 0.5.65 does without.
-- **The inits were those of 0.5.64**, 2.6 to 2.7 MiB each (PSS), as an update leaves the containers
-  running. Started by 0.5.65, they took 1.1 to 1.4 MiB.
-- **CPU** is the average of the 26 hours before, at 0.5.64.
-- Figures published before, 45 to 67 MiB a node on 2026-12-16, left the inits out.
+  Against that sum kib's saving is the same 90 %.
+- **The agent had started 2 hours before.** It may take more after days.
+- **The inits were those of earlier releases**, 2.4 to 2.6 MiB each (PSS), as an update leaves the
+  containers running. Started by 0.5.65, they took 1.1 to 1.4 MiB.
+- **CPU** is the agent's average since it started, its first count of every volume's files included.
+- **What changed since 0.5.65**, read the same way on 2026-12-22, 9 to 20 minutes after an update:
+  the agents took 241 MiB in all and now take 124. The inits took 842 MiB and now take 713, but
+  hardly less once shared pages are split between them (578 MiB, then 557): that part is no saving.
 
 The control plane under kib: moving it from kubelet left the API down 10 s in
 all (it answered 3 s after kib started, its images pulled ahead with `kib pull
