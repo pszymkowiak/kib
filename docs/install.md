@@ -61,7 +61,7 @@ All are environment variables, all optional. With `curl … | sudo sh`, put them
 | Variable | Default | |
 |---|---|---|
 | `KIB_ROLE` | `serve` | `serve`: control plane and node on this host; `server`: control plane only; `node`: join a control plane |
-| `KIB_VERSION` | latest | a release, `0.5.70` or `v0.5.70` |
+| `KIB_VERSION` | latest | a release, `0.5.71` or `v0.5.71` |
 | `KIB_BIN_DIR` | `/usr/local/bin` | where the binary goes |
 | `KIB_SKIP_DEPS` | | `1`: install no package, only say what lacks |
 | `KIB_ISCSI` | | `1`: also install and start `iscsid` (`open-iscsi`), for CSI drivers such as Longhorn |

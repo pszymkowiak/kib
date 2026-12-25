@@ -6,7 +6,7 @@
 # Variables every role reads:
 #   KIB_CLOUD          aws, azure or gcp
 #   KIB_CLUSTER        the cluster's name
-#   KIB_VERSION        the kib release (0.5.70), installed from GitHub
+#   KIB_VERSION        the kib release (0.5.71), installed from GitHub
 #   KIB_TELEMETRY      off: kib sends no usage statistics (default on, TELEMETRY.md)
 #   KIB_SERVER_PODS    on: the servers run applications too (default off: their Nodes are tainted)
 #   KIB_GROUP_FROM_ZERO  on (gcp): the group may have no VM; the server says how many it should
