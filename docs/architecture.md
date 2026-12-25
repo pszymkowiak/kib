@@ -76,7 +76,13 @@ kubectl ──HTTP──▶ kib serve ──────────────
   removed once no container holds it, and from 85 % of the disk used, images no pod
   of the node names, least recently used first, down to 80 %. The node reports
   `DiskPressure` below 10 % available and `MemoryPressure` below 100Mi, but evicts
-  no pod for them. Memory available is the kernel's `MemAvailable` (and, for a
+  no pod for them. It does evict, as kubelet, a pod that uses more disk than it
+  may: an emptyDir past its `sizeLimit`, or containers (writable layers, logs and
+  the pod's emptyDirs) past their `ephemeral-storage` limits. The pod fails with
+  the reason `Evicted` within a minute or so, later when it has so many files that
+  they are counted less often ([metrics.md](metrics.md)); one the node cannot do
+  without (a static pod, a system priority) is left alone.
+  Memory available is the kernel's `MemAvailable` (and, for a
   node in a container, what its cgroup limit leaves), so the page cache, which
   the kernel reclaims, is never counted as used (kubernetes#43916).
 - **Network.** By default kib's own: on each node an interface `kib0`, the
