@@ -188,7 +188,7 @@ struct Sandbox {
     pod: Mutex<Arc<Value>>,
     /// The version its containers run by: the one it was started, or taken back, with.
     began: Mutex<Arc<Value>>,
-    /// Why the node failed the pod itself (DeadlineExceeded), and how.
+    /// Why the node failed the pod itself (DeadlineExceeded, Evicted), and how.
     failure: Mutex<Option<(String, String)>>,
     /// Who watches activeDeadlineSeconds.
     deadline: Mutex<Watch>,
@@ -390,9 +390,9 @@ static DISK: Mutex<BTreeMap<String, crate::metrics::PodDisk>> = Mutex::new(BTree
 
 /// What a pod has on the node's disk, as kubelet counts its ephemeral storage: each
 /// container's writable layer (its overlay's upper directory) and logs, and each emptyDir not
-/// in memory. A million entries looked at, at most, per pod.
+/// in memory. Ten million entries looked at, at most, per pod.
 fn measure_disk(dir: &Path, pod: &Value) -> (Vec<(String, u64, u64)>, Vec<(String, u64)>) {
-    let mut budget = 1_000_000u64;
+    let mut budget = 10_000_000u64;
     let mut containers = Vec::new();
     let mut entries: Vec<fs::DirEntry> = fs::read_dir(dir.join("c")).into_iter().flatten().flatten().collect();
     entries.sort_by_key(|e| e.file_name());
@@ -413,6 +413,105 @@ fn measure_disk(dir: &Path, pod: &Value) -> (Vec<(String, u64, u64)>, Vec<(Strin
         .filter(|v| v["emptyDir"].is_object() && v["emptyDir"]["medium"] != "Memory")
         .map(|v| (s(&v["name"]).to_string(), crate::metrics::du(&dir.join("vol").join(s(&v["name"])), &mut budget))).collect();
     (containers, volumes)
+}
+
+/// How long a pod's disk is left alone after a count that took `took`: a minute, and as much
+/// as it takes for the counts to cost about 1 % of a core at most (a runner's docker data, a
+/// million files, takes seconds), half an hour at most.
+fn disk_rest(took: Duration) -> Duration {
+    (took * 100).clamp(Duration::from_secs(60), Duration::from_secs(30 * 60))
+}
+
+/// One round over the pods (key, UID, directory, object), each counted when its rest is over
+/// (`due`). Until then its last figure stands, under the time of this round: Prometheus drops
+/// a sample older than five minutes, and it is still what is known of the pod.
+fn disk_round(pods: impl Iterator<Item = (String, String, PathBuf, Arc<Value>)>, last: &BTreeMap<String, crate::metrics::PodDisk>,
+    due: &mut BTreeMap<String, Instant>) -> BTreeMap<String, crate::metrics::PodDisk> {
+    let mut found = BTreeMap::new();
+    for (key, uid, dir, pod) in pods {
+        let from = Instant::now();
+        let d = match last.get(&uid) {
+            Some(d) if due.get(&uid).is_some_and(|t| *t > from) => crate::metrics::PodDisk { at: util::unix(), ..d.clone() },
+            _ => {
+                let (ns, name) = obj::split_key(&key);
+                let (containers, volumes) = measure_disk(&dir, &pod);
+                due.insert(uid.clone(), Instant::now() + disk_rest(from.elapsed()));
+                crate::metrics::PodDisk { ns: ns.into(), pod: name.into(), uid: uid.clone(), at: util::unix(), containers, volumes }
+            }
+        };
+        found.insert(uid, d);
+    }
+    due.retain(|uid, _| found.contains_key(uid));
+    found
+}
+
+/// Bytes as a quantity is written: 150Gi, 200M, or their number.
+fn bytes_as_quantity(b: u64) -> String {
+    [("Gi", 1 << 30), ("Mi", 1 << 20), ("Ki", 1 << 10), ("G", 1_000_000_000), ("M", 1_000_000), ("k", 1000)].into_iter()
+        .find(|(_, one)| b >= *one && b % one == 0).map_or_else(|| b.to_string(), |(unit, one)| format!("{}{unit}", b / one))
+}
+
+/// Why a pod is beyond the disk it may use, in kubelet's words: an emptyDir past its sizeLimit,
+/// then the pod past what its containers may use together, then a container past its own limit
+/// (writable layer and logs). An emptyDir in memory is held by its mount's size.
+fn over_disk(pod: &Value, d: &crate::metrics::PodDisk) -> Option<String> {
+    let limit = |q: &Value| obj::quantity(q).filter(|l| *l > 0.0);
+    let said = |q: &Value| q.as_str().map_or_else(|| q.to_string(), String::from);
+    for v in pod["spec"]["volumes"].as_array().into_iter().flatten() {
+        let (name, size) = (s(&v["name"]), &v["emptyDir"]["sizeLimit"]);
+        let used = d.volumes.iter().find(|u| u.0 == name).map_or(0, |u| u.1);
+        if limit(size).is_some_and(|l| used as f64 > l) {
+            return Some(format!("Usage of EmptyDir volume {name:?} exceeds the limit {:?}. ", said(size)));
+        }
+    }
+    let of = |c: &Value| c["resources"]["limits"]["ephemeral-storage"].clone();
+    let main = pod["spec"]["containers"].as_array().into_iter().flatten();
+    let (sidecars, inits): (Vec<Value>, Vec<Value>) = inits_of(pod).into_iter().partition(|c| c["restartPolicy"] == "Always");
+    // Those that run together add up; an init container runs before them.
+    let together: f64 = main.clone().chain(&sidecars).filter_map(|c| limit(&of(c))).sum();
+    let total = inits.iter().filter_map(|c| limit(&of(c))).fold(together, f64::max);
+    if total > 0.0 && d.used() as f64 > total {
+        return Some(format!("Pod ephemeral local storage usage exceeds the total limit of containers {}. ", bytes_as_quantity(total as u64)));
+    }
+    main.filter_map(|c| {
+        let used = d.containers.iter().find(|u| u.0 == s(&c["name"])).map_or(0, |u| u.1 + u.2);
+        limit(&of(c)).filter(|l| used as f64 > *l)
+            .map(|_| format!("Container {} exceeded its local ephemeral storage limit {:?}. ", s(&c["name"]), said(&of(c))))
+    }).next()
+}
+
+/// Kubelet's eviction for local storage: a pod beyond its limits fails (Evicted), its containers
+/// killed a second after they are asked to stop. Not one the node cannot do without, and not
+/// before its containers run: one still at its init containers is looked at once they are done.
+fn evict_over_disk(sb: &Sandbox, d: &crate::metrics::PodDisk) {
+    let pod = lock(&sb.pod).clone();
+    if sb.stop.load(SeqCst) || *lock(&sb.phase) != "Running" || critical(&pod) {
+        return;
+    }
+    if let Some(message) = over_disk(&pod, d) {
+        warn!("pod {}: evicted: {message}", sb.key);
+        event(&pod, None, true, "Evicted", &message);
+        fail_pod(sb, "Evicted", &message, "the pod uses more of the node's disk than it may", Duration::from_secs(1));
+    }
+}
+
+/// The node fails a pod itself: its containers are asked to stop, and killed after `grace`.
+fn fail_pod(sb: &Sandbox, reason: &str, message: &str, why: &str, grace: Duration) {
+    *lock(&sb.failure) = Some((reason.into(), message.into()));
+    sb.stop.store(true, SeqCst);
+    let until = Instant::now() + grace;
+    let pod = lock(&sb.pod).clone();
+    let pids: Vec<(String, u32)> = lock(&sb.pids).iter().map(|(n, p)| (n.clone(), *p)).collect();
+    for (name, pid) in pids {
+        killing(sb, &pod, list_named(&pod, &name), &name, &format!("Stopping container {name}: {why}"));
+        ask_stop(sb, &name, pid);
+    }
+    while !lock(&sb.pids).is_empty() && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    for pid in lock(&sb.pids).values() {
+        unsafe { libc::kill(*pid as i32, libc::SIGKILL) };
+    }
 }
 
 /// kib about to stop a container itself: why, kept for its terminated state's message, and
@@ -580,20 +679,20 @@ impl Runtime {
                 rotate_log(&c.path(), LOG_MAX.load(SeqCst), LOG_FILES.load(SeqCst));
             }
         });
-        // Each pod's ephemeral storage, measured every minute by this thread alone: a page or
-        // the Summary API reads what it found, never waits on a walk of the disk.
+        // Each pod's ephemeral storage, measured by this thread alone, every minute unless that
+        // takes long (disk_rest): a page or the Summary API reads what it found, never waits on
+        // a walk of the disk.
         let w = Arc::downgrade(&rt);
+        let mut due = BTreeMap::new();
         std::thread::spawn(move || loop {
             let Some(r) = w.upgrade() else { return };
             let boxes: Vec<Arc<Sandbox>> = lock(&r.boxes).values().cloned().collect();
             drop(r);
-            let mut found = BTreeMap::new();
+            let last = lock(&DISK).clone();
+            let pods = boxes.iter().map(|sb| (sb.key.clone(), sb.uid.clone(), sb.dir.clone(), lock(&sb.pod).clone()));
+            let found = disk_round(pods, &last, &mut due);
             for sb in boxes {
-                let pod = lock(&sb.pod).clone();
-                let (ns, name) = obj::split_key(&sb.key);
-                let (containers, volumes) = measure_disk(&sb.dir, &pod);
-                let d = crate::metrics::PodDisk { ns: ns.into(), pod: name.into(), uid: sb.uid.clone(), at: util::unix(), containers, volumes };
-                found.insert(sb.uid.clone(), d);
+                evict_over_disk(&sb, &found[&sb.uid]);
             }
             *lock(&DISK) = found;
             crate::heap::rest();
@@ -5791,9 +5890,17 @@ fn run_pod(rt_arc: &Arc<Runtime>, pod: &Value, sb_arc: &Arc<Sandbox>, from: From
             let _ = fs::remove_dir_all(dir);
         }
     } else {
-        // Kept so the logs stay readable until the pod is deleted.
+        // Kept so the logs stay readable until the pod is deleted; its emptyDirs are given back
+        // now, as kubelet does once a pod is over: nothing reads them any more.
         for entry in fs::read_dir(dir.join("c")).into_iter().flatten().flatten() {
             let _ = fs::remove_dir_all(entry.path().join("upper"));
+        }
+        for v in pod["spec"]["volumes"].as_array().into_iter().flatten().filter(|v| v["emptyDir"].is_object()) {
+            let its = dir.join("vol").join(s(&v["name"]));
+            // Neither through a link nor through a mount.
+            if fs::symlink_metadata(&its).is_ok_and(|m| m.is_dir()) && !mounts_under(&its) {
+                let _ = fs::remove_dir_all(&its);
+            }
         }
     }
     None
@@ -5832,21 +5939,8 @@ fn deadline(sb: &Sandbox) {
             // clock may be set, or the machine sleep: it is looked at every ten seconds at least.
             next = next.max(Duration::from_secs((left - 1).clamp(0, 10) as u64));
             if left <= 0 {
-                *lock(&sb.failure) = Some(("DeadlineExceeded".into(), "Pod was active on the node longer than the specified deadline".into()));
-                sb.stop.store(true, SeqCst);
-                let until = Instant::now() + Duration::from_secs(sb.grace.load(SeqCst) as u64);
-                let pod = lock(&sb.pod).clone();
-                let pids: Vec<(String, u32)> = lock(&sb.pids).iter().map(|(n, p)| (n.clone(), *p)).collect();
-                for (name, pid) in pids {
-                    killing(sb, &pod, list_named(&pod, &name), &name, &format!("Stopping container {name}: the pod was active on the node longer than its activeDeadlineSeconds"));
-                    ask_stop(sb, &name, pid);
-                }
-                while !lock(&sb.pids).is_empty() && Instant::now() < until {
-                    std::thread::sleep(Duration::from_millis(50));
-                }
-                for pid in lock(&sb.pids).values() {
-                    unsafe { libc::kill(*pid as i32, libc::SIGKILL) };
-                }
+                fail_pod(sb, "DeadlineExceeded", "Pod was active on the node longer than the specified deadline",
+                    "the pod was active on the node longer than its activeDeadlineSeconds", Duration::from_secs(sb.grace.load(SeqCst) as u64));
                 return;
             }
         }
@@ -6692,6 +6786,63 @@ mod tests {
         assert!((50_000..70_000).contains(upper) && (20_000..30_000).contains(log), "{upper} {log}");
         assert_eq!(volumes.iter().map(|v| v.0.as_str()).collect::<Vec<_>>(), vec!["scratch"]);
         assert!((30_000..40_000).contains(&volumes[0].1));
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_pod_beyond_its_disk_limits() {
+        let disk = |containers: &[(&str, u64, u64)], volumes: &[(&str, u64)]| crate::metrics::PodDisk {
+            containers: containers.iter().map(|c| (c.0.to_string(), c.1, c.2)).collect(),
+            volumes: volumes.iter().map(|v| (v.0.to_string(), v.1)).collect(), ..Default::default() };
+        const MI: u64 = 1 << 20;
+        let limited = |name: &str, l: &str| json!({"name": name, "resources": {"limits": {"ephemeral-storage": l}}});
+        let pod = json!({"spec": {"containers": [{"name": "a"}], "volumes": [
+            {"name": "free", "emptyDir": {}}, {"name": "v", "emptyDir": {"sizeLimit": "10Mi"}}, {"name": "zero", "emptyDir": {"sizeLimit": "0"}}]}});
+        assert_eq!(over_disk(&pod, &disk(&[("a", 99 * MI, 0)], &[("free", 99 * MI), ("v", 10 * MI), ("zero", MI)])), None);
+        assert_eq!(over_disk(&pod, &disk(&[], &[("v", 10 * MI + 1)])).unwrap(), "Usage of EmptyDir volume \"v\" exceeds the limit \"10Mi\". ");
+        // The containers' limits together, over what all of the pod uses.
+        let pod = json!({"spec": {"containers": [limited("a", "10Mi"), limited("b", "20Mi")], "volumes": [{"name": "v", "emptyDir": {}}]}});
+        assert_eq!(over_disk(&pod, &disk(&[("a", MI, 0), ("b", MI, 0)], &[("v", 28 * MI)])), None);
+        assert_eq!(over_disk(&pod, &disk(&[("a", MI, 0), ("b", MI, MI)], &[("v", 28 * MI)])).unwrap(),
+            "Pod ephemeral local storage usage exceeds the total limit of containers 30Mi. ");
+        // One container past its own, its logs counted.
+        assert_eq!(over_disk(&pod, &disk(&[("a", 9 * MI, 2 * MI), ("b", 0, 0)], &[])).unwrap(), "Container a exceeded its local ephemeral storage limit \"10Mi\". ");
+        // An init container's limit is not added to the others'; a sidecar's is.
+        let mut init = limited("i", "15Mi");
+        let mut pod = json!({"spec": {"initContainers": [init.clone()], "containers": [limited("a", "10Mi")]}});
+        assert!(over_disk(&pod, &disk(&[("i", 14 * MI, 0)], &[])).is_none() && over_disk(&pod, &disk(&[("i", 16 * MI, 0)], &[])).unwrap().contains(" 15Mi."));
+        init["restartPolicy"] = json!("Always");
+        pod["spec"]["initContainers"] = json!([init]);
+        assert!(over_disk(&pod, &disk(&[("i", 24 * MI, 0)], &[])).is_none() && over_disk(&pod, &disk(&[("i", 26 * MI, 0)], &[])).unwrap().contains(" 25Mi."));
+        assert_eq!([150 << 30, 1536 << 20, 200_000_000, 1000, 1025].map(bytes_as_quantity), ["150Gi", "1536Mi", "200M", "1k", "1025"]);
+    }
+
+    #[test]
+    fn a_long_count_of_a_disk_rests_longer() {
+        let secs = |ms| disk_rest(Duration::from_millis(ms)).as_secs();
+        // A small pod every minute; two seconds of counting every 200 s; never over half an hour.
+        assert_eq!((secs(0), secs(500), secs(2_000), secs(60_000)), (60, 60, 200, 1800));
+        let d = std::env::temp_dir().join(format!("kib-disk-round-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(d.join("vol/scratch")).unwrap();
+        let pod = Arc::new(json!({"spec": {"volumes": [{"name": "scratch", "emptyDir": {}}]}}));
+        let round = |uid: &str, last: &_, due: &mut _| disk_round([("pods/ns/p".to_string(), uid.to_string(), d.clone(), pod.clone())].into_iter(), last, due);
+        let mut due = BTreeMap::new();
+        let mut first = round("u1", &BTreeMap::new(), &mut due);
+        assert_eq!((first["u1"].ns.as_str(), first["u1"].pod.as_str()), ("ns", "p"));
+        first.get_mut("u1").unwrap().at = 1;
+        fs::write(d.join("vol/scratch/x"), vec![0u8; 300_000]).unwrap();
+        // Resting: its last figure, under this round's time.
+        let resting = round("u1", &first, &mut due);
+        assert_eq!(resting["u1"].used(), first["u1"].used());
+        assert!(resting["u1"].at > 1);
+        // Its rest over: counted again.
+        due.insert("u1".into(), Instant::now());
+        assert!(round("u1", &resting, &mut due)["u1"].used() >= first["u1"].used() + 300_000);
+        // Another pod in its place: counted at once, and the one that left is forgotten.
+        let next = round("u2", &resting, &mut due);
+        assert!(next["u2"].used() >= 300_000 && next.len() == 1);
+        assert_eq!(due.keys().collect::<Vec<_>>(), ["u2"]);
         let _ = fs::remove_dir_all(&d);
     }
 

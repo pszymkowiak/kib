@@ -1,9 +1,13 @@
-# A release, on a tag v*: static binaries (x86_64, arm64), macOS binaries of the client
+# The files of a release: static binaries (x86_64, arm64), macOS binaries of the client
 # commands and the control plane (arm64, x86_64), Linux packages (deb, rpm, apk,
 # Arch) made by nfpm, signed APT and YUM repositories on GitHub Pages (as Terraform's
 # apt.releases.hashicorp.com, or kubectl's pkgs.k8s.io), the node image on ghcr.io,
 # and the GitHub release with checksums. The Homebrew tap (pszymkowiak/homebrew-tap) reads
 # that release and updates its formula by itself.
+#
+# Called by cd.yml, which decides of the version, and by release-check.yml, which publishes
+# nothing. A pre-release is the Linux files and the GitHub release only: macOS is built by
+# ci.yml on every pull request, and GitHub is often short of these machines.
 #
 # Secrets, each step skipped while its secret is unset:
 #   GPG_PRIVATE_KEY, GPG_PASSPHRASE  sign the APT and YUM repositories
@@ -13,13 +17,17 @@
 name: release
 
 on:
-  push:
-    tags: ["v*"]
+  workflow_call:
+    inputs:
+      version: {type: string, required: true, description: "X.Y.Z, or X.Y.Z-rc.N"}
+      prerelease: {type: boolean, required: true}
+      publish: {type: boolean, required: true, description: "false: only builds everything"}
 
 permissions:
-  contents: write
-  packages: write
-  pages: write
+  contents: read
+
+env:
+  VERSION: ${{ inputs.version }}
 
 jobs:
   binaries:
@@ -37,15 +45,18 @@ jobs:
       - name: Zig for the arm64 build
         if: matrix.build == 'zigbuild'
         run: pip install ziglang && cargo install --locked cargo-zigbuild
+      - if: inputs.prerelease
+        run: hack/version.sh "$VERSION"
       - run: cargo ${{ matrix.build }} --release --locked --target ${{ matrix.target }}
         env:
           # PostHog project key, compiled in (src/telemetry.rs); without it the build sends nothing.
           KIB_TELEMETRY_KEY: ${{ secrets.KIB_TELEMETRY_KEY }}
       - name: Archive and checksum
         run: |
-          v=${GITHUB_REF_NAME#v}
+          v=$VERSION
           mkdir -p dist
           cp target/${{ matrix.target }}/release/kib dist/kib-linux-${{ matrix.arch }}
+          if [ "${{ matrix.arch }}" = amd64 ]; then dist/kib-linux-amd64 version | grep -x "kib $v"; fi
           tar -C target/${{ matrix.target }}/release -czf dist/kib-$v-linux-${{ matrix.arch }}.tar.gz kib
       - uses: actions/upload-artifact@v4
         with:
@@ -55,6 +66,7 @@ jobs:
   # macOS: the client commands (tui, apply, convert) and the control plane; the node needs
   # Linux. Both architectures from one Apple Silicon runner, whose Xcode has both SDKs.
   darwin:
+    if: ${{ !inputs.prerelease }}
     strategy:
       matrix:
         include:
@@ -71,12 +83,12 @@ jobs:
           KIB_TELEMETRY_KEY: ${{ secrets.KIB_TELEMETRY_KEY }}
       - name: Sign ad hoc, archive and checksum
         run: |
-          v=${GITHUB_REF_NAME#v}
+          v=$VERSION
           bin=target/${{ matrix.target }}/release/kib
           # Apple Silicon runs no unsigned code, and stripping can undo the linker's signature.
           codesign --force --sign - "$bin"
           if [ "${{ matrix.arch }}" = arm64 ]; then
-            "$bin" version
+            "$bin" version | grep -x "kib $VERSION"
             if "$bin" node 2>err; then exit 1; fi
             grep -q 'needs Linux' err
           fi
@@ -100,7 +112,6 @@ jobs:
           sudo apt-get update -q && sudo apt-get install -yq nfpm
       - name: deb, rpm, apk, archlinux for each architecture
         run: |
-          export VERSION=${GITHUB_REF_NAME#v}
           for ARCH in amd64 arm64; do
             export ARCH
             cp dist/kib-linux-$ARCH kib && chmod +x kib
@@ -120,8 +131,11 @@ jobs:
     # Signed APT and YUM repositories on the gh-pages branch:
     #   echo "deb [signed-by=/usr/share/keyrings/kib.gpg] https://<owner>.github.io/kib/apt stable main"
     #   dnf config-manager --add-repo https://<owner>.github.io/kib/rpm/kib.repo
-    needs: packages
+    needs: [darwin, packages]
+    if: inputs.publish && !inputs.prerelease
     runs-on: ubuntu-24.04
+    permissions:
+      contents: write
     env:
       HAVE_KEY: ${{ secrets.GPG_PRIVATE_KEY != '' }}
     steps:
@@ -168,8 +182,12 @@ jobs:
           keep_files: true
 
   image:
-    needs: binaries
+    needs: [binaries, darwin, packages]
+    if: inputs.publish && !inputs.prerelease
     runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
@@ -184,20 +202,43 @@ jobs:
       - name: The node image, amd64 and arm64
         run: |
           for a in amd64 arm64; do mkdir -p ctx/$a && cp hack/node/Dockerfile hack/node/entrypoint.sh ctx/$a/ && cp dist/kib-linux-$a ctx/$a/kib && chmod +x ctx/$a/kib; done
-          img=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/kib-node:${GITHUB_REF_NAME#v}
+          img=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/kib-node:$VERSION
           for a in amd64 arm64; do docker buildx build --platform linux/$a --push -t $img-$a ctx/$a; done
           docker buildx imagetools create -t $img $img-amd64 $img-arm64
 
   release:
     needs: [binaries, darwin, packages]
+    if: ${{ !failure() && !cancelled() }}
     runs-on: ubuntu-24.04
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with: {path: dist, merge-multiple: true}
-      - name: Checksums
-        run: cd dist && rm -f kib-linux-* && sha256sum * > SHA256SUMS && cat SHA256SUMS
+      - name: Every file is there, checksums
+        run: |
+          cd dist && rm -f kib-linux-*
+          # The packages of a pre-release have a ~, which GitHub would replace in the name.
+          for f in *~*; do if [ -e "$f" ]; then mv -- "$f" "${f//\~/-}"; fi; done
+          want="linux-amd64.tar.gz linux-arm64.tar.gz amd64.deb arm64.deb x86_64.rpm aarch64.rpm x86_64.apk aarch64.apk x86_64.pkg.tar.zst aarch64.pkg.tar.zst"
+          if [ "${{ inputs.prerelease }}" = false ]; then want="$want darwin-amd64.tar.gz darwin-arm64.tar.gz"; fi
+          for end in $want; do ls -- *"$end"; done
+          [ "$(ls | wc -l)" = "$(wc -w <<< "$want")" ]
+          sha256sum -- * > SHA256SUMS && cat SHA256SUMS
+      - name: Notes
+        run: |
+          { hack/version.sh notes || echo "Nothing written yet."; echo
+            if [ "${{ inputs.prerelease }}" = true ]; then
+              echo "A pre-release, from \`dev\`: no node updates itself to it, nor from it."
+            else
+              last=$(git ls-remote --tags --refs origin 'v*' | sed 's|.*refs/tags/v||' | grep -xE '[0-9.]+' | grep -vxF "$VERSION" | sort -V | tail -1)
+              echo "**Full changelog**: https://github.com/$GITHUB_REPOSITORY/compare/v$last...v$VERSION"
+            fi
+          } > notes.md
+          cat notes.md
       - name: Sign SHA256SUMS (kib's self-update refuses an unsigned release)
+        if: inputs.publish
         env:
           KEY: ${{ secrets.KIB_SIGNING_KEY }}
         run: |
@@ -208,7 +249,13 @@ jobs:
           (umask 077; printf '%s\n' "$KEY" > "$RUNNER_TEMP/kib-signing.pem")
           KIB_SIGNING_KEY="$RUNNER_TEMP/kib-signing.pem" hack/sign-release.sh dist
           rm -f "$RUNNER_TEMP/kib-signing.pem"
-      - uses: softprops/action-gh-release@v2
+      - if: inputs.publish
+        uses: softprops/action-gh-release@v2
         with:
+          tag_name: v${{ inputs.version }}
+          target_commitish: ${{ github.sha }}
+          name: ${{ inputs.version }}
+          body_path: notes.md
           files: dist/*
-          generate_release_notes: true
+          prerelease: ${{ inputs.prerelease }}
+          make_latest: ${{ !inputs.prerelease }}

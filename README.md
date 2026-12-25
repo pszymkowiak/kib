@@ -75,7 +75,7 @@ most containers). The binary, from the [latest release](https://github.com/pszym
 (here for x86-64; on arm64, `linux-arm64`):
 
 ```sh
-VERSION=0.5.69
+VERSION=0.5.70
 curl -LO https://github.com/pszymkowiak/kib/releases/download/v$VERSION/kib-$VERSION-linux-amd64.tar.gz
 curl -LO https://github.com/pszymkowiak/kib/releases/download/v$VERSION/SHA256SUMS
 sha256sum -c --ignore-missing SHA256SUMS

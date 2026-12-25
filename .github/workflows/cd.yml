@@ -1,0 +1,112 @@
+# Delivery, from two branches:
+#   dev   where pull requests are merged and pile up. Each push publishes a pre-release,
+#         vX.Y.Z-rc.N, for Linux: no node updates itself to one (docs/update.md), and the
+#         installer, the APT and YUM repositories and Homebrew leave it out.
+#   main  what users run. A push whose version has no tag yet publishes it, vX.Y.Z, for every
+#         platform. dev then takes main back and the next version's number.
+# So a release is the merge of dev into main, with nothing to tag by hand. Its number is
+# Cargo.toml's (hack/version.sh), its notes are NEXT.md.
+name: cd
+
+on:
+  push:
+    branches: [dev, main]
+
+# A newer push to dev takes the place of a pre-release being built; a release is never cut short.
+concurrency:
+  group: cd-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+permissions:
+  contents: read
+
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      prerelease: ${{ steps.version.outputs.prerelease }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: version
+        run: |
+          v=$(hack/version.sh)
+          released=$(git ls-remote --tags origin "refs/tags/v$v")
+          if [ "$GITHUB_REF_NAME" = dev ]; then
+            if [ -n "$released" ]; then
+              echo "::error::$v is released already: dev needs the next number (hack/version.sh $(hack/version.sh next))"
+              exit 1
+            fi
+            echo "version=$v-rc.$GITHUB_RUN_NUMBER" >> "$GITHUB_OUTPUT"
+            echo "prerelease=true" >> "$GITHUB_OUTPUT"
+          elif [ -n "$released" ]; then
+            echo "$v is released already: nothing to publish" | tee -a "$GITHUB_STEP_SUMMARY"
+          else
+            hack/version.sh notes > /dev/null
+            echo "version=$v" >> "$GITHUB_OUTPUT"
+            echo "prerelease=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  # Nodes update themselves to a release: what main holds is tested before it is published.
+  test:
+    needs: plan
+    if: needs.plan.outputs.prerelease == 'false'
+    uses: ./.github/workflows/ci.yml
+
+  release:
+    needs: [plan, test]
+    if: ${{ !failure() && !cancelled() && needs.plan.outputs.version != '' }}
+    uses: ./.github/workflows/release.yml
+    with:
+      version: ${{ needs.plan.outputs.version }}
+      prerelease: ${{ needs.plan.outputs.prerelease == 'true' }}
+      publish: true
+    permissions:
+      contents: write
+      packages: write
+    secrets: inherit
+
+  # The ten latest pre-releases are kept. A node reads the hundred latest releases of the list and
+  # skips the pre-releases among them: left to pile up, they would hide the real ones from it.
+  prune:
+    needs: [plan, release]
+    if: ${{ !failure() && !cancelled() && needs.plan.outputs.prerelease == 'true' }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - run: |
+          gh release list --limit 200 --json tagName,isPrerelease,createdAt \
+            --jq '[.[] | select(.isPrerelease and (.tagName | test("^v[0-9.]+-rc\\.[0-9]+$")))] | sort_by(.createdAt) | reverse | .[10:][].tagName' |
+          while read -r tag; do
+            echo "removing $tag"
+            gh release delete "$tag" --yes --cleanup-tag
+          done
+
+  # Pushed with the workflow's own token, which starts no other workflow.
+  next:
+    needs: [plan, release]
+    if: ${{ !failure() && !cancelled() && needs.plan.outputs.prerelease == 'false' }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with: {ref: dev, fetch-depth: 0}
+      - name: dev takes main back, and the next number
+        env:
+          VERSION: ${{ needs.plan.outputs.version }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git merge --no-edit origin/main
+          if [ "$(hack/version.sh)" = "$VERSION" ]; then
+            hack/version.sh "$(hack/version.sh next)"
+            # Notes added to dev since the release was cut: the file stays, to be trimmed by hand.
+            if git diff --quiet "origin/main" -- NEXT.md; then sed -i '/-->$/q' NEXT.md; fi
+            git commit -qam "dev is $(hack/version.sh) now"
+          fi
+          git push origin HEAD:dev

@@ -1,0 +1,54 @@
+# A pull request to main is a release (cd.yml): it comes from dev, or from hotfix/... when dev
+# cannot wait; its version is new, its notes are written, and every file of it builds. Nothing is
+# published. In ci.yml as on any pull request: the tests.
+name: release-check
+
+on:
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-check-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - name: Comes from dev
+        env:
+          HEAD: ${{ github.head_ref }}
+          FROM: ${{ github.event.pull_request.head.repo.full_name }}
+        run: |
+          case "$FROM:$HEAD" in
+            "$GITHUB_REPOSITORY:dev" | "$GITHUB_REPOSITORY:hotfix/"*) ;;
+            *) echo "::error::main only takes releases: change this pull request's base to dev (CONTRIBUTING.md)"; exit 1 ;;
+          esac
+      - uses: actions/checkout@v4
+      - id: version
+        name: A new version, with its notes
+        run: |
+          v=$(hack/version.sh)
+          if [ -n "$(git ls-remote --tags origin "refs/tags/v$v")" ]; then
+            echo "::error::$v is released already: hack/version.sh $(hack/version.sh next)"
+            exit 1
+          fi
+          { echo "# $v"; hack/version.sh notes; } | tee -a "$GITHUB_STEP_SUMMARY"
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: plan
+    uses: ./.github/workflows/release.yml
+    with:
+      version: ${{ needs.plan.outputs.version }}
+      prerelease: false
+      publish: false
+    permissions:
+      contents: write
+      packages: write
+    secrets: inherit
