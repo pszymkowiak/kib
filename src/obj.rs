@@ -218,6 +218,22 @@ pub fn s<'a>(v: &'a Value) -> &'a str {
     v.as_str().unwrap_or("")
 }
 
+// ---------------------------------------------------------------- storage classes
+
+/// The StorageClass a claim or a volume says, by its annotation of old first; none when it says
+/// nothing ("" is a claim's way to ask for no class).
+pub fn class_of(o: &Value) -> Option<&str> {
+    o["metadata"]["annotations"]["volume.beta.kubernetes.io/storage-class"].as_str().or(o["spec"]["storageClassName"].as_str())
+}
+
+/// The default StorageClass, for the claims that say none: of those marked so the latest made,
+/// then the first by name, as the API server chooses.
+pub fn default_class(classes: &[Value]) -> Option<&Value> {
+    let marked = |c: &&Value| ["storageclass.kubernetes.io/is-default-class", "storageclass.beta.kubernetes.io/is-default-class"].iter().any(|a| c["metadata"]["annotations"][*a] == "true");
+    let made = |c: &Value| util::epoch(s(&c["metadata"]["creationTimestamp"]));
+    classes.iter().filter(marked).min_by_key(|c| (-made(c), s(&c["metadata"]["name"])))
+}
+
 // ---------------------------------------------------------------- selectors
 
 #[derive(Debug, Clone, PartialEq)]

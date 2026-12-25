@@ -1,6 +1,6 @@
 //! What `kubectl get` prints: the API server renders the rows, with the columns Kubernetes gives
 //! each built-in kind (pkg/printers/internalversion/printers.go).
-use crate::obj::{s, Res};
+use crate::obj::{class_of, default_class, s, Res};
 use crate::util;
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
@@ -77,7 +77,7 @@ pub fn table(res: &Res, items: &[Value], rv: u64, include: Option<&str>) -> Valu
         let kind = match kind { "i" => "integer", "b" => "boolean", "d" => "date", _ => "string" };
         json!({"name": name, "type": kind, "format": format, "description": name, "priority": (name.len() < c.len()) as u8})
     }).collect();
-    let default = if store == "storageclasses" { default_class(items) } else { "" };
+    let default = if store == "storageclasses" { default_class(items).map_or("", |c| s(&c["metadata"]["name"])) } else { "" };
     let mut items: Vec<&Value> = items.iter().collect();
     if store == "flowschemas" {
         items.sort_by_key(|o| n(&o["spec"]["matchingPrecedence"])); // the order they apply in
@@ -282,13 +282,13 @@ fn cells(store: &str, o: &Value, default: &str) -> Value {
         "persistentvolumeclaims" => {
             let volume = s(&spec["volumeName"]);
             let (size, modes) = if volume.is_empty() { (String::new(), String::new()) } else { (size(&st["capacity"]), access_modes(&st["accessModes"])) };
-            row!(name, if deleted { "Terminating" } else { s(&st["phase"]) }, volume, size, modes, class(o), or(&spec["volumeAttributesClassName"], "<unset>"), age, or(&spec["volumeMode"], "<unset>"))
+            row!(name, if deleted { "Terminating" } else { s(&st["phase"]) }, volume, size, modes, class_of(o).unwrap_or(""), or(&spec["volumeAttributesClassName"], "<unset>"), age, or(&spec["volumeMode"], "<unset>"))
         }
         "persistentvolumes" => {
             let c = &spec["claimRef"];
             let claim = if c.is_null() { String::new() } else { format!("{}/{}", s(&c["namespace"]), s(&c["name"])) };
             row!(name, size(&spec["capacity"]), access_modes(&spec["accessModes"]), s(&spec["persistentVolumeReclaimPolicy"]), if deleted { "Terminating" } else { s(&st["phase"]) },
-                claim, class(o), or(&spec["volumeAttributesClassName"], "<unset>"), s(&st["reason"]), age, or(&spec["volumeMode"], "<unset>"))
+                claim, class_of(o).unwrap_or(""), or(&spec["volumeAttributesClassName"], "<unset>"), s(&st["reason"]), age, or(&spec["volumeMode"], "<unset>"))
         }
         "storageclasses" => row!(if name == default { format!("{name} (default)") } else { name.into() }, s(&o["provisioner"]), or(&o["reclaimPolicy"], "Delete"),
             or(&o["volumeBindingMode"], "Immediate"), o["allowVolumeExpansion"] == true, age),
@@ -516,13 +516,6 @@ fn metrics(specs: &Value, now: &Value) -> String {
     first(&all, 2, ", ")
 }
 
-/// The default StorageClass: of those that say so the latest made, then the first by name.
-fn default_class(items: &[Value]) -> &str {
-    let says = |c: &&Value| ["storageclass.kubernetes.io/is-default-class", "storageclass.beta.kubernetes.io/is-default-class"].iter().any(|a| c["metadata"]["annotations"][*a] == "true");
-    let made = |c: &Value| util::epoch(s(&c["metadata"]["creationTimestamp"]));
-    items.iter().filter(says).min_by_key(|c| (-made(c), s(&c["metadata"]["name"]))).map_or("", |c| s(&c["metadata"]["name"]))
-}
-
 fn n(v: &Value) -> i64 {
     v.as_i64().unwrap_or(0)
 }
@@ -604,11 +597,6 @@ fn size(capacity: &Value) -> String {
 fn access_modes(v: &Value) -> String {
     [("ReadWriteOnce", "RWO"), ("ReadOnlyMany", "ROX"), ("ReadWriteMany", "RWX"), ("ReadWriteOncePod", "RWOP")].iter()
         .filter(|(long, _)| list(v).any(|m| m == long)).map(|(_, short)| *short).collect::<Vec<_>>().join(",")
-}
-
-/// The StorageClass of a claim or a volume, by its annotation of old first.
-fn class(o: &Value) -> &str {
-    or(&o["metadata"]["annotations"]["volume.beta.kubernetes.io/storage-class"], s(&o["spec"]["storageClassName"]))
 }
 
 /// How long ago a time was.

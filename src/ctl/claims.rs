@@ -29,9 +29,9 @@ fn is_for(pv: &Value, claim: &Value) -> bool {
 }
 
 /// A volume's class: none is "", but for one kib made for a claim that said none.
-fn class_of(pv: &Value) -> &str {
+pub(super) fn class_of(pv: &Value) -> &str {
     let its = pv["metadata"]["annotations"]["pv.kubernetes.io/provisioned-by"] == "kib.io/local";
-    pv["spec"]["storageClassName"].as_str().unwrap_or(if its { "standard" } else { "" })
+    obj::class_of(pv).unwrap_or(if its { "standard" } else { "" })
 }
 
 /// Why the volume cannot hold what the claim asks for, in upstream's words. Its class, which a
@@ -120,6 +120,17 @@ impl Ctl {
         }
     }
 
+    /// A StorageClass made or changed: the claims that wait and say none get it, if it is the default one.
+    pub(super) fn observe_class(&mut self) {
+        let waiting: Vec<String> = self.unbound.claims.iter().cloned().collect();
+        for k in waiting {
+            let claim = self.st.lock().value(&k);
+            if let Some(c) = claim.filter(|c| obj::class_of(c).is_none()) {
+                self.observe_claim(Kind::Modified, &k, &c);
+            }
+        }
+    }
+
     /// A volume made, changed or gone. One no claim has (any more, its `claimRef` taken off by
     /// hand after a `Retain`) is Available, and tried for the claims that wait.
     pub(super) fn observe_volume(&mut self, kind: Kind, k: &str, v: &Value) {
@@ -146,19 +157,25 @@ impl Ctl {
     }
 
     /// Binds a claim to a volume that is there; false when none is for it. `tell`: why, if it
-    /// names one or only such a volume can be its own.
+    /// names one or only such a volume can be its own. A claim that says no class is first for a
+    /// volume of none, then of the default class: written in it, it comes back here with it.
     fn bind_static(&self, k: &str, among: &[String], tell: bool) -> bool {
         self.st.clone().write_async(|g| {
             let Some(mut claim) = g.value(k).filter(|c| c["status"]["phase"] != "Bound") else { return true };
-            // The class of a claim that says none is the default one, as it is for kib's own.
-            let class = claim["spec"]["storageClassName"].as_str().unwrap_or("standard").to_string();
-            match find(g, &claim, &class, among) {
-                Ok(Some(pv)) => {
-                    claim["spec"]["storageClassName"] = json!(class);
-                    bind(g, k, claim, pv);
-                    return true;
-                }
-                Ok(None) if tell && class.is_empty() => say(g, &claim, "FailedBinding", "no persistent volumes available for this claim and no storage class is set"),
+            let class = obj::class_of(&claim).map(String::from);
+            let found = find(g, &claim, class.as_deref().unwrap_or(""), among);
+            if let Ok(Some(pv)) = found {
+                bind(g, k, claim, pv);
+                return true;
+            }
+            if let Some(c) = (tell && class.is_none()).then(|| api::default_class(g)).flatten() {
+                info!("persistentvolumeclaim {k}: of the default class, {}", s(&c["metadata"]["name"]));
+                claim["spec"]["storageClassName"] = c["metadata"]["name"].clone();
+                g.put(k, claim);
+                return true;
+            }
+            match found {
+                Ok(None) if tell && class.unwrap_or_default().is_empty() => say(g, &claim, "FailedBinding", "no persistent volumes available for this claim and no storage class is set"),
                 Err((reason, why)) if tell => say(g, &claim, reason, &why),
                 _ => {}
             }
@@ -242,6 +259,78 @@ mod tests {
         pump(&mut c);
         assert_eq!((of_claim(&st, "none"), of_volume(&st, "later")), (pair("Bound", "later"), pair("Bound", "none")));
         assert_eq!(of_volume(&st, "other"), pair("Available", ""));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn class(st: &Store, name: &str, default: bool) {
+        st.write_async(|g| {
+            let k = key("storageclasses", "", name);
+            let mark = json!({"storageclass.kubernetes.io/is-default-class": default.to_string()});
+            match g.value(&k) {
+                Some(mut c) => {
+                    c["metadata"]["annotations"] = mark;
+                    g.put(&k, c);
+                }
+                None => {
+                    let mut c = api::create(g, obj::res("storageclasses"), "", json!({"metadata": {"name": name, "annotations": mark}, "provisioner": "example.com/disk"})).unwrap().value();
+                    // Made after `standard`, by more than the second a timestamp counts.
+                    c["metadata"]["creationTimestamp"] = json!("2999-01-01T00:00:00Z");
+                    g.put(&k, c);
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn a_claim_that_says_no_class_is_of_the_default_one() {
+        let (st, dir) = bench_store();
+        let mut c = Ctl::new(st.clone());
+        c.resync();
+        let none = json!({"spec": {"storageClassName": null}});
+        let said_class = |name: &str| st.get(&key("persistentvolumeclaims", "default", name)).unwrap().value()["spec"]["storageClassName"].clone();
+        claim(&st, "kib", none.clone());
+        assert_eq!(said_class("kib"), "standard", "written when it is made");
+        pump(&mut c);
+        let kib = of_claim(&st, "kib");
+        assert!(kib.0 == "Bound" && kib.1.starts_with("pvc-"), "{kib:?}");
+        // No class is the default: it waits, or has a volume of no class.
+        class(&st, "standard", false);
+        claim(&st, "waits", none.clone());
+        pump(&mut c);
+        assert_eq!((said_class("waits"), of_claim(&st, "waits")), (Value::Null, pair("Pending", "")));
+        assert_eq!(said(&st, "waits"), ["FailedBinding: no persistent volumes available for this claim and no storage class is set"]);
+        volume(&st, "free", json!({}));
+        pump(&mut c);
+        assert_eq!((said_class("waits"), of_claim(&st, "waits")), (Value::Null, pair("Bound", "free")));
+        // One becomes the default: the claims that wait and say none get it, and wait for its provisioner.
+        claim(&st, "later", none.clone());
+        claim(&st, "static", json!({}));
+        pump(&mut c);
+        class(&st, "mine", true);
+        pump(&mut c);
+        assert_eq!((said_class("later"), of_claim(&st, "later")), (json!("mine"), pair("Pending", "")));
+        assert_eq!((said_class("static"), of_claim(&st, "static")), (json!(""), pair("Pending", "")), "\"\" asks for no class");
+        // Two of them: the latest made.
+        class(&st, "standard", true);
+        claim(&st, "new", none.clone());
+        claim(&st, "ours", json!({"spec": {"storageClassName": "standard"}}));
+        pump(&mut c);
+        assert_eq!((said_class("new"), of_claim(&st, "new")), (json!("mine"), pair("Pending", "")));
+        assert_eq!(of_claim(&st, "ours").0, "Bound");
+        // What was bound is as it was, for a controller that starts anew too.
+        let mut c = Ctl::new(st.clone());
+        c.resync();
+        pump(&mut c);
+        assert_eq!((said_class("kib"), of_claim(&st, "kib"), of_claim(&st, "waits")), (json!("standard"), kib, pair("Bound", "free")));
+        // `standard`, taken off, comes back at the next start, but not as a second default.
+        let back = |st: &std::sync::Arc<Store>| {
+            st.write_async(|g| drop(g.del("storageclasses//standard")));
+            super::super::bootstrap(st, None);
+            st.get("storageclasses//standard").unwrap().value()["metadata"]["annotations"]["storageclass.kubernetes.io/is-default-class"].clone()
+        };
+        assert_eq!(back(&st), "false");
+        class(&st, "mine", false);
+        assert_eq!(back(&st), "true");
         let _ = std::fs::remove_dir_all(dir);
     }
 
