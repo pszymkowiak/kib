@@ -2419,6 +2419,28 @@ fn act(st: &Store, r: &Req, res: &Res, ns: &str, name: Option<&str>, sub: &str, 
     if let Some((stored, to, from)) = obj::view_of(res) {
         return view(st, r, res, ns, name, sub, prefix, stored, to, from);
     }
+    // The table of custom resources: of what is read of them, converted and defaulted.
+    if r.table && r.method == "GET" && res.custom.is_some() {
+        let plain = Req { method: r.method.clone(), path: r.path.clone(), q: r.q.clone(), ctype: r.ctype.clone(), table: false, proto: false,
+            aggregated: None, header_if_none_match: None, raw_query: r.raw_query.clone(), body: Vec::new(), parsed: Default::default() };
+        let (code, text) = act(st, &plain, res, ns, name, sub, prefix)?;
+        let mut v: Value = serde_json::from_str(&text).map_err(|e| fail(500, "InternalError", &e.to_string()))?;
+        if v["kind"] == "Status" {
+            return Ok((code, text));
+        }
+        let rv = s(&v["metadata"]["resourceVersion"]).parse().unwrap_or(0);
+        let whole = v.get_mut("items").and_then(Value::as_array_mut).map(std::mem::take);
+        let mut t = match &whole {
+            Some(items) => table(res, items, rv, r.q("includeObject")),
+            None => table(res, std::slice::from_ref(&v), rv, r.q("includeObject")),
+        };
+        for k in ["continue", "remainingItemCount"].iter().filter(|_| whole.is_some()) {
+            if let Some(x) = v["metadata"].get(k) {
+                t["metadata"][k] = x.clone();
+            }
+        }
+        return Ok((code, t.to_string()));
+    }
     if let Some(c) = res.custom.filter(|c| !c.storage.is_empty() && (c.storage != res.version || c.versions > 1)) {
         return converted(st, r, res, ns, name, sub, prefix, c);
     }
@@ -3630,10 +3652,8 @@ fn watch(s: &mut dyn Write, raw: &TcpStream, st: &Store, r: &Req, res: &Res, pre
         if META.with(|m| m.get()) {
             let v = o.value();
             out.extend_from_slice(json!({"type": kind, "object": partial(&v)}).to_string().as_bytes());
-        } else if r.table {
-            let row = table(res, &[o.value()], rv, r.q("includeObject"));
-            out.extend_from_slice(json!({"type": kind, "object": row}).to_string().as_bytes());
         } else {
+            let row = |v: Value| table(res, &[v], rv, r.q("includeObject")).to_string();
             if let Some(c) = res.custom.filter(|_| multi) {
                 // A custom resource watched in another version than it is stored in.
                 let conv = serde_json::from_str::<Value>(&o.raw).ok()
@@ -3661,14 +3681,20 @@ fn watch(s: &mut dyn Write, raw: &TcpStream, st: &Store, r: &Req, res: &Res, pre
                         seen.insert(id);
                     }
                 }
-                let text = conv.map(|v| v.to_string()).unwrap_or_else(|| o.raw.to_string());
+                let text = match conv {
+                    v if r.table => row(v.unwrap_or_else(|| o.value())),
+                    Some(v) => v.to_string(),
+                    None => o.raw.to_string(),
+                };
                 opening(out, kind);
                 out.extend_from_slice(text.as_bytes());
                 out.extend_from_slice(b"}\n");
                 return;
             }
             opening(out, kind);
-            if let Some((_, to, _)) = obj::view_of(res) {
+            if r.table {
+                out.extend_from_slice(row(o.value()).as_bytes());
+            } else if let Some((_, to, _)) = obj::view_of(res) {
                 out.extend_from_slice(obj::view_text(to, &o.raw).as_bytes());
             } else {
                 out.extend_from_slice(o.raw.as_bytes());
@@ -4314,7 +4340,7 @@ mod tests {
     fn another_version_of_a_kind_is_admitted_and_tried_as_the_stored_one() {
         let (st, dir) = store();
         let ver = |version: &'static str| -> &'static Res {
-            let custom = obj::Custom { store: "gadgets.t.example.com".into(), schema: json!({"type": "object", "x-kubernetes-preserve-unknown-fields": true}), storage: "v1".into(), conversion: Value::Null, versions: 2 };
+            let custom = obj::Custom { store: "gadgets.t.example.com".into(), schema: json!({"type": "object", "x-kubernetes-preserve-unknown-fields": true}), storage: "v1".into(), conversion: Value::Null, versions: 2, columns: crate::table::columns_of(&Value::Null) };
             Box::leak(Box::new(Res { group: "t.example.com", version, name: "gadgets", kind: "Gadget", namespaced: true, short: &[], status: true, scale: false, review: false, custom: Some(Box::leak(Box::new(custom))) }))
         };
         st.write(|g| {
@@ -4845,7 +4871,7 @@ mod tests {
         let (st, dir) = store();
         let crd = |group: &'static str, name: &'static str, kind: &'static str| -> &'static Res {
             let custom = obj::Custom { store: format!("{name}.{group}"), schema: json!({"type": "object", "x-kubernetes-preserve-unknown-fields": true}),
-                storage: "v1".into(), conversion: Value::Null, versions: 1 };
+                storage: "v1".into(), conversion: Value::Null, versions: 1, columns: crate::table::columns_of(&Value::Null) };
             Box::leak(Box::new(Res { group, version: "v1", name, kind, namespaced: true, short: &[], status: true, scale: false, review: false, custom: Some(Box::leak(Box::new(custom))) }))
         };
         st.write(|g| {
