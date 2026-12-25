@@ -417,6 +417,26 @@ install_binary() {
   note "$(KIB_TELEMETRY=0 "$BIN_DIR/kib" version)" # nothing is sent before telemetry() says so
 }
 
+# A setting of the server's configuration as it is now, if it has it.
+setting() {
+  [ ! -s "$ETC/kib.toon" ] || sed -n "s/^$1: *\"\{0,1\}\([^\" ]*\).*/\1/p" "$ETC/kib.toon" | head -n 1
+}
+
+# The names and address pods reach the API server at: the kubernetes Service's.
+service_names() {
+  printf '%s\n' kubernetes kubernetes.default kubernetes.default.svc kubernetes.default.svc.cluster.local 10.96.0.1
+  s_domain=$(setting cluster-domain)
+  [ -z "$s_domain" ] || echo "kubernetes.default.svc.$s_domain"
+  s_net=$(setting service-network)
+  [ -z "$s_net" ] || echo "$s_net.0.1"
+}
+
+# Those the certificate there has: one made again loses none (KIB_SANS is not kept elsewhere).
+names_so_far() {
+  [ ! -s "$ETC/server.pem" ] || openssl x509 -in "$ETC/server.pem" -noout -ext subjectAltName 2> /dev/null |
+    tr ',' '\n' | sed -n 's/^ *DNS://p; s/^ *IP Address://p'
+}
+
 # The host's addresses and names, for the server certificate.
 sans() {
   {
@@ -425,7 +445,9 @@ sans() {
     hostname 2> /dev/null || cat /proc/sys/kernel/hostname
     hostname -f 2> /dev/null || true
     if has ip; then ip -o addr show scope global 2> /dev/null | awk '{ sub(/\/.*/, "", $4); print $4 }'; fi
+    service_names
     printf '%s\n' "${KIB_SANS:-}" | tr ',' '\n'
+    names_so_far
   } | sed 's/^[[:space:]]*//; s/[[:space:]]*$//' | grep -v '^$' | awk '!seen[$0]++'
 }
 
