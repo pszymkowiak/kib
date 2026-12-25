@@ -5,6 +5,7 @@
 use crate::client;
 use crate::obj::{self, key, s, Res};
 use crate::store::{Event, Inner, Kind, Obj, Store, O};
+use crate::table::table;
 use crate::util;
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -2236,7 +2237,7 @@ fn list(st: &Store, r: &Req, res: &Res, prefix: &str) -> Result<(u16, String), F
     st.sync(rv).map_err(|e| fail(500, "InternalError", &e))?;
     if r.table {
         let vals: Vec<Value> = items.iter().map(|o| o.value()).collect();
-        let mut t = table(res, &vals, rv);
+        let mut t = table(res, &vals, rv, r.q("includeObject"));
         if let Some(k) = &last {
             t["metadata"]["continue"] = json!(token(rv, k));
         }
@@ -2684,7 +2685,7 @@ fn act_core(st: &Store, r: &Req, res: &Res, ns: &str, name: Option<&str>, sub: &
             };
             st.sync(rv).map_err(|e| fail(500, "InternalError", &e))?;
             if r.table {
-                return Ok((200, table(res, &[cur.value()], rv).to_string()));
+                return Ok((200, table(res, &[cur.value()], rv, r.q("includeObject")).to_string()));
             }
             Ok((200, cur.raw.to_string()))
         }
@@ -3507,103 +3508,6 @@ fn scale(o: &Value) -> Value {
         "status": {"replicas": o["status"]["replicas"].as_u64().unwrap_or(0), "selector": selector.join(",")}})
 }
 
-fn ready_of(o: &Value) -> bool {
-    o["status"]["conditions"].as_array().into_iter().flatten().any(|c| c["type"] == "Ready" && c["status"] == "True")
-}
-
-/// What `kubectl get` prints: the server renders the rows.
-fn table(res: &Res, items: &[Value], rv: u64) -> Value {
-    let cols: &[(&str, u8)] = match res.store() {
-        "pods" => &[("Name", 0), ("Ready", 0), ("Status", 0), ("Restarts", 0), ("Age", 0), ("IP", 1), ("Node", 1)],
-        "deployments" => &[("Name", 0), ("Ready", 0), ("Up-to-date", 0), ("Available", 0), ("Age", 0), ("Containers", 1), ("Images", 1)],
-        "replicasets" => &[("Name", 0), ("Desired", 0), ("Current", 0), ("Ready", 0), ("Age", 0)],
-        "nodes" => &[("Name", 0), ("Status", 0), ("Roles", 0), ("Age", 0), ("Version", 0), ("Internal-IP", 1)],
-        "services" => &[("Name", 0), ("Type", 0), ("Cluster-IP", 0), ("External-IP", 0), ("Ports", 0), ("Age", 0)],
-        "endpoints" => &[("Name", 0), ("Endpoints", 0), ("Age", 0)],
-        "namespaces" => &[("Name", 0), ("Status", 0), ("Age", 0)],
-        "configmaps" => &[("Name", 0), ("Data", 0), ("Age", 0)],
-        "secrets" => &[("Name", 0), ("Type", 0), ("Data", 0), ("Age", 0)],
-        "leases" => &[("Name", 0), ("Holder", 0), ("Age", 0)],
-        _ => &[("Name", 0), ("Age", 0)],
-    };
-    let cells = |o: &Value| -> Vec<Value> {
-        let name = s_owned(&o["metadata"]["name"]);
-        let age = util::age(s(&o["metadata"]["creationTimestamp"]));
-        let (st, num) = (&o["status"], |v: &Value| v.as_u64().unwrap_or(0));
-        let str_cells = |v: Vec<String>| v.into_iter().map(Value::String).collect::<Vec<_>>();
-        match res.store() {
-            "pods" => {
-                let cs: &[Value] = st["containerStatuses"].as_array().map_or(&[], Vec::as_slice);
-                let total = o["spec"]["containers"].as_array().map_or(0, Vec::len);
-                let ready = cs.iter().filter(|c| c["ready"] == true).count();
-                let reason = cs.iter().find_map(|c| c["state"]["waiting"]["reason"].as_str().or(c["state"]["terminated"]["reason"].as_str()).map(String::from));
-                let mut status = reason.unwrap_or_else(|| s(&st["phase"]).to_string());
-                if !o["metadata"]["deletionTimestamp"].is_null() {
-                    status = "Terminating".into();
-                }
-                if status.is_empty() {
-                    status = "Unknown".into();
-                }
-                let restarts: u64 = cs.iter().map(|c| num(&c["restartCount"])).sum();
-                let or_none = |v: &Value| v.as_str().filter(|x| !x.is_empty()).unwrap_or("<none>").to_string();
-                str_cells(vec![name, format!("{ready}/{total}"), status, restarts.to_string(), age, or_none(&st["podIP"]), or_none(&o["spec"]["nodeName"])])
-            }
-            "deployments" => {
-                let cs: &[Value] = o["spec"]["template"]["spec"]["containers"].as_array().map_or(&[], Vec::as_slice);
-                let names: Vec<&str> = cs.iter().map(|c| s(&c["name"])).collect();
-                let images: Vec<&str> = cs.iter().map(|c| s(&c["image"])).collect();
-                str_cells(vec![name, format!("{}/{}", num(&st["readyReplicas"]), o["spec"]["replicas"].as_u64().unwrap_or(1)),
-                    num(&st["updatedReplicas"]).to_string(), num(&st["availableReplicas"]).to_string(), age, names.join(","), images.join(",")])
-            }
-            "replicasets" => str_cells(vec![name, num(&o["spec"]["replicas"]).to_string(), num(&st["replicas"]).to_string(), num(&st["readyReplicas"]).to_string(), age]),
-            "services" => {
-                let port = |p: &Value| match p["nodePort"].as_u64() {
-                    Some(np) => format!("{}:{np}/{}", num(&p["port"]), s(&p["protocol"])),
-                    None => format!("{}/{}", num(&p["port"]), s(&p["protocol"])),
-                };
-                let ports: Vec<String> = o["spec"]["ports"].as_array().into_iter().flatten().map(port).collect();
-                let ext = if o["spec"]["type"] == "LoadBalancer" { "<pending>" } else { "<none>" };
-                str_cells(vec![name, s_owned(&o["spec"]["type"]), o["spec"]["clusterIP"].as_str().unwrap_or("None").to_string(), ext.into(), ports.join(","), age])
-            }
-            "endpoints" => {
-                let mut eps = Vec::new();
-                for sub in o["subsets"].as_array().into_iter().flatten() {
-                    for a in sub["addresses"].as_array().into_iter().flatten() {
-                        for p in sub["ports"].as_array().into_iter().flatten() {
-                            eps.push(format!("{}:{}", s(&a["ip"]), num(&p["port"])));
-                        }
-                    }
-                }
-                let shown = if eps.is_empty() { "<none>".to_string() } else if eps.len() > 3 { format!("{} + {} more...", eps[..3].join(","), eps.len() - 3) } else { eps.join(",") };
-                str_cells(vec![name, shown, age])
-            }
-            "nodes" => {
-                let mut status = if ready_of(o) { "Ready" } else { "NotReady" }.to_string();
-                if o["spec"]["unschedulable"] == true {
-                    status.push_str(",SchedulingDisabled");
-                }
-                let roles: Vec<String> = o["metadata"]["labels"].as_object().into_iter().flatten()
-                    .filter_map(|(k, _)| k.strip_prefix("node-role.kubernetes.io/").map(String::from)).collect();
-                let ip = st["addresses"].as_array().into_iter().flatten().find(|a| a["type"] == "InternalIP").map(|a| s_owned(&a["address"])).unwrap_or_default();
-                str_cells(vec![name, status, if roles.is_empty() { "<none>".into() } else { roles.join(",") }, age, s_owned(&st["nodeInfo"]["kubeletVersion"]), ip])
-            }
-            "namespaces" => str_cells(vec![name, s_owned(&st["phase"]), age]),
-            "configmaps" => str_cells(vec![name, (o["data"].as_object().map_or(0, |m| m.len()) + o["binaryData"].as_object().map_or(0, |m| m.len())).to_string(), age]),
-            "secrets" => str_cells(vec![name, s_owned(&o["type"]), o["data"].as_object().map_or(0, |m| m.len()).to_string(), age]),
-            "leases" => str_cells(vec![name, s_owned(&o["spec"]["holderIdentity"]), age]),
-            _ => str_cells(vec![name, age]),
-        }
-    };
-    let defs: Vec<Value> = cols.iter().enumerate()
-        .map(|(i, (c, p))| json!({"name": c, "type": "string", "format": if i == 0 { "name" } else { "" }, "description": c, "priority": p}))
-        .collect();
-    let rows: Vec<Value> = items.iter()
-        .map(|o| json!({"cells": cells(o), "object": {"kind": "PartialObjectMetadata", "apiVersion": "meta.k8s.io/v1", "metadata": o["metadata"]}}))
-        .collect();
-    json!({"kind": "Table", "apiVersion": "meta.k8s.io/v1", "metadata": {"resourceVersion": rv.to_string()},
-        "columnDefinitions": defs, "rows": rows})
-}
-
 /// What a watcher with filter `f` sees of one event: ADDED and DELETED when an object enters or leaves its selection.
 fn seen_objs(kind: Kind, key: &str, obj: &Obj, prev: Option<&Obj>, f: &Filter) -> Option<&'static str> {
     if f.all() {
@@ -3715,7 +3619,7 @@ fn watch(s: &mut dyn Write, raw: &TcpStream, st: &Store, r: &Req, res: &Res, pre
             let v = o.value();
             out.extend_from_slice(json!({"type": kind, "object": partial(&v)}).to_string().as_bytes());
         } else if r.table {
-            let row = table(res, &[o.value()], rv);
+            let row = table(res, &[o.value()], rv, r.q("includeObject"));
             out.extend_from_slice(json!({"type": kind, "object": row}).to_string().as_bytes());
         } else {
             if let Some(c) = res.custom.filter(|_| multi) {
@@ -4936,7 +4840,7 @@ mod tests {
             for (res, spec) in [(crd("serving.knative.dev", "services", "Service"), json!({"template": {"spec": {}}})), (crd("batch.volcano.sh", "jobs", "Job"), json!({"tasks": []}))] {
                 let o = create(g, res, "default", json!({"apiVersion": res.gv(), "kind": res.kind, "metadata": {"name": "hello"}, "spec": spec})).unwrap().value();
                 assert_eq!(o["spec"], spec, "{}", res.store());
-                let t = table(res, &[o], 1);
+                let t = table(res, &[o], 1, None);
                 assert_eq!(t["columnDefinitions"].as_array().unwrap().len(), 2, "{t}");
             }
             let svc = create(g, obj::res("services"), "default", json!({"metadata": {"name": "hello"}, "spec": {"ports": [{"port": 80}]}})).unwrap().value();

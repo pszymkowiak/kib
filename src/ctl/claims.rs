@@ -149,11 +149,12 @@ impl Ctl {
     /// names one or only such a volume can be its own.
     fn bind_static(&self, k: &str, among: &[String], tell: bool) -> bool {
         self.st.clone().write_async(|g| {
-            let Some(claim) = g.value(k).filter(|c| c["status"]["phase"] != "Bound") else { return true };
+            let Some(mut claim) = g.value(k).filter(|c| c["status"]["phase"] != "Bound") else { return true };
             // The class of a claim that says none is the default one, as it is for kib's own.
             let class = claim["spec"]["storageClassName"].as_str().unwrap_or("standard").to_string();
             match find(g, &claim, &class, among) {
                 Ok(Some(pv)) => {
+                    claim["spec"]["storageClassName"] = json!(class);
                     bind(g, k, claim, pv);
                     return true;
                 }
@@ -281,6 +282,10 @@ mod tests {
         let (a, b) = (of_claim(&st, "std"), of_claim(&st, "std2"));
         assert_eq!((a.0, b.0), ("Bound".to_string(), "Bound".to_string()));
         assert!(a.1 == "classed" && b.1.starts_with("pvc-"), "{} {}", a.1, b.1);
+        // The class is written down, for `kubectl get`: in the claim that named none, in the volume made.
+        for k in ["persistentvolumeclaims/default/std".to_string(), key("persistentvolumes", "", &b.1)] {
+            assert_eq!(st.get(&k).unwrap().value()["spec"]["storageClassName"], "standard", "{k}");
+        }
         // A provisioner's volume, made for this very claim: bound to it.
         claim(&st, "csi", json!({"spec": {"storageClassName": "other"}}));
         let uid = st.get("persistentvolumeclaims/default/csi").unwrap().value()["metadata"]["uid"].clone();
