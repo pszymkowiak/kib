@@ -75,7 +75,7 @@ most containers). The binary, from the [latest release](https://github.com/pszym
 (here for x86-64; on arm64, `linux-arm64`):
 
 ```sh
-VERSION=0.5.68
+VERSION=0.5.69
 curl -LO https://github.com/pszymkowiak/kib/releases/download/v$VERSION/kib-$VERSION-linux-amd64.tar.gz
 curl -LO https://github.com/pszymkowiak/kib/releases/download/v$VERSION/SHA256SUMS
 sha256sum -c --ignore-missing SHA256SUMS
@@ -174,7 +174,7 @@ there are and the pods left running: `sudo kib promote` on it, then on two of th
 
 | Compatibility | Result |
 |---|---|
-| Kubernetes v1.37.3 conformance suite (`hack/conformance.sh`: every `[Conformance]` test, 433 parallel and 29 serial, none skipped, RBAC enforced) | **462 / 462 passed (100 %)**, on every release from kib 0.5.28 to 0.5.68 (2026-12-17 to 24) |
+| Kubernetes v1.37.3 conformance suite (`hack/conformance.sh`: every `[Conformance]` test, 433 parallel and 29 serial, none skipped, RBAC enforced) | **462 / 462 passed (100 %)**, on every release from kib 0.5.28 to 0.5.69 (2026-12-17 to 25) |
 | Ten widely used Helm charts (`hack/helm-bench.sh`: argo-cd, ingress-nginx, kube-prometheus-stack, cert-manager, external-secrets, keda, kyverno, cloudnative-pg, vault, headlamp), each installed and checked to work, cold and with images cached | **10 / 10 charts, 20 / 20 installs** |
 
 ## Numbers
