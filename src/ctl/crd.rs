@@ -74,6 +74,7 @@ fn table(spec: &Value) -> Vec<Res> {
             storage: storage.clone(),
             conversion: spec["conversion"].clone(),
             versions: spec["versions"].as_array().map_or(0, Vec::len),
+            columns: crate::table::columns_of(&v["additionalPrinterColumns"]),
         }));
         out.push(Res {
             group: leak(group),
@@ -119,6 +120,11 @@ pub fn admit(o: &mut Value) -> Result<(), String> {
             crate::schema::check_rules(&v["schema"]["openAPIV3Schema"], "spec.validation.openAPIV3Schema")?;
         }
     }
+    for (i, v) in o["spec"]["versions"].as_array().into_iter().flatten().enumerate() {
+        for (j, c) in v["additionalPrinterColumns"].as_array().into_iter().flatten().enumerate() {
+            check_column(c).map_err(|e| format!("spec.versions[{i}].additionalPrinterColumns[{j}].{e}"))?;
+        }
+    }
     let storage = o["spec"]["versions"].as_array().map_or(0, |v| v.iter().filter(|x| x["storage"] == true).count());
     if storage != 1 {
         return Err("spec.versions: Invalid value: must have exactly one version marked as storage version".into());
@@ -141,6 +147,28 @@ pub fn admit(o: &mut Value) -> Result<(), String> {
     }
     o["status"] = json!({});
     Ok(())
+}
+
+/// A column of `kubectl get`, as the API server takes it.
+fn check_column(c: &Value) -> Result<(), String> {
+    const TYPES: &[&str] = &["boolean", "date", "integer", "number", "string"];
+    const FORMATS: &[&str] = &["byte", "date", "date-time", "double", "float", "int32", "int64", "password"];
+    let (kind, format, path) = (s(&c["type"]), s(&c["format"]), s(&c["jsonPath"]));
+    if s(&c["name"]).is_empty() {
+        return Err("name: Required value".into());
+    }
+    if !TYPES.contains(&kind) {
+        let what = if kind.is_empty() { "Required value".to_string() } else { format!("Invalid value: {kind:?}") };
+        return Err(format!("type: {what}: must be one of {}", TYPES.join(",")));
+    }
+    if !format.is_empty() && !FORMATS.contains(&format) {
+        return Err(format!("format: Invalid value: {format:?}: must be one of {}", FORMATS.join(",")));
+    }
+    match path.chars().next() {
+        None => Err("JSONPath: Required value".into()),
+        Some('.') => Ok(()),
+        _ => Err(format!("JSONPath: Invalid value: {path:?}: must be a simple json path starting with .")),
+    }
 }
 
 impl Ctl {
@@ -206,6 +234,23 @@ impl Ctl {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_column_is_checked_as_the_api_server_does() {
+        let of = |c: Value| admit(&mut json!({"metadata": {"name": "ts.t.example.com"}, "spec": {"group": "t.example.com", "scope": "Namespaced", "names": {"plural": "ts", "kind": "T"},
+            "versions": [{"name": "v1", "served": true, "storage": true, "additionalPrinterColumns": [{"name": "Age", "type": "date", "jsonPath": ".metadata.creationTimestamp"}, c]}]}}));
+        assert_eq!(of(json!({"name": "N", "type": "integer", "format": "int32", "jsonPath": ".spec.n"})), Ok(()));
+        for (column, why) in [
+            (json!({"type": "string", "jsonPath": ".a"}), "name: Required value"),
+            (json!({"name": "N", "jsonPath": ".a"}), "type: Required value: must be one of boolean,date,integer,number,string"),
+            (json!({"name": "N", "type": "int", "jsonPath": ".a"}), "type: Invalid value: \"int\": must be one of boolean,date,integer,number,string"),
+            (json!({"name": "N", "type": "string", "format": "x", "jsonPath": ".a"}), "format: Invalid value: \"x\": must be one of byte,date,date-time,double,float,int32,int64,password"),
+            (json!({"name": "N", "type": "string"}), "JSONPath: Required value"),
+            (json!({"name": "N", "type": "string", "jsonPath": "spec.a"}), "JSONPath: Invalid value: \"spec.a\": must be a simple json path starting with ."),
+        ] {
+            assert_eq!(of(column), Err(format!("spec.versions[0].additionalPrinterColumns[1].{why}")));
+        }
+    }
 
     /// A CRD's kinds are made once for its spec: what they were before is never freed, and with
     /// some operators' schemas each round over all of them was tens of megabytes.

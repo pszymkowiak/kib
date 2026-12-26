@@ -553,9 +553,11 @@ fn bootstrap(st: &Store, advertise: Option<(String, u16)>) {
                 let _ = api::create(g, obj::res("componentstatuses"), "", cs);
             }
         }
-        // The default StorageClass, kib's local claims.
+        // The StorageClass of kib's local claims: the default one, unless another is already
+        // (it comes back at each start when someone took it off).
         if !g.contains("storageclasses//standard") {
-            let sc = json!({"metadata": {"name": "standard", "annotations": {"storageclass.kubernetes.io/is-default-class": "true"}},
+            let default = api::default_class(g).is_none().to_string();
+            let sc = json!({"metadata": {"name": "standard", "annotations": {"storageclass.kubernetes.io/is-default-class": default}},
                 "provisioner": "kib.io/local", "reclaimPolicy": "Delete", "volumeBindingMode": "Immediate"});
             let _ = api::create(g, obj::res("storageclasses"), "", sc);
         }
@@ -1432,6 +1434,7 @@ impl Ctl {
             }
             "persistentvolumeclaims" => self.observe_claim(kind, k, v),
             "persistentvolumes" => self.observe_volume(kind, k, v),
+            "storageclasses" if !gone => self.observe_class(),
             "certificatesigningrequests" if !gone => {
                 crate::join::approve(&self.st, k, v);
                 self.sign_csr(k, v);
@@ -1794,10 +1797,9 @@ impl Ctl {
     }
 
     fn bind_claim(&mut self, k: &str, v: &Value) {
-        // Only claims of the default class, or of none given; not one naming its volume,
-        // nor one asking for no class (""), which wait for a volume made by hand (claims.rs).
-        let class = &v["spec"]["storageClassName"];
-        if v["spec"]["volumeName"].as_str().map_or(false, |n| !n.is_empty()) || !(class.is_null() || class == "standard") {
+        // Only claims of kib's own class, not one naming its volume: the others wait for their
+        // provisioner, or for a volume made by hand (claims.rs).
+        if v["spec"]["volumeName"].as_str().map_or(false, |n| !n.is_empty()) || obj::class_of(v) != Some("standard") {
             return;
         }
         let (ns, name) = obj::split_key(k);
@@ -1830,7 +1832,7 @@ impl Ctl {
                 };
                 let pv = json!({"metadata": {"name": pv_name, "annotations": notes},
                     "spec": {"capacity": {"storage": if size.is_null() { json!("1Gi") } else { size }}, "accessModes": modes, "persistentVolumeReclaimPolicy": "Delete",
-                        "storageClassName": v["spec"]["storageClassName"], "local": {"path": format!("{dir}/{ns}/{own}")},
+                        "storageClassName": "standard", "local": {"path": format!("{dir}/{ns}/{own}")},
                         "claimRef": {"apiVersion": "v1", "kind": "PersistentVolumeClaim", "namespace": ns, "name": name, "uid": uid},
                         "nodeAffinity": {"required": {"nodeSelectorTerms": [{"matchExpressions": [{"key": "kubernetes.io/os", "operator": "In", "values": ["linux"]}]}]}}}});
                 match api::create(g, obj::res("persistentvolumes"), "", pv) {
@@ -5231,6 +5233,22 @@ mod tests {
         set(claim("data", Some("fast"), "3Gi"), claim("logs", None, "1Gi"), false);
         pump(&mut c);
         assert_eq!(size("data-db-0"), json!("2Gi"));
+        // A claim of kib up to 0.5.71 says no class: it is of its volume's, not of today's default.
+        st.write_async(|g| {
+            let mut fast = g.value("storageclasses//fast").unwrap();
+            fast["metadata"]["annotations"] = json!({"storageclass.kubernetes.io/is-default-class": "true"});
+            g.put("storageclasses//fast", fast);
+            let mut old = g.value("persistentvolumeclaims/default/logs-db-0").unwrap();
+            old["spec"].as_object_mut().unwrap().remove("storageClassName");
+            g.put("persistentvolumeclaims/default/logs-db-0", old);
+            let mut v = g.value("statefulsets/default/db").unwrap();
+            v["metadata"]["annotations"] = json!({apps::CLAIM_UPDATE_POLICY: "InPlace"});
+            v["spec"]["volumeClaimTemplates"] = json!([data, claim("logs", None, "2Gi")]);
+            g.put("statefulsets/default/db", v);
+        });
+        pump(&mut c);
+        assert_eq!((size("logs-db-0"), condition()), (json!("1Gi"), Some(json!("ExpansionNotAllowed"))));
+        assert_eq!(pvc("logs-db-0")["spec"]["storageClassName"], Value::Null);
         let _ = std::fs::remove_dir_all(dir);
     }
 }

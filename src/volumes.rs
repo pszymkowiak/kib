@@ -355,15 +355,14 @@ pub fn inline(pod: &Value, v: &Value) -> Result<PathBuf, String> {
     Err(format!("volume \"{name}\": {kind} volumes are not supported by kib"))
 }
 
-/// A claim's StorageClass: the one it names, else the default one; none for
+/// A claim's StorageClass: the one it says, else the default one; none for
 /// a claim asking for no class (""), or where the node may not read the classes (a kubelet's
 /// account may not): the claim then waits to be bound, as any other's.
 fn class_of(get: &Get, pvc: &Value) -> Option<Value> {
-    match &pvc["spec"]["storageClassName"] {
-        Value::String(c) if c.is_empty() => None,
-        Value::String(c) => get(&format!("/apis/storage.k8s.io/v1/storageclasses/{}", crate::client::q(c))).ok()?,
-        _ => get("/apis/storage.k8s.io/v1/storageclasses").ok()??["items"].as_array()?.iter()
-            .find(|c| c["metadata"]["annotations"]["storageclass.kubernetes.io/is-default-class"] == "true").cloned(),
+    match crate::obj::class_of(pvc) {
+        Some("") => None,
+        Some(c) => get(&format!("/apis/storage.k8s.io/v1/storageclasses/{}", crate::client::q(c))).ok()?,
+        None => crate::obj::default_class(get("/apis/storage.k8s.io/v1/storageclasses").ok()??["items"].as_array()?).cloned(),
     }
 }
 

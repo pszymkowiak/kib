@@ -33,6 +33,8 @@ pub struct Custom {
     pub conversion: Value,
     /// How many versions the CRD has: with more than one, what is stored may be of any of them.
     pub versions: usize,
+    /// What `kubectl get` shows of it beside its name (additionalPrinterColumns).
+    pub columns: Vec<crate::table::Column>,
 }
 
 const fn r(group: &'static str, name: &'static str, kind: &'static str, namespaced: bool, short: &'static [&'static str], status: bool) -> Res {
@@ -216,6 +218,22 @@ pub fn items_mut<'a>(v: &'a mut Value, k: &str) -> impl Iterator<Item = &'a mut 
 
 pub fn s<'a>(v: &'a Value) -> &'a str {
     v.as_str().unwrap_or("")
+}
+
+// ---------------------------------------------------------------- storage classes
+
+/// The StorageClass a claim or a volume says, by its annotation of old first; none when it says
+/// nothing ("" is a claim's way to ask for no class).
+pub fn class_of(o: &Value) -> Option<&str> {
+    o["metadata"]["annotations"]["volume.beta.kubernetes.io/storage-class"].as_str().or(o["spec"]["storageClassName"].as_str())
+}
+
+/// The default StorageClass, for the claims that say none: of those marked so the latest made,
+/// then the first by name, as the API server chooses.
+pub fn default_class(classes: &[Value]) -> Option<&Value> {
+    let marked = |c: &&Value| ["storageclass.kubernetes.io/is-default-class", "storageclass.beta.kubernetes.io/is-default-class"].iter().any(|a| c["metadata"]["annotations"][*a] == "true");
+    let made = |c: &Value| util::epoch(s(&c["metadata"]["creationTimestamp"]));
+    classes.iter().filter(marked).min_by_key(|c| (-made(c), s(&c["metadata"]["name"])))
 }
 
 // ---------------------------------------------------------------- selectors
@@ -970,7 +988,7 @@ pub fn view_of(res: &Res) -> Option<(&'static Res, fn(Value) -> Value, fn(Value)
 /// An object's, a list's or a watch event's text as the view shows it.
 pub fn view_text(to: fn(Value) -> Value, text: &str) -> String {
     let Ok(mut v) = serde_json::from_str::<Value>(text) else { return text.to_string() };
-    if let Some(items) = v["items"].as_array_mut() {
+    if let Some(items) = v.get_mut("items").and_then(Value::as_array_mut) {
         let mut gv = None;
         for it in items.iter_mut() {
             *it = to(it.take());
@@ -979,7 +997,7 @@ pub fn view_text(to: fn(Value) -> Value, text: &str) -> String {
         if let Some(g) = gv {
             v["apiVersion"] = json!(g);
         }
-    } else if v["metadata"].is_object() && v["kind"] != "Status" {
+    } else if v["metadata"].is_object() && v["kind"] != "Status" && v["kind"] != "Table" {
         v = to(v);
     }
     v.to_string()
@@ -1101,7 +1119,19 @@ pub fn admit(res: &Res, o: &mut Value) -> Result<(), String> {
                 }
                 o["status"]["phase"] = json!("Pending");
             }
+            if spec_obj(o) {
+                set_default(&mut o["spec"], "volumeMode", json!("Filesystem"));
+                if res.store() == "persistentvolumes" {
+                    set_default(&mut o["spec"], "persistentVolumeReclaimPolicy", json!("Retain"));
+                }
+            }
         }
+        "cronjobs" if spec_obj(o) => {
+            for (k, v) in [("suspend", json!(false)), ("concurrencyPolicy", json!("Allow")), ("successfulJobsHistoryLimit", json!(3)), ("failedJobsHistoryLimit", json!(1))] {
+                set_default(&mut o["spec"], k, v);
+            }
+        }
+        "horizontalpodautoscalers" if spec_obj(o) => set_default(&mut o["spec"], "minReplicas", json!(1)),
         "daemonsets" | "statefulsets" => {
             if !spec_obj(o) || !o["spec"]["template"].is_object() {
                 return Err("spec.template: Required value".into());
@@ -1347,6 +1377,9 @@ mod tests {
             (json!("p"), json!("hi"), json!("test-controller"), json!("c")));
         assert!(v1["involvedObject"].is_null() && v1["apiVersion"] == "events.k8s.io/v1");
         assert_eq!(event_from_v1(v1), core);
+        // What kubectl prints of them is no Event: it stays as it is.
+        let table = r#"{"apiVersion":"meta.k8s.io/v1","kind":"Table","metadata":{},"rows":[]}"#;
+        assert_eq!(view_text(event_to_v1, table), table);
         let hpa = json!({"apiVersion": "autoscaling/v2", "kind": "HorizontalPodAutoscaler", "metadata": {"name": "h"},
             "spec": {"minReplicas": 1, "maxReplicas": 5, "metrics": [{"type": "Resource", "resource": {"name": "cpu", "target": {"type": "Utilization", "averageUtilization": 50}}}]}});
         let v1 = hpa_to_v1(hpa.clone());
@@ -1454,6 +1487,24 @@ mod tests {
         assert_eq!(int_or_percent(&json!("25%"), 6, true), 2);
         assert_eq!(int_or_percent(&json!("25%"), 6, false), 1);
         assert_eq!(int_or_percent(&json!(3), 6, false), 3);
+    }
+
+    /// What `kubectl get` shows of an object that did not say it.
+    #[test]
+    fn claims_cron_jobs_and_autoscalers_get_their_defaults() {
+        for (kind, spec, want) in [
+            ("persistentvolumeclaims", json!({"accessModes": ["ReadWriteOnce"]}), json!({"accessModes": ["ReadWriteOnce"], "volumeMode": "Filesystem"})),
+            ("persistentvolumeclaims", json!({"volumeMode": "Block"}), json!({"volumeMode": "Block"})),
+            ("persistentvolumes", json!({}), json!({"volumeMode": "Filesystem", "persistentVolumeReclaimPolicy": "Retain"})),
+            ("cronjobs", json!({"suspend": true}), json!({"suspend": true, "concurrencyPolicy": "Allow", "successfulJobsHistoryLimit": 3, "failedJobsHistoryLimit": 1})),
+        ] {
+            let mut o = json!({"metadata": {"name": "a"}, "spec": spec});
+            admit(res(kind), &mut o).unwrap();
+            assert_eq!(o["spec"], want, "{kind}");
+        }
+        let mut hpa = json!({"metadata": {"name": "a"}, "spec": {"maxReplicas": 3, "scaleTargetRef": {"kind": "Deployment", "name": "web"}}});
+        admit(res("horizontalpodautoscalers"), &mut hpa).unwrap();
+        assert_eq!(hpa["spec"]["minReplicas"], 1);
     }
 
     #[test]
