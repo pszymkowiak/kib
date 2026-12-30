@@ -282,6 +282,8 @@ const MAC_PAIRS: Kind = Kind { types: &[T_ETHER, T_ADDR], len: 12, flags: 0, dat
 /// Several changes made at once, or none of them.
 struct Batch {
     table: &'static str,
+    /// Tables no packet goes through.
+    asleep: bool,
     b: Vec<u8>,
     seq: u32,
     /// Where the last message starts.
@@ -290,7 +292,7 @@ struct Batch {
 
 impl Batch {
     fn new(table: &'static str) -> Batch {
-        let mut b = Batch { table, b: Vec::new(), seq: 0, last: 0 };
+        let mut b = Batch { table, asleep: false, b: Vec::new(), seq: 0, last: 0 };
         b.message(0x10, 0, 0, 10, |_| {});
         b
     }
@@ -319,9 +321,9 @@ impl Batch {
 
     /// The table made anew, whether it was there or not.
     fn table(&mut self, family: u8) {
-        self.nft(NEWTABLE, libc::NLM_F_CREATE, family, |_| {});
-        self.nft(DELTABLE, 0, family, |_| {});
-        self.nft(NEWTABLE, libc::NLM_F_CREATE, family, |_| {});
+        let flags = u32::from(self.asleep);
+        self.no_table(family);
+        self.nft(NEWTABLE, libc::NLM_F_CREATE, family, |b| number(b, 2, flags));
     }
 
     fn no_table(&mut self, family: u8) {
@@ -695,14 +697,19 @@ impl Kernel {
         Kernel { place, held: None }
     }
 
-    /// Whether the kernel has all this needs: tables of another name made, and taken away at once.
-    /// Those an earlier kib left go on being applied.
+    /// Whether the kernel has all this needs: tables of another name, which no packet goes through,
+    /// made and then taken away. In two times: what is made and unmade at once, some kernels do not
+    /// look at. Those an earlier kib left go on being applied.
     pub fn usable(&self) -> Result<(), String> {
-        let mut b = Batch::new("kib-try");
+        const TRIAL: &str = "kib-try";
+        let mut b = Batch::new(TRIAL);
+        b.asleep = true;
         self.tables(&mut b);
         let trial = |affinity| Behind { first: 1, backends: vec![(1, 1), (2, 2)], affinity }.rules();
         b.chain(IPV4, "trial", trial(None).into_iter().chain(trial(Some((1, 1)))).collect());
         guards(&mut b, true, true);
+        b.send()?;
+        let mut b = Batch::new(TRIAL);
         self.no_tables(&mut b);
         b.no_table(INET);
         b.send()
@@ -723,13 +730,14 @@ impl Kernel {
         }
         let rule = Rule::default;
         let own = || Rule::default().source(0).dest(1).among("self", 0).end(ACCEPT, None);
+        // Nobody's address, or that of someone who is not on this network. Here, after conntrack and
+        // before any address is changed: a kernel before 5.19 has no such question where it forwards.
+        b.base(IPV4, "claims", "filter", (PREROUTING, -150, None), vec![rule().known(), rule().interface(true, EQ, p.bridge).expr("fib", |b| {
+            number(b, 1, 8);
+            number(b, 2, 1);
+            number(b, 3, 1 | 8);
+        }).cmp(0, EQ, &0u32.to_ne_bytes()).end(DROP, None)]);
         b.base(IPV4, "leaving", "filter", (FORWARD, 0, None), vec![rule().known(), own(),
-            // Nobody's address, or that of someone who is not on this network.
-            rule().interface(true, EQ, p.bridge).expr("fib", |b| {
-                number(b, 1, 8);
-                number(b, 2, 1);
-                number(b, 3, 1 | 8);
-            }).cmp(0, EQ, &0u32.to_ne_bytes()).end(DROP, None),
             rule().interface(true, EQ, p.bridge).source(0).follow("egress", 0)]);
         b.base(IPV4, "entering", "filter", (FORWARD, 1, None), vec![rule().known(), own(), rule().interface(false, EQ, p.bridge).dest(0).follow("ingress", 0)]);
         // To the node itself: its proxies are not a way around a policy, and what a pod may not
@@ -925,7 +933,7 @@ impl Kernel {
     /// `apply` makes them anew.
     pub fn there(&mut self) -> bool {
         let there = [IPV4, NETDEV].iter().all(|family| {
-            let mut b = Batch { table: TABLE, b: Vec::new(), seq: 0, last: 0 };
+            let mut b = Batch { table: TABLE, asleep: false, b: Vec::new(), seq: 0, last: 0 };
             b.nft(GETTABLE, 0, *family, |_| {});
             let mut found = false;
             Socket::open().and_then(|s| s.send(&b.b).and_then(|()| s.receive(|kind, _, _| found |= kind == 10 << 8 | NEWTABLE))).is_ok() && found
@@ -960,15 +968,15 @@ pub fn forget_tables() -> bool {
 pub fn guard(ingress: bool, egress: bool) -> Result<(), String> {
     let mut b = Batch::new(TABLE);
     b.no_table(INET);
-    guards(&mut b, ingress, egress);
+    if ingress || egress {
+        guards(&mut b, ingress, egress);
+    }
     b.send()
 }
 
 fn guards(b: &mut Batch, ingress: bool, egress: bool) {
     const HOST: u8 = 0;
-    if ingress || egress {
-        b.nft(NEWTABLE, libc::NLM_F_CREATE, INET, |_| {});
-    }
+    b.table(INET);
     if ingress {
         b.base(INET, "in", "filter", (INPUT, 0, None), vec![Rule::default().interface(true, EQ, "eth0").meta(19, 0).cmp(0, NE, &[HOST]).end(DROP, None)]);
     }
@@ -1145,11 +1153,13 @@ mod tests {
     fn the_kernel_applies_what_the_rules_say() {
         const ME: &str = "netpol::nft::tests::the_kernel_applies_what_the_rules_say";
         if std::env::var("KIB_TEST_NFT").is_err() {
-            if !sh(&format!("unshare -Urnm sh -c '{SETUP}'")).0 {
+            // Root as it is: it may have the socket buffers that many addresses at once take.
+            let apart = if unsafe { libc::geteuid() } == 0 { "-nm" } else { "-Urnm" };
+            if !sh(&format!("unshare {apart} sh -c '{SETUP}'")).0 {
                 eprintln!("no namespaces for an ordinary user here, or no ip: not tested");
                 return;
             }
-            let out = Command::new("unshare").args(["-Urnm", "sh", "-c", &format!("{SETUP} && exec \"$0\" --exact {ME} --nocapture")])
+            let out = Command::new("unshare").args([apart, "sh", "-c", &format!("{SETUP} && exec \"$0\" --exact {ME} --nocapture")])
                 .arg(std::env::current_exe().unwrap()).env("KIB_TEST_NFT", "1").output().unwrap();
             assert!(out.status.success(), "{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
             return;
@@ -1328,9 +1338,14 @@ mod tests {
         let many: Vec<Pod> = (0..60_000u32).map(|i| pod("y", "d", &Ipv4Addr::from(ip("10.91.0.0") + i).to_string())).collect();
         let t = std::time::Instant::now();
         let open = json!({"podSelector": {}, "ingress": [{"from": [{"namespaceSelector": {}}]}]});
-        k.apply(wish(&[open.clone()], &many, &[])).unwrap();
-        k.apply(wish(&[open], &many[1..], &[])).unwrap();
-        eprintln!("60,000 addresses written, then one taken off: {:?}", t.elapsed());
+        match k.apply(wish(&[open.clone()], &many, &[])) {
+            Err(e) if e.contains("Message too large") && !std::fs::read_to_string("/proc/self/uid_map").unwrap().contains("4294967295") => eprintln!("60,000 addresses: not for an ordinary user here: {e}"),
+            r => {
+                r.unwrap();
+                k.apply(wish(&[open], &many[1..], &[])).unwrap();
+                eprintln!("60,000 addresses written, then one taken off: {:?}", t.elapsed());
+            }
+        }
         assert!(forget_tables() && !forget_tables());
         k.clear().unwrap();
         k.clear().unwrap();
