@@ -828,11 +828,13 @@ impl Runtime {
                         }
                     }
                     if gathered {
-                        drop(round);
                         anew(&TOKENS);
                         anew(&CERTS);
-                        crate::heap::rest();
                     }
+                    // The ConfigMaps and Secrets read, which may be large, are not kept until the
+                    // next round.
+                    drop(round);
+                    crate::heap::rest();
                     // Claims made larger, once a minute: in a thread of its own, one at a time, as
                     // a driver may take its time.
                     if growing.as_ref().is_none_or(|(begun, t)| begun.elapsed() >= Duration::from_secs(60) && t.is_finished()) {
