@@ -66,6 +66,12 @@ impl Req {
     fn q(&self, k: &str) -> Option<&str> {
         self.q.get(k).map(String::as_str).filter(|v| !v.is_empty())
     }
+
+    /// A dry run, asked in the query (a delete may ask it in its body too): nothing is to be
+    /// written, whatever its value.
+    fn dry(&self) -> bool {
+        self.q.contains_key("dryRun")
+    }
 }
 
 pub struct Server {
@@ -1887,7 +1893,7 @@ fn exec_ws(rd: &mut BufReader<Box<dyn Stream>>, raw: &TcpStream, sv: &Server, r:
     // Connecting to a pod goes through the admission webhooks, as operation CONNECT.
     let mut options = json!({"kind": if sub == "exec" { "PodExecOptions" } else { "PodAttachOptions" }, "apiVersion": "v1",
         "container": r.q("container"), "stdin": r.q("stdin") == Some("true"), "stdout": r.q("stdout") == Some("true"), "tty": r.q("tty") == Some("true")});
-    if let Err((code, msg)) = crate::admission::run(&sv.st, obj::res("pods"), sub, "CONNECT", ns, name, Some(&mut options), None) {
+    if let Err((code, msg)) = crate::admission::run(&sv.st, obj::res("pods"), sub, "CONNECT", ns, name, Some(&mut options), None, false) {
         return reply(rd.get_mut(), Err(fail(code, crate::admission::reason_of(code), &msg))).map(|_| ());
     }
     let (pod, ip, port, node_name) = match node_of_pod(sv, ns, name) {
@@ -1923,7 +1929,7 @@ fn port_forward(rd: &mut BufReader<Box<dyn Stream>>, raw: &TcpStream, sv: &Serve
     };
     let ports: Vec<Value> = r.raw_query.split('&').filter_map(|p| p.strip_prefix("ports=")).flat_map(|v| pct(v).split(',').filter_map(|x| x.trim().parse::<u16>().ok()).collect::<Vec<_>>()).map(Value::from).collect();
     let mut options = json!({"kind": "PodPortForwardOptions", "apiVersion": "v1", "ports": ports});
-    if let Err((code, msg)) = crate::admission::run(&sv.st, obj::res("pods"), "portforward", "CONNECT", ns, name, Some(&mut options), None) {
+    if let Err((code, msg)) = crate::admission::run(&sv.st, obj::res("pods"), "portforward", "CONNECT", ns, name, Some(&mut options), None, false) {
         return reply(rd.get_mut(), Err(fail(code, crate::admission::reason_of(code), &msg))).map(|_| ());
     }
     let (_, ip, port, node_name) = match node_of_pod(sv, ns, name) {
@@ -2288,7 +2294,7 @@ impl DelOpts {
         let policy = r.q("propagationPolicy").map(String::from).or(b["propagationPolicy"].as_str().map(String::from));
         let orphan = policy.as_deref() == Some("Orphan") || b["orphanDependents"] == true || r.q("orphanDependents") == Some("true");
         DelOpts { grace, orphan, uid: b["preconditions"]["uid"].as_str().map(String::from), rv: b["preconditions"]["resourceVersion"].as_str().map(String::from),
-            dry: r.q("dryRun").is_some() || b["dryRun"].as_array().map_or(false, |a| !a.is_empty()) }
+            dry: r.dry() || b["dryRun"].as_array().map_or(false, |a| !a.is_empty()) }
     }
 
     /// Whether the object is the one the preconditions name.
@@ -2561,11 +2567,7 @@ fn converted(st: &Store, r: &Req, res: &Res, ns: &str, name: Option<&str>, sub: 
             unknown_fields(unknown).map_err(|e| fail(400, "BadRequest", &e))?;
             crate::schema::rules(&c.schema, &b, None).map_err(|e| fail(422, "Invalid", &format!("{} is invalid: {e}", res.kind)))?;
             let b = to_store(b)?;
-            if r.q("dryRun").is_some() {
-                *r.parsed.borrow_mut() = Some(b);
-                return act_core(st, r, stored, ns, name, sub, prefix).and_then(|(code, body)| Ok((code, out_text(&body)?)));
-            }
-            let made = create_shared(st, stored, ns, b).map_err(|e| fail(500, "InternalError", &e))??;
+            let made = create_shared(st, stored, ns, b, r.dry()).map_err(|e| fail(500, "InternalError", &e))??;
             Ok((201, out_text(&made.raw)?))
         }
         ("PUT" | "PATCH", Some(n)) => {
@@ -2585,10 +2587,10 @@ fn converted(st: &Store, r: &Req, res: &Res, ns: &str, name: Option<&str>, sub: 
             let new_req = change(res, &cur_req, &b, r, sub, n)?;
             let mut new = to_store(new_req)?;
             if new != cur {
-                crate::admission::run(st, stored, sub, "UPDATE", ns, n, Some(&mut new), Some(&cur))
+                crate::admission::run(st, stored, sub, "UPDATE", ns, n, Some(&mut new), Some(&cur), r.dry())
                     .map_err(|(code, msg)| fail(code, crate::admission::reason_of(code), &msg))?;
             }
-            if r.q("dryRun").is_some() {
+            if r.dry() {
                 return Ok((200, out_text(&new.to_string())?));
             }
             let out = st.write(|g| -> Result<String, Fail> {
@@ -2629,11 +2631,7 @@ fn view(st: &Store, r: &Req, res: &Res, ns: &str, name: Option<&str>, sub: &str,
     match (r.method.as_str(), name) {
         ("POST", None) => {
             let b = from(body_of(r)?);
-            if r.q("dryRun").is_some() {
-                *r2.parsed.borrow_mut() = Some(b);
-                return to_view(act_core(st, &r2, core, ns, name, sub, prefix));
-            }
-            let made = create_shared(st, core, ns, b).map_err(|e| fail(500, "InternalError", &e))??;
+            let made = create_shared(st, core, ns, b, r.dry()).map_err(|e| fail(500, "InternalError", &e))??;
             Ok((201, obj::view_text(to, &made.raw)))
         }
         ("PUT" | "PATCH", Some(n)) => {
@@ -2646,10 +2644,10 @@ fn view(st: &Store, r: &Req, res: &Res, ns: &str, name: Option<&str>, sub: &str,
                 new["kind"] = json!(core.kind);
                 new["apiVersion"] = json!(core.gv());
                 if new != cur {
-                    crate::admission::run(st, core, sub, "UPDATE", ns, n, Some(&mut new), Some(&cur))
+                    crate::admission::run(st, core, sub, "UPDATE", ns, n, Some(&mut new), Some(&cur), r.dry())
                         .map_err(|(code, msg)| fail(code, crate::admission::reason_of(code), &msg))?;
                 }
-                if new == cur || r.q("dryRun").is_some() {
+                if new == cur || r.dry() {
                     return Ok((200, obj::view_text(to, &new.to_string())));
                 }
                 let stored = st.write(|g| match g.get(&k) {
@@ -2693,17 +2691,7 @@ fn act_core(st: &Store, r: &Req, res: &Res, ns: &str, name: Option<&str>, sub: &
         ("GET", None) => return list(st, r, res, prefix),
         ("POST", None) => {
             let b = body_of(r)?;
-            if r.q("dryRun").is_some() {
-                // Checked, defaulted and admitted as a create would be, then not stored.
-                let (_, ns, mut o) = prepare(res, ns, b)?;
-                requester_admission(&st.lock(), res, &ns, &mut o)?;
-                builtin_admission(&st.lock(), res, &ns, &mut o)?;
-                let name = s_owned(&o["metadata"]["name"]);
-                crate::admission::run(st, res, "", "CREATE", &ns, &name, Some(&mut o), None)
-                    .map_err(|(code, msg)| fail(code, crate::admission::reason_of(code), &msg))?;
-                return Ok((201, o.to_string()));
-            }
-            let made = create_shared(st, res, ns, b).map_err(|e| fail(500, "InternalError", &e))??;
+            let made = create_shared(st, res, ns, b, r.dry()).map_err(|e| fail(500, "InternalError", &e))??;
             return Ok((201, made.raw.to_string()));
         }
         ("DELETE", None) => {
@@ -2713,7 +2701,7 @@ fn act_core(st: &Store, r: &Req, res: &Res, ns: &str, name: Option<&str>, sub: &
             let found: Vec<(String, Value)> = st.lock().list(prefix).filter(|(k, o)| f.matches(k, o)).map(|(k, o)| (k.to_string(), o.value())).collect();
             let keys: Vec<String> = found.into_iter().filter(|(_, v)| {
                 let (ons, on) = (s(&v["metadata"]["namespace"]).to_string(), s(&v["metadata"]["name"]).to_string());
-                crate::admission::run(st, res, "", "DELETE", &ons, &on, None, Some(v)).is_ok()
+                crate::admission::run(st, res, "", "DELETE", &ons, &on, None, Some(v), opts.dry).is_ok()
             }).map(|(k, _)| k).collect();
             let out = st.write(|g| keys.iter().filter_map(|k| delete(g, res, k, &opts).ok()).collect::<Vec<Value>>()).map_err(|e| fail(500, "InternalError", &e))?;
             return Ok((200, json!({"kind": format!("{}List", res.kind), "apiVersion": res.gv(), "metadata": {}, "items": out}).to_string()));
@@ -2741,7 +2729,7 @@ fn act_core(st: &Store, r: &Req, res: &Res, ns: &str, name: Option<&str>, sub: &
         ("DELETE", "") => {
             let opts = DelOpts::of(r);
             if let Some(cur) = st.get(&k).map(|o| o.value()) {
-                crate::admission::run(st, res, "", "DELETE", ns, n, None, Some(&cur))
+                crate::admission::run(st, res, "", "DELETE", ns, n, None, Some(&cur), opts.dry)
                     .map_err(|(code, msg)| fail(code, crate::admission::reason_of(code), &msg))?;
             }
             let node = who_node();
@@ -2757,15 +2745,19 @@ fn act_core(st: &Store, r: &Req, res: &Res, ns: &str, name: Option<&str>, sub: &
             if target.is_empty() {
                 return Err(fail(422, "Invalid", "target.name: Required value"));
             }
-            st.write(|g| bind(g, &k, &target)).map_err(|e| fail(500, "InternalError", &e))??;
-            debug!("pod {k} bound to node {target} by a binding");
+            if r.dry() {
+                bindable(&st.lock(), &k)?;
+            } else {
+                st.write(|g| bind(g, &k, &target)).map_err(|e| fail(500, "InternalError", &e))??;
+                debug!("pod {k} bound to node {target} by a binding");
+            }
             Ok((201, success(json!({"name": n, "kind": "pods"}))))
         }
         ("POST", "eviction") if res.store() == "pods" => {
             let b = body_of(r)?;
             let (d, pre) = (&b["deleteOptions"], &b["deleteOptions"]["preconditions"]);
             let opts = DelOpts { grace: d["gracePeriodSeconds"].as_i64(), orphan: false, uid: pre["uid"].as_str().map(String::from), rv: pre["resourceVersion"].as_str().map(String::from),
-                dry: r.q("dryRun").is_some() || d["dryRun"].as_array().is_some_and(|a| !a.is_empty()) };
+                dry: r.dry() || d["dryRun"].as_array().is_some_and(|a| !a.is_empty()) };
             let node = who_node();
             st.write(|g| {
                 may_delete(g, node.as_deref(), res, &k)?;
@@ -2780,20 +2772,15 @@ fn act_core(st: &Store, r: &Req, res: &Res, ns: &str, name: Option<&str>, sub: &
             }
             let b = body_of(r)?;
             let apply = r.ctype.contains("apply-patch");
-            if r.q("dryRun").is_some() {
-                let cur = st.get(&k).map(|o| o.value()).ok_or_else(|| not_found(res, n))?;
-                let new = change(res, &cur, &b, r, sub, n)?;
-                // What `kubectl label --dry-run=server` is for: the pods a level would refuse.
-                crate::podsec::admit(st, res, sub, "UPDATE", ns, n, Some(&new), Some(&cur)).map_err(|(code, msg)| fail(code, crate::admission::reason_of(code), &msg))?;
-                return Ok((200, if sub == "scale" { scale(&new).to_string() } else { new.to_string() }));
-            }
+            // A dry run goes all the way of the write it tries, and stops where it would be stored.
+            let dry = r.dry();
             // A node's status update, the commonest write of all: the patch is merged into
             // the stored status in place, and nothing else of the object is copied or compared.
             let status_only = b.as_object().map_or(false, |m| m.keys().all(|k| matches!(k.as_str(), "status" | "apiVersion" | "kind")));
             // Not those with rules of their own (who approves a certificate, a custom resource's
             // schema), nor those admission has something to say of.
             let plain = res.custom.is_none() && res.store() != "certificatesigningrequests" && !(res.store() == "persistentvolumeclaims" && who_node().is_some());
-            if sub == "status" && r.ctype.contains("merge-patch") && !r.ctype.contains("strategic") && b["status"].is_object() && status_only && plain
+            if sub == "status" && r.ctype.contains("merge-patch") && !r.ctype.contains("strategic") && b["status"].is_object() && status_only && plain && !dry
                 && !crate::admission::concerns(st, res, sub, "UPDATE") {
                 for _ in 0..8 {
                     let Some(cur_o) = st.get(&k) else { break };
@@ -2829,8 +2816,11 @@ fn act_core(st: &Store, r: &Req, res: &Res, ns: &str, name: Option<&str>, sub: &
                     if sub.is_empty() {
                         rbac_write(st, res, ns, &new)?;
                     }
-                    crate::admission::run(st, res, sub, "UPDATE", ns, n, Some(&mut new), Some(&cur))
+                    crate::admission::run(st, res, sub, "UPDATE", ns, n, Some(&mut new), Some(&cur), dry)
                         .map_err(|(code, msg)| fail(code, crate::admission::reason_of(code), &msg))?;
+                    if dry {
+                        return Ok((200, new.to_string()));
+                    }
                     let ready = crate::store::ready(&k, new);
                     let stored = st.write(|g| match g.get(&k) {
                         Some(now) if crate::store::same(now, &cur_o) => Some(g.put_ready(&k, ready).0),
@@ -2850,7 +2840,7 @@ fn act_core(st: &Store, r: &Req, res: &Res, ns: &str, name: Option<&str>, sub: &
                 if res.namespaced && made["metadata"]["namespace"].is_null() {
                     made["metadata"]["namespace"] = json!(ns);
                 }
-                match create_shared(st, res, ns, made).map_err(|e| fail(500, "InternalError", &e))? {
+                match create_shared(st, res, ns, made, dry).map_err(|e| fail(500, "InternalError", &e))? {
                     Ok(o) => return Ok((201, o.raw.to_string())),
                     Err(e) if e.0 == 409 => {} // made meanwhile: applied as a change below
                     Err(e) => return Err(e),
@@ -2861,13 +2851,13 @@ fn act_core(st: &Store, r: &Req, res: &Res, ns: &str, name: Option<&str>, sub: &
             if let Some(cur) = st.get(&k).map(|o| o.value()) {
                 let mut preview = change(res, &cur, &b, r, sub, n)?;
                 if preview != cur {
-                    crate::admission::run(st, res, sub, "UPDATE", ns, n, Some(&mut preview), Some(&cur))
+                    crate::admission::run(st, res, sub, "UPDATE", ns, n, Some(&mut preview), Some(&cur), dry)
                         .map_err(|(code, msg)| fail(code, crate::admission::reason_of(code), &msg))?;
                 }
             }
             let out = st.write(|g| -> Result<String, Fail> {
                 let Some(cur) = g.value(&k) else {
-                    if apply && sub.is_empty() {
+                    if apply && sub.is_empty() && !dry {
                         may_create(g, res, ns, n)?;
                         let mut b = b.clone();
                         b["metadata"]["name"] = json!(n);
@@ -2886,6 +2876,9 @@ fn act_core(st: &Store, r: &Req, res: &Res, ns: &str, name: Option<&str>, sub: &
                 }
                 if new == cur {
                     return Ok(if sub == "scale" { scale(&cur).to_string() } else { g.get(&k).map(|o| o.raw.to_string()).unwrap_or_default() });
+                }
+                if dry {
+                    return Ok(if sub == "scale" { scale(&new).to_string() } else { new.to_string() });
                 }
                 if sub == "scale" {
                     return Ok(scale(&save(g, res, &k, new).value()).to_string());
@@ -3191,17 +3184,23 @@ fn save(g: &mut Inner, res: &Res, k: &str, new: Value) -> O {
 
 /// Puts a pod on a node.
 pub fn bind(g: &mut Inner, k: &str, node: &str) -> Result<(), Fail> {
+    let mut p = bindable(g, k)?;
+    bound(&mut p, node);
+    g.put(k, p);
+    Ok(())
+}
+
+/// The pod, if it may be put on a node: it has none and is not being deleted.
+fn bindable(g: &Inner, k: &str) -> Result<Value, Fail> {
     let (_, name) = obj::split_key(k);
-    let mut p = g.value(k).ok_or_else(|| not_found(obj::res("pods"), name))?;
+    let p = g.value(k).ok_or_else(|| not_found(obj::res("pods"), name))?;
     if let Some(cur) = p["spec"]["nodeName"].as_str().filter(|n| !n.is_empty()) {
         return Err(fail(409, "Conflict", &format!("pod {name} is already assigned to node \"{cur}\"")));
     }
     if !p["metadata"]["deletionTimestamp"].is_null() {
         return Err(fail(409, "Conflict", &format!("pod {name} is being deleted")));
     }
-    bound(&mut p, node);
-    g.put(k, p);
-    Ok(())
+    Ok(p)
 }
 
 /// A pod as it is once on `node`: its nodeName, and PodScheduled true.
@@ -3336,19 +3335,25 @@ fn builtin_admission(g: &Inner, res: &Res, ns: &str, o: &mut Value) -> Result<()
     Ok(())
 }
 
-/// The rest of a creation, under the lock: the checks against what is stored, quotas, addresses.
+/// The rest of a creation, under the lock.
 fn finish(g: &mut Inner, res: &Res, k: &str, ns: &str, o: Value) -> Result<O, Fail> {
+    let o = checked(g, res, k, ns, o)?;
+    Ok(g.put(k, o).0)
+}
+
+/// A new object as it would be stored: the checks against what is, quotas, addresses.
+fn checked(g: &Inner, res: &Res, k: &str, ns: &str, o: Value) -> Result<Value, Fail> {
     check_new(g, res, k, ns)?;
     if res.namespaced {
         crate::quota::admit(g, res, ns, &o).map_err(|e| fail(403, "Forbidden", &format!("{} \"{}\" is forbidden: {e}", res.name, s(&o["metadata"]["name"]))))?;
     }
-    let o = allocated(g, res, o)?;
-    Ok(g.put(k, o).0)
+    allocated(g, res, o)
 }
 
 /// `create` for the API: the object is checked, defaulted, through the admission webhooks and
-/// serialized before the store's lock is taken, so requests do that work in parallel.
-fn create_shared(st: &Store, res: &Res, ns: &str, o: Value) -> Result<Result<O, Fail>, String> {
+/// serialized before the store's lock is taken, so requests do that work in parallel. A dry run
+/// is all of it, checked against what is stored too, but for the storing.
+fn create_shared(st: &Store, res: &Res, ns: &str, o: Value, dry: bool) -> Result<Result<O, Fail>, String> {
     let (k, ns, mut o) = match prepare(res, ns, o) {
         Ok(p) => p,
         Err(e) => return Ok(Err(e)),
@@ -3372,11 +3377,14 @@ fn create_shared(st: &Store, res: &Res, ns: &str, o: Value) -> Result<Result<O, 
             }
         }
     }
-    if let Err((code, msg)) = crate::admission::run(st, res, "", "CREATE", &ns, &name, Some(&mut o), None) {
+    if let Err((code, msg)) = crate::admission::run(st, res, "", "CREATE", &ns, &name, Some(&mut o), None, dry) {
         return Ok(Err(fail(code, crate::admission::reason_of(code), &msg)));
     }
     if let Err(e) = rbac_write(st, res, &ns, &o) {
         return Ok(Err(e));
+    }
+    if dry {
+        return Ok(checked(&st.lock(), res, &k, &ns, o).map(|o| Arc::new(Obj::new(o.to_string().into(), None))));
     }
     let quotas = res.namespaced && st.lock().list(&format!("resourcequotas/{ns}/")).next().is_some();
     if matches!(res.store(), "services" | "nodes") || quotas {
@@ -4523,6 +4531,214 @@ mod tests {
             assert_eq!(ask(res, "PATCH", Some("o"), true, to(50)).unwrap_err(), 422, "{k}");
             assert_eq!(max(), Some(json!(5)), "{k}");
         }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A webhook over TLS that allows all and labels what it is sent: its URL, its CA in base64,
+    /// and the requests it got.
+    fn labelling_webhook() -> (String, String, Arc<std::sync::Mutex<Vec<Value>>>) {
+        use rustls::pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer};
+        let ca = crate::pki::new_ca("webhooks", 3600).unwrap();
+        let (cert, key) = crate::pki::issue_server(&ca.0, &ca.1, "webhook", &["127.0.0.1".parse().unwrap()], &[], 3600).unwrap();
+        let chain: Vec<CertificateDer> = CertificateDer::pem_slice_iter(cert.as_bytes()).map(Result::unwrap).collect();
+        let tls = Arc::new(rustls::ServerConfig::builder_with_provider(crate::client::provider()).with_safe_default_protocol_versions().unwrap()
+            .with_no_client_auth().with_single_cert(chain, PrivateKeyDer::from_pem_slice(key.as_bytes()).unwrap()).unwrap());
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("https://127.0.0.1:{}/admit", l.local_addr().unwrap().port());
+        let got = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = got.clone();
+        std::thread::spawn(move || {
+            for sock in l.incoming().flatten() {
+                let mut rd = BufReader::new(rustls::StreamOwned::new(rustls::ServerConnection::new(tls.clone()).unwrap(), sock));
+                let mut len = 0;
+                loop {
+                    let mut h = String::new();
+                    if rd.read_line(&mut h).unwrap_or(0) == 0 || h.trim().is_empty() {
+                        break;
+                    }
+                    if let Some(v) = h.to_ascii_lowercase().strip_prefix("content-length:") {
+                        len = v.trim().parse().unwrap();
+                    }
+                }
+                let mut body = vec![0u8; len];
+                rd.read_exact(&mut body).unwrap();
+                let ask = serde_json::from_slice::<Value>(&body).unwrap()["request"].take();
+                let mut said = json!({"uid": ask["uid"], "allowed": true});
+                if ask["object"].is_object() {
+                    let labels = if ask["object"]["metadata"]["labels"].is_object() { json!([]) } else { json!([{"op": "add", "path": "/metadata/labels", "value": {}}]) };
+                    let mut ops = labels;
+                    ops.as_array_mut().unwrap().push(json!({"op": "add", "path": "/metadata/labels/hooked", "value": "yes"}));
+                    said["patchType"] = json!("JSONPatch");
+                    said["patch"] = json!(util::b64(ops.to_string().as_bytes()));
+                }
+                seen.lock().unwrap().push(ask);
+                let out = json!({"apiVersion": "admission.k8s.io/v1", "kind": "AdmissionReview", "response": said}).to_string();
+                let _ = write!(rd.get_mut(), "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{out}", out.len());
+                let _ = rd.get_mut().flush();
+            }
+        });
+        (url, util::b64(ca.0.as_bytes()), got)
+    }
+
+    /// A dry run is the write it tries but for the writing: it goes by the same webhooks, told it
+    /// is one, and the same policies; it is answered or refused alike, and nothing is stored.
+    #[test]
+    fn a_dry_run_is_admitted_as_the_write_it_tries() {
+        let (st, dir) = store();
+        let (url, ca, got) = labelling_webhook();
+        let hook = |side: Value, policy: &str, conditions: Value| json!({"metadata": {"name": "h"}, "webhooks": [{"name": "h.t.io", "admissionReviewVersions": ["v1"], "sideEffects": side, "failurePolicy": policy,
+            "matchConditions": conditions, "clientConfig": {"url": url, "caBundle": ca}, "rules": [{"operations": ["*"], "apiGroups": ["*"], "apiVersions": ["*"], "resources": ["*/*"]}]}]});
+        let hooks = |kind: &str, v: Option<Value>| {
+            st.write(|g| {
+                g.del(&format!("{kind}webhookconfigurations//h"));
+                if let Some(v) = v {
+                    create(g, obj::res(&format!("{kind}webhookconfigurations")), "", v).unwrap();
+                }
+            }).unwrap();
+        };
+        let custom = obj::Custom { store: "gadgets.t.example.com".into(), schema: json!({"type": "object", "x-kubernetes-preserve-unknown-fields": true}), storage: "v1".into(), conversion: Value::Null, versions: 2, columns: crate::table::columns_of(&Value::Null) };
+        let gadget: &'static Res = Box::leak(Box::new(Res { group: "t.example.com", version: "v1beta1", name: "gadgets", kind: "Gadget", namespaced: true, short: &[], status: true, scale: false, review: false, custom: Some(Box::leak(Box::new(custom))) }));
+        let hpa = obj::all().find(|r| r.group == "autoscaling" && r.version == "v1" && r.name == "horizontalpodautoscalers").unwrap();
+        st.write(|g| {
+            create(g, obj::res("validatingadmissionpolicies"), "", json!({"metadata": {"name": "p"}, "spec": {"failurePolicy": "Fail",
+                "matchConstraints": {"resourceRules": [{"apiGroups": ["*"], "apiVersions": ["*"], "operations": ["*"], "resources": ["*/*"]}]},
+                "validations": [{"expression": "request.operation == 'DELETE' ? oldObject.metadata.name != 'kept' : !has(object.metadata.annotations) || !('bad' in object.metadata.annotations)", "message": "no"},
+                    {"expression": "request.name != 'real-only' || !request.dryRun", "message": "a dry run"}]}})).unwrap();
+            create(g, obj::res("validatingadmissionpolicybindings"), "", json!({"metadata": {"name": "p"}, "spec": {"policyName": "p", "validationActions": ["Deny"]}})).unwrap();
+            create(g, obj::res("resourcequotas"), "default", json!({"metadata": {"name": "q"}, "spec": {"hard": {"secrets": "1"}}})).unwrap();
+            for n in ["kept", "going", "one"] {
+                create(g, obj::res("configmaps"), "default", json!({"metadata": {"name": n, "labels": {"set": n}}})).unwrap();
+            }
+            create(g, obj::res("secrets"), "default", json!({"metadata": {"name": "s"}})).unwrap();
+            create(g, obj::res("services"), "default", json!({"metadata": {"name": "svc"}, "spec": {"ports": [{"port": 80}]}})).unwrap();
+            create(g, obj::res("pods"), "default", json!({"metadata": {"name": "pod"}, "spec": {"containers": [{"name": "c", "image": "i"}]}})).unwrap();
+            create(g, obj::res("deployments"), "default", json!({"metadata": {"name": "dep"}, "spec": {"selector": {"matchLabels": {"a": "b"}}, "template": {"metadata": {"labels": {"a": "b"}}, "spec": {"containers": [{"name": "c", "image": "i"}]}}}})).unwrap();
+            create(g, obj::res("nodes"), "", json!({"metadata": {"name": "n1"}})).unwrap();
+        }).unwrap();
+        hooks("mutating", Some(hook(json!("None"), "Fail", Value::Null)));
+        hooks("validating", Some(hook(json!("NoneOnDryRun"), "Fail", Value::Null)));
+
+        let ask = |res: &Res, ns: &str, method: &str, name: Option<&str>, sub: &str, ctype: &str, q: &[(&str, &str)], body: &Value| -> (u16, Value) {
+            let r = Req { method: method.into(), path: String::new(), q: q.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(), ctype: ctype.into(), table: false, proto: false, aggregated: None,
+                header_if_none_match: None, raw_query: String::new(), body: body.to_string().into_bytes(), parsed: std::cell::RefCell::new(None) };
+            act(&st, &r, res, ns, name, sub, &format!("{}/{ns}/", res.store())).map(|(c, b)| (c, serde_json::from_str(&b).unwrap())).unwrap_or_else(|e| (e.0, json!(s(&e.1["message"]))))
+        };
+        let wrong = std::cell::RefCell::new(Vec::<String>::new());
+        let same = |what: &str, got: Value, want: Value| {
+            if got != want {
+                wrong.borrow_mut().push(format!("{what}:\n    got  {got}\n    want {want}"));
+            }
+        };
+        // What an answer says but for what each write makes anew.
+        let plain = |(code, mut v): (u16, Value)| {
+            for o in v.get_mut("items").and_then(Value::as_array_mut).map(|l| l.iter_mut().collect::<Vec<_>>()).unwrap_or_default() {
+                o["metadata"] = json!({"name": o["metadata"]["name"], "labels": o["metadata"]["labels"]});
+            }
+            if !v.is_object() {
+                return json!([code, v]);
+            }
+            if v["metadata"].is_object() {
+                v["metadata"] = json!({"name": v["metadata"]["name"], "labels": v["metadata"]["labels"], "generation": v["metadata"]["generation"]});
+            }
+            if let Some(m) = v["spec"].as_object_mut() {
+                m.remove("clusterIP");
+                m.remove("clusterIPs");
+            }
+            json!([code, v])
+        };
+        let (cm, svc, dep) = (obj::res("configmaps"), obj::res("services"), obj::res("deployments"));
+        let named = |res: &Res, n: &str, more: Value| {
+            let mut o = json!({"apiVersion": res.gv(), "kind": res.kind, "metadata": {"name": n}});
+            obj::merge(&mut o, &more, false);
+            o
+        };
+        let bad = json!({"metadata": {"annotations": {"bad": "yes"}}});
+        let data = |v: &str| json!({"data": {"k": v}});
+        let max = |n: u32| json!({"spec": {"maxReplicas": n, "scaleTargetRef": {"kind": "Deployment", "name": "d", "apiVersion": "apps/v1"}}});
+        for (what, res, ns, method, name, sub, ctype, more, body) in [
+            ("create", cm, "default", "POST", None, "", JSON, None, named(cm, "new", data("1"))),
+            ("create what is there", cm, "default", "POST", None, "", JSON, None, named(cm, "one", data("1"))),
+            ("create in no namespace", cm, "nowhere", "POST", None, "", JSON, None, named(cm, "new", data("1"))),
+            ("create past a quota", obj::res("secrets"), "default", "POST", None, "", JSON, None, named(obj::res("secrets"), "s2", json!({}))),
+            ("create what a policy refuses", cm, "default", "POST", None, "", JSON, None, named(cm, "bad", bad.clone())),
+            ("create a service", svc, "default", "POST", None, "", JSON, None, named(svc, "svc2", json!({"spec": {"ports": [{"port": 80}]}}))),
+            ("update", cm, "default", "PUT", Some("one"), "", JSON, None, named(cm, "one", data("2"))),
+            ("update what is not there", cm, "default", "PUT", Some("none"), "", JSON, None, named(cm, "none", data("2"))),
+            ("update to what a policy refuses", cm, "default", "PUT", Some("one"), "", JSON, None, named(cm, "one", bad.clone())),
+            ("patch", cm, "default", "PATCH", Some("one"), "", MERGE, None, data("3")),
+            ("patch that changes nothing", cm, "default", "PATCH", Some("one"), "", MERGE, None, json!({})),
+            ("patch to what a policy refuses", cm, "default", "PATCH", Some("one"), "", MERGE, None, bad.clone()),
+            ("patch a service", svc, "default", "PATCH", Some("svc"), "", MERGE, None, json!({"spec": {"type": "ClusterIP", "ports": [{"port": 81}]}})),
+            ("patch a service to what a policy refuses", svc, "default", "PATCH", Some("svc"), "", MERGE, None, bad.clone()),
+            ("patch a service to an address of nobody", svc, "default", "PATCH", Some("svc"), "", MERGE, None, json!({"spec": {"clusterIP": "8.8.8.8"}})),
+            ("scale", dep, "default", "PATCH", Some("dep"), "scale", MERGE, None, json!({"spec": {"replicas": 3}})),
+            ("a status", dep, "default", "PATCH", Some("dep"), "status", MERGE, None, json!({"status": {"replicas": 3}})),
+            ("apply", cm, "default", "PATCH", Some("one"), "", APPLY_YAML, None, named(cm, "one", data("4"))),
+            ("apply what is not there", cm, "default", "PATCH", Some("applied"), "", APPLY_YAML, None, named(cm, "applied", data("4"))),
+            ("apply what is not there and a policy refuses", cm, "default", "PATCH", Some("applied-bad"), "", APPLY_YAML, None, named(cm, "applied-bad", bad.clone())),
+            ("apply in no namespace", cm, "nowhere", "PATCH", Some("applied"), "", APPLY_YAML, None, named(cm, "applied", data("4"))),
+            ("apply a service that is not there", svc, "default", "PATCH", Some("svc3"), "", APPLY_YAML, None, named(svc, "svc3", json!({"spec": {"ports": [{"port": 80}]}}))),
+            ("create in another version", gadget, "default", "POST", None, "", JSON, None, named(gadget, "g", max(3))),
+            ("patch in another version", gadget, "default", "PATCH", Some("g"), "", MERGE, None, max(4)),
+            ("apply in another version what is not there", gadget, "default", "PATCH", Some("g2"), "", APPLY_YAML, None, named(gadget, "g2", max(3))),
+            ("create a view", hpa, "default", "POST", None, "", JSON, None, named(hpa, "v", max(3))),
+            ("patch a view", hpa, "default", "PATCH", Some("v"), "", MERGE, None, max(4)),
+            ("delete", cm, "default", "DELETE", Some("one"), "", JSON, None, json!({})),
+            ("delete what is not there", cm, "default", "DELETE", Some("none"), "", JSON, None, json!({})),
+            ("delete what a policy keeps", cm, "default", "DELETE", Some("kept"), "", JSON, None, json!({})),
+            ("delete those of a label", cm, "default", "DELETE", None, "", JSON, Some(("labelSelector", "set in (going,kept)")), json!({})),
+            ("bind", obj::res("pods"), "default", "POST", Some("pod"), "binding", JSON, None, json!({"target": {"kind": "Node", "name": "n1"}})),
+            ("bind again", obj::res("pods"), "default", "POST", Some("pod"), "binding", JSON, None, json!({"target": {"kind": "Node", "name": "n1"}})),
+        ] {
+            let mut q: Vec<(&str, &str)> = more.into_iter().collect();
+            let calls = |dry: bool| -> Value {
+                got.lock().unwrap().drain(..).map(|r: Value| json!([r["operation"], r["subResource"], r["dryRun"] == dry, r["options"]["dryRun"] == if dry { json!(["All"]) } else { Value::Null }])).collect()
+            };
+            calls(false);
+            let before = st.lock().rv;
+            q.push(("dryRun", "All"));
+            let dry = plain(ask(res, ns, method, name, sub, ctype, &q, &body));
+            let dry_calls = calls(true);
+            same(&format!("{what}: writes"), json!(st.lock().rv - before), json!(0));
+            if method == "DELETE" {
+                // The same, asked in the body (DeleteOptions), as client-go does.
+                same(&format!("{what}, asked in the body"), plain(ask(res, ns, method, name, sub, ctype, &more.into_iter().collect::<Vec<_>>(), &json!({"dryRun": ["All"]}))), dry.clone());
+                same(&format!("{what}, asked in the body: webhooks"), calls(true), dry_calls.clone());
+                same(&format!("{what}, asked in the body: writes"), json!(st.lock().rv - before), json!(0));
+            }
+            q.pop();
+            let real = plain(ask(res, ns, method, name, sub, ctype, &q, &body));
+            same(what, dry, real);
+            same(&format!("{what}: webhooks"), dry_calls, calls(false));
+        }
+        // A policy, and a webhook's conditions, may tell a dry run from a write.
+        let dry = [("dryRun", "All")];
+        same("a policy on request.dryRun", json!(ask(cm, "default", "POST", None, "", JSON, &dry, &named(cm, "real-only", json!({}))).0), json!(422));
+        same("the same, for good", json!(ask(cm, "default", "POST", None, "", JSON, &[], &named(cm, "real-only", json!({}))).0), json!(201));
+        // A webhook is called for a dry run if it says it has no effect then, whatever its failurePolicy.
+        for kind in ["mutating", "validating"] {
+            hooks("mutating", None);
+            hooks("validating", None);
+            let conditions = json!([{"name": "dry", "expression": "request.dryRun"}]);
+            hooks(kind, Some(hook(json!("None"), "Fail", conditions)));
+            got.lock().unwrap().clear();
+            for (i, q) in [&dry[..], &[]].into_iter().enumerate() {
+                ask(cm, "default", "PATCH", Some("kept"), "", MERGE, q, &data(&format!("{kind}{i}")));
+            }
+            same(&format!("{kind}: a condition on request.dryRun"), json!(got.lock().unwrap().len()), json!(1));
+            let refused = json!([400, "admission webhook \"h.t.io\" does not support dry run"]);
+            let nil = json!([500, "Internal error occurred: failed calling webhook \"h.t.io\": Webhook SideEffects is nil"]);
+            for (side, policy, want, calls) in [("Some", "Fail", Some(&refused), 0), ("Some", "Ignore", Some(&refused), 0), ("Unknown", "Fail", Some(&refused), 0), ("", "Fail", Some(&nil), 0), ("", "Ignore", None, 0), ("NoneOnDryRun", "Fail", None, 1)] {
+                hooks(kind, Some(hook(if side.is_empty() { Value::Null } else { json!(side) }, policy, Value::Null)));
+                got.lock().unwrap().clear();
+                let (code, said) = ask(cm, "default", "PATCH", Some("kept"), "", MERGE, &dry, &data(&format!("{side}{policy}")));
+                same(&format!("{kind}, sideEffects {side:?}, {policy}"), if code == 200 { json!(200) } else { json!([code, said]) }, want.cloned().unwrap_or(json!(200)));
+                same(&format!("{kind}, sideEffects {side:?}, {policy}: calls"), json!(got.lock().unwrap().len()), json!(calls));
+                same(&format!("{kind}, sideEffects {side:?}, {policy}, for good"), json!(ask(cm, "default", "PATCH", Some("kept"), "", MERGE, &[], &data(&format!("{side}{policy}"))).0), json!(200));
+            }
+        }
+        let wrong = wrong.into_inner();
+        assert!(wrong.is_empty(), "{} wrong:\n{}", wrong.len(), wrong.join("\n"));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
