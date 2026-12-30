@@ -254,6 +254,18 @@ struct Node {
     own_dirs: bool,
 }
 
+/// The pods a ReplicaSet owns, counted (`Ctl::count_owned`).
+#[derive(Default)]
+struct Owned {
+    /// Those that count: neither ended nor being deleted; of them, the Ready ones, and those
+    /// Ready for minReadySeconds.
+    active: usize,
+    ready: usize,
+    available: usize,
+    /// One at least has labels the selector does not match.
+    strays: bool,
+}
+
 struct Svc {
     selector: Vec<Req>,
     /// The pods of its namespace its selector matches, kept from the pods' events: its
@@ -2723,6 +2735,30 @@ impl Ctl {
         self.deps.get(uid).into_iter().flatten().filter_map(|k| self.pods.get(k).filter(|p| p.owner() == Some(uid)).map(|p| (k.clone(), p))).collect()
     }
 
+    /// The pods of the ReplicaSet of that uid, counted in one pass: it is looked at again at each
+    /// round that one of its pods changes in, and may have thousands.
+    fn count_owned(&self, uid: &str, selector: &[Req], min_ready: i64) -> Owned {
+        let now = util::unix();
+        let mut n = Owned::default();
+        // Pods of one template have the same labels: they are matched once, not for each pod.
+        let mut matched: Option<&str> = None;
+        for p in self.deps.get(uid).into_iter().flatten().filter_map(|k| self.pods.get(k)).filter(|p| p.owner() == Some(uid)) {
+            if matched != Some(&p.labels) {
+                if selects(selector, &p.labels) {
+                    matched = Some(&p.labels);
+                } else {
+                    n.strays = true;
+                }
+            }
+            if p.active() {
+                n.active += 1;
+                n.ready += p.ready as usize;
+                n.available += (p.ready && now - p.ready_at >= min_ready) as usize;
+            }
+        }
+        n
+    }
+
     /// Pods of the namespace that match the selector and have no controller become this one's;
     /// pods it owns that no longer match are let go (the ownerReference removed).
     fn adopt_and_release(&mut self, ns: &str, name: &str, uid: &str, api_version: &str, kind: &str, selector: &[obj::Req]) {
@@ -2786,15 +2822,17 @@ impl Ctl {
         } else {
             obj::selector_reqs(&rs["spec"]["selector"]).unwrap_or_default()
         };
-        if !selector.is_empty() {
+        // Available: ready for minReadySeconds; those not yet are looked at again soon.
+        let min_ready = rs["spec"]["minReadySeconds"].as_i64().unwrap_or(0);
+        let mut owned = self.count_owned(&uid, &selector, min_ready);
+        if !selector.is_empty() && (owned.strays || self.loose.contains_key(&ns)) {
             self.adopt_and_release(&ns, &name, &uid, api_version, kind, &selector);
+            owned = self.count_owned(&uid, &selector, min_ready);
         }
         let want = rs["spec"]["replicas"].as_i64().unwrap_or(1).max(0) as usize;
-        let mut active: Vec<(Arc<str>, bool, bool, i64)> = self.owned_pods(&uid).into_iter().filter(|(_, p)| p.active())
-            .map(|(k, p)| (k, p.node.is_some(), p.ready, p.created)).collect();
         let mut create_error: Option<String> = None;
-        if active.len() < want {
-            let n = (want - active.len()).min(2_000);
+        if owned.active < want {
+            let n = (want - owned.active).min(2_000);
             let t = &rs["spec"]["template"];
             let st = self.st.clone();
             let failed = std::cell::RefCell::new(None::<String>);
@@ -2821,16 +2859,19 @@ impl Ctl {
             });
             create_error = failed.into_inner();
             debug!("{kind} {ns}/{name}: {} pods created, {} wanted", made.len(), want);
-            let short = made.len() < n || active.len() + made.len() < want;
+            let short = made.len() < n || owned.active + made.len() < want;
             for (pk, v) in made {
                 self.observe_own(&pk, &v, true);
             }
+            owned = self.count_owned(&uid, &selector, min_ready);
             if let Some(why) = &create_error {
                 self.refused(k, &rs, kind, api_version, why);
             } else if short {
                 self.dirty_rs.insert(k.to_string()); // more to make than one pass makes
             }
-        } else if active.len() > want {
+        } else if owned.active > want {
+            let mut active: Vec<(Arc<str>, bool, bool, i64)> = self.owned_pods(&uid).into_iter().filter(|(_, p)| p.active())
+                .map(|(k, p)| (k, p.node.is_some(), p.ready, p.created)).collect();
             // Unscheduled first, then not ready, then the newest.
             active.sort_by_key(|(_, bound, ready, created)| (*bound, *ready, -created));
             let extra: Vec<Arc<str>> = active.iter().take(active.len() - want).map(|(k, ..)| k.clone()).collect();
@@ -2838,14 +2879,9 @@ impl Ctl {
             for pk in extra {
                 self.remove(&pk, &DelOpts::default());
             }
+            owned = self.count_owned(&uid, &selector, min_ready);
         }
-        let owned = self.owned_pods(&uid);
-        let replicas = owned.iter().filter(|(_, p)| p.active()).count();
-        let ready = owned.iter().filter(|(_, p)| p.active() && p.ready).count();
-        // Available: ready for minReadySeconds; those not yet are looked at again soon.
-        let min_ready = rs["spec"]["minReadySeconds"].as_i64().unwrap_or(0);
-        let now_s = util::unix();
-        let available = owned.iter().filter(|(_, p)| p.active() && p.ready && now_s - p.ready_at >= min_ready).count();
+        let Owned { active: replicas, ready, available, .. } = owned;
         if available < ready {
             self.recheck.insert(k.to_string());
         }
