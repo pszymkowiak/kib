@@ -7,7 +7,7 @@ use serde_json::{json, Map, Value};
 /// Whether a pod counts for a quota with these scopes.
 fn in_scope(quota: &Value, pod: &Value) -> bool {
     let terminating = pod["spec"]["activeDeadlineSeconds"].is_i64();
-    let best_effort = obj::requests(&pod["spec"]) == (0, 0) && pod["spec"]["containers"].as_array().into_iter().flatten().all(|c| c["resources"]["limits"].is_null());
+    let best_effort = obj::qos(&pod["spec"]) == "BestEffort";
     let scopes: Vec<&str> = quota["spec"]["scopes"].as_array().into_iter().flatten().map(s).collect();
     let ok = scopes.iter().all(|sc| match *sc {
         "Terminating" => terminating,
@@ -63,9 +63,7 @@ fn uses(name: &str, res: &Res, o: &Value, quota: &Value) -> f64 {
                 _ if matches!(name, "cpu" | "memory" | "ephemeral-storage") => (name, "requests"),
                 _ => return 0.0,
             };
-            o["spec"]["containers"].as_array().into_iter().flatten().map(|c| {
-                obj::quantity(&c["resources"][kind][what]).or_else(|| if kind == "requests" { obj::quantity(&c["resources"]["limits"][what]) } else { None }).unwrap_or(0.0)
-            }).sum()
+            obj::pod_asks(&o["spec"], kind, what).unwrap_or(0.0)
         }
         _ => 0.0,
     }

@@ -531,10 +531,17 @@ fn register(cfg: &Cfg, c: &mut Conn, runtime_version: &str) -> Result<Option<Str
     };
     if !cfg.simulate {
         annotations[crate::volumes::OWN_DIRS] = json!(env!("CARGO_PKG_VERSION"));
+        if cfg.cni.is_none() {
+            annotations[obj::NETWORK_ANNOTATION] = json!(obj::OWN_NETWORK);
+        }
     }
     let before = match c.json("GET", &path, None) {
         Ok(node) => {
             debug!("node {}: the Node exists, taken over", cfg.name);
+            // Moved to a network plugin since: no longer said.
+            if !cfg.simulate && cfg.cni.is_some() && node["metadata"]["annotations"][obj::NETWORK_ANNOTATION].is_string() {
+                annotations[obj::NETWORK_ANNOTATION] = Value::Null;
+            }
             c.merge_patch(&path, &json!({"metadata": {"labels": labels, "annotations": annotations}}))?;
             node["status"]["conditions"].clone()
         }

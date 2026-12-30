@@ -1680,18 +1680,14 @@ fn limit_range_admission(g: &Inner, res: &Res, ns: &str, o: &mut Value) -> Resul
             }
         }
         for item in items.iter().filter(|i| i["type"] == "Pod") {
-            // The pod's: the sum of its containers'.
-            let (mut req, mut lim) = (serde_json::Map::new(), serde_json::Map::new());
-            for c in o["spec"]["containers"].as_array().into_iter().flatten() {
-                for (field, sum) in [("requests", &mut req), ("limits", &mut lim)] {
-                    for (r, v) in c["resources"][field].as_object().into_iter().flatten() {
-                        let total = sum.get(r).and_then(|x| x.as_f64()).unwrap_or(0.0) + q(v).unwrap_or(0.0);
-                        sum.insert(r.clone(), json!(total));
-                    }
-                }
-            }
-            let fmt = |m: serde_json::Map<String, Value>| Value::Object(m.into_iter().map(|(k, v)| (k, json!(v.as_f64().unwrap_or(0.0).to_string()))).collect());
-            check("Pod", item, &fmt(req), &fmt(lim), &mut errs);
+            // The pod's: what it says for itself, else its containers' together.
+            let spec = &o["spec"];
+            let asked = |field: &str| -> Value {
+                let names: std::collections::BTreeSet<&String> = ["initContainers", "containers"].iter().flat_map(|l| spec[l].as_array().into_iter().flatten()).map(|c| &c["resources"])
+                    .chain(std::iter::once(&spec["resources"])).flat_map(|r| r[field].as_object().into_iter().flatten()).map(|(k, _)| k).collect();
+                Value::Object(names.into_iter().filter_map(|k| Some((k.clone(), json!(obj::pod_asks(spec, field, k)?.to_string())))).collect())
+            };
+            check("Pod", item, &asked("requests"), &asked("limits"), &mut errs);
         }
     }
     if errs.is_empty() {
@@ -2445,6 +2441,11 @@ fn act(st: &Store, r: &Req, res: &Res, ns: &str, name: Option<&str>, sub: &str, 
         return converted(st, r, res, ns, name, sub, prefix, c);
     }
     let out = act_core(st, r, res, ns, name, sub, prefix)?;
+    if sub.is_empty() && matches!(r.method.as_str(), "POST" | "PUT" | "PATCH") && matches!(res.store(), "networkpolicies" | "namespaces") {
+        if let Some(w) = not_enforced(&st.lock(), res, &serde_json::from_str(&out.1).unwrap_or_default()) {
+            warn_client(w);
+        }
+    }
     match res.custom {
         Some(c) if r.method == "GET" && c.schema.is_object() => Ok((out.0, read_defaults(c, &out.1))),
         _ => Ok(out),
@@ -2652,6 +2653,24 @@ fn view(st: &Store, r: &Req, res: &Res, ns: &str, name: Option<&str>, sub: &str,
         }
         _ => to_view(act_core(st, &r2, core, ns, name, sub, prefix)),
     }
+}
+
+/// What a client believes it has with this object and has not, in the words of the answer's
+/// Warning: rules kib keeps and nothing here applies.
+fn not_enforced(g: &Inner, res: &Res, o: &Value) -> Option<String> {
+    if res.store() == "namespaces" {
+        let level = o["metadata"]["labels"]["pod-security.kubernetes.io/enforce"].as_str().filter(|l| *l != "privileged")?;
+        return Some(format!("pod-security.kubernetes.io/enforce={level} is not enforced: kib has no Pod Security admission, every pod is taken in this namespace"));
+    }
+    // By their text: a cluster may have very many nodes, and this is under the store's lock.
+    let said = format!("\"{}\":\"{}\"", obj::NETWORK_ANNOTATION, obj::OWN_NETWORK);
+    let (mut n, mut all) = (0, 0);
+    for (_, node) in g.list("nodes//") {
+        all += 1;
+        n += node.raw.contains(&said) as usize;
+    }
+    (n > 0).then(|| format!("NetworkPolicy is not enforced on {n} of {all} nodes: their pods are on kib's own network, which applies none; \
+        a network plugin that does (Calico, Cilium) is given to a node with --cni-conf-dir"))
 }
 
 /// Whether a node (none: anyone else) may delete or evict what is stored under this key.
@@ -2964,6 +2983,10 @@ fn change_of(res: &Res, cur: &Value, b: &Value, r: &Req, sub: &str, n: &str) -> 
             }
             out["spec"]["ephemeralContainers"] = want;
         } else {
+            // The pod's own cgroup is made once, with the pod: said, rather than taken and dropped.
+            if new["spec"]["resources"] != cur["spec"]["resources"] {
+                return Err(fail(422, "Invalid", &format!("Pod \"{n}\" is invalid: spec.resources: Forbidden: kib does not resize a pod's own resources in place: make the pod again, or resize its containers")));
+            }
             for c in obj::items_mut(&mut out["spec"], "containers") {
                 if let Some(w) = new["spec"]["containers"].as_array().and_then(|l| l.iter().find(|w| w["name"] == c["name"])) {
                     c["resources"] = w["resources"].clone();
@@ -3072,7 +3095,11 @@ fn change_of(res: &Res, cur: &Value, b: &Value, r: &Req, sub: &str, n: &str) -> 
         new["metadata"]["generation"] = json!(cur["metadata"]["generation"].as_i64().unwrap_or(1) + 1);
     }
     if sub.is_empty() {
-        obj::validate(res, &new).map_err(|e| fail(422, "Invalid", &format!("{} \"{n}\" is invalid: {e}", res.kind)))?;
+        // What it was stored with is not held against a change of its metadata alone: a kib that
+        // checks more than the one that took the object must not keep its finalizers from going.
+        if let Err(e) = obj::validate(res, &new).or_else(|e| if obj::same_spec(&new, cur) { Ok(()) } else { Err(e) }) {
+            return Err(fail(422, "Invalid", &format!("{} \"{n}\" is invalid: {e}", res.kind)));
+        }
         crate::valid::immutable(if res.custom.is_none() { res.name } else { "" }, &new, cur).map_err(|e| fail(422, "Invalid", &format!("{} \"{n}\" is invalid: {e}", res.kind)))?;
     }
     if let Some(c) = res.custom {
@@ -4331,6 +4358,45 @@ mod tests {
         assert_eq!(evict("", json!({"preconditions": {"uid": uid, "resourceVersion": st.get("pods/default/p").unwrap().value()["metadata"]["resourceVersion"]}})), 201);
         assert_eq!(st.get("poddisruptionbudgets/default/b").unwrap().value()["status"]["disruptionsAllowed"], 0);
         assert!(st.get("pods/default/p").is_none_or(|p| p.value()["metadata"]["deletionTimestamp"].is_string()));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// What kib keeps and nothing applies is said to who writes it; and an object stored before a
+    /// check was made is not held to it by a change of its metadata.
+    #[test]
+    fn rules_that_nothing_applies_are_said() {
+        let (st, dir) = store();
+        let ask = |res: &str, ns: &str, method: &str, name: Option<&str>, body: Value| {
+            WARNINGS.with(|w| w.borrow_mut().clear());
+            let r = Req { method: method.into(), path: String::new(), q: HashMap::new(), ctype: if method == "PATCH" { MERGE.into() } else { JSON.into() }, table: false, proto: false, aggregated: None,
+                header_if_none_match: None, raw_query: String::new(), body: body.to_string().into_bytes(), parsed: std::cell::RefCell::new(None) };
+            let done = act(&st, &r, obj::res(res), ns, name, "", "").map(|(code, _)| code).unwrap_or_else(|e| e.0);
+            (done, WARNINGS.with(|w| w.borrow_mut().drain(..).collect::<Vec<_>>().join("|")))
+        };
+        let policy = |name: &str| json!({"metadata": {"name": name}, "spec": {"podSelector": {}}});
+        let node = |name: &str, own: bool| {
+            st.write_async(|g| drop(create(g, obj::res("nodes"), "", json!({"metadata": {"name": name, "annotations": if own { json!({obj::NETWORK_ANNOTATION: obj::OWN_NETWORK}) } else { json!({}) }}})).unwrap()));
+        };
+        node("n1", false);
+        assert_eq!(ask("networkpolicies", "default", "POST", None, policy("a")), (201, String::new()));
+        node("n2", true);
+        let (code, said) = ask("networkpolicies", "default", "POST", None, policy("b"));
+        assert!(code == 201 && said.starts_with("NetworkPolicy is not enforced on 1 of 2 nodes"), "{code} {said}");
+        assert!(ask("networkpolicies", "default", "PATCH", Some("a"), json!({"metadata": {"labels": {"x": "y"}}})).1.contains("1 of 2 nodes"));
+        // Pod Security: a level that would refuse pods, whether at first or later.
+        let ns = |level: &str| json!({"metadata": {"name": level, "labels": {"pod-security.kubernetes.io/enforce": level}}});
+        assert_eq!(ask("namespaces", "", "POST", None, ns("privileged")), (201, String::new()));
+        assert!(ask("namespaces", "", "POST", None, ns("restricted")).1.starts_with("pod-security.kubernetes.io/enforce=restricted is not enforced"));
+        assert!(ask("namespaces", "", "PATCH", Some("privileged"), json!({"metadata": {"labels": {"pod-security.kubernetes.io/enforce": "baseline"}}})).1.contains("enforce=baseline"));
+        // A pod taken by a kib that did not look at procMount.
+        st.write_async(|g| {
+            let mut p = create(g, obj::res("pods"), "default", json!({"metadata": {"name": "old", "finalizers": ["x.io/y"]}, "spec": {"containers": [{"name": "c", "image": "i"}]}})).unwrap().value();
+            p["spec"]["containers"][0]["securityContext"] = json!({"procMount": "Unmasked"});
+            g.put("pods/default/old", p);
+        });
+        assert_eq!(ask("pods", "default", "PATCH", Some("old"), json!({"metadata": {"labels": {"a": "b"}}})).0, 200);
+        assert_eq!(ask("pods", "default", "PATCH", Some("old"), json!({"spec": {"activeDeadlineSeconds": 60}})).0, 422);
+        assert_eq!(ask("pods", "default", "POST", None, json!({"metadata": {"name": "new"}, "spec": {"containers": [{"name": "c", "image": "i", "securityContext": {"procMount": "Unmasked"}}]}})).0, 422);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

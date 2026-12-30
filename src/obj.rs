@@ -840,6 +840,29 @@ fn set_default(o: &mut Value, k: &str, v: Value) {
     }
 }
 
+/// On a Node: who makes its pods' network when no plugin does. The API server reads it to say
+/// that a NetworkPolicy is applied by nobody there.
+pub const NETWORK_ANNOTATION: &str = "kib.io/pod-network";
+pub const OWN_NETWORK: &str = "kib";
+
+/// The pod's own requests, not said beside its limits: what its containers ask, else the limits
+/// (kube-apiserver's defaultPodRequests). Of pods alone: a controller's template stays as written.
+fn default_pod_requests(spec: &mut Value) {
+    let own: Vec<(String, Value)> = spec["resources"]["limits"].as_object().into_iter().flatten().filter(|(k, _)| pod_level(k)).map(|(k, v)| (k.clone(), v.clone())).collect();
+    if !own.is_empty() {
+        for k in ["cpu", "memory"] {
+            if let Some(q) = containers_ask(spec, "requests", k).filter(|_| spec["resources"]["requests"][k].is_null()) {
+                spec["resources"]["requests"][k] = json!(written(k, q));
+            }
+        }
+        for (k, v) in own {
+            if spec["resources"]["requests"][&k].is_null() {
+                spec["resources"]["requests"][&k] = v;
+            }
+        }
+    }
+}
+
 /// The defaults of a pod spec, as the API server fills them.
 pub fn default_pod_spec(spec: &mut Value) {
     // A container's requests default to its limits, as the API server's pod defaulting.
@@ -1105,6 +1128,7 @@ pub fn admit(res: &Res, o: &mut Value) -> Result<(), String> {
                 }
             }
             default_pod_spec(&mut o["spec"]);
+            default_pod_requests(&mut o["spec"]);
             default_tolerations(&mut o["spec"]);
             set_default(&mut o["spec"], "serviceAccountName", json!("default"));
             o["spec"]["priority"] = json!(o["spec"]["priority"].as_i64().unwrap_or(0));
@@ -1264,14 +1288,51 @@ pub fn admit(res: &Res, o: &mut Value) -> Result<(), String> {
     Ok(())
 }
 
-fn qos(spec: &Value) -> &'static str {
-    let cs: Vec<&Value> = spec["containers"].as_array().into_iter().flatten().collect();
-    let any = cs.iter().any(|c| c["resources"]["requests"].as_object().map_or(false, |m| !m.is_empty()) || c["resources"]["limits"].as_object().map_or(false, |m| !m.is_empty()));
-    let guaranteed = !cs.is_empty() && cs.iter().all(|c| {
-        let (l, r) = (&c["resources"]["limits"], &c["resources"]["requests"]);
-        ["cpu", "memory"].iter().all(|k| !l[k].is_null() && (r[k].is_null() || r[k] == l[k]))
-    });
-    if guaranteed { "Guaranteed" } else if any { "Burstable" } else { "BestEffort" }
+/// An amount of a resource as it is written: `2` or `1500m` of cpu, `128Mi` of memory.
+pub fn written(what: &str, q: f64) -> String {
+    let n = if what == "cpu" { (q * 1000.0).ceil() as u64 } else { q as u64 };
+    if what == "cpu" {
+        return if n % 1000 == 0 { (n / 1000).to_string() } else { format!("{n}m") };
+    }
+    match [("Gi", 30), ("Mi", 20), ("Ki", 10)].iter().find(|(_, b)| n > 0 && n % (1 << b) == 0) {
+        Some((unit, b)) => format!("{}{unit}", n >> b),
+        None => n.to_string(),
+    }
+}
+
+/// Whether a resource may be set for a pod as a whole (`spec.resources`): kubelet's
+/// IsSupportedPodLevelResource.
+pub fn pod_level(what: &str) -> bool {
+    matches!(what, "cpu" | "memory") || what.starts_with("hugepages-")
+}
+
+/// Whether the pod has resources of its own (`spec.resources`), beside its containers'.
+pub fn has_pod_level(spec: &Value) -> bool {
+    ["requests", "limits"].iter().any(|f| spec["resources"][f].as_object().into_iter().flatten().any(|(k, _)| pod_level(k)))
+}
+
+/// A pod's service class: from its own resources when it has some, else from its containers',
+/// init ones included (kube-apiserver's ComputePodQOS).
+pub fn qos(spec: &Value) -> &'static str {
+    // 0 best effort, 1 burstable, 2 guaranteed: of one resource, of a set, of the whole.
+    let of = |r: &Value| -> u8 {
+        let one = |k: &str| match (quantity(&r["requests"][k]).unwrap_or(0.0), quantity(&r["limits"][k]).unwrap_or(0.0)) {
+            (req, lim) if req != lim => 1,
+            (0.0, _) => 0,
+            _ => 2,
+        };
+        match (one("cpu"), one("memory")) {
+            (a, b) if a == b => a,
+            _ => 1,
+        }
+    };
+    let class = if has_pod_level(spec) {
+        of(&spec["resources"])
+    } else {
+        ["initContainers", "containers"].iter().flat_map(|l| spec[l].as_array().into_iter().flatten()).map(|c| of(&c["resources"]))
+            .reduce(|a, b| if a == b { a } else { 1 }).unwrap_or(0)
+    };
+    ["BestEffort", "Burstable", "Guaranteed"][class as usize]
 }
 
 /// A Kubernetes quantity (`500m`, `256Mi`, `1e3`) in base units.
@@ -1296,16 +1357,49 @@ pub fn quantity(v: &Value) -> Option<f64> {
     Some(s[..split].parse::<f64>().ok()? * unit)
 }
 
-/// The sum of the containers' requests of a pod: millicores and bytes.
-pub fn requests(spec: &Value) -> (u64, u64) {
-    let mut cpu = 0.0;
-    let mut mem = 0.0;
-    for c in spec["containers"].as_array().into_iter().flatten() {
-        let get = |k: &str| quantity(&c["resources"]["requests"][k]).or(quantity(&c["resources"]["limits"][k])).unwrap_or(0.0);
-        cpu += get("cpu");
-        mem += get("memory");
+/// What a pod's containers ask of a resource (`kind`: requests or limits) together: those that
+/// run side by side, sidecars among them, or the init container that asks more than they do with
+/// the sidecars started before it (kube-scheduler's AggregateContainerRequests). None when none
+/// asks for it.
+pub fn containers_ask(spec: &Value, kind: &str, what: &str) -> Option<f64> {
+    let of = |c: &Value| quantity(&c["resources"][kind][what]).or_else(|| if kind == "requests" { quantity(&c["resources"]["limits"][what]) } else { None });
+    let (mut any, mut sidecars, mut peak) = (false, 0.0, 0.0f64);
+    for c in spec["initContainers"].as_array().into_iter().flatten() {
+        let q = of(c);
+        any |= q.is_some();
+        let q = q.unwrap_or(0.0);
+        if c["restartPolicy"] == "Always" {
+            sidecars += q;
+            peak = peak.max(sidecars);
+        } else {
+            peak = peak.max(sidecars + q);
+        }
     }
-    ((cpu * 1000.0).ceil() as u64, mem as u64)
+    let mut sum = sidecars;
+    for q in spec["containers"].as_array().into_iter().flatten().filter_map(of) {
+        any = true;
+        sum += q;
+    }
+    any.then(|| sum.max(peak))
+}
+
+/// What a pod asks of a resource: what it says for itself as a whole (`spec.resources`), else its
+/// containers'; and the overhead of its RuntimeClass on top (on a limit, only when there is one).
+/// None when nothing says it.
+pub fn pod_asks(spec: &Value, kind: &str, what: &str) -> Option<f64> {
+    let own = |kind: &str| Some(&spec["resources"]).filter(|r| r.is_object() && pod_level(what)).and_then(|r| quantity(&r[kind][what]));
+    // Requests not said are the containers', else the pod's limit, as kube-apiserver fills them.
+    let asks = own(kind).or_else(|| containers_ask(spec, kind, what)).or_else(|| if kind == "requests" { own("limits") } else { None });
+    match quantity(&spec["overhead"][what]) {
+        Some(over) if kind == "requests" || asks.is_some_and(|q| q > 0.0) => Some(asks.unwrap_or(0.0) + over),
+        _ => asks,
+    }
+}
+
+/// A pod's requests, as the scheduler counts them: millicores and bytes.
+pub fn requests(spec: &Value) -> (u64, u64) {
+    let get = |k: &str| pod_asks(spec, "requests", k).unwrap_or(0.0);
+    ((get("cpu") * 1000.0).ceil() as u64, get("memory") as u64)
 }
 
 /// An int-or-percent (`25%`, `2`) of `total`, rounded up or down.
@@ -1473,6 +1567,58 @@ mod tests {
         assert!(!same_spec(&json!({"data": {"k": "v"}}), &a));
         assert!(same_spec(&json!({"metadata": {}}), &json!("not an object")) && same_spec(&Value::Null, &json!([1])));
         assert!(!same_spec(&json!({"spec": {}}), &Value::Null));
+    }
+
+    #[test]
+    fn what_a_pod_asks_for() {
+        let c = |req: &str, lim: &str| json!({"name": "c", "resources": {"requests": {"cpu": req}, "limits": {"cpu": lim}}});
+        let side = |req: &str| json!({"name": "s", "restartPolicy": "Always", "resources": {"requests": {"cpu": req}}});
+        // Side by side, sidecars among them; or the init container that asks more than they do.
+        let spec = json!({"initContainers": [side("100m"), c("300m", "1"), side("50m")], "containers": [c("100m", "1"), c("100m", "2")]});
+        assert_eq!(requests(&spec), (400, 0));
+        assert_eq!(pod_asks(&spec, "limits", "cpu"), Some(3.0));
+        let mut spec = json!({"initContainers": [side("100m"), side("50m")], "containers": [c("100m", "1"), c("200m", "2")]});
+        assert_eq!(requests(&spec), (450, 0));
+        // The overhead of its RuntimeClass on top; on a limit, only when there is one.
+        spec["overhead"] = json!({"cpu": "50m", "memory": "10Mi"});
+        assert_eq!(requests(&spec), (500, 10 << 20));
+        assert_eq!((pod_asks(&spec, "limits", "cpu"), pod_asks(&spec, "limits", "memory")), (Some(3.05), None));
+        // What the pod says for itself is what counts.
+        spec["resources"] = json!({"requests": {"cpu": "1"}, "limits": {"memory": "64Mi"}});
+        assert_eq!(requests(&spec), (1050, 74 << 20));
+        assert_eq!(pod_asks(&json!({"containers": [{"name": "c"}]}), "requests", "cpu"), None);
+    }
+
+    #[test]
+    fn a_pod_s_own_requests_are_filled_in() {
+        let mut spec = json!({"resources": {"limits": {"cpu": "2", "memory": "1Gi"}}, "containers": [{"name": "a", "resources": {"requests": {"cpu": "1500m"}}}, {"name": "b", "resources": {"limits": {"cpu": "500m"}}}]});
+        default_pod_spec(&mut spec);
+        default_pod_requests(&mut spec);
+        // What its containers ask, else its limit.
+        assert_eq!(spec["resources"]["requests"], json!({"cpu": "2", "memory": "1Gi"}));
+        assert_eq!(qos(&spec), "Guaranteed");
+        let mut spec = json!({"resources": {"requests": {"cpu": "1"}}, "containers": [{"name": "a"}]});
+        default_pod_spec(&mut spec);
+        default_pod_requests(&mut spec);
+        assert_eq!(spec["resources"], json!({"requests": {"cpu": "1"}}));
+        assert_eq!(["cpu", "cpu", "memory", "memory", "memory"].iter().zip([2.0, 0.25, 134217728.0, 1000.0, 0.0]).map(|(k, q)| written(k, q)).collect::<Vec<_>>(), ["2", "250m", "128Mi", "1000", "0"]);
+    }
+
+    #[test]
+    fn service_classes() {
+        let of = |r: Value| json!({"name": "c", "resources": r});
+        let full = json!({"requests": {"cpu": "1", "memory": "1Gi"}, "limits": {"cpu": "1000m", "memory": "1Gi"}});
+        let some = json!({"requests": {"cpu": "1"}});
+        let class = |init: Value, main: Value, own: Value| qos(&json!({"initContainers": init, "containers": main, "resources": own}));
+        assert_eq!(class(json!([]), json!([of(full.clone())]), Value::Null), "Guaranteed");
+        assert_eq!(class(json!([]), json!([of(some.clone())]), Value::Null), "Burstable");
+        assert_eq!(class(json!([]), json!([of(json!({"limits": {"example.com/gpu": "1"}}))]), Value::Null), "BestEffort");
+        // One container of another class makes the pod burstable, an init one too.
+        assert_eq!(class(json!([]), json!([of(full.clone()), of(Value::Null)]), Value::Null), "Burstable");
+        assert_eq!(class(json!([of(Value::Null)]), json!([of(full.clone())]), Value::Null), "Burstable");
+        // The pod's own, when it has some, and nothing of its containers'.
+        assert_eq!(class(json!([]), json!([of(some)]), full), "Guaranteed");
+        assert_eq!(class(json!([]), json!([of(Value::Null)]), json!({"limits": {"memory": "1Gi"}})), "Burstable");
     }
 
     #[test]

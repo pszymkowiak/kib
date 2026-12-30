@@ -142,6 +142,14 @@ pub fn pod_spec_with(spec: &Value, path: &str, claims: &[&str]) -> Result<(), St
             if list == "containers" {
                 container_restart(&mut errs, &at, c);
             }
+            if let Some(p) = c["securityContext"]["procMount"].as_str() {
+                let f = format!("{at}.securityContext.procMount");
+                if !["Default", "Unmasked"].contains(&p) {
+                    errs.unsupported(&f, p, &["Default", "Unmasked"]);
+                } else if p == "Unmasked" && spec["hostUsers"] != false {
+                    errs.invalid(&f, p, "`hostUsers` must be false to use `Unmasked`");
+                }
+            }
             // lifecycle.stopSignal (ContainerStopSignals): only with the pod's OS named, one of its signals.
             if let Some(sig) = c["lifecycle"]["stopSignal"].as_str() {
                 let f = format!("{at}.lifecycle.stopSignal");
@@ -163,6 +171,10 @@ pub fn pod_spec_with(spec: &Value, path: &str, claims: &[&str]) -> Result<(), St
                     errs.required(&format!("{at}.env[{j}].name"));
                 } else if !env_name(n) {
                     errs.invalid(&format!("{at}.env[{j}].name"), n, "a valid environment variable name must consist only of printable ASCII characters other than '='");
+                }
+                let file = &e["valueFrom"]["fileKeyRef"];
+                if file.is_object() {
+                    file_key(&mut errs, &format!("{at}.env[{j}].valueFrom.fileKeyRef"), file);
                 }
             }
             for (j, p) in c["ports"].as_array().into_iter().flatten().enumerate() {
@@ -222,6 +234,21 @@ pub fn pod_spec_with(spec: &Value, path: &str, claims: &[&str]) -> Result<(), St
             }
         }
     }
+    if let Some(h) = spec["hostnameOverride"].as_str() {
+        let f = format!("{path}.hostnameOverride");
+        for (other, name) in [("setHostnameAsFQDN", "setHostnameAsFQDN"), ("hostNetwork", "hostNetwork")] {
+            if spec[other] == true {
+                errs.0.push(format!("{f}: Forbidden: may not be specified when {name} is true"));
+            }
+        }
+        if h.len() > 64 {
+            errs.0.push(format!("{f}: Too long: may not be more than 64 bytes"));
+        }
+        if !crate::obj::valid_name(h, false) {
+            errs.invalid(&f, h, SUBDOMAIN_MSG);
+        }
+    }
+    pod_resources(&mut errs, spec, path);
     if let Some(g) = spec["terminationGracePeriodSeconds"].as_i64() {
         if g < 0 {
             errs.invalid(&format!("{path}.terminationGracePeriodSeconds"), &g.to_string(), "must be greater than or equal to 0");
@@ -242,6 +269,69 @@ pub fn pod_spec_with(spec: &Value, path: &str, claims: &[&str]) -> Result<(), St
         }
     }
     errs.result()
+}
+
+/// A variable read from a file of a volume (`fileKeyRef`, KEP-3721).
+fn file_key(errs: &mut Errs, at: &str, r: &Value) {
+    let key = s(&r["key"]);
+    if key.is_empty() {
+        errs.required(&format!("{at}.key"));
+    } else if !env_name(key) {
+        errs.invalid(&format!("{at}.key"), key, "a valid environment variable name must consist only of printable ASCII characters other than '='");
+    }
+    let volume = s(&r["volumeName"]);
+    if volume.is_empty() {
+        errs.required(&format!("{at}.volumeName"));
+    } else if !dns_label(volume) {
+        errs.invalid(&format!("{at}.volumeName"), volume, LABEL_MSG);
+    }
+    let file = s(&r["path"]);
+    if file.is_empty() {
+        errs.required(&format!("{at}.path"));
+    } else if file.split('/').any(|p| p == "..") {
+        errs.invalid(&format!("{at}.path"), file, "must not contain '..'");
+    }
+}
+
+/// A pod's own resources (`spec.resources`, KEP-2837): cpu, memory and huge pages only, no request
+/// over its limit, and room in them for what each container asks (validatePodResources).
+fn pod_resources(errs: &mut Errs, spec: &Value, path: &str) {
+    use crate::obj::{containers_ask, pod_level, quantity};
+    let own = &spec["resources"];
+    if !own.is_object() {
+        return;
+    }
+    if !own["claims"].is_null() {
+        errs.0.push(format!("{path}.resources.claims: Forbidden: claims may not be set for Resources at pod-level"));
+    }
+    for f in ["limits", "requests"] {
+        for (k, v) in own[f].as_object().into_iter().flatten() {
+            let at = format!("{path}.resources.{f}[{k}]");
+            if !pod_level(k) {
+                errs.unsupported(&at, k, &["cpu", "hugepages-", "memory"]);
+            }
+            match quantity(v) {
+                None => errs.invalid(&at, s(v), "must be a quantity"),
+                Some(q) if q < 0.0 => errs.invalid(&at, s(v), "must be greater than or equal to 0"),
+                Some(q) if f == "requests" => {
+                    if quantity(&own["limits"][k]).is_some_and(|l| q > l) {
+                        errs.invalid(&format!("{path}.resources.requests"), s(v), &format!("must be less than or equal to {k} limit of {}", s(&own["limits"][k])));
+                    }
+                    if let Some(asked) = containers_ask(spec, "requests", k).filter(|a| *a > q) {
+                        errs.invalid(&at, s(v), &format!("must be greater than or equal to aggregate container requests of {}", crate::obj::written(k, asked)));
+                    }
+                }
+                Some(l) => {
+                    for (i, c) in spec["containers"].as_array().into_iter().flatten().enumerate() {
+                        let theirs = &c["resources"]["limits"][k];
+                        if quantity(theirs).is_some_and(|t| t > l) {
+                            errs.invalid(&format!("{path}.resources.containers[{i}][{k}].limits"), s(theirs), &format!("must be less than or equal to pod limits of {}", s(v)));
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// A regular container's own restartPolicy and restartPolicyRules (KEP-5307), as
@@ -408,6 +498,44 @@ mod tests {
         assert!(config("Secret", &json!({"data": {"": "x"}})).unwrap_err().contains("data[]: Invalid value: \"\""));
         assert!(config("ConfigMap", &json!({"data": {"a": "x"}, "binaryData": {"a": "eA=="}})).is_err());
         assert!(config("ConfigMap", &json!({"data": {"..x": "y"}})).is_err());
+    }
+
+    #[test]
+    fn a_pod_s_own_resources() {
+        let of = |own: Value, c: Value| pod_spec(&json!({"resources": own, "containers": [{"name": "a", "image": "i", "resources": c}, {"name": "b", "image": "i", "resources": c}]}), "spec");
+        assert!(of(json!({"requests": {"cpu": "1", "memory": "1Gi"}, "limits": {"cpu": "2", "memory": "1Gi", "hugepages-2Mi": "4Mi"}}), json!({"requests": {"cpu": "500m"}, "limits": {"cpu": "2"}})).is_ok());
+        for (own, c, why) in [
+            (json!({"requests": {"cpu": "2"}, "limits": {"cpu": "1"}}), Value::Null, "spec.resources.requests: Invalid value: \"2\": must be less than or equal to cpu limit of 1"),
+            (json!({"requests": {"cpu": "1"}}), json!({"requests": {"cpu": "600m"}}), "spec.resources.requests[cpu]: Invalid value: \"1\": must be greater than or equal to aggregate container requests of 1200m"),
+            (json!({"limits": {"memory": "1Gi"}}), json!({"limits": {"memory": "2Gi"}}), "\"2Gi\": must be less than or equal to pod limits of 1Gi"),
+            (json!({"limits": {"nvidia.com/gpu": "1"}}), Value::Null, "spec.resources.limits[nvidia.com/gpu]: Unsupported value"),
+            (json!({"limits": {"cpu": "-1"}}), Value::Null, "must be greater than or equal to 0"),
+            (json!({"claims": [{"name": "gpu"}]}), Value::Null, "spec.resources.claims: Forbidden"),
+        ] {
+            let e = of(own, c).unwrap_err();
+            assert!(e.contains(why), "{e}");
+        }
+    }
+
+    #[test]
+    fn hostnames_proc_and_file_variables() {
+        let of = |more: Value, sc: Value, env: Value| {
+            let mut spec = json!({"containers": [{"name": "a", "image": "i", "securityContext": sc, "env": env}]});
+            crate::obj::merge_changed(&mut spec, &more);
+            pod_spec(&spec, "spec").err().unwrap_or_default()
+        };
+        let none = || json!({});
+        assert_eq!(of(json!({"hostnameOverride": "db.example.com"}), none(), json!([])), "");
+        assert!(of(json!({"hostnameOverride": "Not_One"}), none(), json!([])).starts_with("spec.hostnameOverride: Invalid value: \"Not_One\""));
+        assert!(of(json!({"hostnameOverride": "a".repeat(65)}), none(), json!([])).contains("may not be more than 64 bytes"));
+        assert!(of(json!({"hostnameOverride": "a", "hostNetwork": true}), none(), json!([])).contains("Forbidden: may not be specified when hostNetwork is true"));
+        assert_eq!(of(json!({"hostUsers": false}), json!({"procMount": "Unmasked"}), json!([])), "");
+        assert!(of(none(), json!({"procMount": "Unmasked"}), json!([])).contains("`hostUsers` must be false to use `Unmasked`"));
+        assert!(of(none(), json!({"procMount": "All"}), json!([])).contains("supported values: \"Default\", \"Unmasked\""));
+        let env = |r: Value| json!([{"name": "T", "valueFrom": {"fileKeyRef": r}}]);
+        assert_eq!(of(none(), none(), env(json!({"volumeName": "v", "path": "a/env", "key": "T"}))), "");
+        let e = of(none(), none(), env(json!({"path": "../env"})));
+        assert!(["fileKeyRef.key: Required", "fileKeyRef.volumeName: Required", "must not contain '..'"].iter().all(|w| e.contains(w)), "{e}");
     }
 
     #[test]

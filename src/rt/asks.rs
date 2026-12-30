@@ -250,6 +250,20 @@ fn node_memory() -> u64 {
     })
 }
 
+/// Whether the pod's memory requests are kept for it (memory.min): its annotation, else the node's flag.
+pub(super) fn memory_qos_of(pod: &Value) -> bool {
+    match pod["metadata"]["annotations"]["kib.io/memory-qos"].as_str().map(str::trim) {
+        Some("on") => true,
+        Some("off") => false,
+        _ => MEMORY_QOS.load(SeqCst),
+    }
+}
+
+/// The burst (cpu.max.burst) the pod's annotation gives something limited to `limit` cores.
+pub(super) fn burst_of(pod: &Value, limit: Option<f64>) -> Option<u64> {
+    cpu_burst(pod["metadata"]["annotations"]["kib.io/cpu-burst"].as_str()?.trim(), limit).ok().flatten()
+}
+
 /// What kib adds to a container's cgroup settings (`cgroup_resources`) from the node's flags and
 /// the pod's annotations; `res` is the container's resources (requests and limits), `dir` the
 /// pod's directory (its writable layers' disk). With `all`
@@ -265,12 +279,7 @@ pub(super) fn tune(resources: &mut Value, pod: &Value, res: &Value, dir: &Path, 
         }
         resources["unified"][k] = json!(v);
     };
-    let qos = match ann("kib.io/memory-qos") {
-        Some("on") => true,
-        Some("off") => false,
-        _ => MEMORY_QOS.load(SeqCst),
-    };
-    if qos {
+    if memory_qos_of(pod) {
         let q = |f: &str| obj::quantity(&res[f]["memory"]).map_or(0, |m| m.max(0.0) as u64);
         let page = (unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).max(4096) as u64;
         let set = memory_qos(q("requests"), q("limits"), node_memory(), THROTTLING.load(SeqCst) as f64 / 1000.0, page);

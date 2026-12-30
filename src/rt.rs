@@ -24,7 +24,9 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 pub mod asks;
+mod envfile;
 mod image;
+mod podlevel;
 
 const BRIDGE: &str = "kib0";
 /// The dummy device the pods' macvlan interfaces and the gateway share when the node makes its own network.
@@ -1745,8 +1747,14 @@ impl Runtime {
                     None if r["optional"] == true => continue,
                     None => return Err(format!("couldn't find key {} in {kind} {ns}/{}", s(&r["key"]), s(&r["name"]))),
                 }
+            } else if from["fileKeyRef"].is_object() {
+                let dir = self.dir.join("pods").join(s(&pod["metadata"]["uid"]));
+                match envfile::value(&dir, pod, &from["fileKeyRef"])? {
+                    Some(v) => v,
+                    None => continue,
+                }
             } else if from["resourceFieldRef"].is_object() {
-                resource_field(c, &from["resourceFieldRef"])
+                resource_field(pod, c, &from["resourceFieldRef"])
             } else if from.is_object() {
                 expand(s(&e["value"]), from, pod, ip, &self.host_ip)
             } else {
@@ -2060,7 +2068,7 @@ fn downward(pod: &Value, items: &Value, mode: u32, host_ip: &str) -> Vec<(String
         } else if i["resourceFieldRef"].is_object() {
             let name = s(&i["resourceFieldRef"]["containerName"]);
             let c = pod["spec"]["containers"].as_array().and_then(|cs| cs.iter().find(|c| c["name"] == name).or(cs.first())).cloned().unwrap_or(Value::Null);
-            resource_field(&c, &i["resourceFieldRef"])
+            resource_field(pod, &c, &i["resourceFieldRef"])
         } else {
             continue;
         };
@@ -2071,10 +2079,11 @@ fn downward(pod: &Value, items: &Value, mode: u32, host_ip: &str) -> Vec<(String
 
 /// A container's resource as the downward API gives it: its limit (the node's capacity
 /// when it has none) or request, in units of the divisor, rounded up.
-fn resource_field(c: &Value, r: &Value) -> String {
+fn resource_field(pod: &Value, c: &Value, r: &Value) -> String {
     let res = s(&r["resource"]);
     let (kind, what) = res.split_once('.').unwrap_or(("limits", res));
-    let value = obj::quantity(&c["resources"][kind][what]).unwrap_or_else(|| match (kind, what) {
+    let own = || Some(&pod["spec"]["resources"]["limits"][what]).filter(|_| kind == "limits" && obj::pod_level(what)).and_then(obj::quantity).filter(|q| *q > 0.0);
+    let value = obj::quantity(&c["resources"][kind][what]).or_else(own).unwrap_or_else(|| match (kind, what) {
         ("limits", "cpu") => std::thread::available_parallelism().map_or(1, |n| n.get()) as f64,
         ("limits", "memory") => fs::read_to_string("/proc/meminfo").ok().and_then(|m| {
             m.lines().find(|l| l.starts_with("MemTotal:"))?.split_whitespace().nth(1)?.parse::<f64>().ok()
@@ -2975,12 +2984,36 @@ fn new_box(key: &str, pod: &Arc<Value>, octet: u8, userns: Option<u64>, dir: Pat
         kill_reasons: Mutex::new(HashMap::new()), ip: Mutex::new(ip), begun: Instant::now(), mains_started: Default::default() })
 }
 
-/// A pod's hostname: spec.hostname, else its name, cut to 63 characters as kubelet does
-/// (the kernel takes no more), without a trailing '-' or '.'.
+/// A pod's hostname: spec.hostnameOverride, else spec.hostname, else its name, cut to 63
+/// characters as kubelet does (the kernel takes no more), without a trailing '-' or '.'.
 fn hostname(pod: &Value) -> String {
-    let h = pod["spec"]["hostname"].as_str().filter(|h| !h.is_empty()).unwrap_or(s(&pod["metadata"]["name"]));
+    let said = |k: &str| pod["spec"][k].as_str().filter(|h| !h.is_empty());
+    let h = said("hostnameOverride").or(said("hostname")).unwrap_or(s(&pod["metadata"]["name"]));
+    if h.len() <= 63 {
+        return h.to_string();
+    }
     let cut: String = h.chars().take(63).collect();
     cut.trim_end_matches(['-', '.']).to_string()
+}
+
+/// The domain of a pod behind a headless Service (spec.subdomain); none with a hostnameOverride,
+/// which is the whole of its name.
+fn pod_domain(pod: &Value, domain: &str) -> Option<String> {
+    let sub = pod["spec"]["subdomain"].as_str().filter(|d| !d.is_empty() && !pod["spec"]["hostnameOverride"].is_string())?;
+    Some(format!("{sub}.{}.svc.{domain}", s(&pod["metadata"]["namespace"])))
+}
+
+/// The name the pod's kernel has (`hostname`, /etc/hostname, $HOSTNAME): with its domain when
+/// setHostnameAsFQDN asks for it. The kernel takes 64 characters: kubelet starts no pod whose
+/// name is longer, cutting it being another name.
+fn kernel_hostname(pod: &Value) -> Result<String, String> {
+    let short = hostname(pod);
+    let Some(domain) = pod_domain(pod, util::cluster_domain()).filter(|_| pod["spec"]["setHostnameAsFQDN"] == true) else { return Ok(short) };
+    let full = format!("{short}.{domain}");
+    if full.len() > 64 {
+        return Err(format!("failed to construct FQDN from pod hostname and cluster domain, FQDN {full} is too long (64 characters is the max, {} characters requested)", full.len()));
+    }
+    Ok(full)
 }
 
 /// The sysctls kubelet allows without --allowed-unsafe-sysctls: namespaced and harmless.
@@ -3095,8 +3128,9 @@ fn resize(rt: &Runtime, sb: &Sandbox) {
             }
         } else {
             let file = sb.dir.join("c").join(s(&c["name"])).join("kib").join("resize.json");
-            let mut r = cgroup_resources(&want, true);
-            asks::tune(&mut r, &pod, &want, &sb.dir, true);
+            let held = podlevel::container(&pod, &want);
+            let mut r = cgroup_resources(&held, true);
+            asks::tune(&mut r, &pod, &held, &sb.dir, true);
             let _ = write_fresh(&file, r.to_string().as_bytes());
             let ok = Command::new(&rt.runtime).args(["update", "-r"]).arg(&file).arg(&id).stderr(Stdio::piped()).output();
             match ok {
@@ -4015,8 +4049,8 @@ fn resolv_with(pod: &Value, cluster: Option<(String, &str)>, node: &dyn Fn() -> 
 fn hosts(pod: &Value, ip: &str, domain: &str) -> String {
     let name = hostname(pod);
     let mut out = String::from("# Kubernetes-managed hosts file.\n127.0.0.1\tlocalhost\n::1\tlocalhost ip6-localhost ip6-loopback\nfe00::0\tip6-localnet\nfe00::0\tip6-mcastprefix\nfe00::1\tip6-allnodes\nfe00::2\tip6-allrouters\n");
-    match pod["spec"]["subdomain"].as_str().filter(|d| !d.is_empty()) {
-        Some(d) => out.push_str(&format!("{ip}\t{name}.{d}.{}.svc.{domain}\t{name}\n", s(&pod["metadata"]["namespace"]))),
+    match pod_domain(pod, domain) {
+        Some(d) => out.push_str(&format!("{ip}\t{name}.{d}\t{name}\n")),
         None => out.push_str(&format!("{ip}\t{name}\n")),
     }
     let aliases: Vec<&Value> = pod["spec"]["hostAliases"].as_array().into_iter().flatten().collect();
@@ -4190,8 +4224,9 @@ fn bundle_with(dir: &Path, pod: &Value, c: &Value, octet: u8, direct: bool) -> V
             caps.push(cap);
         }
     }
-    let mut resources = cgroup_resources(&c["resources"], false);
-    asks::tune(&mut resources, pod, &c["resources"], dir, false);
+    let asked = podlevel::container(pod, &c["resources"]);
+    let mut resources = cgroup_resources(&asked, false);
+    asks::tune(&mut resources, pod, &asked, dir, false);
     let hold = HOLD_AT.get().cloned().unwrap_or_default();
     let bind = |dst: &str, src: &str, ro: bool| json!({"destination": dst, "type": "bind", "source": src, "options": ["rbind", if ro { "ro" } else { "rw" }]});
     let kernel = |dst: &str, kind: &str, opts: &[&str]| json!({"destination": dst, "type": kind, "source": kind, "options": opts});
@@ -4304,7 +4339,7 @@ fn bundle_with(dir: &Path, pod: &Value, c: &Value, octet: u8, direct: bool) -> V
             "noNewPrivileges": c["securityContext"]["allowPrivilegeEscalation"] == false,
             "rlimits": [{"type": "RLIMIT_NOFILE", "hard": 1048576, "soft": 1048576}]},
         "root": {"path": "rootfs", "readonly": ro_root},
-        "hostname": hostname(pod),
+        "hostname": kernel_hostname(pod).unwrap_or_else(|_| hostname(pod)),
         "mounts": mounts,
         "linux": {
             "namespaces": namespaces,
@@ -4317,6 +4352,12 @@ fn bundle_with(dir: &Path, pod: &Value, c: &Value, octet: u8, direct: bool) -> V
     });
     if !propagation.is_empty() {
         b["linux"]["rootfsPropagation"] = json!(propagation);
+    }
+    // The whole of /proc, for containers that make others (the API takes it only of a pod in a
+    // user namespace, whose root it is not the node's).
+    if c["securityContext"]["procMount"] == "Unmasked" {
+        b["linux"]["maskedPaths"] = json!([]);
+        b["linux"]["readonlyPaths"] = json!([]);
     }
     // A pod in a user namespace: every container joins the pod's (as they join its network),
     // and what is bound from a filesystem that can be idmapped is: a file owned by 0 on disk is
@@ -4844,6 +4885,9 @@ fn start_container(rt: &Runtime, pod: &Value, sb: &Sandbox, c: &Value, kind: Kin
                 let old_ckpt = restore.as_ref().is_some_and(|from| fs::read_to_string(from.join("spec.dump")).unwrap_or_default().contains("\"/.kib/hold\""));
                 let direct = !tty && (wd_raw.is_empty() || wd_raw.starts_with('/')) && user_resolved && !old_ckpt && HOLD_AT.get().is_some();
                 let mut b = bundle_with(dir, pod, c, sb.octet, direct);
+                if let Some(at) = podlevel::make(Path::new(CGROUP_ROOT), pod, &sb.uid, || version(&rt.runtime)).map_err(std::io::Error::other)? {
+                    b["linux"]["cgroupsPath"] = json!(format!("{at}/{id}"));
+                }
                 // Up to 0.5.57 what was mounted inside a bind mount of a pod in a user namespace
                 // stayed mounted on the node: kib's init in the container's directory, a subPath
                 // over itself. Undone, or a pod that ran through the upgrade could not restart.
@@ -4881,7 +4925,7 @@ fn start_container(rt: &Runtime, pod: &Value, sb: &Sandbox, c: &Value, kind: Kin
                 }
                 let mut full: Vec<String> = vec![
                     "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".into(),
-                    format!("HOSTNAME={}", hostname(pod)),
+                    format!("HOSTNAME={}", kernel_hostname(pod).unwrap_or_else(|_| hostname(pod))),
                 ];
                 if tty {
                     full.push("TERM=xterm".into());
@@ -5203,7 +5247,7 @@ fn ended(rt: &Runtime, sb: &Sandbox, c: &Value, started_at: &str, finished_at: &
     }
     // Killed by the kernel for its memory limit: its cgroup counted it (read before the runtime
     // removes the cgroup), as containerd reports OOMKilled.
-    let oom = oom_kills(&fs::read_to_string(format!("/sys/fs/cgroup/{}/memory.events", cid(&sb.uid, name))).unwrap_or_default()) > 0;
+    let oom = oom_kills(&fs::read_to_string(podlevel::path_of(Path::new(CGROUP_ROOT), &sb.uid, &cid(&sb.uid, name)).join("memory.events")).unwrap_or_default()) > 0;
     rt.remove_container(&cdir, &cid(&sb.uid, name));
     let reason = if oom && code != 0 { "OOMKilled" } else if code == 0 { "Completed" } else { "Error" };
     if oom && code != 0 {
@@ -5496,7 +5540,7 @@ fn run_pod(rt_arc: &Arc<Runtime>, pod: &Value, sb_arc: &Arc<Sandbox>, from: From
     let back = if adopted { lock(&sb.pids).clone() } else { HashMap::new() };
     let dir = &sb.dir;
     let policy = policy_of(pod);
-    let host = hostname(pod);
+    let host = kernel_hostname(pod);
     // Whether anything in the pod's reported status changed since the initial Pending report
     // (CNI assigning an IP, volume retry messages, or init containers completing).
     let mut status_changed = adopted || rt.cni.is_some() || !inits_of(pod).is_empty() || lock(&sb.main).is_empty();
@@ -5508,6 +5552,18 @@ fn run_pod(rt_arc: &Arc<Runtime>, pod: &Value, sb_arc: &Arc<Sandbox>, from: From
             rt.teardown(dir, &sb.uid, Some(sb.octet)); // what an earlier pod on this address left
         }
         let made = (|| -> Result<(), String> {
+            // Devices by ResourceClaim (dynamic resource allocation): the drivers that prepare them
+            // are kubelet's to ask, and kib does not. Not started without what it asked for.
+            if pod["spec"]["resourceClaims"].as_array().is_some_and(|l| !l.is_empty()) {
+                let e = "Failed to prepare dynamic resources: kib does not prepare ResourceClaims (dynamic resource allocation)";
+                event(pod, None, true, "FailedPrepareDynamicResources", e);
+                return Err(e.into());
+            }
+            if let Err(e) = &host {
+                let e = format!("Failed to create pod sandbox: {e}");
+                event(pod, None, true, "FailedCreatePodSandBox", &e);
+                return Err(e);
+            }
             // The runtime handler its RuntimeClass names: this node has crun (and answers to runc);
             // a handler the node maps to CDI devices (--runtime-handler) is crun plus them.
             let mut cdi_kind = None;
@@ -5587,7 +5643,7 @@ fn run_pod(rt_arc: &Arc<Runtime>, pod: &Value, sb_arc: &Arc<Sandbox>, from: From
             let ip = sb.ip();
             fs::write(dir.join("kib/ip"), &ip).map_err(|e| e.to_string())?;
             fs::write(dir.join("kib/hosts"), hosts(pod, &ip, util::cluster_domain())).map_err(|e| e.to_string())?;
-            fs::write(dir.join("kib/hostname"), format!("{host}\n")).map_err(|e| e.to_string())?;
+            fs::write(dir.join("kib/hostname"), format!("{}\n", host.clone()?)).map_err(|e| e.to_string())?;
             fs::write(dir.join("kib/resolv.conf"), resolv(pod, rt.cni.is_none())).map_err(|e| e.to_string())?;
             ensure_ipc(dir, pod)?;
             Ok(())
@@ -6688,6 +6744,12 @@ mod tests {
         assert!(mounts.iter().any(|m| m["destination"] == "/.kib" && m["source"] == "/var/lib/kib/pods/u1/c/c1/kib"));
         assert!(mounts.iter().any(|m| m["destination"] == "/data" && m["source"] == "/var/lib/kib/pods/u1/vol/data"));
         assert!(!b["linux"]["namespaces"].as_array().unwrap().iter().any(|n| n["type"] == "user"));
+        assert!(b["linux"]["maskedPaths"].as_array().unwrap().iter().any(|p| p == "/proc/kcore"));
+        // The whole of /proc when asked for; the limits of the pod for a container without.
+        let whole = json!({"metadata": {"name": "web", "uid": "u1"}, "spec": {"resources": {"limits": {"memory": "64Mi"}}}});
+        let b = bundle(Path::new("/var/lib/kib/pods/u1"), &whole, &json!({"name": "c1", "securityContext": {"procMount": "Unmasked"}}), 7);
+        assert_eq!((b["linux"]["maskedPaths"].clone(), b["linux"]["readonlyPaths"].clone()), (json!([]), json!([])));
+        assert_eq!(b["linux"]["resources"]["memory"]["limit"], json!(67108864));
     }
 
     #[test]
@@ -6966,7 +7028,10 @@ mod tests {
         assert_eq!(files[0].1, b"app=\"w\"".to_vec());
         assert_eq!(files[1].1, b"p".to_vec());
         let c = json!({"resources": {"limits": {"memory": "64Mi"}}});
-        assert_eq!(resource_field(&c, &json!({"resource": "limits.memory", "divisor": "1Mi"})), "64");
+        assert_eq!(resource_field(&json!({}), &c, &json!({"resource": "limits.memory", "divisor": "1Mi"})), "64");
+        // A limit the container has not is its pod's.
+        let whole = json!({"spec": {"resources": {"limits": {"cpu": "2", "memory": "1Gi"}}}});
+        assert_eq!(["limits.memory", "limits.cpu", "requests.cpu"].map(|r| resource_field(&whole, &json!({"name": "d"}), &json!({"resource": r}))), ["1073741824", "2", "0"]);
     }
 
     #[test]
@@ -7117,6 +7182,24 @@ mod tests {
         for bad in ["", "auto", "100", "70000", "-1"] {
             assert!(set_mtu(bad).is_err(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn a_pod_s_names() {
+        let pod = |spec: Value| json!({"metadata": {"name": "web-0", "namespace": "ns"}, "spec": spec});
+        assert_eq!(hostname(&pod(json!({}))), "web-0");
+        assert_eq!(hostname(&pod(json!({"hostname": "h"}))), "h");
+        // The override is the whole of its name, and leaves its Service's domain out of /etc/hosts.
+        let over = pod(json!({"hostname": "h", "subdomain": "svc", "hostnameOverride": "db.example.com"}));
+        assert_eq!(kernel_hostname(&over).unwrap(), "db.example.com");
+        assert!(hosts(&over, "10.0.0.5", "cluster.local").contains("10.0.0.5\tdb.example.com\n"));
+        assert_eq!(hostname(&pod(json!({"hostnameOverride": format!("{}.b", "a".repeat(62))}))), "a".repeat(62));
+        // setHostnameAsFQDN: with its domain, when it has one; not when the kernel would cut it.
+        assert_eq!(kernel_hostname(&pod(json!({"setHostnameAsFQDN": true}))).unwrap(), "web-0");
+        let full = pod(json!({"setHostnameAsFQDN": true, "subdomain": "db"}));
+        assert_eq!((kernel_hostname(&full).unwrap(), hostname(&full)), (format!("web-0.db.ns.svc.{}", util::cluster_domain()), "web-0".to_string()));
+        let long = pod(json!({"setHostnameAsFQDN": true, "subdomain": "db", "hostname": "a".repeat(60)}));
+        assert!(kernel_hostname(&long).unwrap_err().contains("is too long (64 characters is the max"));
     }
 
     #[test]
