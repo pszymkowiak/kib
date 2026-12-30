@@ -2613,7 +2613,7 @@ impl Runner for Arc<Runtime> {
         Some((logdir(&dir).join(if previous { "previous.log" } else { "console.log" }), running))
     }
 
-    fn exec(&self, ns: &str, name: &str, container: &str, cmd: &[String], stdin: bool) -> Option<std::process::Child> {
+    fn exec(&self, ns: &str, name: &str, container: &str, cmd: &[String], stdin: bool) -> Option<(std::process::Child, fs::File)> {
         let key = obj::key("pods", ns, name);
         let sb = lock(&self.boxes).get(&key).cloned()?;
         if !lock(&sb.pids).contains_key(container) || cmd.is_empty() {
@@ -2621,8 +2621,9 @@ impl Runner for Arc<Runtime> {
         }
         // The program only: its arguments may carry secrets.
         debug!("pod {key}: {container}: exec {}", cmd[0]);
-        exec_command(&self.runtime, &sb.config(container), &cid(&sb.uid, container), cmd, None).map_err(|e| warn!("pod {key}: {container}: exec: {e}")).ok()?
-            .stdin(if stdin { Stdio::piped() } else { Stdio::null() }).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().ok()
+        let (mut run, process) = exec_command(&self.runtime, &sb.config(container), &cid(&sb.uid, container), cmd, None).map_err(|e| warn!("pod {key}: {container}: exec: {e}")).ok()?;
+        let child = run.stdin(if stdin { Stdio::piped() } else { Stdio::null() }).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().ok()?;
+        Some((child, process))
     }
 
     fn exec_tty(&self, ns: &str, name: &str, container: &str, cmd: &[String]) -> Result<(std::process::Child, fs::File), String> {
@@ -2635,8 +2636,8 @@ impl Runner for Arc<Runtime> {
         let sock = console_socket();
         let listener = std::os::unix::net::UnixListener::bind(&sock).map_err(|e| format!("console socket: {e}"))?;
         let got = (|| {
-            let mut child = exec_command(&self.runtime, &sb.config(container), &cid(&sb.uid, container), cmd, Some(&sock)).map_err(|e| format!("exec: {e}"))?
-                .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped()).spawn().map_err(|e| format!("{}: {e}", self.runtime))?;
+            let (mut run, _process) = exec_command(&self.runtime, &sb.config(container), &cid(&sb.uid, container), cmd, Some(&sock)).map_err(|e| format!("exec: {e}"))?;
+            let mut child = run.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped()).spawn().map_err(|e| format!("{}: {e}", self.runtime))?;
             console(&listener, &mut child).map(|m| (child, m))
         })();
         let _ = fs::remove_file(&sock);
@@ -3841,10 +3842,11 @@ fn exec_process(config: &Value, cmd: &[String], tty: bool) -> Value {
 
 /// The runtime's exec of `cmd` in the running container `id`, on a terminal sent to the socket
 /// `console` when there is one. The process is given in a file of its own, in memory, that only
-/// the runtime's process has: the environment may hold secrets.
-fn exec_command(runtime: &str, config: &Value, id: &str, cmd: &[String], console: Option<&Path>) -> std::io::Result<Command> {
-    use std::os::fd::{AsRawFd, FromRawFd};
-    use std::os::unix::process::CommandExt;
+/// kib has: the environment may hold secrets. It is to be kept until the runtime has read it, which
+/// opens it as kib's: were it left open to the runtime, kib would have to be forked first, all its
+/// memory's page tables copied, at each probe.
+fn exec_command(runtime: &str, config: &Value, id: &str, cmd: &[String], console: Option<&Path>) -> std::io::Result<(Command, fs::File)> {
+    use std::os::fd::FromRawFd;
     if !config["process"].is_object() {
         return Err(std::io::Error::other("the container's configuration cannot be read"));
     }
@@ -3859,19 +3861,14 @@ fn exec_command(runtime: &str, config: &Value, id: &str, cmd: &[String], console
     if let Some(socket) = console {
         run.arg("--console-socket").arg(socket);
     }
-    run.arg("--process").arg(format!("/proc/self/fd/{fd}")).arg(id);
-    unsafe {
-        run.pre_exec(move || match libc::fcntl(file.as_raw_fd(), libc::F_SETFD, 0) {
-            0 => Ok(()),
-            _ => Err(std::io::Error::last_os_error()),
-        });
-    }
-    Ok(run)
+    run.arg("--process").arg(format!("/proc/{}/fd/{fd}", std::process::id())).arg(id);
+    Ok((run, file))
 }
 
 /// Runs `cmd` inside a running container of this `config`; its exit code and output.
 fn exec_in(runtime: &str, id: &str, config: &Value, cmd: &[String], timeout: Duration) -> Option<(i32, Vec<u8>)> {
-    let mut child = exec_command(runtime, config, id, cmd, None).ok()?.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().ok()?;
+    let (mut run, _process) = exec_command(runtime, config, id, cmd, None).ok()?;
+    let mut child = run.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().ok()?;
     let pid = child.id() as i32;
     lock(&WAITED).push(pid);
     let out = wait_for(&mut child, timeout);
@@ -6595,6 +6592,14 @@ mod tests {
         assert_eq!(exec_process(&json!({"process": {}}), &["sh".into()], false)["cwd"], "/");
         // Nothing known of the container: not run as root for want of a user.
         assert!(exec_command("crun", &Value::Null, "id", &["sh".into()], None).is_err());
+        // Another process, as the runtime is, reads it while kib has it.
+        let (run, process) = exec_command("crun", &config, "id", &["ls".into(), "-l".into()], None).unwrap();
+        let args: Vec<_> = run.get_args().collect();
+        assert_eq!((args.len(), args[0], args[1], args[3]), (4, "exec".as_ref(), "--process".as_ref(), "id".as_ref()));
+        let read = || Command::new("cat").arg(args[2]).output().unwrap().stdout;
+        assert_eq!(serde_json::from_slice::<Value>(&read()).unwrap(), p);
+        drop(process);
+        assert!(serde_json::from_slice::<Value>(&read()).ok() != Some(p));
     }
 
     #[test]
