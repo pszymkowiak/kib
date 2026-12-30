@@ -3,71 +3,32 @@
 //! ready addresses of its Endpoints, or keeps a client on one with ClientIP
 //! affinity; an iptables DNAT rule sends the Service's ClusterIP and port to
 //! that listener, from pods and from the node alike. NodePort and LoadBalancer
-//! ports listen on their node port too.
+//! ports listen on their node port too. `relay.rs` has the listeners and the connections; here is
+//! which there are to be, and where they lead.
+mod relay;
+
 use crate::client::Api;
 use crate::node::follow;
 use crate::obj::s;
+use relay::{Front, Relay};
 use serde_json::Value;
 use std::collections::{BTreeSet, HashMap};
-use std::io::{self, Write};
-use std::net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream, UdpSocket};
+use std::io::Write;
+use std::net::SocketAddr;
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-struct Proxy {
-    stop: AtomicBool,
-    backends: Mutex<Vec<SocketAddr>>,
-    next: AtomicUsize,
-    /// The port the listener got.
-    port: u16,
-    udp: bool,
-    /// ClientIP session affinity: for how long a client keeps its backend; the choices.
-    affinity: Mutex<Option<Duration>>,
-    sticky: Mutex<HashMap<IpAddr, (SocketAddr, Instant)>>,
-}
-
-impl Proxy {
-    /// The backend for a client: its own while affinity holds, else the next in turn.
-    fn pick(&self, client: IpAddr, skip: usize) -> Option<SocketAddr> {
-        let all = self.backends.lock().unwrap_or_else(|e| e.into_inner());
-        if all.is_empty() {
-            return None;
-        }
-        let affinity = *self.affinity.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(ttl) = affinity {
-            let mut st = self.sticky.lock().unwrap_or_else(|e| e.into_inner());
-            if skip == 0 {
-                if let Some((b, at)) = st.get(&client) {
-                    if at.elapsed() < ttl && all.contains(b) {
-                        let b = *b;
-                        st.insert(client, (b, Instant::now()));
-                        return Some(b);
-                    }
-                }
-            }
-            let b = all[self.next.fetch_add(1, SeqCst) % all.len()];
-            st.insert(client, (b, Instant::now()));
-            return Some(b);
-        }
-        Some(all[self.next.fetch_add(1, SeqCst) % all.len()])
-    }
-
-    /// Whether `backend` is still one of the ready addresses.
-    fn has(&self, backend: &SocketAddr) -> bool {
-        self.backends.lock().unwrap_or_else(|e| e.into_inner()).contains(backend)
-    }
-}
-
-#[derive(Default)]
 struct State {
+    /// The pod network's address of this node, where the listeners are reached.
+    gateway: String,
+    relay: Arc<Relay>,
     services: HashMap<String, Arc<Value>>,
     endpoints: HashMap<String, Arc<Value>>,
     /// EndpointSlices by their service (namespace/service-name), then by slice name.
     slices: HashMap<String, HashMap<String, Value>>,
     /// Keyed by service key and port name or number.
-    live: HashMap<(String, String), Arc<Proxy>>,
+    live: HashMap<(String, String), Arc<Front>>,
     rules: String,
     /// The Services, the Endpoints and the EndpointSlices have each been listed.
     listed: [bool; 3],
@@ -83,10 +44,18 @@ pub trait Also: Send + Sync {
 }
 
 pub fn run(api: Api, gateway: String, also: Option<Arc<dyn Also>>) {
-    let st = Arc::new(Mutex::new(State::default()));
+    let relay = loop {
+        match Relay::start() {
+            Ok(r) => break r,
+            Err(e) => error!("services: no proxy: {e}; tried again in 5 s"),
+        }
+        std::thread::sleep(Duration::from_secs(5));
+    };
+    let st = Arc::new(Mutex::new(State { gateway, relay, services: HashMap::new(), endpoints: HashMap::new(), slices: HashMap::new(), live: HashMap::new(),
+        rules: String::new(), listed: [false; 3], hooked: None }));
     let _ = PROXY.set(Some(st.clone()));
     let (a, s1) = (api.clone(), st.clone());
-    let (gw, also1) = (gateway.clone(), also.clone());
+    let also1 = also.clone();
     std::thread::spawn(move || {
         follow(&a, "/api/v1/endpoints", |items| {
             let all = items.into_iter().map(|(_, v)| (key(&v), Arc::new(v))).collect();
@@ -96,7 +65,7 @@ pub fn run(api: Api, gateway: String, also: Option<Arc<dyn Also>>) {
             let mut g = s1.lock().unwrap_or_else(|e| e.into_inner());
             g.endpoints = all;
             g.listed[1] = true;
-            sync(&mut g, &gw);
+            sync(&mut g);
         }, |ty, _, v| {
             let (k, v) = (key(&v), Arc::new(v));
             if let Some(also) = &also1 {
@@ -108,11 +77,10 @@ pub fn run(api: Api, gateway: String, also: Option<Arc<dyn Also>>) {
             } else {
                 g.endpoints.insert(k, v);
             }
-            sync(&mut g, &gw);
+            sync(&mut g);
         });
     });
     let (a, s2) = (api.clone(), st.clone());
-    let gw2 = gateway.clone();
     std::thread::spawn(move || {
         let svc_of = |v: &Value| format!("{}/{}", s(&v["metadata"]["namespace"]), s(&v["metadata"]["labels"]["kubernetes.io/service-name"]));
         follow(&a, "/apis/discovery.k8s.io/v1/endpointslices", |items| {
@@ -122,7 +90,7 @@ pub fn run(api: Api, gateway: String, also: Option<Arc<dyn Also>>) {
             for (_, v) in items {
                 g.slices.entry(svc_of(&v)).or_default().insert(s(&v["metadata"]["name"]).to_string(), v);
             }
-            sync(&mut g, &gw2);
+            sync(&mut g);
         }, |ty, _, v| {
             let mut g = s2.lock().unwrap_or_else(|e| e.into_inner());
             let (svc, name) = (svc_of(&v), s(&v["metadata"]["name"]).to_string());
@@ -133,7 +101,7 @@ pub fn run(api: Api, gateway: String, also: Option<Arc<dyn Also>>) {
             } else {
                 g.slices.entry(svc).or_default().insert(name, v);
             }
-            sync(&mut g, &gw2);
+            sync(&mut g);
         });
     });
     follow(&api, "/api/v1/services", |items| {
@@ -144,7 +112,7 @@ pub fn run(api: Api, gateway: String, also: Option<Arc<dyn Also>>) {
         let mut g = st.lock().unwrap_or_else(|e| e.into_inner());
         g.services = all;
         g.listed[0] = true;
-        sync(&mut g, &gateway);
+        sync(&mut g);
     }, |ty, _, v| {
         let (k, v) = (key(&v), Arc::new(v));
         if let Some(also) = &also {
@@ -156,7 +124,7 @@ pub fn run(api: Api, gateway: String, also: Option<Arc<dyn Also>>) {
         } else {
             g.services.insert(k, v);
         }
-        sync(&mut g, &gateway);
+        sync(&mut g);
     });
 }
 
@@ -271,23 +239,18 @@ pub fn wanted() -> Option<(Vec<crate::netpol::Service>, BTreeSet<(u8, u16)>)> {
         },
     }).collect();
     l.sort_by(|a, b| a.id.cmp(&b.id));
-    Some((l, g.live.values().map(|p| (if p.udp { 17 } else { 6 }, p.port)).collect()))
+    Some((l, g.live.values().map(|p| (if p.udp() { 17 } else { 6 }, p.port)).collect()))
 }
 
-fn sync(g: &mut State, gateway: &str) {
+fn sync(g: &mut State) {
     let mut want = wants(g);
     want.retain(|_, w| w.proto != 132);
+    let relay = g.relay.clone();
     g.live.retain(|id, proxy| {
-        let keep = want.get(id).is_some_and(|w| (w.proto == 17) == proxy.udp && w.node_port.is_none_or(|n| n == proxy.port));
+        let keep = want.get(id).is_some_and(|w| (w.proto == 17) == proxy.udp() && w.node_port.is_none_or(|n| n == proxy.port));
         if !keep {
             debug!("service {} port {}: the proxy on :{} stopped", id.0, id.1, proxy.port);
-            proxy.stop.store(true, SeqCst);
-            // Wakes the accept or receive loop so it can leave.
-            if proxy.udp {
-                let _ = UdpSocket::bind("127.0.0.1:0").and_then(|u| u.send_to(b"", ("127.0.0.1", proxy.port)));
-            } else {
-                let _ = TcpStream::connect(("127.0.0.1", proxy.port));
-            }
+            relay.close(proxy);
         }
         keep
     });
@@ -299,41 +262,23 @@ fn sync(g: &mut State, gateway: &str) {
         let udp = &(*proto == 17);
         let proxy = match g.live.get(id) {
             Some(p) => p.clone(),
-            None => {
-                let made = if *udp {
-                    UdpSocket::bind(("0.0.0.0", node_port.unwrap_or(0))).map(|u| (u.local_addr().map(|a| a.port()).unwrap_or(0), Err(u)))
-                } else {
-                    TcpListener::bind(("0.0.0.0", node_port.unwrap_or(0))).map(|l| (l.local_addr().map(|a| a.port()).unwrap_or(0), Ok(l)))
-                };
-                let (got, listener) = match made {
-                    Ok(m) => m,
-                    Err(e) => {
-                        error!("service {} port {}: cannot listen: {e}", id.0, id.1);
-                        continue;
-                    }
-                };
-                let p = Arc::new(Proxy { stop: AtomicBool::new(false), backends: Mutex::new(Vec::new()), next: AtomicUsize::new(0), port: got, udp: *udp,
-                    affinity: Mutex::new(None), sticky: Mutex::new(HashMap::new()) });
-                let pc = p.clone();
-                match listener {
-                    Ok(l) => drop(std::thread::spawn(move || accept(l, &pc))),
-                    Err(u) => drop(std::thread::spawn(move || udp_relay(u, &pc))),
+            None => match relay.open(*udp, node_port.unwrap_or(0)) {
+                Ok(p) => {
+                    debug!("service {} port {}: a proxy on :{} for {cip}:{port}", id.0, id.1, p.port);
+                    g.live.insert(id.clone(), p.clone());
+                    p
                 }
-                debug!("service {} port {}: a proxy on :{got} for {cip}:{port}", id.0, id.1);
-                g.live.insert(id.clone(), p.clone());
-                p
-            }
+                Err(e) => {
+                    error!("service {} port {}: cannot listen: {e}", id.0, id.1);
+                    continue;
+                }
+            },
         };
-        {
-            let mut cur = proxy.backends.lock().unwrap_or_else(|e| e.into_inner());
-            if *cur != *be {
-                debug!("service {} port {}: {} backends {be:?}", id.0, id.1, be.len());
-            }
-            *cur = be.clone();
+        if proxy.leads_to(be, *affinity) {
+            debug!("service {} port {}: {} backends {be:?}", id.0, id.1, be.len());
         }
-        *proxy.affinity.lock().unwrap_or_else(|e| e.into_inner()) = *affinity;
         let proto = if *udp { "udp" } else { "tcp" };
-        rules.push_str(&format!("-A KIB-SERVICES -d {cip}/32 -p {proto} -m {proto} --dport {port} -j DNAT --to-destination {gateway}:{}\n", proxy.port));
+        rules.push_str(&format!("-A KIB-SERVICES -d {cip}/32 -p {proto} -m {proto} --dport {port} -j DNAT --to-destination {}:{}\n", g.gateway, proxy.port));
     }
     crate::netpol::services_changed();
     if rules != g.rules {
@@ -381,132 +326,10 @@ fn iptables(rules: &str, hook: bool) -> Result<(), String> {
     Ok(())
 }
 
-fn accept(listener: TcpListener, proxy: &Arc<Proxy>) {
-    for client in listener.incoming().flatten() {
-        if proxy.stop.load(SeqCst) {
-            return;
-        }
-        let proxy = proxy.clone();
-        let _ = std::thread::Builder::new().stack_size(128 << 10).spawn(move || {
-            let from = client.peer_addr().map(|a| a.ip()).unwrap_or(IpAddr::from([0, 0, 0, 0]));
-            match connect(&proxy, from) {
-                Some(backend) => relay(client, backend),
-                None => debug!("services: a connection from {from} to :{}: no backend answered", proxy.port),
-            }
-        });
-    }
-}
-
-/// A connection to one backend: the client's own, or the next in turn, skipping any that refuse.
-fn connect(proxy: &Proxy, client: IpAddr) -> Option<TcpStream> {
-    let n = proxy.backends.lock().unwrap_or_else(|e| e.into_inner()).len();
-    (0..n).find_map(|i| TcpStream::connect_timeout(&proxy.pick(client, i)?, Duration::from_secs(2)).ok())
-}
-
-/// How long a UDP client may stay quiet before it is forgotten.
-const FLOW_TTL: Duration = Duration::from_secs(60);
-
-/// UDP: each client gets a socket to its backend, which relays the replies back to it;
-/// a client quiet for a minute is forgotten.
-fn udp_relay(sock: UdpSocket, proxy: &Arc<Proxy>) {
-    let sock = Arc::new(sock);
-    let flows: Arc<Mutex<HashMap<SocketAddr, (Arc<UdpSocket>, SocketAddr, Instant)>>> = Arc::default();
-    let mut buf = vec![0u8; 65536];
-    let mut swept = Instant::now();
-    loop {
-        let Ok((n, client)) = sock.recv_from(&mut buf) else { continue };
-        if proxy.stop.load(SeqCst) {
-            return;
-        }
-        let now = Instant::now();
-        let mut f = flows.lock().unwrap_or_else(|e| e.into_inner());
-        // The quiet clients go: all are looked at once a second, the one of this packet now.
-        if now.duration_since(swept) >= Duration::from_secs(1) {
-            swept = now;
-            f.retain(|_, (_, _, at)| now.duration_since(*at) < FLOW_TTL);
-        }
-        let flow = match f.get_mut(&client) {
-            Some(flow) if now.duration_since(flow.2) < FLOW_TTL && proxy.has(&flow.1) => {
-                flow.2 = now;
-                Some(flow.0.clone())
-            }
-            _ => proxy.pick(client.ip(), 0).and_then(|backend| {
-                let up = Arc::new(UdpSocket::bind("0.0.0.0:0").ok()?);
-                up.connect(backend).ok()?;
-                let _ = up.set_read_timeout(Some(FLOW_TTL));
-                f.insert(client, (up.clone(), backend, Instant::now()));
-                let (up2, back, flows2) = (up.clone(), sock.clone(), flows.clone());
-                let _ = std::thread::Builder::new().stack_size(128 << 10).spawn(move || {
-                    let mut b = vec![0u8; 65536];
-                    while let Ok(n) = up2.recv(&mut b) {
-                        let _ = back.send_to(&b[..n], client);
-                    }
-                    flows2.lock().unwrap_or_else(|e| e.into_inner()).remove(&client);
-                });
-                Some(up)
-            }),
-        };
-        drop(f);
-        if let Some(up) = flow {
-            let _ = up.send(&buf[..n]);
-        }
-    }
-}
-
-fn relay(client: TcpStream, backend: TcpStream) {
-    let _ = (client.set_nodelay(true), backend.set_nodelay(true));
-    let (client, backend) = (Arc::new(client), Arc::new(backend));
-    let (c2, b2) = (client.clone(), backend.clone());
-    let _ = std::thread::Builder::new().stack_size(128 << 10).spawn(move || {
-        pump(&c2, &b2);
-        let _ = b2.shutdown(Shutdown::Write);
-    });
-    pump(&backend, &client);
-    let _ = client.shutdown(Shutdown::Write);
-}
-
-/// Copies one way until the end of `from`. The buffer starts small, as most connections
-/// carry little, and grows with reads that fill it, so that a bulk transfer moves 64 KiB
-/// per pair of system calls.
-fn pump(mut from: &TcpStream, mut to: &TcpStream) {
-    use std::io::Read;
-    let mut buf = vec![0u8; PUMP_MIN];
-    loop {
-        match from.read(&mut buf) {
-            Ok(0) => return,
-            Ok(n) => {
-                if to.write_all(&buf[..n]).is_err() {
-                    return;
-                }
-                if n == buf.len() && n < PUMP_MAX {
-                    buf = vec![0u8; n * 2];
-                }
-            }
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-            Err(_) => return,
-        }
-    }
-}
-
-const PUMP_MIN: usize = 8 << 10;
-const PUMP_MAX: usize = 64 << 10;
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
-
-    #[test]
-    fn affinity_keeps_a_client_on_its_backend() {
-        let p = Proxy { stop: AtomicBool::new(false), backends: Mutex::new(vec!["10.0.0.1:80".parse().unwrap(), "10.0.0.2:80".parse().unwrap()]),
-            next: AtomicUsize::new(0), port: 0, udp: false, affinity: Mutex::new(Some(Duration::from_secs(60))), sticky: Mutex::new(HashMap::new()) };
-        let (a, b) = (IpAddr::from([10, 90, 0, 5]), IpAddr::from([10, 90, 0, 6]));
-        let first = p.pick(a, 0);
-        assert!((0..10).all(|_| p.pick(a, 0) == first));
-        assert_ne!(p.pick(b, 0), first);
-        *p.affinity.lock().unwrap() = None;
-        assert_ne!(p.pick(a, 0), p.pick(a, 0));
-    }
 
     #[test]
     fn backends_follow_port_names() {
@@ -516,70 +339,6 @@ mod tests {
         let single = json!({"subsets": [{"addresses": [{"ip": "10.90.0.2"}], "ports": [{"port": 8080}]}]});
         assert_eq!(backends(Some(&single), &json!({"port": 80}), true), vec!["10.90.0.2:8080".parse().unwrap()]);
         assert!(backends(None, &json!({"port": 80}), true).is_empty());
-    }
-
-    #[test]
-    fn relay_carries_both_ways_and_passes_the_end_on() {
-        use std::io::Read;
-        let front = TcpListener::bind("127.0.0.1:0").unwrap();
-        let back = TcpListener::bind("127.0.0.1:0").unwrap();
-        let (fa, ba) = (front.local_addr().unwrap(), back.local_addr().unwrap());
-        std::thread::spawn(move || {
-            let (c, _) = front.accept().unwrap();
-            relay(c, TcpStream::connect(ba).unwrap());
-        });
-        // The backend answers only once the client's end has come through: all it got, twice.
-        std::thread::spawn(move || {
-            let (mut c, _) = back.accept().unwrap();
-            let mut all = Vec::new();
-            c.read_to_end(&mut all).unwrap();
-            c.write_all(&all).unwrap();
-            c.write_all(&all).unwrap();
-        });
-        // More than the largest buffer, so that every size of it is gone through.
-        let sent: Vec<u8> = (0..5 * PUMP_MAX + 123).map(|i| (i * 31 % 251) as u8).collect();
-        let mut c = TcpStream::connect(fa).unwrap();
-        c.write_all(&sent).unwrap();
-        c.shutdown(Shutdown::Write).unwrap();
-        let mut got = Vec::new();
-        c.read_to_end(&mut got).unwrap();
-        assert_eq!(got.len(), 2 * sent.len());
-        assert!(got[..sent.len()] == sent[..] && got[sent.len()..] == sent[..]);
-    }
-
-    #[test]
-    fn udp_clients_get_their_own_replies() {
-        let back = UdpSocket::bind("127.0.0.1:0").unwrap();
-        let ba = back.local_addr().unwrap();
-        // The backend answers each datagram with it and the port it came from: one per client.
-        std::thread::spawn(move || {
-            let mut b = [0u8; 64];
-            while let Ok((n, from)) = back.recv_from(&mut b) {
-                let _ = back.send_to(format!("{} {}", String::from_utf8_lossy(&b[..n]), from.port()).as_bytes(), from);
-            }
-        });
-        let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
-        let fa = sock.local_addr().unwrap();
-        let proxy = Arc::new(Proxy { stop: AtomicBool::new(false), backends: Mutex::new(vec![ba]), next: AtomicUsize::new(0), port: fa.port(), udp: true,
-            affinity: Mutex::new(None), sticky: Mutex::new(HashMap::new()) });
-        std::thread::spawn(move || udp_relay(sock, &proxy));
-        let ask = |c: &UdpSocket, text: &str| {
-            let mut b = [0u8; 64];
-            c.send_to(text.as_bytes(), fa).unwrap();
-            let (n, from) = c.recv_from(&mut b).unwrap();
-            assert_eq!(from, fa);
-            String::from_utf8_lossy(&b[..n]).into_owned()
-        };
-        let (c1, c2) = (UdpSocket::bind("127.0.0.1:0").unwrap(), UdpSocket::bind("127.0.0.1:0").unwrap());
-        for c in [&c1, &c2] {
-            c.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-        }
-        let (a1, a2) = (ask(&c1, "one"), ask(&c2, "two"));
-        assert!(a1.starts_with("one ") && a2.starts_with("two "));
-        // Each client keeps its socket to the backend, and the two differ.
-        assert_ne!(a1.split(' ').nth(1), a2.split(' ').nth(1));
-        assert_eq!(ask(&c1, "one"), a1);
-        assert_eq!(ask(&c2, "two"), a2);
     }
 
     #[test]
