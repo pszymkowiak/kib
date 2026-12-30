@@ -411,6 +411,9 @@ struct Line<'a> {
     /// A marker: the replicated log (Raft) applied up to this index.
     #[serde(default)]
     raft: Option<u64>,
+    /// The start of a batch, at this place of the log (see `Log`).
+    #[serde(default)]
+    at: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -525,6 +528,103 @@ fn raft_line(out: &mut impl Write, index: u64) -> io::Result<()> {
     write!(out, "{body},\"c\":\"{:016x}\"}}\n", crate::util::fnv(body.as_bytes()))
 }
 
+/// How far ahead the log's room is made, in bytes.
+const AHEAD: u64 = 1 << 20;
+
+/// The state log as it is written. With `fsync`, each batch goes over zeros put there ahead, a
+/// step at a time: the file system then has no block to find and no length to note with each
+/// of them, which is most of what a small one costs, in time and in bytes written.
+///
+/// A file that grows ends where a crash stopped it. Over zeros, any page of the batch that was
+/// being written may be missing, the ones after it there: a batch therefore begins with a line
+/// that says its place, so that `replay` tells the last one, never acknowledged, from damage.
+struct Log {
+    f: File,
+    /// Where the next batch goes, and where the file ends.
+    len: u64,
+    room: u64,
+    ahead: bool,
+}
+
+impl Log {
+    fn open(path: &Path, mode: LogSync) -> io::Result<Log> {
+        let f = OpenOptions::new().create(true).truncate(false).write(true).open(path)?;
+        let len = f.metadata()?.len();
+        let mut log = Log { f, len, room: len, ahead: mode == LogSync::Fsync };
+        // Its first start is on disk before any batch: the file is known as one written so.
+        if log.ahead {
+            log.put(b"", true)?;
+        }
+        Ok(log)
+    }
+
+    /// Writes a batch after the others (on disk once back, if `sync`). Failed, it is to be cut.
+    fn put(&mut self, batch: &[u8], sync: bool) -> io::Result<()> {
+        use std::os::unix::fs::FileExt;
+        static NOTHING: [u8; 16 << 10] = [0; 16 << 10];
+        let mut at = self.len;
+        if self.ahead {
+            let start = start_line(at);
+            self.f.write_all_at(start.as_bytes(), at)?;
+            at += start.len() as u64;
+        }
+        self.f.write_all_at(batch, at)?;
+        at += batch.len() as u64;
+        let mut room = self.room.max(at);
+        if self.ahead && at >= self.room {
+            let to = (at + 1).next_multiple_of(AHEAD);
+            while room < to {
+                let n = (to - room).min(NOTHING.len() as u64);
+                if self.f.write_all_at(&NOTHING[..n as usize], room).is_err() {
+                    // No place for more than the batch: it goes alone.
+                    self.f.set_len(at)?;
+                    room = at;
+                    break;
+                }
+                room += n;
+            }
+        }
+        if sync {
+            self.f.sync_data()?;
+        }
+        (self.len, self.room) = (at, room);
+        Ok(())
+    }
+
+    /// Cuts off what follows the last batch written whole.
+    fn cut(&mut self) -> io::Result<()> {
+        self.f.set_len(self.len)?;
+        self.room = self.len;
+        Ok(())
+    }
+
+    /// The end of this log, before another follows it.
+    fn finish(&mut self) -> io::Result<()> {
+        self.cut()?;
+        self.f.sync_all()
+    }
+}
+
+/// The line that begins a batch at this place of the log.
+fn start_line(at: u64) -> String {
+    let body = format!("{{\"at\":{at}");
+    format!("{body},\"c\":\"{:016x}\"}}\n", crate::util::fnv(body.as_bytes()))
+}
+
+/// Whether a batch begins after `at`, by the line that says so at its own place: all before it
+/// was on disk when it was written.
+fn begins_after(text: &[u8], at: usize) -> bool {
+    let mut from = at + 1;
+    while let Some(i) = text.get(from..).and_then(|t| t.windows(6).position(|w| w == b"{\"at\":")) {
+        let here = from + i;
+        if text[here..].starts_with(start_line(here as u64).as_bytes()) {
+            return true;
+        }
+        from = here + 1;
+    }
+    false
+}
+
 /// The versions of the first and last changes of a batch of the log.
 pub fn versions(batch: &[u8]) -> Option<(u64, u64)> {
     let rv = |l: &[u8]| {
@@ -595,19 +695,21 @@ fn read_snap(path: &Path, objs: &mut BTreeMap<Arc<str>, O>, raft: &mut u64) -> R
 }
 
 /// Applies a log on top of the objects: the last version seen, and the length of the log's
-/// whole lines. Only its last line may be damaged (cut short by a crash, so never
-/// acknowledged), and only in the last log (`last`); damage anywhere else is an error.
+/// whole lines. Only its last line may be damaged, or its last batch where batches say their
+/// start (cut short by a crash, so never acknowledged), and only in the last log (`last`);
+/// damage anywhere else is an error.
 fn replay(path: &Path, after: u64, objs: &mut BTreeMap<Arc<str>, O>, last: bool, raft: &mut u64) -> io::Result<(u64, u64)> {
     let mut rv = after;
     let text = fs::read(path)?;
     let mut good = 0u64;
     let mut at = 0usize;
+    let mut starts = false;
     while at < text.len() {
         let end = text[at..].iter().position(|b| *b == b'\n').map(|i| at + i);
         let l = &text[at..end.unwrap_or(text.len())];
         let parsed = std::str::from_utf8(l).ok().filter(|l| intact(l)).and_then(|l| serde_json::from_str::<Line>(l).ok());
-        let Some(line) = parsed.filter(|_| end.is_some()) else {
-            let tail = end.is_none() || end == Some(text.len() - 1);
+        let Some(line) = parsed.filter(|l| end.is_some() && l.at.is_none_or(|p| p == at as u64)) else {
+            let tail = end.is_none() || end == Some(text.len() - 1) || (starts && !begins_after(&text, at));
             if tail && last {
                 break;
             }
@@ -615,6 +717,7 @@ fn replay(path: &Path, after: u64, objs: &mut BTreeMap<Arc<str>, O>, last: bool,
         };
         at = end.map_or(text.len(), |e| e + 1);
         good = at as u64;
+        starts |= line.at.is_some();
         if let Some(r) = line.raft {
             *raft = (*raft).max(r);
         }
@@ -718,7 +821,7 @@ impl Store {
         for (_, p) in numbered(dir, "snap.").into_iter().filter(|(n, _)| *n < rv) {
             let _ = fs::remove_file(p);
         }
-        let log = OpenOptions::new().create(true).append(true).open(dir.join(format!("log.{rv}")))?;
+        let log = Log::open(&dir.join(format!("log.{rv}")), log_sync())?;
         sync_dir(dir);
         let live_bytes = objs.values().map(|o| o.raw.len() as u64).sum();
         info!("store: {} objects ({} kB) at version {rv} in {}{}", objs.len(), live_bytes / 1024, dir.display(), if raft > 0 { format!(", raft applied up to {raft}") } else { String::new() });
@@ -735,9 +838,7 @@ impl Store {
     }
 
     /// The committer: writes what is pending, syncs it, tells everyone waiting.
-    fn commit(self: Arc<Self>, mut log: File) {
-        // What the log holds: a failed write is cut back to it.
-        let mut log_bytes = log.metadata().map_or(0, |m| m.len());
+    fn commit(self: Arc<Self>, mut log: Log) {
         let compacting = Arc::new(Mutex::new(()));
         let cooling = Arc::new(AtomicBool::new(false));
         let mut last_big = std::time::Instant::now();
@@ -772,7 +873,7 @@ impl Store {
                         g = ng;
                         if t.timed_out() && g.pending.is_empty() {
                             drop(g);
-                            match log.sync_data() {
+                            match log.f.sync_data() {
                                 Ok(()) => {
                                     dirty = false;
                                     last_sync = std::time::Instant::now();
@@ -789,10 +890,9 @@ impl Store {
                 }
                 // A snapshot restored: what follows goes into a log of its own, after it.
                 if let Some(at) = g.rotate.take() {
-                    match OpenOptions::new().create(true).append(true).open(self.dir.join(format!("log.{at}"))) {
-                        Ok(f) => {
-                            log = f;
-                            log_bytes = 0;
+                    match log.finish().and_then(|_| Log::open(&self.dir.join(format!("log.{at}")), log_sync())) {
+                        Ok(l) => {
+                            log = l;
                             sync_dir(&self.dir);
                         }
                         Err(e) => error!("new state log: {e}"),
@@ -813,7 +913,7 @@ impl Store {
             let t = std::time::Instant::now();
             let mode = log_sync();
             let due = mode == LogSync::Buffered && last_sync.elapsed() >= Duration::from_millis(100);
-            let res = log.write_all(&buf).and_then(|_| if mode == LogSync::Fsync || due { log.sync_data() } else { Ok(()) });
+            let res = log.put(&buf, mode == LogSync::Fsync || due);
             if due {
                 last_sync = std::time::Instant::now();
             }
@@ -829,14 +929,13 @@ impl Store {
             let mut g = self.lock();
             match res {
                 Ok(()) => {
-                    log_bytes += buf.len() as u64;
                     g.durable = rv;
                     g.failed = None;
                 }
                 Err(e) => {
                     // Nothing more is acknowledged until the disk takes writes again; what part
                     // of the batch got written is cut off, so the batch is written again whole.
-                    let _ = log.set_len(log_bytes);
+                    let _ = log.cut();
                     error!("state log: {e}");
                     g.failed = Some(e.to_string());
                     let mut back = buf;
@@ -852,7 +951,7 @@ impl Store {
                 buf.clear();
                 spare = buf;
             }
-            let big = log_bytes > (64 << 20).max(g.live_bytes);
+            let big = log.len > (64 << 20).max(g.live_bytes);
             let free = compacting.try_lock().is_ok();
             // The snapshot and what is still pending are taken together: the old log then ends exactly at `at`.
             let snapshot = (big && free).then(|| (g.rv, g.objs.iter().map(|(k, o)| (k.clone(), o.clone())).collect::<Vec<_>>(), std::mem::take(&mut g.pending), g.raft_applied));
@@ -867,7 +966,7 @@ impl Store {
                 self.spawn_cool(&cooling);
             }
             if let Some((at, objs, tail, raft)) = snapshot {
-                info!("store: compacting at version {at}: the log is {} MB, {} objects ({} MB) live", log_bytes >> 20, objs.len(), live >> 20);
+                info!("store: compacting at version {at}: the log is {} MB, {} objects ({} MB) live", log.len >> 20, objs.len(), live >> 20);
                 if let (false, Some(r)) = (tail.is_empty(), self.replicate.get()) {
                     if let Err(e) = r(&tail) {
                         error!("state log: the batch up to version {at} was not replicated ({e}); this server stops");
@@ -875,9 +974,9 @@ impl Store {
                     }
                 }
                 if !tail.is_empty() {
-                    if let Err(e) = log.write_all(&tail).and_then(|_| log.sync_data()) {
+                    if let Err(e) = log.put(&tail, true) {
                         // Put it back for the next round (what got written cut off); compaction waits.
-                        let _ = log.set_len(log_bytes);
+                        let _ = log.cut();
                         error!("state log: {e}");
                         let mut g = self.lock();
                         let mut back = tail;
@@ -889,10 +988,9 @@ impl Store {
                     self.on_disk(at);
                     self.changed.notify_all();
                 }
-                match OpenOptions::new().create(true).append(true).open(self.dir.join(format!("log.{at}"))) {
-                    Ok(f) => {
-                        log = f;
-                        log_bytes = 0;
+                match log.finish().and_then(|_| Log::open(&self.dir.join(format!("log.{at}")), log_sync())) {
+                    Ok(l) => {
+                        log = l;
                         sync_dir(&self.dir);
                         let (dir, lock) = (self.dir.clone(), compacting.clone());
                         std::thread::spawn(move || {
@@ -1424,6 +1522,101 @@ mod tests {
         let _ = fs::remove_dir_all(&d);
     }
 
+    /// What was written to a log: its lines without those that begin a batch, nor the room ahead.
+    fn written(log: &Path) -> String {
+        let text = fs::read_to_string(log).unwrap();
+        text.trim_end_matches('\0').split_inclusive('\n').filter(|l| !l.starts_with("{\"at\":")).collect()
+    }
+
+    /// Every way a crash may leave the last batch, written over zeros: any of its pages there or
+    /// not. What came before is always read, and nothing of the batch out of its order.
+    #[test]
+    fn a_batch_cut_by_a_crash_is_told_from_damage() {
+        let d = tmp();
+        let path = d.join("log.0");
+        let mut log = Log::open(&path, LogSync::Fsync).unwrap();
+        let batch = |from: u64, n: u64, size: usize| {
+            let mut b = Vec::new();
+            for rv in from..from + n {
+                line(&mut b, rv, &format!("configmaps/default/c{rv}"), Some(&format!("{{\"d\":\"{}\"}}", "x".repeat(size)))).unwrap();
+            }
+            b
+        };
+        for (from, n) in [(1, 3), (4, 1), (5, 4)] {
+            log.put(&batch(from, n, 700), true).unwrap();
+        }
+        let before = log.len as usize;
+        let old = fs::read(&path).unwrap();
+        assert_eq!((old.len() as u64, log.room), (AHEAD, AHEAD));
+        assert!(old[before..].iter().all(|b| *b == 0), "room ahead");
+        log.put(&batch(9, 12, 2000), true).unwrap();
+        let end = log.len as usize;
+        let new = fs::read(&path).unwrap();
+        let read = |text: &[u8], last: bool| {
+            fs::write(&path, text).unwrap();
+            let mut objs = BTreeMap::new();
+            replay(&path, 0, &mut objs, last, &mut 0).map(|(rv, good)| (rv, good, objs.len() as u64))
+        };
+        assert_eq!(read(&new, true).unwrap(), (20, end as u64, 20));
+        let pages: Vec<usize> = (before / 4096..=(end - 1) / 4096).collect();
+        assert!(pages.len() > 6);
+        for there in 0..1u32 << pages.len() {
+            let mut text = old.clone();
+            for (_, p) in pages.iter().enumerate().filter(|(i, _)| there >> i & 1 == 1) {
+                text[p * 4096..(p + 1) * 4096].copy_from_slice(&new[p * 4096..(p + 1) * 4096]);
+            }
+            let (rv, good, n) = read(&text, true).unwrap();
+            assert!(rv >= 8 && n == rv && good as usize >= before && text[..good as usize] == new[..good as usize], "{there:b}: {rv} {good}");
+        }
+        // The same of a batch that another followed: it was acknowledged, so its loss is damage.
+        log.put(&batch(21, 1, 10), true).unwrap();
+        let after = {
+            let mut t = new.clone();
+            t[end..log.len as usize].copy_from_slice(&[start_line(end as u64).as_bytes(), &batch(21, 1, 10)].concat());
+            t
+        };
+        assert_eq!(read(&after, true).unwrap().0, 21);
+        for p in &pages[..pages.len() - 1] {
+            let mut text = after.clone();
+            text[p * 4096..(p + 1) * 4096].copy_from_slice(&old[p * 4096..(p + 1) * 4096]);
+            assert!(read(&text, true).unwrap_err().to_string().contains("damaged line"), "page {p}");
+        }
+        // Nor is anything lost from a log that another followed.
+        assert!(read(&after, false).is_err());
+        // A start that is not at its place is no start: what it begins is not read.
+        let mut text = [start_line(0).as_bytes(), start_line(7).as_bytes()].concat();
+        text.extend(batch(1, 1, 5));
+        assert_eq!(read(&text, true).unwrap(), (0, start_line(0).len() as u64, 0));
+        text.extend_from_slice(start_line(text.len() as u64).as_bytes());
+        assert!(read(&text, true).is_err());
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// The room is made a step at a time, a failed batch is cut off, and a log ends at its last batch.
+    #[test]
+    fn the_log_keeps_room_ahead_until_its_end() {
+        let d = tmp();
+        let path = d.join("log.0");
+        let size = || fs::metadata(&path).unwrap().len();
+        let mut log = Log::open(&path, LogSync::Fsync).unwrap();
+        assert_eq!((log.len, size()), (start_line(0).len() as u64, AHEAD));
+        log.put(&vec![b'a'; AHEAD as usize], true).unwrap();
+        assert_eq!((size(), log.room), (2 * AHEAD, 2 * AHEAD));
+        log.cut().unwrap();
+        assert_eq!((size(), log.room), (log.len, log.len));
+        log.put(b"b\n", true).unwrap();
+        assert_eq!(size(), 2 * AHEAD);
+        let len = log.len;
+        log.finish().unwrap();
+        assert_eq!(size(), len);
+        // Synced by the clock only: a crash may take several batches, so each is added at the end.
+        let mut log = Log::open(&d.join("log.1"), LogSync::Buffered).unwrap();
+        log.put(b"a\n", false).unwrap();
+        log.put(b"b\n", true).unwrap();
+        assert_eq!(fs::read(d.join("log.1")).unwrap(), b"a\nb\n");
+        fs::remove_dir_all(&d).unwrap();
+    }
+
     #[test]
     fn damage_is_refused_and_a_cut_tail_cut_off() {
         let d = tmp();
@@ -1513,10 +1706,10 @@ mod tests {
             g.del("configmaps/default/x");
         }).unwrap();
         drop(leader);
-        let batch = fs::read(a.join("log.0")).unwrap();
+        let batch = written(&a.join("log.0")).into_bytes();
         let rv = follower.write(|g| g.apply_replicated(&batch)).unwrap().unwrap();
         assert_eq!(rv, 3);
-        assert_eq!(fs::read(b.join("log.0")).unwrap(), batch, "the follower's log is the leader's");
+        assert_eq!(written(&b.join("log.0")).into_bytes(), batch, "the follower's log is the leader's");
         let g = follower.lock();
         assert!(g.get("configmaps/default/x").is_none());
         assert_eq!(g.get("pods/default/p").unwrap().node.as_deref(), Some("n1"));
@@ -1568,10 +1761,10 @@ mod tests {
             format!("{body},\"c\":\"{:016x}\"}}\n", crate::util::fnv(body.as_bytes()))
         };
         let log = format!("{}{}{}", l(1, "configmaps/default/a", Some(cm)), l(2, "pods/default/p", Some(pod)), l(3, "pods/default/p", None));
-        assert_eq!(fs::read_to_string(d.join("log.0")).unwrap(), log);
+        assert_eq!(written(&d.join("log.0")), log);
         // A second batch, into the buffer the first one left.
         st.write(|g| g.put("pods/default/q", json!({"metadata": {}}))).unwrap();
-        assert_eq!(fs::read_to_string(d.join("log.0")).unwrap(), format!("{log}{}", l(4, "pods/default/q", Some(r#"{"metadata":{"resourceVersion":"4"}}"#))));
+        assert_eq!(written(&d.join("log.0")), format!("{log}{}", l(4, "pods/default/q", Some(r#"{"metadata":{"resourceVersion":"4"}}"#))));
         st.write(|g| g.del("pods/default/q")).unwrap();
         drop(st);
         Store::open(&d, None).unwrap();
