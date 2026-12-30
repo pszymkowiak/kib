@@ -11,6 +11,7 @@
 mod relay;
 
 use crate::client::Api;
+use crate::dns::{Kept, Names};
 use crate::netpol::protocol;
 use crate::node::follow_pages;
 use crate::obj::s;
@@ -95,14 +96,8 @@ struct State {
     hooked: Option<Instant>,
 }
 
-/// Another who needs the Services and the Endpoints, told of each change (DELETED or not) and of
-/// each whole list: one watch for both.
-pub trait Also: Send + Sync {
-    fn listed(&self, endpoints: bool, all: &HashMap<String, Arc<Value>>);
-    fn changed(&self, endpoints: bool, ty: &str, key: &str, v: &Arc<Value>);
-}
-
-pub fn run(api: Api, gateway: String, also: Option<Arc<dyn Also>>) {
+/// `names`, the node's DNS, is told of each Service and Endpoints too: one watch for both.
+pub fn run(api: Api, gateway: String, names: Option<Arc<Names>>) {
     let relay = loop {
         match Relay::start() {
             Ok(r) => break r,
@@ -112,8 +107,8 @@ pub fn run(api: Api, gateway: String, also: Option<Arc<dyn Also>>) {
     };
     let st = Arc::new(Mutex::new(State::new(gateway, relay)));
     let _ = PROXY.set(Some(st.clone()));
-    let (a, s1, also1) = (api.clone(), st.clone(), also.clone());
-    std::thread::spawn(move || follow(&a, "/api/v1/endpoints", also1.as_deref().map(|a| (a, true)), &|v| (key(v), subsets(v)), &mut |all| change(&s1, |g| {
+    let (a, s1, names1) = (api.clone(), st.clone(), names.clone());
+    std::thread::spawn(move || follow(&a, "/api/v1/endpoints", names1.as_deref().map(|n| (n, true)), &|v| (key(v), subsets(v)), &mut |all| change(&s1, |g| {
         g.known.values_mut().for_each(|k| k.endpoints = Vec::new());
         for (key, l) in all {
             g.known.entry(key).or_default().endpoints = l;
@@ -134,7 +129,7 @@ pub fn run(api: Api, gateway: String, also: Option<Arc<dyn Also>>) {
         g.known.entry(key.clone()).or_default().has_slice(name, Some(l).filter(|_| !gone));
         g.settle(&key);
     })));
-    follow(&api, "/api/v1/services", also.as_deref().map(|a| (a, false)), &|v| (key(v), service(v)), &mut |all| change(&st, |g| {
+    follow(&api, "/api/v1/services", names.as_deref().map(|n| (n, false)), &|v| (key(v), service(v)), &mut |all| change(&st, |g| {
         let mut all: HashMap<String, Known> = all.into_iter().collect();
         let keys: BTreeSet<String> = g.known.keys().chain(all.keys()).cloned().collect();
         for key in keys {
@@ -149,28 +144,29 @@ pub fn run(api: Api, gateway: String, also: Option<Arc<dyn Also>>) {
 }
 
 /// Lists, then watches, what `read` keeps of the objects at `path`: `listed` gets it whole, `changed`
-/// each one that comes, or is gone. `also` is told first.
-fn follow<T>(api: &Api, path: &str, also: Option<(&dyn Also, bool)>, read: &dyn Fn(&Value) -> T, listed: &mut dyn FnMut(Vec<T>), changed: &mut dyn FnMut(bool, T)) {
-    let (mut all, mut told) = (Vec::new(), HashMap::new());
+/// each one that comes, or is gone. The DNS is told first.
+pub fn follow<T>(api: &Api, path: &str, names: Option<(&Names, bool)>, read: &dyn Fn(&Value) -> T, listed: &mut dyn FnMut(Vec<T>), changed: &mut dyn FnMut(bool, T)) {
+    let (mut all, mut told) = (Vec::new(), Vec::new());
     follow_pages(api, path, |page, last| {
         for (_, v) in page {
             all.push(read(&v));
-            if let Some((_, endpoints)) = also {
-                told.insert(key(&v), Arc::new(for_names(&v, endpoints)));
+            if let Some((_, endpoints)) = names {
+                told.push((key(&v), Kept::of(&v, endpoints)));
             }
         }
         if last {
             let told = std::mem::take(&mut told);
-            if let Some((also, endpoints)) = also {
-                also.listed(endpoints, &told);
+            if let Some((names, endpoints)) = names {
+                names.listed(endpoints, told);
             }
             listed(std::mem::take(&mut all));
         }
     }, |ty, _, v| {
-        if let Some((also, endpoints)) = also {
-            also.changed(endpoints, ty, &key(&v), &Arc::new(for_names(&v, endpoints)));
+        let gone = ty == "DELETED";
+        if let Some((names, endpoints)) = names {
+            names.changed(gone, key(&v), Kept::of(&v, endpoints));
         }
-        changed(ty == "DELETED", read(&v));
+        changed(gone, read(&v));
     });
 }
 
@@ -192,19 +188,6 @@ fn change(st: &Mutex<State>, f: impl FnOnce(&mut State)) {
 
 pub fn key(v: &Value) -> String {
     format!("{}/{}", s(&v["metadata"]["namespace"]), s(&v["metadata"]["name"]))
-}
-
-/// What names are answered from (dns.rs) of a Service or its Endpoints: each node keeps it of all.
-fn for_names(v: &Value, endpoints: bool) -> Value {
-    let only = |v: &Value, fields: &[&str]| Value::Object(fields.iter().filter_map(|f| Some((f.to_string(), v.get(*f)?.clone()))).collect());
-    let each = |l: &Value, fields: &[&str]| Value::Array(l.as_array().into_iter().flatten().map(|v| only(v, fields)).collect());
-    if endpoints {
-        let group = |l: &Value| json!({"addresses": each(&l["addresses"], &["ip", "hostname"]), "ports": each(&l["ports"], &["name", "port"])});
-        return json!({"subsets": v["subsets"].as_array().into_iter().flatten().map(group).collect::<Vec<_>>()});
-    }
-    let mut spec = only(&v["spec"], &["type", "clusterIP", "externalName"]);
-    spec["ports"] = each(&v["spec"]["ports"], &["name", "port", "protocol"]);
-    json!({"spec": spec})
 }
 
 /// A Service as the API has it, nothing behind it yet.
@@ -518,15 +501,6 @@ mod tests {
         let mut dns = web(json!({}));
         dns["metadata"] = json!({"namespace": "kube-system", "name": "kube-dns"});
         assert!(service(&dns).ports.is_empty());
-    }
-
-    /// What dns.rs reads is there, and no more.
-    #[test]
-    fn names_are_answered_from_less() {
-        assert_eq!(for_names(&web(json!({"clusterIP": "None", "ports": [{"name": "http", "port": 80, "targetPort": "x"}], "selector": {"a": "b"}})), false),
-            json!({"spec": {"type": "NodePort", "clusterIP": "None", "ports": [{"name": "http", "port": 80}]}}));
-        assert_eq!(for_names(&json!({"metadata": {"name": "web"}, "subsets": [{"addresses": [{"ip": "10.90.0.2", "hostname": "web-0", "targetRef": {}}], "ports": [{"name": "http", "port": 80, "protocol": "TCP"}]}]}), true),
-            json!({"subsets": [{"addresses": [{"ip": "10.90.0.2", "hostname": "web-0"}], "ports": [{"name": "http", "port": 80}]}]}));
     }
 
     #[test]
