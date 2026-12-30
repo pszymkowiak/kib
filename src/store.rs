@@ -943,8 +943,15 @@ impl Store {
             }
         }
         let mut dropped: Vec<O> = Vec::new();
+        let mut sent = Vec::new();
         let scattered = {
             let mut g = self.lock();
+            // What was encoded in protobuf for the watches open then: they have sent it, and one
+            // that comes back to an old event encodes it again.
+            let Inner { events, event_meta, .. } = &mut *g;
+            let now = std::time::Instant::now();
+            let old = event_meta.iter().take_while(|(at, _)| now.duration_since(*at) >= min_age);
+            sent.extend(events.iter_mut().zip(old).filter_map(|(e, _)| e.proto.take()));
             if !packed.is_empty() {
                 for e in &mut g.events {
                     for slot in [Some(&mut e.obj), e.prev.as_mut()].into_iter().flatten() {
@@ -970,6 +977,7 @@ impl Store {
         };
         let did = !dropped.is_empty();
         drop(dropped);
+        drop(sent);
         drop(work);
         drop(packed);
         // Compact live objects and their BTreeMap onto one thread's pages: after a write burst
@@ -1536,10 +1544,14 @@ mod tests {
             let (o3, _) = g.put("pods/default/p", json!({"metadata": {"name": "p", "labels": {"app": "api"}}, "spec": {"nodeName": "n2"}, "status": {"phase": "Running"}, "data": pad}));
             (o1.raw.clone(), o2.raw.clone(), o3.raw.clone())
         }).unwrap();
+        let encoded = st.lock().since(0).unwrap().next().unwrap().proto();
+        encoded.get_or_init(|| Some(Box::new([1])));
         st.cool_events(Duration::ZERO);
         let g = st.lock();
         let evs: Vec<&Event> = g.since(0).unwrap().collect();
         assert_eq!(evs.len(), 3);
+        // What a watch was sent in protobuf is no longer kept, but by who still sends it.
+        assert!(evs[0].proto.get().is_none() && Arc::strong_count(&encoded) == 1);
         // Superseded versions are deflated and shared across obj/prev; the current version stays live.
         assert!(matches!(evs[0].obj, Stored::Cold(_)));
         assert!(matches!(evs[1].prev, Some(Stored::Cold(_))));
