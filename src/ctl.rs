@@ -626,16 +626,21 @@ fn pod_lite(raw: &str) -> Value {
         priority: Option<i64>,
         preemption_policy: Option<String>,
         node_name: String,
+        // (Stored as null by the defaults of a pod that has none.)
+        init_containers: Option<Vec<Container>>,
         containers: Vec<Container>,
+        resources: Value,
+        overhead: Value,
         hostname: String,
         subdomain: String,
         scheduling_group: Option<Value>,
     }
     #[derive(serde::Deserialize, Default)]
-    #[serde(default)]
+    #[serde(default, rename_all = "camelCase")]
     struct Container {
         resources: Value,
         ports: Value,
+        restart_policy: Value,
     }
     #[derive(serde::Deserialize, Default)]
     #[serde(default, rename_all = "camelCase")]
@@ -658,11 +663,13 @@ fn pod_lite(raw: &str) -> Value {
     // A field the light shape cannot take (`"annotations": null`, say) must not lose the pod:
     // it is read whole instead.
     let Ok(l) = serde_json::from_str::<Lite>(raw) else { return serde_json::from_str(raw).unwrap_or(Value::Null) };
+    let containers = |l: Vec<Container>| l.into_iter().map(|c| json!({"resources": c.resources, "ports": c.ports, "restartPolicy": c.restart_policy})).collect::<Vec<_>>();
     json!({
         "metadata": {"uid": l.metadata.uid, "labels": l.metadata.labels, "ownerReferences": l.metadata.owner_references,
             "annotations": {"batch.kubernetes.io/job-completion-index": l.metadata.annotations.get("batch.kubernetes.io/job-completion-index")},
             "deletionTimestamp": l.metadata.deletion_timestamp, "creationTimestamp": l.metadata.creation_timestamp},
-        "spec": {"priority": l.spec.priority, "preemptionPolicy": l.spec.preemption_policy, "nodeName": l.spec.node_name, "hostname": l.spec.hostname, "subdomain": l.spec.subdomain, "schedulingGroup": l.spec.scheduling_group, "containers": l.spec.containers.into_iter().map(|c| json!({"resources": c.resources, "ports": c.ports})).collect::<Vec<_>>()},
+        "spec": {"priority": l.spec.priority, "preemptionPolicy": l.spec.preemption_policy, "nodeName": l.spec.node_name, "hostname": l.spec.hostname, "subdomain": l.spec.subdomain, "schedulingGroup": l.spec.scheduling_group,
+            "resources": l.spec.resources, "overhead": l.spec.overhead, "initContainers": containers(l.spec.init_containers.unwrap_or_default()), "containers": containers(l.spec.containers)},
         "status": {"phase": l.status.phase, "podIP": l.status.pod_ip, "nominatedNodeName": l.status.nominated_node_name,
             "conditions": l.status.conditions.into_iter().map(|c| json!({"type": c.kind, "status": c.status, "lastTransitionTime": c.since})).collect::<Vec<_>>()},
     })
@@ -4047,6 +4054,30 @@ mod tests {
         nulls["metadata"]["annotations"] = Value::Null;
         nulls["metadata"]["labels"] = Value::Null;
         assert_eq!(owner_uids(&pod), owner_uids(&pod_lite(&nulls.to_string())));
+    }
+
+    /// What a pod asks beside its containers: its init containers (a sidecar's added, another's as
+    /// a floor), its own `resources`, its RuntimeClass's overhead. Read from its text, as its
+    /// events are, it takes the same room on its node as when the scheduler put it there.
+    #[test]
+    fn the_light_pod_asks_for_as_much_as_the_whole_one() {
+        let c = |cpu: &str| json!({"name": "c", "image": "i", "resources": {"requests": {"cpu": cpu, "memory": "64Mi"}}});
+        let with = |mut c: Value, k: &str, v: Value| { c[k] = v; c };
+        let sidecar = with(with(c("300m"), "restartPolicy", json!("Always")), "resources", json!({"requests": {"cpu": "300m", "example.com/foo": "1"}}));
+        for (spec, cpu) in [
+            (json!({"containers": [c("100m")], "initContainers": [sidecar]}), 400),
+            (json!({"containers": [c("100m")], "initContainers": [c("900m")]}), 900),
+            (json!({"containers": [c("100m")], "overhead": {"cpu": "100m", "memory": "8Mi"}}), 200),
+            (json!({"containers": [c("100m")], "resources": {"requests": {"cpu": "2"}}}), 2000),
+        ] {
+            let pod = json!({"metadata": {"name": "p", "uid": "u", "creationTimestamp": "2026-12-12T09:58:20Z"}, "spec": spec, "status": {"phase": "Pending"}});
+            let (full, lite) = (Pod::of(&pod), Pod::of(&pod_lite(&pod.to_string())));
+            assert_eq!((full.cpu, lite.cpu), (cpu, cpu), "{pod}");
+            assert_eq!(full, lite);
+        }
+        // One that has none, as it is stored, is still read by the light shape (which has no name).
+        let stored = json!({"metadata": {"name": "p"}, "spec": {"containers": [c("100m")], "initContainers": null}});
+        assert_eq!(pod_lite(&stored.to_string())["metadata"].get("name"), None);
     }
 
     #[test]
