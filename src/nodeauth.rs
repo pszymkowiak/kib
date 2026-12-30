@@ -529,6 +529,7 @@ mod tests {
         }
         for (method, path) in [
             ("PATCH", "/api/v1/nodes/n2"), ("PATCH", "/api/v1/nodes/n2/status"), ("DELETE", "/api/v1/nodes/n2"), ("DELETE", "/api/v1/nodes"), ("GET", "/api/v1/nodes/n2/proxy/metrics"),
+            ("GET", "/api/v1/pods?kibView=network&fieldSelector=spec.serviceAccountName%3Dadmin"), ("GET", "/api/v1/namespaces?kibView=network&fieldSelector=metadata.annotations.k%3Dv"),
             ("GET", "/api/v1/pods"), ("GET", "/api/v1/pods?fieldSelector=spec.nodeName=n2"), ("GET", "/api/v1/pods?fieldSelector=spec.nodeName!=n1"), ("GET", "/api/v1/namespaces/data/pods/db"), ("GET", "/api/v1/namespaces/data/pods?watch=true"),
             ("PATCH", "/api/v1/namespaces/app/pods/web"), ("PUT", "/api/v1/namespaces/app/pods/web/ephemeralcontainers"), ("POST", "/api/v1/namespaces/app/pods/web/binding"), ("POST", "/api/v1/namespaces/data/pods/db/exec"), ("GET", "/api/v1/namespaces/data/pods/db/log"),
             // The other node's pod's Secrets, all of them, or one nobody uses; the mirror pod's.

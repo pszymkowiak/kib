@@ -18,7 +18,8 @@ use crate::node::follow_until;
 use crate::obj::{self, s};
 use rules::{Labels, Pod, Policy, World};
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
@@ -34,6 +35,11 @@ const PODS: &str = "/api/v1/pods?kibView=network";
 const WAIT: Duration = Duration::from_secs(30);
 /// Changes that come together are written together.
 const TOGETHER: Duration = Duration::from_millis(100);
+/// How often the rules are looked for: another may have taken them away with all others.
+const LOOK: Duration = Duration::from_secs(10);
+/// How long the API may refuse before it is taken at its word: a node that starts may not have its
+/// certificate yet, and the rules it finds go on holding meanwhile.
+const REFUSED: Duration = Duration::from_secs(20);
 
 /// A pod of this node.
 struct Local {
@@ -46,8 +52,8 @@ struct Local {
 /// The rest of the cluster, while a policy here names pods.
 #[derive(Default)]
 struct Others {
-    namespaces: Option<HashMap<String, Labels>>,
-    pods: Option<HashMap<String, Pod>>,
+    namespaces: Option<Arc<HashMap<String, Labels>>>,
+    pods: Option<Arc<HashMap<String, Pod>>>,
     /// Not needed any more: whoever follows them stops.
     over: Arc<AtomicBool>,
 }
@@ -56,8 +62,13 @@ struct Others {
 struct State {
     /// Why this node applies no policy.
     cannot: Option<String>,
-    policies: Option<HashMap<String, Policy>>,
+    /// This and `others` are shared with the round that reads them, which does not hold the lock.
+    policies: Option<Arc<HashMap<String, Policy>>>,
     here: BTreeMap<u32, Local>,
+    /// The addresses of pods that are gone, whose connections are to be forgotten.
+    left: BTreeSet<u32>,
+    /// Those whose own namespace could not be seen to.
+    unguarded: BTreeSet<u32>,
     /// The pods found running at the start are in `here`.
     here_known: bool,
     others: Option<Others>,
@@ -84,6 +95,9 @@ pub struct Enforcer {
 
 static HERE: OnceLock<Arc<Enforcer>> = OnceLock::new();
 
+/// The pods' network could not even be read.
+static NOWHERE: AtomicBool = AtomicBool::new(false);
+
 fn enforcer() -> Option<&'static Arc<Enforcer>> {
     HERE.get()
 }
@@ -98,23 +112,62 @@ pub fn forget() {
 
 /// Why this node lets everything through whatever the policies say, if it does.
 pub fn cannot() -> Option<String> {
+    if NOWHERE.load(SeqCst) {
+        return Some("its pods' network cannot be read".into());
+    }
     enforcer().and_then(|e| e.lock().cannot.clone())
 }
 
 /// The policies are applied on this node from here on. Before any pod is made or taken back.
-pub fn start(api: Api, node: &str, place: Place) {
+pub fn start(api: Api, node: &str, place: Option<Place>) {
+    let Some(place) = place else {
+        // Said on the Node when it registers.
+        error!("network policies: not applied on this node: its pods' network cannot be read");
+        NOWHERE.store(true, SeqCst);
+        return;
+    };
     let e = Arc::new(Enforcer { api, node: node.to_string(), place, st: Mutex::default(), changed: Condvar::new() });
     if HERE.set(e.clone()).is_err() {
         return;
     }
-    if let Err(why) = usable(&e.place) {
+    let first = usable(&e.place);
+    if let Err(why) = &first {
         warn!("network policies: not applied on this node: {why}");
-        std::thread::spawn(move || e.cannot(Some(why)));
-        return;
+        e.lock().cannot = Some(why.clone());
     }
-    let (a, b) = (e.clone(), e);
-    std::thread::spawn(move || a.work());
-    std::thread::spawn(move || b.follow_policies());
+    let followed = AtomicBool::new(false);
+    let started = lasting("work", move || {
+        if !followed.load(SeqCst) {
+            if first.is_err() {
+                // What an earlier kib left would keep the pods it does not know from any network.
+                forget();
+                tell(&e.api, &e.node);
+                while usable(&e.place).is_err() {
+                    std::thread::sleep(Duration::from_secs(60));
+                }
+            }
+            let other = e.clone();
+            // Without it nothing is known, no pod starts, and its event says so.
+            if let Err(why) = lasting("policies", move || other.follow_policies()) {
+                panic!("{why}");
+            }
+            followed.store(true, SeqCst);
+        }
+        e.work()
+    });
+    if let Err(why) = started {
+        error!("network policies: not applied on this node: {why}");
+        NOWHERE.store(true, SeqCst);
+    }
+}
+
+/// A thread that ends only when its work does: one that a fault stops starts over, or the rules
+/// would stay as they are for ever and nobody know.
+fn lasting(what: &'static str, work: impl Fn() + Send + 'static) -> Result<(), String> {
+    std::thread::Builder::new().spawn(move || while catch_unwind(AssertUnwindSafe(&work)).is_err() {
+        error!("network policies: a fault in kib stopped the thread of {what}: it starts over");
+        std::thread::sleep(Duration::from_secs(5));
+    }).map(drop).map_err(|e| format!("no thread for {what}: {e}"))
 }
 
 fn usable(place: &Place) -> Result<(), String> {
@@ -131,7 +184,8 @@ pub fn admit(pod: &Value, octet: u8, ip: &str, mac: [u8; 6], waits: bool, stoppe
     e.found(pod, octet, ip, mac);
     let mut g = e.lock();
     let turn = g.asked;
-    if waits && g.nothing_to_wait_for(turn) {
+    let at = ip.parse::<std::net::Ipv4Addr>().map_or(0, u32::from);
+    if waits && g.nothing_to_wait_for(turn, at) {
         return Ok(());
     }
     g.hurry = true;
@@ -140,7 +194,7 @@ pub fn admit(pod: &Value, octet: u8, ip: &str, mac: [u8; 6], waits: bool, stoppe
         return Ok(());
     }
     let until = Instant::now() + WAIT;
-    while !g.nothing_to_wait_for(turn) {
+    while !g.nothing_to_wait_for(turn, at) {
         if stopped() {
             return Err("the pod is stopped".into());
         }
@@ -188,9 +242,13 @@ pub fn seen(pod: &Value) {
 pub fn gone(uid: &str) {
     if let Some(e) = enforcer() {
         e.change(|g| {
-            let before = g.here.len();
-            g.here.retain(|_, l| l.uid != uid);
-            g.here.len() != before
+            let its: Vec<u32> = g.here.iter().filter(|(_, l)| l.uid == uid).map(|(ip, _)| *ip).collect();
+            for ip in &its {
+                g.here.remove(ip);
+                g.unguarded.remove(ip);
+            }
+            g.left.extend(&its);
+            !its.is_empty()
         });
     }
 }
@@ -203,17 +261,34 @@ pub fn services_changed() {
 }
 
 impl State {
-    fn nothing_to_wait_for(&self, turn: u64) -> bool {
-        self.cannot.is_some() || self.done >= turn || !self.on && self.here_known && self.policies.as_ref().is_some_and(HashMap::is_empty)
+    /// For the pod of that address, once what was known at that turn is in the kernel.
+    fn nothing_to_wait_for(&self, turn: u64, ip: u32) -> bool {
+        self.cannot.is_some() || self.done >= turn && !self.unguarded.contains(&ip) || !self.on && self.here_known && self.policies.as_ref().is_some_and(|p| p.is_empty())
     }
 }
 
-/// What a round is to do, worked out under the lock and done without it.
+/// What a round is to do, seen under the lock and done without it.
 enum Round {
     Clear,
-    Write(rules::Model, BTreeMap<u32, [u8; 6]>),
+    Write(Known),
     /// Something is not known yet; whoever learns it says so.
     Wait,
+}
+
+/// What the rules are worked out from.
+struct Known {
+    policies: Arc<HashMap<String, Policy>>,
+    namespaces: Arc<HashMap<String, Labels>>,
+    others: Arc<HashMap<String, Pod>>,
+    here: Vec<Pod>,
+    macs: BTreeMap<u32, [u8; 6]>,
+}
+
+impl Known {
+    fn model(&self) -> rules::Model {
+        let dns = crate::dns::own().and_then(|ip| ip.parse::<std::net::Ipv4Addr>().ok()).map(|ip| (ip.into(), rules::dns_labels()));
+        rules::model(&World { policies: self.policies.values().collect(), namespaces: &self.namespaces, others: self.others.values().collect(), here: self.here.iter().collect(), dns })
+    }
 }
 
 impl Enforcer {
@@ -244,6 +319,7 @@ impl Enforcer {
     /// The policies, for ever: from an API that lets this node read them, and what they name.
     fn follow_policies(&self) {
         let mut said = None;
+        let mut since: Option<Instant> = None;
         loop {
             // Asked first, once each: were one refused, no pod is to wait for what never comes.
             let asked = [POLICIES, NAMESPACES, PODS].iter().try_for_each(|p| {
@@ -253,10 +329,11 @@ impl Enforcer {
             match asked {
                 Ok(()) => break,
                 Err((code, why)) => {
-                    let refused = matches!(code, 401 | 403);
-                    if said.as_ref() != Some(&why) {
+                    since = if matches!(code, 401 | 403) { since.or_else(|| Some(Instant::now())) } else { None };
+                    let refused = since.is_some_and(|t| t.elapsed() >= REFUSED);
+                    if said.as_ref() != Some(&(refused, why.clone())) {
                         warn!("network policies: {}: {why}", if refused { "not applied on this node: the API refuses what they are worked out from" } else { "not known yet" });
-                        said = Some(why.clone());
+                        said = Some((refused, why.clone()));
                     }
                     if refused {
                         self.cannot(Some(format!("the API refuses it {why}")));
@@ -270,11 +347,11 @@ impl Enforcer {
             let read: HashMap<String, Policy> = all.iter().filter_map(|(k, o)| Some((k.clone(), Policy::read(o)?))).collect();
             debug!("network policies: {} in the cluster", read.len());
             self.change(|g| {
-                g.policies = Some(read);
+                g.policies = Some(Arc::new(read));
                 true
             });
         }, &mut |ty, key, o| self.change(|g| {
-            let Some(l) = &mut g.policies else { return false };
+            let Some(l) = g.policies.as_mut().map(Arc::make_mut) else { return false };
             match Policy::read(&o).filter(|_| ty != "DELETED") {
                 Some(p) => l.insert(key.to_string(), p).is_none_or(|_| true),
                 None => l.remove(key).is_some(),
@@ -292,15 +369,15 @@ impl Enforcer {
     }
 
     /// Follows the namespaces and the other nodes' pods until they are not needed.
-    fn follow_others(self: &Arc<Self>, over: &Arc<AtomicBool>) {
+    fn follow_others(self: &Arc<Self>, over: &Arc<AtomicBool>) -> Result<(), String> {
         info!("network policies: one names other pods: the cluster's namespaces and pods' addresses are followed");
         for path in [NAMESPACES, PODS] {
             let (e, over) = (self.clone(), over.clone());
-            std::thread::spawn(move || {
+            lasting("pods and namespaces", move || {
                 let mine = |g: &State| g.others.as_ref().is_some_and(|o| Arc::ptr_eq(&o.over, &over));
                 let elsewhere = |o: &Value| s(&o["spec"]["nodeName"]) != e.node;
                 let read = |g: &mut State, o: &Value| {
-                    let ip: std::net::Ipv4Addr = s(&o["status"]["podIP"]).parse().ok()?;
+                    let ip: std::net::Ipv4Addr = s(&o["status"]["podIP"]).parse().ok().filter(|_| Pod::there(o))?;
                     let labels = g.shared.of(rules::labels(o));
                     Some(Pod::of(o, ip.into(), labels))
                 };
@@ -310,10 +387,10 @@ impl Enforcer {
                     }
                     if path == NAMESPACES {
                         let l = all.iter().map(|(_, o)| (s(&o["metadata"]["name"]).to_string(), g.shared.of(rules::labels(o)))).collect();
-                        g.others.as_mut().map(|o| o.namespaces = Some(l));
+                        g.others.as_mut().map(|o| o.namespaces = Some(Arc::new(l)));
                     } else {
                         let l = all.iter().filter(|(_, o)| elsewhere(o)).filter_map(|(k, o)| Some((k.clone(), read(g, o)?))).collect();
-                        g.others.as_mut().map(|o| o.pods = Some(l));
+                        g.others.as_mut().map(|o| o.pods = Some(Arc::new(l)));
                     }
                     true
                 }), &mut |ty, key, o| e.change(|g| {
@@ -324,19 +401,20 @@ impl Enforcer {
                     if path == NAMESPACES {
                         let name = s(&o["metadata"]["name"]).to_string();
                         let labels = g.shared.of(rules::labels(&o));
-                        let Some(l) = g.others.as_mut().and_then(|o| o.namespaces.as_mut()) else { return false };
+                        let Some(l) = g.others.as_mut().and_then(|o| o.namespaces.as_mut()).map(Arc::make_mut) else { return false };
                         return if gone { l.remove(&name).is_some() } else { l.insert(name, labels.clone()).is_none_or(|was| was != labels) };
                     }
                     let now = if gone || !elsewhere(&o) { None } else { read(g, &o) };
-                    let Some(l) = g.others.as_mut().and_then(|o| o.pods.as_mut()) else { return false };
+                    let Some(l) = g.others.as_mut().and_then(|o| o.pods.as_mut()).map(Arc::make_mut) else { return false };
                     match now {
                         Some(p) => l.insert(key.to_string(), p.clone()).is_none_or(|was| was != p),
                         None => l.remove(key).is_some(),
                     }
                 }), &|| over.load(SeqCst));
                 debug!("network policies: {path} not followed any more");
-            });
+            })?;
         }
+        Ok(())
     }
 
     /// Writes the rules each time something they are made from changed.
@@ -347,11 +425,21 @@ impl Enforcer {
         // What each pod's own namespace has (see nft::guard), and the neighbours made fast.
         let mut guarded: BTreeMap<u32, (String, bool, bool)> = BTreeMap::new();
         let mut again: Option<Instant> = None;
+        let mut looked = Instant::now();
         loop {
             let mut g = self.lock();
             while !(g.dirty || again.is_some_and(|t| Instant::now() >= t)) {
-                let wait = again.map_or(Duration::from_secs(3600), |t| t.saturating_duration_since(Instant::now()));
+                let wait = again.map_or(Duration::from_secs(3600), |t| t.saturating_duration_since(Instant::now())).min(if g.on { LOOK } else { Duration::MAX });
                 g = self.changed.wait_timeout(g, wait).unwrap_or_else(|e| e.into_inner()).0;
+                if g.on && looked.elapsed() >= LOOK {
+                    drop(g);
+                    if !kernel.there() {
+                        warn!("network policies: another program took the rules away: they are written anew");
+                        again = Some(Instant::now());
+                    }
+                    looked = Instant::now();
+                    g = self.lock();
+                }
             }
             if !g.hurry {
                 drop(g);
@@ -361,14 +449,17 @@ impl Enforcer {
             (g.dirty, g.hurry, again) = (false, false, None);
             let turn = g.asked;
             let round = self.round(&mut g);
+            let gone = if matches!(round, Ok(Round::Wait)) { BTreeSet::new() } else { std::mem::take(&mut g.left) };
             let pods: Vec<(u32, String, String)> = g.here.iter().map(|(ip, l)| (*ip, l.uid.clone(), l.netns.clone())).collect();
             let on = g.on;
             drop(g);
             let begun = Instant::now();
+            let mut unguarded = BTreeSet::new();
             let done = match round {
-                Round::Wait => continue,
-                Round::Clear if !on && !left => Ok(false),
-                Round::Clear => kernel.clear().map(|()| {
+                Err(e) => Err(e),
+                Ok(Round::Wait) => continue,
+                Ok(Round::Clear) if !on && !left => Ok(false),
+                Ok(Round::Clear) => kernel.clear().map(|()| {
                     self.guard(&mut guarded, &pods, &rules::Model::default(), left);
                     if on {
                         info!("network policies: none any more, the rules are gone");
@@ -376,15 +467,28 @@ impl Enforcer {
                     left = false;
                     false
                 }),
-                Round::Write(model, macs) => {
+                Ok(Round::Write(known)) => {
+                    let model = known.model();
+                    let macs = known.macs.clone();
+                    // Whoever changes what was read may do it in place again.
+                    drop(known);
                     // Not before they are known: a Service would for a moment be the proxy's again,
                     // which hides who asks.
-                    let Some((services, proxies)) = crate::svc::wanted() else { continue };
+                    let Some((services, proxies)) = crate::svc::wanted() else {
+                        self.lock().left.extend(gone);
+                        continue;
+                    };
                     let (ways, set) = ((model.ingress.clone(), model.egress.clone()), (model.chains.len(), services.len()));
                     kernel.apply(nft::Wish { model, services, proxies, pods: macs }).map(|()| {
                         let model = rules::Model { ingress: ways.0, egress: ways.1, ..Default::default() };
-                        self.guard(&mut guarded, &pods, &model, left);
+                        unguarded = self.guard(&mut guarded, &pods, &model, left);
                         left = false;
+                        if !gone.is_empty() {
+                            match nft::forget(&BTreeSet::new(), &gone) {
+                                Ok(n) => debug!("network policies: {n} connections of {} pods that are gone forgotten", gone.len()),
+                                Err(e) => warn!("network policies: the connections of pods that are gone: {e}"),
+                            }
+                        }
                         debug!("network policies: {} pods here let in, {} let out by {} chains, {} Service ports, written in {} ms", model.ingress.len(), model.egress.len(), set.0, set.1, begun.elapsed().as_millis());
                         if !on {
                             info!("network policies: applied on this node");
@@ -402,23 +506,29 @@ impl Enforcer {
                 Err(e) => {
                     error!("network policies: {e}; tried again in 5 s");
                     g.failing = Some(e);
+                    g.left.extend(gone);
                     again = Some(Instant::now() + Duration::from_secs(5));
                 }
             }
+            if !unguarded.is_empty() {
+                again = Some(Instant::now() + Duration::from_secs(5));
+            }
+            g.unguarded = unguarded;
             drop(g);
             self.changed.notify_all();
             crate::heap::rest();
         }
     }
 
-    fn round(self: &Arc<Self>, g: &mut State) -> Round {
+    /// What is to be done now.
+    fn round(self: &Arc<Self>, g: &mut State) -> Result<Round, String> {
         if g.cannot.is_some() {
-            return Round::Clear;
+            return Ok(Round::Clear);
         }
         if !g.here_known {
-            return Round::Wait;
+            return Ok(Round::Wait);
         }
-        let Some(policies) = &g.policies else { return Round::Wait };
+        let Some(policies) = &g.policies else { return Ok(Round::Wait) };
         let here: Vec<&Pod> = g.here.values().map(|l| &l.pod).collect();
         let needed = rules::names_pods(policies.values(), &here);
         if !needed {
@@ -427,25 +537,23 @@ impl Enforcer {
             }
         } else if g.others.is_none() {
             let others = Others::default();
-            self.follow_others(&others.over);
+            self.follow_others(&others.over).inspect_err(|_| others.over.store(true, SeqCst))?;
             g.others = Some(others);
         }
-        let Some(policies) = g.policies.as_ref().filter(|p| !p.is_empty()) else { return Round::Clear };
-        let none = (HashMap::new(), HashMap::new());
+        let Some(policies) = g.policies.clone().filter(|p| !p.is_empty()) else { return Ok(Round::Clear) };
         let (namespaces, others) = match &g.others {
-            None => (&none.0, &none.1),
-            Some(Others { namespaces: Some(n), pods: Some(p), .. }) => (n, p),
-            Some(_) => return Round::Wait,
+            None => Default::default(),
+            Some(Others { namespaces: Some(n), pods: Some(p), .. }) => (n.clone(), p.clone()),
+            Some(_) => return Ok(Round::Wait),
         };
-        let dns = crate::dns::own().and_then(|ip| ip.parse::<std::net::Ipv4Addr>().ok()).map(|ip| (ip.into(), rules::dns_labels()));
-        let here: Vec<&Pod> = g.here.values().map(|l| &l.pod).collect();
-        let model = rules::model(&World { policies: policies.values().collect(), namespaces, others: others.values().collect(), here, dns });
-        Round::Write(model, g.here.iter().map(|(ip, l)| (*ip, l.mac)).collect())
+        let (here, macs) = (g.here.values().map(|l| l.pod.clone()).collect(), g.here.iter().map(|(ip, l)| (*ip, l.mac)).collect());
+        Ok(Round::Write(Known { policies, namespaces, others, here, macs }))
     }
 
-    /// What is done in each pod's own namespace, where that changes. One that fails is a pod that
-    /// is going: said, and no reason to hold the others.
-    fn guard(&self, guarded: &mut BTreeMap<u32, (String, bool, bool)>, pods: &[(u32, String, String)], model: &rules::Model, unknown: bool) {
+    /// What is done in each pod's own namespace, where that changes. The pods for which it failed:
+    /// each waits to be started, or is seen to again, and is no reason to hold the others.
+    fn guard(&self, guarded: &mut BTreeMap<u32, (String, bool, bool)>, pods: &[(u32, String, String)], model: &rules::Model, unknown: bool) -> BTreeSet<u32> {
+        let mut failed = BTreeSet::new();
         guarded.retain(|ip, (uid, ..)| pods.iter().any(|(i, u, _)| i == ip && u == uid));
         for (ip, uid, netns) in pods {
             let want = (uid.clone(), model.ingress.contains_key(ip), model.egress.contains_key(ip));
@@ -464,9 +572,15 @@ impl Enforcer {
                 Ok(()) => drop(guarded.insert(*ip, want)),
                 // Gone meanwhile, its namespace with it.
                 Err(_) if self.lock().here.get(ip).is_none_or(|l| l.uid != *uid) => {}
-                Err(e) => warn!("network policies: pod {uid} ({netns}): {e}"),
+                Err(e) => {
+                    if !self.lock().unguarded.contains(ip) {
+                        warn!("network policies: pod {uid} ({netns}): {e}; tried again every 5 s");
+                    }
+                    failed.insert(*ip);
+                }
             }
         }
+        failed
     }
 }
 

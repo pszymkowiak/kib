@@ -45,6 +45,13 @@ pub struct Pod {
 }
 
 impl Pod {
+    /// Whether a pod has an address of its own on the pods' network: not one of its node's
+    /// network, nor one that is over, whose address may be another's by now. kib's API server gives a
+    /// node no other; another's gives them all.
+    pub fn there(o: &Value) -> bool {
+        o["spec"]["hostNetwork"] != true && !matches!(s(&o["status"]["phase"]), "Succeeded" | "Failed")
+    }
+
     pub fn of(o: &Value, ip: u32, labels: Labels) -> Pod {
         let ports = ["initContainers", "containers"].iter().flat_map(|l| o["spec"][*l].as_array().into_iter().flatten())
             .flat_map(|c| c["ports"].as_array().into_iter().flatten())
@@ -54,7 +61,7 @@ impl Pod {
 }
 
 /// A NetworkPolicy, read once.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Policy {
     ns: String,
     pods: Vec<Req>,
@@ -63,7 +70,7 @@ pub struct Policy {
     egress: Option<Vec<Rule>>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct Rule {
     /// Any peer, for a rule that names none.
     any: bool,
@@ -76,7 +83,7 @@ struct Rule {
 }
 
 /// The pods a peer names: those of some namespaces (its policy's own, when it names none).
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct Select {
     id: String,
     namespaces: Option<Vec<Req>>,
@@ -201,11 +208,21 @@ pub enum End {
     Ports(String),
 }
 
-/// What one rule of a chain lets through; `port`: a protocol, and its ports unless all are.
+/// What one rule of a chain lets through.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Line {
     pub end: End,
-    pub port: Option<(u8, Option<(u16, u16)>)>,
+    pub port: On,
+}
+
+/// On which ports.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum On {
+    Every,
+    /// Of a protocol: all, or a range.
+    Of(u8, Option<(u16, u16)>),
+    /// Those of the lines of another chain, in `Model::chains`.
+    Chain(String),
 }
 
 /// What the kernel is to hold for this node's pods.
@@ -216,7 +233,7 @@ pub struct Model {
     pub egress: BTreeMap<u32, String>,
     /// A pod's chain: its policies' chains, each tried, then refused.
     pub tops: BTreeMap<String, Vec<String>>,
-    /// A policy's chain: what it lets through.
+    /// A policy's chain: what it lets through. One that another refers to has a name before its.
     pub chains: BTreeMap<String, Vec<Line>>,
     pub pods: BTreeMap<String, BTreeSet<u32>>,
     pub nets: BTreeMap<String, Vec<(u32, u32)>>,
@@ -285,22 +302,24 @@ impl<'a> Maker<'a> {
         name
     }
 
-    /// The set of what those pods have under a port's name.
-    fn ports(&mut self, sel: &Select, ns: &str, proto: u8, port: &str) -> String {
-        let name = named('n', &format!("{} {proto} {port}", sel.id));
+    /// The set of what those pods have under the names of some ports.
+    fn ports(&mut self, sel: &Select, ns: &str, names: &BTreeSet<(u8, &str)>) -> String {
+        let name = named('n', &format!("{} {names:?}", sel.id));
         if !self.m.ports.contains_key(&name) {
-            let all = self.selected(sel, ns).iter().flat_map(|p| p.ports.iter().filter(|(n, t, _)| **n == *port && *t == proto).map(|(_, t, n)| (p.ip, *t, *n))).collect();
+            let all = self.selected(sel, ns).iter().flat_map(|p| p.ports.iter().filter(|(n, t, _)| names.contains(&(*t, &**n))).map(|(_, t, n)| (p.ip, *t, *n))).collect();
             self.m.ports.insert(name.clone(), all);
         }
         name
     }
 
-    /// The lines of a rule: each of its peers with each of its ports. `subject`: the ports of the
-    /// pod that is let in, where a rule names them; none for what goes out, whose ports' names are
-    /// those of the pods it goes to.
+    /// The lines of a rule: each of its peers on each of its ports, which have a chain of their own
+    /// when there are several of both, or a thousand of each would be a million lines. `subject`:
+    /// the pod that is let in, whose ports a rule may name; none for what goes out, where the
+    /// names are those of the pods it goes to.
     fn lines(&mut self, r: &Rule, ns: &str, subject: Option<&Pod>, out: &mut Vec<Line>) {
         let mut ends = Vec::new();
-        if r.any || r.nets == [(0, u32::MAX)] {
+        let anyone = r.any || r.nets == [(0, u32::MAX)];
+        if anyone {
             ends.push(End::Any);
         } else {
             if !r.nets.is_empty() {
@@ -312,49 +331,51 @@ impl<'a> Maker<'a> {
                 ends.push(End::Pods(self.pods(sel, ns)));
             }
         }
-        let mut add = |l: Line| if !out.contains(&l) { out.push(l) };
-        if r.every_port {
-            ends.iter().for_each(|e| add(Line { end: e.clone(), port: None }));
-        }
-        let mut names = Vec::new();
+        let mut ports = BTreeSet::new();
+        let mut names = BTreeSet::new();
         for p in &r.ports {
-            let found: Vec<(u8, Option<(u16, u16)>)> = match (p, subject) {
-                (Port::All(t), _) => vec![(*t, None)],
-                (Port::Range(t, a, b), _) => vec![(*t, Some((*a, *b)))],
-                (Port::Named(t, n), Some(pod)) => pod.ports.iter().filter(|(m, u, _)| **m == **n && u == t).map(|(_, _, p)| (*t, Some((*p, *p)))).collect(),
-                (Port::Named(t, n), None) => {
-                    names.push((*t, n.as_str()));
-                    Vec::new()
-                }
-            };
-            for port in found {
-                ends.iter().for_each(|e| add(Line { end: e.clone(), port: Some(port) }));
+            match (p, subject) {
+                (Port::All(t), _) => drop(ports.insert((*t, None))),
+                (Port::Range(t, a, b), _) => drop(ports.insert((*t, Some((*a, *b))))),
+                (Port::Named(t, n), Some(pod)) => ports.extend(pod.ports.iter().filter(|(m, u, _)| **m == **n && u == t).map(|(_, _, p)| (*t, Some((*p, *p))))),
+                (Port::Named(t, n), None) => drop(names.insert((*t, n.as_str()))),
             }
+        }
+        let ports: Vec<On> = if r.every_port { vec![On::Every] } else { ports.into_iter().map(|(t, p)| On::Of(t, p)).collect() };
+        if ends.len() > 1 && ports.len() > 1 {
+            let lines: Vec<Line> = ports.into_iter().map(|port| Line { end: End::Any, port }).collect();
+            // Its letter is before those of the chains that refer to it: made first, gone last.
+            let name = named('a', &format!("{lines:?}"));
+            self.m.chains.entry(name.clone()).or_insert(lines);
+            out.extend(ends.into_iter().map(|end| Line { end, port: On::Chain(name.clone()) }));
+        } else {
+            out.extend(ends.iter().flat_map(|e| ports.iter().map(|p| Line { end: e.clone(), port: p.clone() })));
         }
         if subject.is_some() {
             return;
         }
-        for (proto, name) in names {
-            if r.any || r.nets == [(0, u32::MAX)] {
+        if !names.is_empty() {
+            if anyone {
                 // To anyone, on a port only pods have a name for.
                 let every = Select { id: "{} everywhere".into(), namespaces: Some(Vec::new()), pods: Vec::new() };
-                out.push(Line { end: End::Ports(self.ports(&every, ns, proto, name)), port: None });
+                out.push(Line { end: End::Ports(self.ports(&every, ns, &names)), port: On::Every });
             }
             for sel in &r.pods {
-                out.push(Line { end: End::Ports(self.ports(sel, ns, proto, name)), port: None });
+                out.push(Line { end: End::Ports(self.ports(sel, ns, &names)), port: On::Every });
             }
         }
         // The cluster DNS: where a policy lets its pods be asked, the node's own is, on its port.
         let Some(at) = self.w.dns.as_ref().map(|(at, _)| *at) else { return };
-        if !r.any && r.pods.iter().any(|sel| self.selects_dns(sel, ns)) {
+        if anyone || r.pods.iter().any(|sel| self.selects_dns(sel, ns)) {
             for (proto, named) in [(UDP, "dns"), (TCP, "dns-tcp")] {
-                let open = r.every_port || r.ports.iter().any(|p| match p {
-                    Port::All(t) => *t == proto,
-                    Port::Range(t, a, b) => *t == proto && (*a..=*b).contains(&53),
+                // Anyone may be asked: it too, but for a port by its name.
+                let open = !anyone && r.every_port || r.ports.iter().any(|p| match p {
+                    Port::All(t) => !anyone && *t == proto,
+                    Port::Range(t, a, b) => !anyone && *t == proto && (*a..=*b).contains(&53),
                     Port::Named(t, n) => *t == proto && n == named,
                 });
                 if open {
-                    out.push(Line { end: End::One(at), port: Some((proto, Some((53, 53)))) });
+                    out.push(Line { end: End::One(at), port: On::Of(proto, Some((53, 53))) });
                 }
             }
         }
@@ -365,6 +386,8 @@ impl<'a> Maker<'a> {
         for r in rules {
             self.lines(r, ns, subject, &mut lines);
         }
+        let mut seen = HashSet::new();
+        lines.retain(|l| seen.insert(l.clone()));
         let name = named(kind, &format!("{lines:?}"));
         self.m.chains.entry(name.clone()).or_insert(lines);
         name
@@ -457,7 +480,15 @@ pub mod tests {
                 End::Nets(s) => m.nets[s].iter().any(|(a, b)| (*a..=*b).contains(&other)),
                 End::Ports(s) => m.ports[s].contains(&(other, proto, port)),
             };
-            end && l.port.is_none_or(|(t, r)| t == proto && r.is_none_or(|(a, b)| (a..=b).contains(&port)))
+            let on = |p: &On| match p {
+                On::Every => true,
+                On::Of(t, r) => *t == proto && r.is_none_or(|(a, b)| (a..=b).contains(&port)),
+                On::Chain(_) => false,
+            };
+            end && match &l.port {
+                On::Chain(c) => m.chains[c].iter().any(|l| l.end == End::Any && on(&l.port)),
+                p => on(p),
+            }
         }));
         lets(m.egress.get(&from), to) && lets(m.ingress.get(&to), from)
     }
@@ -521,7 +552,7 @@ pub mod tests {
         let m = l.model(&[json!({"podSelector": {}, "policyTypes": ["Ingress", "Egress"]})]);
         assert_eq!((l.who(&m, "x/b", 80), l.whom(&m, "x/b", 80), l.who(&m, "y/a", 80).as_str()), (String::new(), String::new(), "y/a y/b y/c z/a z/b z/c"));
         let m = l.model(&[json!({"podSelector": {}, "policyTypes": ["Ingress"], "ingress": [{}]})]);
-        assert_eq!((l.who(&m, "x/b", 80).as_str(), m.chains.values().next().unwrap().clone()), (ALL, vec![Line { end: End::Any, port: None }]));
+        assert_eq!((l.who(&m, "x/b", 80).as_str(), m.chains.values().next().unwrap().clone()), (ALL, vec![Line { end: End::Any, port: On::Every }]));
         // Of another namespace: nothing here.
         let other = Policy::read(&json!({"metadata": {"namespace": "y"}, "spec": {"podSelector": {}}})).unwrap();
         assert_eq!(model(&World { policies: vec![&other], namespaces: &l.namespaces, others: vec![], here: l.here.iter().collect(), dns: None }), Model::default());
@@ -580,6 +611,28 @@ pub mod tests {
         assert_eq!(m.ingress[&l.at("x/b").ip], m.ingress[&l.at("x/c").ip]);
     }
 
+    /// A rule's peers and ports add up: as many lines as it has of both, not as their product.
+    #[test]
+    fn a_long_rule_stays_a_short_chain() {
+        let l = lab();
+        let peers: Vec<Value> = (0..2000).map(|i| json!({"podSelector": {"matchLabels": {"pod": if i == 1500 { "b".to_string() } else { format!("p{i}") }}}})).collect();
+        let ports: Vec<Value> = (1..=2000).map(|p| json!({"port": p})).chain([json!({"port": "serve-80"}), json!({"port": "no-such-port"})]).collect();
+        let t = std::time::Instant::now();
+        let m = l.model(&[json!({"podSelector": {"matchLabels": {"pod": "a"}}, "policyTypes": ["Ingress", "Egress"], "ingress": [{"from": peers, "ports": ports}], "egress": [{"to": peers, "ports": ports}]})]);
+        assert!(m.chains.values().map(Vec::len).sum::<usize>() <= 10_000 && t.elapsed().as_secs() < 5, "{:?}", t.elapsed());
+        assert_eq!((l.who(&m, "x/a", 1999).as_str(), l.who(&m, "x/a", 2001).as_str(), l.whom(&m, "x/a", 1999).as_str(), l.whom(&m, "x/a", 8080).as_str()), ("x/b", "", "x/b", "x/b"));
+        // Made before what refers to it: by its name.
+        assert!(m.chains.iter().all(|(name, l)| l.iter().all(|l| !matches!(&l.port, On::Chain(c) if c >= name || !m.chains.contains_key(c)))));
+    }
+
+    /// Only an address that is a pod's own, now: an API server that is not kib's gives them all.
+    #[test]
+    fn a_pod_that_is_over_or_on_its_nodes_network_has_no_address_here() {
+        let there = |phase: &str, host: bool| Pod::there(&json!({"spec": {"hostNetwork": host}, "status": {"phase": phase, "podIP": "10.90.1.2"}}));
+        assert_eq!([there("Running", false), there("Pending", false), there("Succeeded", false), there("Failed", false), there("Running", true)], [true, true, false, false, false]);
+        assert!(Pod::there(&json!({"spec": {"nodeName": "n"}, "status": {"podIP": "10.90.1.2"}})));
+    }
+
     /// kib's DNS is on the node: a policy that lets the cluster's DNS pods be asked opens it.
     #[test]
     fn the_nodes_dns_is_what_kube_dns_is_to_a_policy() {
@@ -596,6 +649,7 @@ pub mod tests {
         assert_eq!(open(json!({"to": [{"namespaceSelector": {}}]})), [true, true, false]);
         assert_eq!(open(json!({"to": [{"podSelector": {}}]})), [false, false, false]);
         assert_eq!(open(json!({"ports": [{"port": 53, "protocol": "UDP"}]})), [true, false, false]);
+        assert_eq!(open(json!({"ports": [{"port": "dns", "protocol": "UDP"}]})), [true, false, false]);
         assert_eq!(open(json!({"to": [{"ipBlock": {"cidr": "0.0.0.0/0", "except": ["10.0.0.0/8"]}}]})), [false, false, false]);
     }
 

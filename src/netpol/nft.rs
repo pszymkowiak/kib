@@ -16,7 +16,7 @@
 //! Services: a policy tells pods by their addresses, which kib's proxy (svc.rs) replaces with the
 //! node's. So with policies the kernel sends the connections to a Service's backends itself, for
 //! pods and for clients outside; the proxy keeps those of the node's own processes.
-use super::rules::{End, Line, Model, TCP};
+use super::rules::{End, Line, Model, On, TCP};
 use crate::link::put;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
@@ -33,6 +33,7 @@ const NETDEV: u8 = 5;
 
 // linux/netfilter/nf_tables.h
 const NEWTABLE: u16 = 0;
+const GETTABLE: u16 = 1;
 const DELTABLE: u16 = 2;
 const NEWCHAIN: u16 = 3;
 const DELCHAIN: u16 = 5;
@@ -425,6 +426,10 @@ impl Batch {
 
     /// Done by the kernel, in the network namespace the thread is in.
     fn send(mut self) -> Result<(), String> {
+        // Nothing to change: a kernel before 6.10 would not answer a batch without a message.
+        if self.last == 0 {
+            return Ok(());
+        }
         let at = self.last + 6;
         let flags = u16::from_ne_bytes([self.b[at], self.b[at + 1]]) | libc::NLM_F_ACK as u16;
         self.b[at..at + 2].copy_from_slice(&flags.to_ne_bytes());
@@ -642,7 +647,7 @@ fn set_changes<K: Ord + Copy>(b: &mut Batch, family: u8, set: &str, old: &BTreeS
 
 fn line(l: &Line, incoming: bool) -> Rule {
     let mut r = Rule::default();
-    if let Some((proto, ports)) = &l.port {
+    if let On::Of(proto, ports) = &l.port {
         r = r.meta(16, 0).cmp(0, EQ, &[*proto]);
         if let Some((a, b)) = ports {
             r = r.load(2, 2, 2, 0);
@@ -656,7 +661,10 @@ fn line(l: &Line, incoming: bool) -> Rule {
         End::Pods(set) | End::Nets(set) => other(r).among(set, 0),
         End::Ports(set) => other(r).port(1).among(set, 0),
     };
-    r.end(ACCEPT, None)
+    match &l.port {
+        On::Chain(c) => r.end(JUMP, Some(c)),
+        _ => r.end(ACCEPT, None),
+    }
 }
 
 impl Behind {
@@ -694,7 +702,9 @@ impl Kernel {
         self.tables(&mut b);
         let trial = |affinity| Behind { first: 1, backends: vec![(1, 1), (2, 2)], affinity }.rules();
         b.chain(IPV4, "trial", trial(None).into_iter().chain(trial(Some((1, 1)))).collect());
+        guards(&mut b, true, true);
         self.no_tables(&mut b);
+        b.no_table(INET);
         b.send()
     }
 
@@ -806,7 +816,7 @@ impl Kernel {
         let gone: BTreeSet<(u32, u16)> = self.held.take().map(|h| h.udp).unwrap_or_default().difference(&udp).copied().collect();
         self.held = Some(Held { udp, model: w.model, ..held });
         if !gone.is_empty() {
-            match forget(&gone) {
+            match forget(&gone, &BTreeSet::new()) {
                 Ok(n) => debug!("services: {} UDP backends gone, {n} clients of theirs sent to others", gone.len()),
                 Err(e) => warn!("services: the clients of {} UDP backends that are gone: {e}", gone.len()),
             }
@@ -895,7 +905,7 @@ impl Kernel {
         set_changes(&mut b, NETDEV, "steered", &old.steered, &steered, |m| m.to_vec());
         // What nothing refers to any more, from what referred down to what was referred to.
         old.model.tops.keys().filter(|n| !new.tops.contains_key(*n)).for_each(|n| b.no_chain(n));
-        old.model.chains.keys().filter(|n| !new.chains.contains_key(*n)).for_each(|n| b.no_chain(n));
+        old.model.chains.keys().rev().filter(|n| !new.chains.contains_key(*n)).for_each(|n| b.no_chain(n));
         for (name, h) in old.behind.iter().filter(|(n, _)| !behind.contains_key(*n)) {
             b.no_chain(name);
             if h.backends.len() > 1 {
@@ -908,6 +918,22 @@ impl Kernel {
         }
         let held = Held { behind, addresses, node_ports, proxies: w.proxies.clone(), pods: w.pods.clone(), steered, next, ..Held::default() };
         (b, held)
+    }
+
+    /// Whether the tables are there still: another may have emptied the kernel of all rules
+    /// (`nft flush ruleset`, as a restart of Debian's nftables service does). If not, the next
+    /// `apply` makes them anew.
+    pub fn there(&mut self) -> bool {
+        let there = [IPV4, NETDEV].iter().all(|family| {
+            let mut b = Batch { table: TABLE, b: Vec::new(), seq: 0, last: 0 };
+            b.nft(GETTABLE, 0, *family, |_| {});
+            let mut found = false;
+            Socket::open().and_then(|s| s.send(&b.b).and_then(|()| s.receive(|kind, _, _| found |= kind == 10 << 8 | NEWTABLE))).is_ok() && found
+        });
+        if !there {
+            self.held = None;
+        }
+        there
     }
 
     /// No table left.
@@ -932,9 +958,14 @@ pub fn forget_tables() -> bool {
 /// Broadcasts and multicasts, which the bus gives to every pod without the node seeing them:
 /// refused by a pod policies select, whose namespace this is, each way (and taken back).
 pub fn guard(ingress: bool, egress: bool) -> Result<(), String> {
-    const HOST: u8 = 0;
     let mut b = Batch::new(TABLE);
     b.no_table(INET);
+    guards(&mut b, ingress, egress);
+    b.send()
+}
+
+fn guards(b: &mut Batch, ingress: bool, egress: bool) {
+    const HOST: u8 = 0;
     if ingress || egress {
         b.nft(NEWTABLE, libc::NLM_F_CREATE, INET, |_| {});
     }
@@ -949,12 +980,12 @@ pub fn guard(ingress: bool, egress: bool) -> Result<(), String> {
         }).cmp(0, EQ, &of.to_ne_bytes()).end(DROP, None);
         b.base(INET, "out", "filter", (OUTPUT, 0, None), vec![kind(3), kind(5)]);
     }
-    b.send()
 }
 
 /// Forgets the connections to UDP backends that are gone: a client that goes on asking from the
-/// same port would go on being sent there. How many there were.
-pub fn forget(gone: &BTreeSet<(u32, u16)>) -> Result<usize, String> {
+/// same port would go on being sent there. And all those of addresses whose pod is gone: to the
+/// next one that has the address they would be known already. How many there were.
+pub fn forget(gone: &BTreeSet<(u32, u16)>, left: &BTreeSet<u32>) -> Result<usize, String> {
     // linux/netfilter/nfnetlink_conntrack.h
     const GET: u16 = 1 << 8 | 1;
     const DELETE: u16 = 1 << 8 | 2;
@@ -999,7 +1030,9 @@ pub fn forget(gone: &BTreeSet<(u32, u16)>) -> Result<usize, String> {
                 (attribute(proto, 1)? == [super::rules::UDP]).then_some((u32::from_be_bytes(attribute(ip, 1)?.try_into().ok()?), u16::from_be_bytes([*port.first()?, *port.get(1)?])))
             };
             let ours = attribute(body, 8).and_then(|m| m.try_into().ok()).is_some_and(|m| u32::from_be_bytes(m) & MARK != 0);
-            if ours && from().is_some_and(|b| gone.contains(&b)) {
+            let one_left = || [1, 2].iter().filter_map(|way| attribute(attribute(body, *way)?, 1)).flat_map(|ips| [1, 2].map(|end| attribute(ips, end)))
+                .flatten().filter_map(|ip| ip.try_into().ok()).any(|ip| left.contains(&u32::from_be_bytes(ip)));
+            if ours && from().is_some_and(|b| gone.contains(&b)) || !left.is_empty() && one_left() {
                 found.extend(attribute(body, 1).map(<[u8]>::to_vec));
             }
         })?;
@@ -1254,12 +1287,38 @@ mod tests {
         ways(false, false);
         assert!(shout(c, "10.90.8.255"));
 
+        // Several peers on several ports: the ports in a chain of their own, there before what
+        // refers to it and gone after. The same again is nothing to say.
+        let several = |ports: Value| json!({"podSelector": {"matchLabels": {"pod": "a"}}, "ingress": [{"from": [{"podSelector": {"matchLabels": {"pod": "b"}}}, {"ipBlock": {"cidr": "10.90.9.0/24"}}], "ports": ports}]});
+        let both = several(json!([{"port": 80}, {"port": 81}, {"port": 80, "protocol": "UDP"}]));
+        for _ in 0..2 {
+            k.apply(wish(&[both.clone()], &[], &[])).unwrap();
+            assert!(k.there());
+        }
+        assert_eq!((tcp(b, "10.90.8.2:80"), tcp(b, "10.90.8.2:81")), ("a 10.90.8.3".into(), "a 10.90.8.3".into()));
+        no(tcp(c, "10.90.8.2:80"));
+        no(udp(b, "10.90.8.2:81"));
+        // Who talked to a pod is known to the next one at its address, until that is forgotten.
+        let talk = at(b, || UdpSocket::bind("10.90.8.3:0").unwrap());
+        talk.set_read_timeout(Some(SOON)).unwrap();
+        let answered = || talk.send_to(b"x", sa("10.90.8.2:80")).is_ok() && talk.recv(&mut [0; 64]).is_ok();
+        assert!(answered() && answered());
+        k.apply(wish(&[several(json!([{"port": 81}, {"port": 82}]))], &[], &[])).unwrap();
+        assert!(answered());
+        assert!(forget(&BTreeSet::new(), &BTreeSet::from([ip("10.90.8.9")])).unwrap() == 0 && answered());
+        assert!(forget(&BTreeSet::new(), &BTreeSet::from([ip("10.90.8.2")])).unwrap() > 0 && !answered());
+
         // Someone took the tables away: written again whole. Then no policy: as if there had been none.
         let (listed, seen) = sh("nft list ruleset");
         if listed {
             assert!(seen.contains("chain leaving") && !seen.contains("kib-try"), "{seen}");
             assert!(sh("nft delete table ip kib").0);
+            k.apply(wish(&[all.clone()], &[], &l)).unwrap();
+            no(tcp(b, "10.90.8.2:80"));
+            assert!(k.there() && sh("nft flush ruleset").0 && !k.there());
+            assert_eq!(tcp(b, "10.90.8.2:80"), "a 10.90.8.3");
             k.apply(wish(&[all], &[], &l)).unwrap();
+            assert!(k.there());
             no(tcp(b, "10.90.8.2:80"));
         }
         k.clear().unwrap();

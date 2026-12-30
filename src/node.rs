@@ -929,10 +929,7 @@ fn other_agent_in(proc: &std::path::Path) -> Option<String> {
 fn runtime(cfg: &Cfg, net: &rt::Net, up: &Arc<Updates>) -> Result<Arc<rt::Runtime>, String> {
     let r = rt::Runtime::new(cfg.dir.clone(), cfg.runtime.clone(), net.clone(), cfg.address.clone(), up.clone(), cfg.api.clone(), cfg.cni.clone())?;
     if cfg.cni.is_none() {
-        match rt::place(net) {
-            Some(place) => crate::netpol::start(cfg.api.clone(), &cfg.name, place),
-            None => error!("node {}: its pods' network cannot be read: no network policy is applied", cfg.name),
-        }
+        crate::netpol::start(cfg.api.clone(), &cfg.name, rt::place(net));
     } else {
         crate::netpol::forget();
     }

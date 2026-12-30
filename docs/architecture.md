@@ -110,13 +110,15 @@ kubectl ──HTTP──▶ kib serve ──────────────
   the ClusterIP and port to that listener, from pods and from the node alike.
   NodePort and LoadBalancer ports listen on their node port too.
 - **NetworkPolicy.** On kib's own network each node applies the policies that select its pods,
-  with nftables rules it writes to the kernel itself (no `nft` needed). As long as none
-  selects a pod of the node there is no rule at all, and pods talk as before. When one does,
-  the frames from and to the selected pods, and only those, are handed to the node's IP
-  stack as they pass `kib0-net`, where the rules and connection tracking decide; the node's
-  Services are then done by the kernel too (DNAT, SCTP included), since a policy must see
-  the client's address and not the proxy's. A new pod starts once its rules are in place (30 s at most).
-  The rules stay while kib restarts. What it does not do: [limits.md](limits.md).
+  with nftables rules it writes to the kernel itself (no `nft` needed). A cluster without a
+  policy has no rule at all. With one, the frames from and to the pods that policies select,
+  and only those, are handed to the node's IP stack as they pass `kib0-net`, where the rules
+  and connection tracking decide; and on every node the kernel does the Services in place of
+  kib's proxy (DNAT, SCTP included), since a policy must see the client's address and not the
+  proxy's. A new pod starts once its rules are in place; were they not within 30 s, its start
+  fails, says why, and is tried again. The rules stay while kib restarts, and are looked for
+  every 10 s: a program that empties the firewall (`nft flush ruleset`) takes them away too.
+  What it does not do: [limits.md](limits.md).
 - **Cluster DNS.** Each node answers the names of Kubernetes' DNS
   specification (`<svc>.<ns>.svc.cluster.local`, headless Services' addresses,
   SRV records of named ports, `<a-b-c-d>.<ns>.pod.cluster.local`, PTR) from the

@@ -13,7 +13,7 @@
 
 **New**
 
-- **NetworkPolicy**, on kib's own pod network: ingress and egress, by pods, namespaces and address blocks, ports by number, name or range, TCP, UDP and SCTP. Kubernetes' own 51 tests of it pass. A node with no policy for its pods has no rule and works as before; on one that has some, the kernel does the Services instead of kib's proxy. A node that cannot apply them says why in its log, and `kubectl` warns when you write one. [What it does not do](https://github.com/pszymkowiak/kib/blob/main/docs/limits.md).
+- **NetworkPolicy**, on kib's own pod network: ingress and egress, by pods, namespaces and address blocks, ports by number, name or range, TCP, UDP and SCTP. Kubernetes' own 51 tests of it pass. A cluster without a policy works as before; in one that has some, the kernel does the Services instead of kib's proxy. A node that cannot apply them says why in its log, and `kubectl` warns when you write one. [What it does not do](https://github.com/pszymkowiak/kib/blob/main/docs/limits.md).
 
 **Right**
 

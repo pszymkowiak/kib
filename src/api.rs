@@ -4881,7 +4881,7 @@ mod tests {
             });
             assert_eq!(lines.next().unwrap(), "ADDED a 10.90.1.2", "{store}");
             // A status written again says nothing new; an address, a label, an end do.
-            (1..5).for_each(|n| drop(put("a", "10.90.1.2", "x", n)));
+            (1..5).for_each(|n| { put("a", "10.90.1.2", "x", n); });
             put("waiting", "10.90.1.3", "x", 0);
             put("a", "10.90.1.2", "y", 5);
             st.write(|g| g.del("pods/d/a").map(|_| ())).unwrap();

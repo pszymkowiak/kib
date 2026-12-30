@@ -370,8 +370,8 @@ and it has no stable version yet. What to know before relying on it:
 
 - Containers share the host kernel: not fit for tenants who do not trust each other.
 - One control plane by default; three or five with `--raft-peers`.
-- Services go through a proxy in userspace on each node, not kube-proxy's kernel rules (but on
-  a node where a NetworkPolicy applies); no block-mode volumes yet.
+- Services go through a proxy in userspace on each node, not kube-proxy's kernel rules (but
+  in a cluster that has a NetworkPolicy); no block-mode volumes yet.
 - Nodes are Linux only (cgroup v2, overlayfs, crun). On macOS the client
   tools and the control plane run, tried on macOS 15 by the CI; `kib cluster` (nodes in
   containers) has not been tried on a Mac yet.

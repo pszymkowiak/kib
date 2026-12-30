@@ -32,7 +32,7 @@
   Where it is not done:
   - A node whose `kib0` is a bridge (made by 0.5.68 or before) applies none until it restarts,
     nor does one whose kernel lacks what kib needs of nftables, nor one whose API server refuses
-    it the reads. Such a node has the annotation `kib.io/network-policy: not-enforced`, its log
+    it the reads (tried again every minute). Such a node has the annotation `kib.io/network-policy: not-enforced`, its log
     says why, and kib's API server answers with a warning (`kubectl` prints it), with how many
     nodes that is, when a policy is written. A node still on 0.5.72 or before applies none and
     does not say so.
