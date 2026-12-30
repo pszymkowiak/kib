@@ -331,7 +331,9 @@ impl Enforcer {
                 Err((code, why)) => {
                     since = if matches!(code, 401 | 403) { since.or_else(|| Some(Instant::now())) } else { None };
                     let refused = since.is_some_and(|t| t.elapsed() >= REFUSED);
-                    if said.as_ref() != Some(&(refused, why.clone())) {
+                    if since.is_some() && !refused {
+                        debug!("network policies: refused so far: {why}");
+                    } else if said.as_ref() != Some(&(refused, why.clone())) {
                         warn!("network policies: {}: {why}", if refused { "not applied on this node: the API refuses what they are worked out from" } else { "not known yet" });
                         said = Some((refused, why.clone()));
                     }
