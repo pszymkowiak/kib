@@ -707,6 +707,7 @@ impl Runtime {
             // The last error of each pod's volumes given back late: a warning when it changes.
             let mut said: HashMap<String, String> = HashMap::new();
             let mut growing: Option<(Instant, std::thread::JoinHandle<()>)> = None;
+            let mut measuring: Option<std::thread::JoinHandle<()>> = None;
             // The version of each running pod last seen here, and whether it is gathered.
             let mut seen: HashMap<String, (usize, bool)> = HashMap::new();
             loop {
@@ -720,6 +721,17 @@ impl Runtime {
                 // Every 5 min, the image GC (kubelet's thresholds: from 85 % of the disk, to 80 %).
                 if n % 300 == 0 {
                     r.image_gc();
+                }
+                // What the node says of its images (oci::listed): those it had from a kib that kept
+                // no name of them are named by the pods, and measured one a minute.
+                if n % 60 == 20 {
+                    let (names, cache) = (r.images_named(), r.dir.join("images"));
+                    names.iter().for_each(|i| oci::name_it(&cache, i));
+                    if measuring.as_ref().is_none_or(std::thread::JoinHandle::is_finished) {
+                        measuring = Some(std::thread::spawn(move || {
+                            oci::measure_one(&cache);
+                        }));
+                    }
                 }
                 if n % 10 == 0 {
                     // Volumes of pods gone (a teardown that failed, or kubelet's before kib): given back.
@@ -834,26 +846,27 @@ impl Runtime {
         Ok(rt)
     }
 
+    /// Every image a pod of this node names: its containers', init and ephemeral ones', and its
+    /// image volumes'.
+    fn images_named(&self) -> std::collections::BTreeSet<String> {
+        let mut out = std::collections::BTreeSet::new();
+        for p in lock(&self.pods).values() {
+            for c in ["containers", "initContainers", "ephemeralContainers"].iter().flat_map(|l| p["spec"][l].as_array().into_iter().flatten()) {
+                out.insert(s(&c["image"]).to_string());
+            }
+            out.extend(p["spec"]["volumes"].as_array().into_iter().flatten().filter_map(|v| v["image"]["reference"].as_str()).map(String::from));
+        }
+        out
+    }
+
     /// The image GC in a thread of its own (one at a time), keeping every image a pod of this
-    /// node names: its containers', init and ephemeral ones', and its image volumes'.
+    /// node names.
     fn image_gc(self: &Arc<Self>) {
         static RUNNING: AtomicBool = AtomicBool::new(false);
         if RUNNING.swap(true, SeqCst) {
             return;
         }
-        let mut keep = std::collections::HashSet::new();
-        for p in lock(&self.pods).values() {
-            for list in ["containers", "initContainers", "ephemeralContainers"] {
-                for c in p["spec"][list].as_array().into_iter().flatten() {
-                    keep.insert(oci::safe_name(s(&c["image"])));
-                }
-            }
-            for v in p["spec"]["volumes"].as_array().into_iter().flatten() {
-                if let Some(r) = v["image"]["reference"].as_str() {
-                    keep.insert(oci::safe_name(r));
-                }
-            }
-        }
+        let keep: std::collections::HashSet<String> = self.images_named().iter().map(|i| oci::safe_name(i)).collect();
         let (cache, pods) = (self.dir.join("images"), self.dir.join("pods"));
         std::thread::spawn(move || {
             let held = held_images(&pods, &fs::read_to_string("/proc/self/mountinfo").unwrap_or_default());

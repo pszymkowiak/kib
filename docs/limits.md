@@ -63,6 +63,9 @@
   (zstd:chunked included) or plain tar. An image is pulled again only with
   `imagePullPolicy: Always`, and once on a node a private image serves any pod
   there (kubelet's default too, without KubeletEnsureSecretPulledImages).
+  A Node's `status.images` names its 50 largest images, as kubelet's: by digest, by tag, and as
+  the pods wrote them. Their size is what was downloaded; for one pulled by kib 0.5.72 or older, what
+  it takes on the disk.
 - **PID 1 of a container is kib's init**, its command the init's child, not
   PID 1 as under kubelet, but for the commands known to insist on it: any in an
   image with s6-overlay, and programs named `init`, `systemd`, `runit-init`,

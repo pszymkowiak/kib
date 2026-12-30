@@ -354,6 +354,7 @@ mod tests {
         assert_eq!(tokens.load(SeqCst), 2);
         // No digest in the registry's answer: the manifest's own.
         assert_eq!(fs::read_to_string(root.with_extension("digest")).unwrap(), top);
+        assert_eq!(listed(&d)[0]["names"], serde_json::json!([format!("{host}/app@{top}"), format!("{host}/app:v1")]));
         // One refused as soon as it is given is not asked for ever.
         let (host, tokens) = token_registry(files, 0, std::sync::Arc::new(|_| None));
         let no = pull(&format!("{host}/app:v1"), &d, false, &[], &|| false).unwrap_err();
@@ -407,6 +408,46 @@ mod tests {
         let sha512 = format!("sha512:{}", util::hex(&sha2::Sha512::digest(b"{}")));
         assert_eq!(document(&b"{}"[..], Some(&sha512)).unwrap().1, sha512);
         assert!(document(io::repeat(b' '), None).unwrap_err().contains("over 16 MiB"));
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn a_node_lists_its_images() {
+        let d = std::env::temp_dir().join(format!("kib-images-{}", util::hex(&util::random(6))));
+        let img = |image: &str, digest: &str, bytes: Option<u64>| {
+            let out = d.join(format!("{}.root", safe_name(image)));
+            fs::create_dir_all(out.join("etc")).unwrap();
+            fs::write(out.join("etc/f"), vec![1u8; 20_000]).unwrap();
+            fs::write(out.with_extension("digest"), digest).unwrap();
+            if bytes.is_some() {
+                note(&out, image, bytes);
+            }
+        };
+        assert_eq!(listed(&d), serde_json::json!([]));
+        img("busybox:1.37", "sha256:b", Some(2_000_000));
+        img("nginx", "sha256:n", Some(70_000_000));
+        // One image by two names, and by its digest: once.
+        img("ghcr.io/org/app:v1", "sha256:a", Some(30_000_000));
+        img("ghcr.io/org/app:latest", "sha256:a", Some(30_000_000));
+        img("ghcr.io/org/app:v1@sha256:a", "sha256:a", Some(30_000_000));
+        assert_eq!(listed(&d), serde_json::json!([
+            {"names": ["docker.io/library/nginx@sha256:n", "docker.io/library/nginx:latest", "nginx:latest"], "sizeBytes": 70_000_000},
+            {"names": ["ghcr.io/org/app:v1@sha256:a", "ghcr.io/org/app@sha256:a", "ghcr.io/org/app:latest", "ghcr.io/org/app:v1"], "sizeBytes": 30_000_000},
+            {"names": ["docker.io/library/busybox@sha256:b", "busybox:1.37", "docker.io/library/busybox:1.37"], "sizeBytes": 2_000_000}]));
+        // One from before its name was kept: not said, then said by a pod, then measured, once.
+        img("old:1", "sha256:o", None);
+        assert_eq!(listed(&d).as_array().unwrap().len(), 3);
+        name_it(&d, "never:pulled");
+        fs::write(d.join("old_1.image"), "").unwrap();
+        name_it(&d, "old:1");
+        assert_eq!(listed(&d)[3], serde_json::json!({"names": ["docker.io/library/old@sha256:o", "docker.io/library/old:1", "old:1"]}));
+        assert!(measure_one(&d) && !measure_one(&d));
+        assert!(listed(&d)[3]["sizeBytes"].as_u64().unwrap() >= 20_000);
+        // No more than kubelet says, and nothing of an image that is gone.
+        (0..60).for_each(|i| img(&format!("many:{i}"), &format!("sha256:{i}"), Some(1000 + i)));
+        fs::remove_dir_all(d.join("nginx.root")).unwrap();
+        let l = listed(&d);
+        assert_eq!((l.as_array().unwrap().len(), l[0]["sizeBytes"].as_u64()), (50, Some(30_000_000)));
         fs::remove_dir_all(&d).unwrap();
     }
 
@@ -616,7 +657,7 @@ fn set_file_caps(path: &Path, value: &[u8]) {
     }
 }
 
-/// The name an image's files go by in the cache: `<name>.root`, `.json`, `.digest`.
+/// The name an image's files go by in the cache: `<name>.root`, `.json`, `.digest`, `.image`.
 pub fn safe_name(image: &str) -> String {
     image.chars().map(|c| if c.is_ascii_alphanumeric() || c == '.' || c == '-' { c } else { '_' }).collect()
 }
@@ -626,6 +667,103 @@ fn touch(out: &Path) {
     if let Ok(f) = fs::File::options().append(true).open(out.with_extension("json")) {
         let _ = f.set_modified(std::time::SystemTime::now());
     }
+}
+
+/// Keeps beside an image's root what the node says of it: the name it was asked by (which that of
+/// its files does not tell) and its size as it is pulled, its layers compressed, when known.
+fn note(out: &Path, image: &str, bytes: Option<u64>) {
+    let text = bytes.map_or_else(|| format!("{image}\n"), |b| format!("{image}\n{b}\n"));
+    if let Err(x) = fs::write(out.with_extension("image"), text) {
+        warn!("image {image}: cannot record its name beside {}: {x}", out.display());
+    }
+}
+
+/// Names an image had before kib kept its name (0.5.72 and before), asked by a pod now.
+pub fn name_it(cache: &Path, image: &str) {
+    let out = cache.join(format!("{}.root", safe_name(image)));
+    // Empty: a write that was cut short.
+    if fs::metadata(out.with_extension("image")).map_or(true, |m| m.len() == 0) && out.exists() {
+        note(&out, image, None);
+    }
+}
+
+/// Measures the first image whose size is not known: what its root takes on the disk, the layers
+/// it was pulled as being gone. Whether there was one. Each is measured once, and it reads the
+/// whole tree: the caller spreads them out.
+pub fn measure_one(cache: &Path) -> bool {
+    for e in fs::read_dir(cache).into_iter().flatten().flatten().filter(|e| e.path().extension().is_some_and(|x| x == "image")) {
+        let root = e.path().with_extension("root");
+        let text = fs::read_to_string(e.path()).unwrap_or_default();
+        let mut lines = text.lines();
+        if let (Some(image), None, true) = (lines.next(), lines.next(), root.exists()) {
+            let bytes = crate::metrics::du(&root, &mut u64::MAX.clone());
+            debug!("image {image}: {bytes} bytes on the disk");
+            note(&root, image, Some(bytes));
+            return true;
+        }
+    }
+    false
+}
+
+/// How many images a node names in its status, and names of each: kubelet's nodeStatusMaxImages
+/// and MaxNamesPerImageInNodeStatus.
+const LISTED: usize = 50;
+const NAMES: usize = 5;
+
+/// The images of the cache as a Node's status lists them (`status.images`), the largest first: each
+/// digest once, by its names (its digest and its tags in full, as containerd gives them, and as
+/// the pods wrote them).
+pub fn listed(cache: &Path) -> serde_json::Value {
+    let mut by: std::collections::BTreeMap<String, (Vec<String>, u64)> = Default::default();
+    for e in fs::read_dir(cache).into_iter().flatten().flatten().filter(|e| e.path().extension().is_some_and(|x| x == "image")) {
+        let root = e.path().with_extension("root");
+        let text = fs::read_to_string(e.path()).unwrap_or_default();
+        let mut lines = text.lines();
+        let Some(image) = lines.next().filter(|i| !i.is_empty() && root.exists()) else { continue };
+        let bytes: u64 = lines.next().and_then(|b| b.parse().ok()).unwrap_or(0);
+        let digest = fs::read_to_string(root.with_extension("digest")).map(|d| d.trim().to_string()).unwrap_or_default();
+        let (names, size) = by.entry(if digest.is_empty() { image.to_string() } else { digest.clone() }).or_default();
+        for n in names_of(image, &digest) {
+            if !names.contains(&n) {
+                names.push(n);
+            }
+        }
+        *size = (*size).max(bytes);
+    }
+    let mut all: Vec<(Vec<String>, u64)> = by.into_values().collect();
+    for (names, _) in &mut all {
+        // The digests before the tags, as kubelet has them.
+        names.sort_by(|a, b| b.contains('@').cmp(&a.contains('@')).then_with(|| a.cmp(b)));
+        names.truncate(NAMES);
+    }
+    all.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    all.truncate(LISTED);
+    all.into_iter().map(|(names, size)| match size {
+        0 => serde_json::json!({"names": names}),
+        _ => serde_json::json!({"names": names, "sizeBytes": size}),
+    }).collect()
+}
+
+/// An image's names: by its digest, by its tag in full (`docker.io/library/busybox:1.37`), and as
+/// it is asked for, which is what kube-scheduler looks a pod's image up by.
+fn names_of(image: &str, digest: &str) -> Vec<String> {
+    let (host, repo, reference) = parse(image);
+    let host = if host == "registry-1.docker.io" { "docker.io".to_string() } else { host };
+    let mut out = Vec::new();
+    if !digest.is_empty() {
+        out.push(format!("{host}/{repo}@{digest}"));
+    }
+    let tagged = !reference.contains(':');
+    if tagged {
+        out.push(format!("{host}/{repo}:{reference}"));
+    }
+    // The tag kube-scheduler puts to a name that has none.
+    let last = image.rsplit('/').next().unwrap_or(image);
+    let asked = if tagged && !last.contains(':') { format!("{image}:latest") } else { image.to_string() };
+    if !out.contains(&asked) {
+        out.push(asked);
+    }
+    out
 }
 
 /// The root directory for `image`, pulled and unpacked if `cache` does not have it yet.
@@ -640,6 +778,7 @@ pub fn pull(image: &str, cache: &Path, always: bool, creds: &[Cred], off: &dyn F
     if out.exists() && (!always || image.contains("@sha256:")) {
         debug!("image {image}: cached");
         touch(&out);
+        name_it(cache, image);
         return Ok(out);
     }
     let begun = std::time::Instant::now();
@@ -723,6 +862,7 @@ pub fn pull(image: &str, cache: &Path, always: bool, creds: &[Cred], off: &dyn F
         warn!("image {image}: cannot record its digest in {}: {x}", digest_file.display());
     }
     let bytes: u64 = layers.iter().filter_map(|l| l["size"].as_u64()).sum();
+    note(&out, image, Some(bytes + manifest["config"]["size"].as_u64().unwrap_or(0)));
     crate::telemetry::image_pulled(bytes, begun.elapsed());
     info!("image {image} pulled: {}, {} layers, {bytes} bytes in {:.1} s", top, layers.len(), begun.elapsed().as_secs_f64());
     Ok(out)
@@ -806,6 +946,7 @@ fn gc_with(cache: &Path, keep: &std::collections::HashSet<String>, held: &Held, 
             if fs::remove_dir_all(cache.join(format!("{safe}.root"))).is_ok() {
                 let _ = fs::remove_file(cache.join(format!("{safe}.json")));
                 let _ = fs::remove_file(cache.join(format!("{safe}.digest")));
+                let _ = fs::remove_file(cache.join(format!("{safe}.image")));
                 removed.push(format!("{safe}.root"));
             }
         }
