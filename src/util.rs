@@ -259,7 +259,8 @@ pub fn api_names(domain: &str) -> Vec<String> {
 }
 
 pub fn hex(b: &[u8]) -> String {
-    b.iter().map(|x| format!("{x:02x}")).collect()
+    const D: &[u8] = b"0123456789abcdef";
+    b.iter().flat_map(|x| [D[(x >> 4) as usize] as char, D[(x & 15) as usize] as char]).collect()
 }
 
 pub fn uid() -> String {

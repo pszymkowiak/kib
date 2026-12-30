@@ -1113,12 +1113,13 @@ impl Inner {
     /// Stores an object made ready by `ready`, outside the lock: only its version is filled in here.
     pub fn put_ready(&mut self, key: &str, r: Ready) -> (O, u64) {
         self.rv += 1;
-        // The version takes the stand-in's place in the text itself: no search and no copy
-        // of the object here, where every other writer waits.
-        let mut raw = r.raw;
-        if let Some(at) = r.at {
-            raw.replace_range(at..at + mark().1.len(), &format!("\"{}\"", self.rv));
-        }
+        // The version takes the stand-in's place, in a text allocated at its exact size: what
+        // `ready` left room for would stay with the object. No search here, where every other
+        // writer waits.
+        let raw = match r.at {
+            Some(at) => [&r.raw[..at], "\"", &self.rv.to_string(), "\"", &r.raw[at + mark().1.len()..]].concat(),
+            None => r.raw,
+        };
         let o = Arc::new(Obj::new(raw.into(), r.node));
         let k: Arc<str> = Arc::from(key);
         self.live_bytes += o.raw.len() as u64;

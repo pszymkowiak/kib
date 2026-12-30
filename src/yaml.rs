@@ -4,6 +4,7 @@
 //! twice in one mapping is reported as the API server's decoder words it:
 //! `line 10: key "foo" already set in map`. Multi-document streams (`parse_all`), and the
 //! writer (`emit`) for answers in application/yaml and `kib convert`.
+use serde::de::{DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, Number, Value};
 
 pub struct Parsed {
@@ -12,9 +13,71 @@ pub struct Parsed {
     pub duplicates: Vec<String>,
 }
 
+/// A JSON text's value, and the keys it gives twice in one object. Those show as the value is
+/// built, a key put where one is already: only a text that has some is read again, for their paths.
+pub fn parse_json(b: &[u8]) -> Result<Parsed, serde_json::Error> {
+    let twice = std::cell::Cell::new(false);
+    let mut d = serde_json::Deserializer::from_slice(b);
+    let value = Tree(&twice).deserialize(&mut d)?;
+    d.end()?;
+    Ok(Parsed { value, duplicates: if twice.get() { json_duplicates(b) } else { Vec::new() } })
+}
+
+/// Builds a value as serde_json does; the flag is set when an object has a key twice.
+#[derive(Clone, Copy)]
+struct Tree<'a>(&'a std::cell::Cell<bool>);
+
+impl<'de> DeserializeSeed<'de> for Tree<'_> {
+    type Value = Value;
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<Value, D::Error> {
+        d.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for Tree<'_> {
+    type Value = Value;
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("any valid JSON value")
+    }
+    fn visit_unit<E>(self) -> Result<Value, E> {
+        Ok(Value::Null)
+    }
+    fn visit_bool<E>(self, v: bool) -> Result<Value, E> {
+        Ok(Value::Bool(v))
+    }
+    fn visit_i64<E>(self, v: i64) -> Result<Value, E> {
+        Ok(v.into())
+    }
+    fn visit_u64<E>(self, v: u64) -> Result<Value, E> {
+        Ok(v.into())
+    }
+    fn visit_f64<E>(self, v: f64) -> Result<Value, E> {
+        Ok(v.into())
+    }
+    fn visit_str<E>(self, v: &str) -> Result<Value, E> {
+        Ok(v.into())
+    }
+    fn visit_seq<A: SeqAccess<'de>>(self, mut a: A) -> Result<Value, A::Error> {
+        let mut l = Vec::new();
+        while let Some(v) = a.next_element_seed(self)? {
+            l.push(v);
+        }
+        Ok(Value::Array(l))
+    }
+    fn visit_map<A: MapAccess<'de>>(self, mut a: A) -> Result<Value, A::Error> {
+        let mut m = Map::new();
+        while let Some(k) = a.next_key::<String>()? {
+            if m.insert(k, a.next_value_seed(self)?).is_some() {
+                self.0.set(true);
+            }
+        }
+        Ok(Value::Object(m))
+    }
+}
+
 /// Keys a JSON text gives twice in one object, as the strict JSON decoder words them:
-/// `duplicate field "spec.foo"`. A quick scan: only when the text has a key twice at all.
-pub fn json_duplicates(b: &[u8]) -> Vec<String> {
+/// `duplicate field "spec.foo"`.
+fn json_duplicates(b: &[u8]) -> Vec<String> {
     let mut out = Vec::new();
     // (path of the object, keys seen, the key being read) per open object or array.
     let mut stack: Vec<(String, std::collections::HashSet<String>, Option<String>, bool)> = Vec::new();
@@ -686,6 +749,23 @@ spec:
         assert_eq!(super::json_duplicates(br#"{"a": 1, "spec": {"x": "y,\"z", "x": 2, "l": [{"q": 1}, {"q": 2}]}, "a": 3}"#),
             vec!["duplicate field \"spec.x\"", "duplicate field \"a\""]);
         assert!(super::json_duplicates(br#"{"a": {"b": 1}, "c": {"b": 2}}"#).is_empty());
+        let p = super::parse_json(br#"{"a": null, "a": {"b": 1, "\u0062": 2}}"#).unwrap();
+        assert_eq!((p.value, p.duplicates), (json!({"a": {"b": 2}}), vec!["duplicate field \"a\"".to_string(), "duplicate field \"a.b\"".to_string()]));
+    }
+
+    /// The same value, and the same refusals, as serde_json's own.
+    #[test]
+    fn json_is_read_as_serde_json_reads_it() {
+        let deep = |n: usize| format!("{}{}", "[".repeat(n), "]".repeat(n));
+        for t in ["null", "true", "-1", "18446744073709551615", "123456789012345678901234567890", "1.50", "-0", "-0.0", "1e400", "1e-7", "\"a\\n\\u00e9\\ud83d\\ude00\"", "\"\\ud83d\"",
+            r#"{"b": [1, {}, [], {"c": null}], "a": {"": ""}}"#, r#"{"a": 1} "#, r#"{"a": 1} x"#, r#"{"a": 1,}"#, r#"{"a" 1}"#, r#"{1: 2}"#, "[1 2]", "", "{", "tru", "\"\t\"", &deep(127), &deep(128)] {
+            match (super::parse_json(t.as_bytes()), serde_json::from_str::<serde_json::Value>(t)) {
+                (Ok(a), Ok(b)) => assert_eq!((a.value.to_string(), a.duplicates.len()), (b.to_string(), 0), "{t}"),
+                (Err(a), Err(b)) => assert_eq!(a.to_string(), b.to_string(), "{t}"),
+                (a, b) => panic!("{t}: {:?} against {b:?}", a.map(|p| p.value)),
+            }
+        }
+        assert!(super::parse_json(b"{\"a\": \"\xff\"}").is_err());
     }
 
     #[test]

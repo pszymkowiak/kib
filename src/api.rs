@@ -1759,18 +1759,18 @@ fn service_account_admission(g: &Inner, ns: &str, o: &mut Value) -> Result<(), F
     let account = spec["serviceAccountName"].as_str().filter(|a| !a.is_empty()).or(spec["serviceAccount"].as_str().filter(|a| !a.is_empty())).unwrap_or("default").to_string();
     spec["serviceAccountName"] = json!(account);
     spec["serviceAccount"] = json!(account);
-    let sa = g.value(&key("serviceaccounts", ns, &account));
+    let sa = g.get(&key("serviceaccounts", ns, &account)).map(|o| o.tree());
     if sa.is_none() && account != "default" {
         return Err(fail(403, "Forbidden", &format!("pods \"{}\" is forbidden: error looking up service account {ns}/{account}: serviceaccount \"{account}\" not found", s(&o["metadata"]["name"]))));
     }
     // The account's pull secrets, for a pod that names none.
     if spec["imagePullSecrets"].as_array().is_none_or(|l| l.is_empty()) {
-        if let Some(l) = sa.as_ref().and_then(|a| a["imagePullSecrets"].as_array()).filter(|l| !l.is_empty()) {
+        if let Some(l) = sa.and_then(|a| a["imagePullSecrets"].as_array()).filter(|l| !l.is_empty()) {
             spec["imagePullSecrets"] = json!(l);
         }
     }
     let automount = spec["automountServiceAccountToken"].as_bool()
-        .or_else(|| sa.as_ref().and_then(|a| a["automountServiceAccountToken"].as_bool())).unwrap_or(true);
+        .or_else(|| sa.and_then(|a| a["automountServiceAccountToken"].as_bool())).unwrap_or(true);
     if !automount {
         return Ok(());
     }
@@ -2149,11 +2149,10 @@ fn body_of(r: &Req) -> Result<Value, Fail> {
     if let Some(v) = r.parsed.borrow_mut().take() {
         return Ok(v);
     }
-    match serde_json::from_slice::<Value>(&r.body) {
-        Ok(v) if v.is_object() || v.is_array() => {
-            let dups = crate::yaml::json_duplicates(&r.body);
-            DUPLICATES.with(|d| d.borrow_mut().extend(dups));
-            Ok(v)
+    match crate::yaml::parse_json(&r.body) {
+        Ok(p) if p.value.is_object() || p.value.is_array() => {
+            DUPLICATES.with(|d| d.borrow_mut().extend(p.duplicates));
+            Ok(p.value)
         }
         Ok(_) => Err(fail(400, "BadRequest", "the body must be a JSON object")),
         // An object written in TOML or TOON (application/toml, application/toon or text/toon).
