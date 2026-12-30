@@ -61,6 +61,7 @@ mod oci;
 #[cfg(target_os = "linux")]
 mod pid1;
 mod pki;
+mod podsec;
 #[cfg(target_os = "linux")]
 mod promote;
 mod proto;

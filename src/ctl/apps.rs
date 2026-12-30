@@ -157,8 +157,13 @@ impl Ctl {
         if !to_create.is_empty() {
             let gen = ds["metadata"]["generation"].as_i64().unwrap_or(1);
             let st = self.st.clone();
+            let failed = std::cell::RefCell::new(None::<String>);
             let made: Vec<(Arc<str>, Value)> = st.write_async(|g| {
                 to_create.iter().filter_map(|node| {
+                    // The others are the same pod: refused too.
+                    if failed.borrow().is_some() {
+                        return None;
+                    }
                     let mut pod = json!({"metadata": {"generateName": format!("{name}-"), "labels": template["metadata"]["labels"], "annotations": template["metadata"]["annotations"],
                         "ownerReferences": [{"apiVersion": "apps/v1", "kind": "DaemonSet", "name": name, "uid": uid, "controller": true, "blockOwnerDeletion": true}]},
                         "spec": template["spec"]});
@@ -184,7 +189,7 @@ impl Ctl {
                             Some((Arc::from(obj::key_of(obj::res("pods"), &v)), v))
                         }
                         Err((_, e)) => {
-                            warn!("daemonset {ns}/{name}: {}", e["message"]);
+                            *failed.borrow_mut() = Some(s(&e["message"]).to_string());
                             None
                         }
                     }
@@ -192,6 +197,9 @@ impl Ctl {
             });
             for (pk, v) in made {
                 self.observe_own(&pk, &v, true);
+            }
+            if let Some(why) = failed.into_inner() {
+                self.refused(k, &ds, "DaemonSet", "apps/v1", &why);
             }
         }
         let desired = wanted.len() as i64;
@@ -436,8 +444,12 @@ impl Ctl {
             let service = s(&spec["serviceName"]).to_string();
             let st = self.st.clone();
             let taken = std::cell::Cell::new(false);
+            let failed = std::cell::RefCell::new(None::<String>);
             let made: Vec<(Arc<str>, Value)> = st.write_async(|g| {
                 to_create.iter().filter_map(|o| {
+                    if failed.borrow().is_some() {
+                        return None;
+                    }
                     let (t, rev) = match &old_t {
                         Some(ot) if *o < partition => (ot, current.as_str()),
                         _ => (&t, update_rev.as_str()),
@@ -484,7 +496,7 @@ impl Ctl {
                             if code == 409 {
                                 taken.set(true);
                             } else {
-                                warn!("statefulset {ns}/{name}: {}", e["message"]);
+                                *failed.borrow_mut() = Some(s(&e["message"]).to_string());
                             }
                             None
                         }
@@ -495,6 +507,9 @@ impl Ctl {
             // again by the clock, as its going wakes only its own owner, not this one.
             if taken.get() {
                 self.retry_ss.insert(k.to_string());
+            }
+            if let Some(why) = failed.into_inner() {
+                self.refused(k, &ss, "StatefulSet", "apps/v1", &why);
             }
             for (pk, v) in made {
                 self.observe_own(&pk, &v, true);
@@ -545,13 +560,27 @@ impl Ctl {
         self.write_status(k, &ss, status);
     }
 
+    /// A pod a workload could not make (Pod Security, a quota, a namespace being deleted): tried
+    /// again on the tick, not in a loop that would starve every other controller. Said in the log
+    /// and in an event at the 1st, 2nd, 4th, 8th... time in a row, then every quarter of an hour.
+    pub(super) fn refused(&mut self, k: &str, v: &Value, kind: &str, api_version: &str, why: &str) {
+        self.recheck.insert(k.to_string());
+        let times = self.refused.entry(k.to_string()).or_insert(0);
+        *times = times.saturating_add(1);
+        if (*times < 512 && times.is_power_of_two()) || *times % 512 == 0 {
+            warn!("{}: no pod made: {why}", k);
+            self.event(v, kind, api_version, "FailedCreate", &format!("Error creating: {why}"));
+        }
+    }
+
     /// A Warning event about an object, from the controllers.
     fn event(&self, v: &Value, kind: &str, api_version: &str, reason: &str, message: &str) {
         let (ns, name) = (s(&v["metadata"]["namespace"]).to_string(), s(&v["metadata"]["name"]).to_string());
+        let from = format!("{}-controller", kind.to_ascii_lowercase());
         let ev = json!({"metadata": {"name": format!("{name}.{}", util::hex(&util::random(8)))},
             "involvedObject": {"kind": kind, "namespace": ns, "name": name, "uid": v["metadata"]["uid"], "apiVersion": api_version},
             "reason": reason, "message": message, "type": "Warning", "eventTime": util::now_micro(),
-            "reportingComponent": "statefulset-controller", "reportingInstance": "kib", "source": {"component": "statefulset-controller"},
+            "reportingComponent": from, "reportingInstance": "kib", "source": {"component": from},
             "count": 1, "firstTimestamp": util::now(), "lastTimestamp": util::now()});
         self.st.clone().write_async(|g| {
             if let Err((_, e)) = api::create(g, obj::res("events"), &ns, ev) {

@@ -476,9 +476,15 @@ fn admin() -> Value {
     json!({"username": "kib-admin", "groups": ["system:masters", "system:authenticated"]})
 }
 
-/// A warning for the client (a Warning header of the answer).
+/// A warning for the client (a Warning header of the answer), said once: a write tried again,
+/// as the object changed meanwhile, is admitted again.
 pub fn warn_client(msg: String) {
-    WARNINGS.with(|w| w.borrow_mut().push(msg));
+    WARNINGS.with(|w| {
+        let mut w = w.borrow_mut();
+        if !w.contains(&msg) {
+            w.push(msg);
+        }
+    });
 }
 
 /// The user of the request being served.
@@ -1426,11 +1432,16 @@ fn forward_to_leader(s: &mut dyn Write, r: &Req, target: &str) -> std::io::Resul
     };
     let (method, target, headers) = (r.method.clone(), target.to_string(), Arc::new(headers));
     let (body, ca, cert, key) = (Arc::new(body), ca.clone(), cert.clone(), key.clone());
+    // What the leader warns of is said to the client too.
+    let said: Arc<std::sync::Mutex<Vec<String>>> = Default::default();
+    let heard = said.clone();
     let post: ToLeader = Arc::new(move |addr: String, sent: &std::sync::atomic::AtomicBool| {
         let host = addr.rsplit_once(':').map_or(addr.as_str(), |(h, _)| h).trim_matches(['[', ']']).to_string();
         let sock = std::net::ToSocketAddrs::to_socket_addrs(&addr)?.next().ok_or_else(|| std::io::Error::other(format!("{addr} does not resolve")))?;
         sent.store(true, std::sync::atomic::Ordering::SeqCst);
-        client::request_as(sock, &host, &ca, false, Some((cert.as_str(), key.as_str())), &headers, &method, &target, &ctype, &body, Duration::from_secs(60))
+        let (code, ctype, out, warnings) = client::request_warned(sock, &host, &ca, false, Some((cert.as_str(), key.as_str())), &headers, &method, &target, &ctype, &body, Duration::from_secs(60))?;
+        *heard.lock().unwrap_or_else(|e| e.into_inner()) = warnings;
+        Ok((code, ctype, out))
     });
     // This server itself, elected but still applying what the old leader left: not yet one to
     // send to (it would only send it on again); waited for as no leader is.
@@ -1444,6 +1455,7 @@ fn forward_to_leader(s: &mut dyn Write, r: &Req, target: &str) -> std::io::Resul
                     warn!("api: {} {} forwarded, but not yet applied here ({e}): a read right after may not see it", r.method, r.path);
                 }
             }
+            said.lock().unwrap_or_else(|e| e.into_inner()).drain(..).for_each(warn_client);
             send(s, code, &ctype, &out)
         }
         Err(f) => {
@@ -2441,8 +2453,8 @@ fn act(st: &Store, r: &Req, res: &Res, ns: &str, name: Option<&str>, sub: &str, 
         return converted(st, r, res, ns, name, sub, prefix, c);
     }
     let out = act_core(st, r, res, ns, name, sub, prefix)?;
-    if sub.is_empty() && matches!(r.method.as_str(), "POST" | "PUT" | "PATCH") && matches!(res.store(), "networkpolicies" | "namespaces") {
-        if let Some(w) = not_enforced(&st.lock(), res, &serde_json::from_str(&out.1).unwrap_or_default()) {
+    if sub.is_empty() && matches!(r.method.as_str(), "POST" | "PUT" | "PATCH") && res.store() == "networkpolicies" {
+        if let Some(w) = not_enforced(&st.lock()) {
             warn_client(w);
         }
     }
@@ -2655,13 +2667,9 @@ fn view(st: &Store, r: &Req, res: &Res, ns: &str, name: Option<&str>, sub: &str,
     }
 }
 
-/// What a client believes it has with this object and has not, in the words of the answer's
+/// What a client believes it has with a NetworkPolicy and has not, in the words of the answer's
 /// Warning: rules kib keeps and nothing here applies.
-fn not_enforced(g: &Inner, res: &Res, o: &Value) -> Option<String> {
-    if res.store() == "namespaces" {
-        let level = o["metadata"]["labels"]["pod-security.kubernetes.io/enforce"].as_str().filter(|l| *l != "privileged")?;
-        return Some(format!("pod-security.kubernetes.io/enforce={level} is not enforced: kib has no Pod Security admission, every pod is taken in this namespace"));
-    }
+fn not_enforced(g: &Inner) -> Option<String> {
     // By their text: a cluster may have very many nodes, and this is under the store's lock.
     let said = format!("\"{}\":\"{}\"", obj::NETWORK_ANNOTATION, obj::OWN_NETWORK);
     let (mut n, mut all) = (0, 0);
@@ -2775,6 +2783,8 @@ fn act_core(st: &Store, r: &Req, res: &Res, ns: &str, name: Option<&str>, sub: &
             if r.q("dryRun").is_some() {
                 let cur = st.get(&k).map(|o| o.value()).ok_or_else(|| not_found(res, n))?;
                 let new = change(res, &cur, &b, r, sub, n)?;
+                // What `kubectl label --dry-run=server` is for: the pods a level would refuse.
+                crate::podsec::admit(st, res, sub, "UPDATE", ns, n, Some(&new), Some(&cur)).map_err(|(code, msg)| fail(code, crate::admission::reason_of(code), &msg))?;
                 return Ok((200, if sub == "scale" { scale(&new).to_string() } else { new.to_string() }));
             }
             // A node's status update, the commonest write of all: the patch is merged into
@@ -3255,6 +3265,7 @@ pub fn create(g: &mut Inner, res: &Res, ns: &str, o: Value) -> Result<O, Fail> {
     let (k, ns, mut o) = prepare(res, ns, o)?;
     // What controllers make goes through the same built-in admission (a pod's token volume).
     builtin_admission(g, res, &ns, &mut o)?;
+    crate::podsec::admit_made(g, res, &ns, &o).map_err(|(code, msg)| fail(code, crate::admission::reason_of(code), &msg))?;
     finish(g, res, &k, &ns, o)
 }
 
@@ -4383,11 +4394,6 @@ mod tests {
         let (code, said) = ask("networkpolicies", "default", "POST", None, policy("b"));
         assert!(code == 201 && said.starts_with("NetworkPolicy is not enforced on 1 of 2 nodes"), "{code} {said}");
         assert!(ask("networkpolicies", "default", "PATCH", Some("a"), json!({"metadata": {"labels": {"x": "y"}}})).1.contains("1 of 2 nodes"));
-        // Pod Security: a level that would refuse pods, whether at first or later.
-        let ns = |level: &str| json!({"metadata": {"name": level, "labels": {"pod-security.kubernetes.io/enforce": level}}});
-        assert_eq!(ask("namespaces", "", "POST", None, ns("privileged")), (201, String::new()));
-        assert!(ask("namespaces", "", "POST", None, ns("restricted")).1.starts_with("pod-security.kubernetes.io/enforce=restricted is not enforced"));
-        assert!(ask("namespaces", "", "PATCH", Some("privileged"), json!({"metadata": {"labels": {"pod-security.kubernetes.io/enforce": "baseline"}}})).1.contains("enforce=baseline"));
         // A pod taken by a kib that did not look at procMount.
         st.write_async(|g| {
             let mut p = create(g, obj::res("pods"), "default", json!({"metadata": {"name": "old", "finalizers": ["x.io/y"]}, "spec": {"containers": [{"name": "c", "image": "i"}]}})).unwrap().value();
@@ -4397,6 +4403,86 @@ mod tests {
         assert_eq!(ask("pods", "default", "PATCH", Some("old"), json!({"metadata": {"labels": {"a": "b"}}})).0, 200);
         assert_eq!(ask("pods", "default", "PATCH", Some("old"), json!({"spec": {"activeDeadlineSeconds": 60}})).0, 422);
         assert_eq!(ask("pods", "default", "POST", None, json!({"metadata": {"name": "new"}, "spec": {"containers": [{"name": "c", "image": "i", "securityContext": {"procMount": "Unmasked"}}]}})).0, 422);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The Pod Security labels of a namespace, through the API: refused, warned about, or taken.
+    #[test]
+    fn a_namespace_s_pod_security_level_holds() {
+        let (st, dir) = store();
+        let ask = |res: &str, ns: &str, method: &str, name: Option<&str>, sub: &str, dry: bool, body: Value| -> (u16, String, String) {
+            WARNINGS.with(|w| w.borrow_mut().clear());
+            let r = Req { method: method.into(), path: String::new(), q: dry.then(|| ("dryRun".to_string(), "All".to_string())).into_iter().collect(), ctype: if method == "PATCH" { MERGE.into() } else { JSON.into() }, table: false, proto: false,
+                aggregated: None, header_if_none_match: None, raw_query: String::new(), body: body.to_string().into_bytes(), parsed: std::cell::RefCell::new(None) };
+            let (code, said) = act(&st, &r, obj::res(res), ns, name, sub, "").map(|(code, _)| (code, String::new())).unwrap_or_else(|e| (e.0, s(&e.1["message"]).to_string()));
+            (code, said, WARNINGS.with(|w| w.borrow_mut().drain(..).collect::<Vec<_>>().join("|")))
+        };
+        let taken = |code: u16| (code, String::new(), String::new());
+        let ns = |name: &str, labels: &[(&str, &str)]| json!({"metadata": {"name": name, "labels": labels.iter().map(|(k, v)| (format!("pod-security.kubernetes.io/{k}"), json!(v))).collect::<serde_json::Map<_, _>>()}});
+        let spec = |privileged: bool| json!({"terminationGracePeriodSeconds": 1, "containers": [{"name": "c", "image": "i", "securityContext": {"privileged": privileged}}]});
+        let pod = |name: &str, privileged: bool| json!({"metadata": {"name": name}, "spec": spec(privileged)});
+        let held = "privileged (container \"c\" must not set securityContext.privileged=true)";
+        // enforce: a pod is refused, tried or for good; what makes pods is warned about.
+        assert_eq!(ask("namespaces", "", "POST", None, "", false, ns("held", &[("enforce", "baseline")])), taken(201));
+        for dry in [true, false] {
+            assert_eq!(ask("pods", "held", "POST", None, "", dry, pod("bad", true)), (403, format!("pods \"bad\" is forbidden: violates PodSecurity \"baseline:latest\": {held}"), String::new()));
+            assert_eq!(ask("pods", "held", "POST", None, "", dry, pod("fine", false)), taken(201));
+        }
+        let warned = format!("would violate PodSecurity \"baseline:latest\": {held}");
+        let t = json!({"metadata": {"labels": {"a": "b"}}, "spec": spec(true)});
+        let set = |spec: Value| json!({"metadata": {"name": "w"}, "spec": spec});
+        let job = |t: &Value| { let mut t = t.clone(); t["spec"]["restartPolicy"] = json!("Never"); json!({"template": t}) };
+        let select = json!({"matchLabels": {"a": "b"}});
+        for (res, o) in [("deployments", set(json!({"selector": select, "template": t}))), ("replicasets", set(json!({"selector": select, "template": t}))), ("statefulsets", set(json!({"selector": select, "serviceName": "w", "template": t}))),
+            ("daemonsets", set(json!({"selector": select, "template": t}))), ("jobs", set(job(&t))), ("cronjobs", set(json!({"schedule": "0 0 1 1 *", "jobTemplate": {"spec": job(&t)}}))),
+            ("replicationcontrollers", set(json!({"selector": {"a": "b"}, "template": t}))), ("podtemplates", json!({"metadata": {"name": "w"}, "template": t}))] {
+            assert_eq!(ask(res, "held", "POST", None, "", false, o.clone()), (201, String::new(), warned.clone()), "{res}");
+            // In a namespace without a label, nothing.
+            assert_eq!(ask(res, "default", "POST", None, "", false, o), taken(201), "{res}");
+        }
+        assert_eq!(ask("deployments", "held", "PATCH", Some("w"), "", false, json!({"spec": {"replicas": 0}})), (200, String::new(), warned.clone()));
+        assert_eq!(ask("deployments", "held", "PATCH", Some("w"), "scale", false, json!({"spec": {"replicas": 1}})), taken(200));
+        assert_eq!(ask("pods", "default", "POST", None, "", false, pod("any", true)), taken(201));
+        // What a controller makes is refused as well.
+        let made = |p: Value| st.write(|g| create(g, obj::res("pods"), "held", p).map(drop).map_err(|e| (e.0, s(&e.1["message"]).to_string()))).unwrap();
+        assert_eq!(made(pod("web-1", true)), Err((403, format!("pods \"web-1\" is forbidden: violates PodSecurity \"baseline:latest\": {held}"))));
+        assert_eq!(made(pod("web-2", false)), Ok(()));
+        // warn alone: the pod is taken.
+        assert_eq!(ask("namespaces", "", "POST", None, "", false, ns("told", &[("warn", "restricted"), ("warn-version", "v1.7"), ("audit", "baseline")])), taken(201));
+        let (code, _, said) = ask("pods", "told", "POST", None, "", false, pod("p", true));
+        assert_eq!((code, said), (201, format!("would violate PodSecurity \"restricted:v1.7\": {held}, runAsNonRoot != true (pod or container \"c\" must set securityContext.runAsNonRoot=true)")));
+        // A stricter level says which pods there break it, and a try says it without writing it.
+        for n in ["r-1", "r-0"] {
+            assert_eq!(ask("pods", "told", "POST", None, "", false, json!({"metadata": {"name": n, "ownerReferences": [{"apiVersion": "apps/v1", "kind": "ReplicaSet", "name": "r", "uid": "u", "controller": true}]}, "spec": spec(true)})).0, 201);
+        }
+        assert_eq!(ask("pods", "told", "POST", None, "", false, pod("q", false)).0, 201);
+        let label = |k: &str, v: &str| json!({"metadata": {"labels": {format!("pod-security.kubernetes.io/{k}"): v}}});
+        let there = "existing pods in namespace \"told\" violate the new PodSecurity enforce level \"baseline:latest\"|p (and 2 other pods): privileged";
+        assert_eq!(ask("namespaces", "", "PATCH", Some("told"), "", true, label("enforce", "baseline")), (200, String::new(), there.into()));
+        assert!(st.get("namespaces//told").unwrap().value()["metadata"]["labels"]["pod-security.kubernetes.io/enforce"].is_null());
+        assert_eq!(ask("namespaces", "", "PATCH", Some("told"), "", false, label("enforce", "baseline")), (200, String::new(), there.into()));
+        // The same level again, a laxer one, another label: nothing to look at.
+        assert_eq!(ask("namespaces", "", "PATCH", Some("told"), "", false, label("audit", "restricted")), taken(200));
+        // Those pods stay; what does not change what they may do is taken, a new image or a debug container is not.
+        assert_eq!(ask("pods", "told", "PATCH", Some("p"), "", false, json!({"metadata": {"labels": {"x": "y"}}, "spec": {"activeDeadlineSeconds": 60}})), taken(200));
+        assert_eq!(ask("pods", "told", "PATCH", Some("p"), "status", false, json!({"status": {"phase": "Running"}})), taken(200));
+        assert_eq!(ask("pods", "told", "PATCH", Some("p"), "", false, json!({"spec": {"containers": [{"name": "c", "image": "j", "securityContext": {"privileged": true}}]}})).0, 403);
+        let debug = |sc: Value| json!({"spec": {"ephemeralContainers": [{"name": "d", "image": "i", "securityContext": sc}]}});
+        assert_eq!(ask("pods", "told", "PATCH", Some("q"), "ephemeralcontainers", false, debug(json!({"privileged": true}))).0, 403);
+        assert_eq!(ask("pods", "told", "PATCH", Some("q"), "ephemeralcontainers", false, debug(json!({}))).0, 200);
+        assert_eq!(ask("namespaces", "", "PATCH", Some("told"), "", false, label("enforce", "privileged")), taken(200));
+        // Labels nobody can read are refused, unless a kib that did not look took them: then the strictest level holds.
+        let wrong = "metadata.labels[pod-security.kubernetes.io/enforce]: Invalid value: \"strict\": must be one of privileged, baseline, restricted";
+        assert_eq!(ask("namespaces", "", "POST", None, "", false, ns("odd", &[("enforce", "strict")])), (422, format!("Namespace \"odd\" is invalid: {wrong}"), String::new()));
+        assert_eq!(ask("namespaces", "", "PATCH", Some("told"), "", false, label("enforce", "strict")).0, 422);
+        st.write_async(|g| {
+            let mut old = g.value("namespaces//told").unwrap();
+            old["metadata"]["labels"] = json!({"pod-security.kubernetes.io/enforce": "strict"});
+            g.put("namespaces//told", old);
+        });
+        assert_eq!(ask("namespaces", "", "PATCH", Some("told"), "", false, json!({"metadata": {"labels": {"x": "y"}}})), taken(200));
+        let (code, said, _) = ask("pods", "told", "POST", None, "", false, pod("z", false));
+        assert!(code == 403 && said.contains("violates PodSecurity \"restricted:latest\": allowPrivilegeEscalation != false"), "{code} {said}");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

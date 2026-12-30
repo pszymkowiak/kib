@@ -69,7 +69,10 @@ pub fn run(st: &Store, res: &Res, sub: &str, op: &str, ns: &str, name: &str, obj
         return Ok(());
     }
     let mut object = object;
-    hooks(st, res, sub, op, ns, name, object.as_deref_mut(), old)?;
+    hooks(st, res, sub, op, ns, name, object.as_deref_mut(), old, true)?;
+    // The pod as the mutating webhooks leave it (a sidecar added), before the others see it.
+    crate::podsec::admit(st, res, sub, op, ns, name, object.as_deref(), old)?;
+    hooks(st, res, sub, op, ns, name, object.as_deref_mut(), old, false)?;
     validating_policies(st, res, sub, op, ns, name, object.as_deref(), old)
 }
 
@@ -220,23 +223,21 @@ pub fn concerns(st: &Store, res: &Res, sub: &str, op: &str) -> bool {
             .any(|p| g.list(p).any(|(_, o)| o.value()["webhooks"].as_array().into_iter().flatten().any(|h| rule_matches(h, res, sub, op))))
 }
 
-/// Mutating webhooks, then validating ones, after the mutating policies.
+/// The mutating webhooks, after the mutating policies; or the validating ones.
 #[allow(clippy::too_many_arguments)]
-fn hooks(st: &Store, res: &Res, sub: &str, op: &str, ns: &str, name: &str, object: Option<&mut Value>, old: Option<&Value>) -> Result<(), Refusal> {
+fn hooks(st: &Store, res: &Res, sub: &str, op: &str, ns: &str, name: &str, object: Option<&mut Value>, old: Option<&Value>, mutating: bool) -> Result<(), Refusal> {
     let mut object = object;
-    if let Some(o) = object.as_deref_mut() {
+    if let Some(o) = object.as_deref_mut().filter(|_| mutating) {
         mutating_policies(st, res, sub, op, ns, name, o, old)?;
     }
     let (hooks, ns_labels) = {
         let g = st.lock();
         let mut hooks = Vec::new();
-        for (prefix, mutating) in [("mutatingwebhookconfigurations/", true), ("validatingwebhookconfigurations/", false)] {
-            let mut configs: Vec<Value> = g.list(prefix).map(|(_, o)| o.value()).collect();
-            configs.sort_by(|a, b| s(&a["metadata"]["name"]).cmp(s(&b["metadata"]["name"])));
-            for c in configs {
-                for h in c["webhooks"].as_array().into_iter().flatten() {
-                    hooks.push(Hook { config: s(&c["metadata"]["name"]).to_string(), hook: h.clone(), mutating });
-                }
+        let mut configs: Vec<Value> = g.list(if mutating { "mutatingwebhookconfigurations/" } else { "validatingwebhookconfigurations/" }).map(|(_, o)| o.value()).collect();
+        configs.sort_by(|a, b| s(&a["metadata"]["name"]).cmp(s(&b["metadata"]["name"])));
+        for c in configs {
+            for h in c["webhooks"].as_array().into_iter().flatten() {
+                hooks.push(Hook { config: s(&c["metadata"]["name"]).to_string(), hook: h.clone(), mutating });
             }
         }
         if hooks.is_empty() {

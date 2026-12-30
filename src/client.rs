@@ -222,6 +222,13 @@ pub fn request_once(addr: std::net::SocketAddr, server_name: &str, ca_pem: &[u8]
 #[allow(clippy::too_many_arguments)]
 pub fn request_as(addr: std::net::SocketAddr, server_name: &str, ca_pem: &[u8], insecure: bool, client: Option<(&str, &str)>, headers: &[(String, String)],
     method: &str, path: &str, ctype: &str, body: &[u8], timeout: Duration) -> io::Result<(u16, String, Vec<u8>)> {
+    request_warned(addr, server_name, ca_pem, insecure, client, headers, method, path, ctype, body, timeout).map(|(code, ctype, out, _)| (code, ctype, out))
+}
+
+/// `request_as`, with the warnings of the answer (its Warning headers' texts).
+#[allow(clippy::too_many_arguments)]
+pub fn request_warned(addr: std::net::SocketAddr, server_name: &str, ca_pem: &[u8], insecure: bool, client: Option<(&str, &str)>, headers: &[(String, String)],
+    method: &str, path: &str, ctype: &str, body: &[u8], timeout: Duration) -> io::Result<(u16, String, Vec<u8>, Vec<String>)> {
     use rustls::pki_types::{pem::PemObject, CertificateDer};
     let cfg = if let Some((cert, key)) = client {
         tls_from_pem(ca_pem, cert.as_bytes(), key.as_bytes(), insecure)?
@@ -271,7 +278,10 @@ pub fn request_as(addr: std::net::SocketAddr, server_name: &str, ca_pem: &[u8], 
     let mut reader = Reader { rd, body: resp.body };
     let mut out = Vec::new();
     let _ = reader.read_to_end(&mut out);
-    Ok((resp.status, ctype, out))
+    // `299 - "the text"`, as the API server writes them.
+    let warnings = resp.headers.iter().filter(|(k, _)| k.eq_ignore_ascii_case("warning"))
+        .filter_map(|(_, v)| serde_json::from_str(v.strip_prefix("299 - ")?).ok()).collect();
+    Ok((resp.status, ctype, out, warnings))
 }
 
 fn public_tls() -> io::Result<Arc<rustls::ClientConfig>> {
