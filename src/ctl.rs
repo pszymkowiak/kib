@@ -2866,7 +2866,7 @@ impl Ctl {
             let t = &rs["spec"]["template"];
             let st = self.st.clone();
             let failed = std::cell::RefCell::new(None::<String>);
-            let made: Vec<(Arc<str>, Value)> = st.write_async(|g| {
+            let made: Vec<crate::store::O> = st.write_async(|g| {
                 (0..n).filter_map(|_| {
                     // The others are the same pod: refused too.
                     if failed.borrow().is_some() {
@@ -2876,10 +2876,7 @@ impl Ctl {
                         "ownerReferences": [{"apiVersion": api_version, "kind": kind, "name": name, "uid": uid, "controller": true, "blockOwnerDeletion": true}]},
                         "spec": t["spec"]});
                     match api::create(g, obj::res("pods"), &ns, pod) {
-                        Ok(o) => {
-                            let v = o.value();
-                            Some((Arc::from(obj::key_of(obj::res("pods"), &v)), v))
-                        }
+                        Ok(o) => Some(o),
                         Err((_, e)) => {
                             *failed.borrow_mut() = Some(s(&e["message"]).to_string());
                             None
@@ -2890,8 +2887,9 @@ impl Ctl {
             create_error = failed.into_inner();
             debug!("{kind} {ns}/{name}: {} pods created, {} wanted", made.len(), want);
             let short = made.len() < n || owned.active + made.len() < want;
-            for (pk, v) in made {
-                self.observe_own(&pk, &v, true);
+            // Read again without the lock, which every request waits for.
+            for v in par_map(&made, |o| o.value()) {
+                self.observe_own(&Arc::from(obj::key_of(obj::res("pods"), &v)), &v, true);
             }
             owned = self.count_owned(&uid, &selector, min_ready);
             if let Some(why) = &create_error {
