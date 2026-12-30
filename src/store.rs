@@ -411,9 +411,12 @@ struct Line<'a> {
     /// A marker: the replicated log (Raft) applied up to this index.
     #[serde(default)]
     raft: Option<u64>,
-    /// The start of a batch, at this place of the log (see `Log`).
+    /// The start of a batch, at this place of the log (see `Log`), and how far the log was on
+    /// disk by then, where that is not all of it.
     #[serde(default)]
     at: Option<u64>,
+    #[serde(default)]
+    on: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -531,17 +534,19 @@ fn raft_line(out: &mut impl Write, index: u64) -> io::Result<()> {
 /// How far ahead the log's room is made, in bytes.
 const AHEAD: u64 = 1 << 20;
 
-/// The state log as it is written. With `fsync`, each batch goes over zeros put there ahead, a
-/// step at a time: the file system then has no block to find and no length to note with each
-/// of them, which is most of what a small one costs, in time and in bytes written.
+/// The state log as it is written. Each batch goes over zeros put there ahead, a step at a
+/// time (but with `none`): the file system then has no block to find and no length to note with
+/// each of them, which is most of what a small one costs, in time and in bytes written.
 ///
-/// A file that grows ends where a crash stopped it. Over zeros, any page of the batch that was
-/// being written may be missing, the ones after it there: a batch therefore begins with a line
-/// that says its place, so that `replay` tells the last one, never acknowledged, from damage.
+/// A file that grows ends where a crash stopped it. Over zeros, any page written since the last
+/// sync may be missing, the ones after it there: a batch therefore begins with a line that says
+/// its place, and how far the log was on disk, so that `replay` tells what a crash took from
+/// damage.
 struct Log {
     f: File,
-    /// Where the next batch goes, and where the file ends.
+    /// Where the next batch goes, how far all is on disk, and where the file ends.
     len: u64,
+    synced: u64,
     room: u64,
     ahead: bool,
 }
@@ -550,7 +555,7 @@ impl Log {
     fn open(path: &Path, mode: LogSync) -> io::Result<Log> {
         let f = OpenOptions::new().create(true).truncate(false).write(true).open(path)?;
         let len = f.metadata()?.len();
-        let mut log = Log { f, len, room: len, ahead: mode == LogSync::Fsync };
+        let mut log = Log { f, len, synced: len, room: len, ahead: mode != LogSync::None };
         // Its first start is on disk before any batch: the file is known as one written so.
         if log.ahead {
             log.put(b"", true)?;
@@ -564,7 +569,7 @@ impl Log {
         static NOTHING: [u8; 16 << 10] = [0; 16 << 10];
         let mut at = self.len;
         if self.ahead {
-            let start = start_line(at);
+            let start = start_line(at, self.synced);
             self.f.write_all_at(start.as_bytes(), at)?;
             at += start.len() as u64;
         }
@@ -586,8 +591,16 @@ impl Log {
         }
         if sync {
             self.f.sync_data()?;
+            self.synced = at;
         }
         (self.len, self.room) = (at, room);
+        Ok(())
+    }
+
+    /// Puts what is written on disk.
+    fn sync(&mut self) -> io::Result<()> {
+        self.f.sync_data()?;
+        self.synced = self.len;
         Ok(())
     }
 
@@ -605,19 +618,20 @@ impl Log {
     }
 }
 
-/// The line that begins a batch at this place of the log.
-fn start_line(at: u64) -> String {
-    let body = format!("{{\"at\":{at}");
+/// The line that begins a batch at this place of the log, which was on disk up to `on`.
+fn start_line(at: u64, on: u64) -> String {
+    let body = if on == at { format!("{{\"at\":{at}") } else { format!("{{\"at\":{at},\"on\":{on}") };
     format!("{body},\"c\":\"{:016x}\"}}\n", crate::util::fnv(body.as_bytes()))
 }
 
-/// Whether a batch begins after `at`, by the line that says so at its own place: all before it
-/// was on disk when it was written.
-fn begins_after(text: &[u8], at: usize) -> bool {
+/// Whether what is at `at` was on disk, as a batch after it says at its own place.
+fn on_disk_by_later(text: &[u8], at: usize) -> bool {
     let mut from = at + 1;
     while let Some(i) = text.get(from..).and_then(|t| t.windows(6).position(|w| w == b"{\"at\":")) {
         let here = from + i;
-        if text[here..].starts_with(start_line(here as u64).as_bytes()) {
+        let end = text[here..].iter().position(|b| *b == b'\n').map_or(text.len(), |n| here + n);
+        let start = std::str::from_utf8(&text[here..end]).ok().filter(|l| intact(l)).and_then(|l| serde_json::from_str::<Line>(l).ok());
+        if start.is_some_and(|l| l.at == Some(here as u64) && l.on.unwrap_or(here as u64) > at as u64) {
             return true;
         }
         from = here + 1;
@@ -695,9 +709,9 @@ fn read_snap(path: &Path, objs: &mut BTreeMap<Arc<str>, O>, raft: &mut u64) -> R
 }
 
 /// Applies a log on top of the objects: the last version seen, and the length of the log's
-/// whole lines. Only its last line may be damaged, or its last batch where batches say their
-/// start (cut short by a crash, so never acknowledged), and only in the last log (`last`);
-/// damage anywhere else is an error.
+/// whole lines. Only its last line may be damaged, or where batches say their start what was not
+/// on disk yet (taken by a crash), and only in the last log (`last`); damage anywhere else is an
+/// error.
 fn replay(path: &Path, after: u64, objs: &mut BTreeMap<Arc<str>, O>, last: bool, raft: &mut u64) -> io::Result<(u64, u64)> {
     let mut rv = after;
     let text = fs::read(path)?;
@@ -709,7 +723,7 @@ fn replay(path: &Path, after: u64, objs: &mut BTreeMap<Arc<str>, O>, last: bool,
         let l = &text[at..end.unwrap_or(text.len())];
         let parsed = std::str::from_utf8(l).ok().filter(|l| intact(l)).and_then(|l| serde_json::from_str::<Line>(l).ok());
         let Some(line) = parsed.filter(|l| end.is_some() && l.at.is_none_or(|p| p == at as u64)) else {
-            let tail = end.is_none() || end == Some(text.len() - 1) || (starts && !begins_after(&text, at));
+            let tail = end.is_none() || end == Some(text.len() - 1) || (starts && !on_disk_by_later(&text, at));
             if tail && last {
                 break;
             }
@@ -873,7 +887,7 @@ impl Store {
                         g = ng;
                         if t.timed_out() && g.pending.is_empty() {
                             drop(g);
-                            match log.f.sync_data() {
+                            match log.sync() {
                                 Ok(()) => {
                                     dirty = false;
                                     last_sync = std::time::Instant::now();
@@ -911,7 +925,9 @@ impl Store {
                 }
             }
             let t = std::time::Instant::now();
-            let mode = log_sync();
+            // One of several servers: a majority has the batch on disk in their shared log, which
+            // gives back to this server what a crash takes from its own.
+            let mode = if self.replicate.get().is_some() && log_sync() == LogSync::Fsync { LogSync::Buffered } else { log_sync() };
             let due = mode == LogSync::Buffered && last_sync.elapsed() >= Duration::from_millis(100);
             let res = log.put(&buf, mode == LogSync::Fsync || due);
             if due {
@@ -1572,7 +1588,7 @@ mod tests {
         log.put(&batch(21, 1, 10), true).unwrap();
         let after = {
             let mut t = new.clone();
-            t[end..log.len as usize].copy_from_slice(&[start_line(end as u64).as_bytes(), &batch(21, 1, 10)].concat());
+            t[end..log.len as usize].copy_from_slice(&[start_line(end as u64, end as u64).as_bytes(), &batch(21, 1, 10)].concat());
             t
         };
         assert_eq!(read(&after, true).unwrap().0, 21);
@@ -1584,11 +1600,63 @@ mod tests {
         // Nor is anything lost from a log that another followed.
         assert!(read(&after, false).is_err());
         // A start that is not at its place is no start: what it begins is not read.
-        let mut text = [start_line(0).as_bytes(), start_line(7).as_bytes()].concat();
+        let mut text = [start_line(0, 0).as_bytes(), start_line(7, 7).as_bytes()].concat();
         text.extend(batch(1, 1, 5));
-        assert_eq!(read(&text, true).unwrap(), (0, start_line(0).len() as u64, 0));
-        text.extend_from_slice(start_line(text.len() as u64).as_bytes());
+        assert_eq!(read(&text, true).unwrap(), (0, start_line(0, 0).len() as u64, 0));
+        text.extend_from_slice(start_line(text.len() as u64, text.len() as u64).as_bytes());
         assert!(read(&text, true).is_err());
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// The same of a log synced from time to time: a crash takes any page of the batches since,
+    /// never one of what was synced.
+    #[test]
+    fn batches_not_on_disk_yet_are_told_from_damage() {
+        let d = tmp();
+        let path = d.join("log.0");
+        let mut log = Log::open(&path, LogSync::Buffered).unwrap();
+        let put = |log: &mut Log, rv: u64, sync: bool| {
+            let mut b = Vec::new();
+            line(&mut b, rv, &format!("configmaps/default/c{rv}"), Some(&format!("{{\"d\":\"{}\"}}", "x".repeat(3000)))).unwrap();
+            log.put(&b, sync).unwrap();
+        };
+        (1..=3).for_each(|rv| put(&mut log, rv, false));
+        log.sync().unwrap();
+        let (synced, old) = (log.len as usize, fs::read(&path).unwrap());
+        (4..=11).for_each(|rv| put(&mut log, rv, false));
+        let (end, new) = (log.len as usize, fs::read(&path).unwrap());
+        let read = |text: &[u8]| {
+            fs::write(d.join("read"), text).unwrap();
+            let mut objs = BTreeMap::new();
+            replay(&d.join("read"), 0, &mut objs, true, &mut 0).map(|(rv, good)| (rv, good as usize, objs.len() as u64))
+        };
+        assert_eq!(read(&new).unwrap(), (11, end, 11));
+        let pages: Vec<usize> = (synced / 4096..=(end - 1) / 4096).collect();
+        assert!(pages.len() > 6);
+        for there in 0..1u32 << pages.len() {
+            let mut text = old.clone();
+            for (_, p) in pages.iter().enumerate().filter(|(i, _)| there >> i & 1 == 1) {
+                text[p * 4096..(p + 1) * 4096].copy_from_slice(&new[p * 4096..(p + 1) * 4096]);
+            }
+            let (rv, good, n) = read(&text).unwrap();
+            assert!(rv >= 3 && n == rv && good >= synced && text[..good] == new[..good], "{there:b}: {rv} {good}");
+        }
+        // What was synced is damage where a batch after it can be read.
+        for p in 0..synced / 4096 {
+            let mut text = new.clone();
+            text[p * 4096..(p + 1) * 4096].fill(0);
+            assert!(read(&text).unwrap_err().to_string().contains("damaged line"), "page {p}");
+        }
+        // Once synced again, so is the rest.
+        log.sync().unwrap();
+        put(&mut log, 12, false);
+        let last = fs::read(&path).unwrap();
+        assert_eq!(read(&last).unwrap().0, 12);
+        for p in 0..end / 4096 {
+            let mut text = last.clone();
+            text[p * 4096..(p + 1) * 4096].fill(0);
+            assert!(read(&text).is_err(), "page {p}");
+        }
         fs::remove_dir_all(&d).unwrap();
     }
 
@@ -1599,7 +1667,7 @@ mod tests {
         let path = d.join("log.0");
         let size = || fs::metadata(&path).unwrap().len();
         let mut log = Log::open(&path, LogSync::Fsync).unwrap();
-        assert_eq!((log.len, size()), (start_line(0).len() as u64, AHEAD));
+        assert_eq!((log.len, size()), (start_line(0, 0).len() as u64, AHEAD));
         log.put(&vec![b'a'; AHEAD as usize], true).unwrap();
         assert_eq!((size(), log.room), (2 * AHEAD, 2 * AHEAD));
         log.cut().unwrap();
@@ -1609,8 +1677,8 @@ mod tests {
         let len = log.len;
         log.finish().unwrap();
         assert_eq!(size(), len);
-        // Synced by the clock only: a crash may take several batches, so each is added at the end.
-        let mut log = Log::open(&d.join("log.1"), LogSync::Buffered).unwrap();
+        // Never synced: each is added at the end.
+        let mut log = Log::open(&d.join("log.1"), LogSync::None).unwrap();
         log.put(b"a\n", false).unwrap();
         log.put(b"b\n", true).unwrap();
         assert_eq!(fs::read(d.join("log.1")).unwrap(), b"a\nb\n");

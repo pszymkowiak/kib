@@ -172,6 +172,12 @@ fn admit(st: &Store, cfg: &crate::ha::Config) -> Result<(), String> {
 pub fn check_alone(st: &Store, dir: &std::path::Path) -> Result<(), String> {
     let Some(p) = crate::ha::peek(dir).map_err(|e| format!("{}: {e}", dir.display()))? else { return Ok(()) };
     if p.members.len() < 2 {
+        // Its own state is on disk a moment after the log: a power cut may leave it behind.
+        let (rv, logged) = (st.lock().rv, p.last.as_ref().and_then(|b| crate::store::versions(b)).map_or(0, |v| v.1));
+        if logged > rv {
+            return Err(format!("the last writes (versions {} to {logged}) are in {} only: start this server once more with its --raft-id and --raft-peers, which puts them back in its state, \
+                and then without. To go on without them, move that directory away", rv + 1, dir.display()));
+        }
         return Ok(());
     }
     let ran = unlogged(st.lock().rv, p.snap.as_deref(), p.first.as_ref().map(|b| b.as_slice()), p.last.as_ref().map(|b| b.as_slice()));
@@ -632,6 +638,11 @@ mod tests {
         // next start with Raft takes.
         let st = Store::open(&d.join("state"), None).unwrap();
         check_alone(&st, &raft).unwrap();
+        // But not with a state that a power cut left behind the log.
+        let behind = Store::open(&d.join("behind"), None).unwrap();
+        put(&behind, "one");
+        let e = check_alone(&behind, &raft).unwrap_err();
+        assert!(e.contains("(versions 2 to 2)") && e.contains("--raft-peers"), "{e}");
         put(&st, "three");
         let l1 = std::net::TcpListener::bind(&a1).unwrap();
         let (n, s) = server(&st, cfg(1, &[(1, &a1)], &d), l1).unwrap();
