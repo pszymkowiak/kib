@@ -614,79 +614,84 @@ fn bootstrap(st: &Store, advertise: Option<(String, u16)>) {
     }
 }
 
-/// What the controllers' pod index reads of a pod, and only that, read straight from its
-/// text: a few times cheaper than the whole tree, for the three events of every pod.
+/// The fields of an object that are read (in a list, of each of its elements): the rest is passed
+/// over, for which nothing is allocated.
+enum Keep {
+    Whole,
+    Only(&'static [(&'static str, Keep)]),
+}
+
+/// What the controllers' pod index reads of a pod (`Pod::of`), and only that.
+const OF_A_POD: Keep = {
+    use Keep::*;
+    const CONTAINERS: Keep = Only(&[("resources", Whole), ("ports", Whole), ("restartPolicy", Whole)]);
+    Only(&[
+        ("metadata", Only(&[("uid", Whole), ("labels", Whole), ("ownerReferences", Whole), ("deletionTimestamp", Whole), ("creationTimestamp", Whole),
+            ("annotations", Only(&[("batch.kubernetes.io/job-completion-index", Whole)]))])),
+        ("spec", Only(&[("priority", Whole), ("preemptionPolicy", Whole), ("nodeName", Whole), ("hostname", Whole), ("subdomain", Whole), ("schedulingGroup", Whole),
+            ("resources", Whole), ("overhead", Whole), ("initContainers", CONTAINERS), ("containers", CONTAINERS)])),
+        ("status", Only(&[("phase", Whole), ("podIP", Whole), ("nominatedNodeName", Whole), ("conditions", Only(&[("type", Whole), ("status", Whole), ("lastTransitionTime", Whole)]))])),
+    ])
+};
+
+impl<'de> serde::de::DeserializeSeed<'de> for &Keep {
+    type Value = Value;
+    fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<Value, D::Error> {
+        match self {
+            Keep::Whole => serde::Deserialize::deserialize(d),
+            Keep::Only(_) => d.deserialize_any(self),
+        }
+    }
+}
+
+impl<'de> serde::de::Visitor<'de> for &Keep {
+    type Value = Value;
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("JSON")
+    }
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Value, A::Error> {
+        let Keep::Only(fields) = self else { return Ok(Value::Null) };
+        let mut kept = serde_json::Map::new();
+        while let Some(name) = map.next_key_seed(obj::Text)? {
+            match fields.iter().find(|(f, _)| *f == name) {
+                Some((f, keep)) => drop(kept.insert(f.to_string(), map.next_value_seed(keep)?)),
+                None => drop(map.next_value::<serde::de::IgnoredAny>()?),
+            }
+        }
+        Ok(Value::Object(kept))
+    }
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut list: A) -> Result<Value, A::Error> {
+        let mut kept = Vec::new();
+        while let Some(v) = list.next_element_seed(self)? {
+            kept.push(v);
+        }
+        Ok(Value::Array(kept))
+    }
+    // Not what has fields: as it is.
+    fn visit_unit<E>(self) -> Result<Value, E> {
+        Ok(Value::Null)
+    }
+    fn visit_bool<E>(self, v: bool) -> Result<Value, E> {
+        Ok(v.into())
+    }
+    fn visit_i64<E>(self, v: i64) -> Result<Value, E> {
+        Ok(v.into())
+    }
+    fn visit_u64<E>(self, v: u64) -> Result<Value, E> {
+        Ok(v.into())
+    }
+    fn visit_f64<E>(self, v: f64) -> Result<Value, E> {
+        Ok(v.into())
+    }
+    fn visit_str<E>(self, v: &str) -> Result<Value, E> {
+        Ok(v.into())
+    }
+}
+
+/// A pod without what the index does not read, straight from its text: a few times cheaper than the
+/// whole tree, for the events of every pod.
 fn pod_lite(raw: &str) -> Value {
-    #[derive(serde::Deserialize, Default)]
-    #[serde(default)]
-    struct Lite {
-        metadata: Meta,
-        spec: Spec,
-        status: Status,
-    }
-    #[derive(serde::Deserialize, Default)]
-    #[serde(default, rename_all = "camelCase")]
-    struct Meta {
-        uid: String,
-        labels: serde_json::Map<String, Value>,
-        annotations: serde_json::Map<String, Value>,
-        owner_references: Vec<Value>,
-        deletion_timestamp: Option<String>,
-        creation_timestamp: String,
-    }
-    #[derive(serde::Deserialize, Default)]
-    #[serde(default, rename_all = "camelCase")]
-    struct Spec {
-        priority: Option<i64>,
-        preemption_policy: Option<String>,
-        node_name: String,
-        // (Stored as null by the defaults of a pod that has none.)
-        init_containers: Option<Vec<Container>>,
-        containers: Vec<Container>,
-        resources: Value,
-        overhead: Value,
-        hostname: String,
-        subdomain: String,
-        scheduling_group: Option<Value>,
-    }
-    #[derive(serde::Deserialize, Default)]
-    #[serde(default, rename_all = "camelCase")]
-    struct Container {
-        resources: Value,
-        ports: Value,
-        restart_policy: Value,
-    }
-    #[derive(serde::Deserialize, Default)]
-    #[serde(default, rename_all = "camelCase")]
-    struct Status {
-        phase: String,
-        #[serde(rename = "podIP")]
-        pod_ip: String,
-        nominated_node_name: String,
-        conditions: Vec<Cond>,
-    }
-    #[derive(serde::Deserialize, Default)]
-    #[serde(default)]
-    struct Cond {
-        #[serde(rename = "type")]
-        kind: String,
-        status: String,
-        #[serde(rename = "lastTransitionTime")]
-        since: String,
-    }
-    // A field the light shape cannot take (`"annotations": null`, say) must not lose the pod:
-    // it is read whole instead.
-    let Ok(l) = serde_json::from_str::<Lite>(raw) else { return serde_json::from_str(raw).unwrap_or(Value::Null) };
-    let containers = |l: Vec<Container>| l.into_iter().map(|c| json!({"resources": c.resources, "ports": c.ports, "restartPolicy": c.restart_policy})).collect::<Vec<_>>();
-    json!({
-        "metadata": {"uid": l.metadata.uid, "labels": l.metadata.labels, "ownerReferences": l.metadata.owner_references,
-            "annotations": {"batch.kubernetes.io/job-completion-index": l.metadata.annotations.get("batch.kubernetes.io/job-completion-index")},
-            "deletionTimestamp": l.metadata.deletion_timestamp, "creationTimestamp": l.metadata.creation_timestamp},
-        "spec": {"priority": l.spec.priority, "preemptionPolicy": l.spec.preemption_policy, "nodeName": l.spec.node_name, "hostname": l.spec.hostname, "subdomain": l.spec.subdomain, "schedulingGroup": l.spec.scheduling_group,
-            "resources": l.spec.resources, "overhead": l.spec.overhead, "initContainers": containers(l.spec.init_containers.unwrap_or_default()), "containers": containers(l.spec.containers)},
-        "status": {"phase": l.status.phase, "podIP": l.status.pod_ip, "nominatedNodeName": l.status.nominated_node_name,
-            "conditions": l.status.conditions.into_iter().map(|c| json!({"type": c.kind, "status": c.status, "lastTransitionTime": c.since})).collect::<Vec<_>>()},
-    })
+    serde::de::DeserializeSeed::deserialize(&OF_A_POD, &mut serde_json::Deserializer::from_str(raw)).unwrap_or(Value::Null)
 }
 
 /// Whether `pod` fits on node `n`, which has `extra` (pods, cpu, mem) more than it counts:
@@ -4137,9 +4142,18 @@ mod tests {
             "spec": {"nodeName": "n1", "containers": [{"name": "c", "image": "i", "resources": {"requests": {"cpu": "250m"}}}]},
             "status": {"phase": "Running", "podIP": "10.0.0.2", "conditions": [{"type": "Ready", "status": "True", "lastTransitionTime": "x"}]}});
         let (full, lite) = (Pod::of(&pod), Pod::of(&pod_lite(&pod.to_string())));
-        assert_eq!((&full.uid, &full.node, full.owner(), full.phase, full.ready, full.cpu, &full.ip, &full.labels, full.created, full.deleting),
-            (&lite.uid, &lite.node, lite.owner(), lite.phase, lite.ready, lite.cpu, &lite.ip, &lite.labels, lite.created, lite.deleting));
+        assert_eq!(full, lite);
         assert_eq!(owner_uids(&pod), owner_uids(&pod_lite(&pod.to_string())));
+        // All it may have, and what it should not: of another type, null, with escapes.
+        let mut all = pod.clone();
+        for (at, v) in [("/metadata/annotations", json!({"batch.kubernetes.io/job-completion-index": "3", "other": {"a": [1]}})), ("/metadata/deletionTimestamp", json!("2026-12-13T09:58:20Z")),
+            ("/metadata/labels", json!({"é\"\n": "\u{1}", "n": 1, "z": null})), ("/spec/hostname", json!("h\\")), ("/spec/subdomain", json!("s")), ("/spec/priority", json!(-5)), ("/spec/preemptionPolicy", json!("Never")),
+            ("/spec/containers/0/ports", json!([{"name": "http", "containerPort": 80, "hostPort": 8080}, {"containerPort": 53, "protocol": "UDP"}])), ("/status/nominatedNodeName", json!("n2")), ("/status/phase", json!("Succeeded")),
+            ("/metadata/ownerReferences", Value::Null), ("/status/conditions", json!([null, 1.5, true, [{"type": "Ready"}], {"type": "Ready", "status": "True", "lastTransitionTime": "2026-12-12T10:00:00Z"}])), ("/spec/containers", json!("none")), ("/status", json!(null))] {
+            let (parent, name) = at.rsplit_once('/').unwrap();
+            all.pointer_mut(parent).unwrap()[name] = v;
+            assert_eq!(Pod::of(&all), Pod::of(&pod_lite(&all.to_string())), "{at}");
+        }
         let mut grouped = pod.clone();
         grouped["spec"]["schedulingGroup"] = json!({"podGroupName": "g"});
         assert_eq!((Pod::of(&grouped).group(), Pod::of(&pod_lite(&grouped.to_string())).group(), lite.group()), (Some("g"), Some("g"), None));
