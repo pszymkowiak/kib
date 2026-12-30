@@ -840,6 +840,11 @@ fn set_default(o: &mut Value, k: &str, v: Value) {
     }
 }
 
+/// On a Node: who makes its pods' network when no plugin does. The API server reads it to say
+/// that a NetworkPolicy is applied by nobody there.
+pub const NETWORK_ANNOTATION: &str = "kib.io/pod-network";
+pub const OWN_NETWORK: &str = "kib";
+
 /// The pod's own requests, not said beside its limits: what its containers ask, else the limits
 /// (kube-apiserver's defaultPodRequests). Of pods alone: a controller's template stays as written.
 fn default_pod_requests(spec: &mut Value) {

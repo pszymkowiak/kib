@@ -2663,7 +2663,7 @@ fn not_enforced(g: &Inner, res: &Res, o: &Value) -> Option<String> {
         return Some(format!("pod-security.kubernetes.io/enforce={level} is not enforced: kib has no Pod Security admission, every pod is taken in this namespace"));
     }
     // By their text: a cluster may have very many nodes, and this is under the store's lock.
-    let said = format!("\"{}\":\"{}\"", crate::node::NETWORK_ANNOTATION, crate::node::OWN_NETWORK);
+    let said = format!("\"{}\":\"{}\"", obj::NETWORK_ANNOTATION, obj::OWN_NETWORK);
     let (mut n, mut all) = (0, 0);
     for (_, node) in g.list("nodes//") {
         all += 1;
@@ -4375,7 +4375,7 @@ mod tests {
         };
         let policy = |name: &str| json!({"metadata": {"name": name}, "spec": {"podSelector": {}}});
         let node = |name: &str, own: bool| {
-            st.write_async(|g| drop(create(g, obj::res("nodes"), "", json!({"metadata": {"name": name, "annotations": if own { json!({crate::node::NETWORK_ANNOTATION: crate::node::OWN_NETWORK}) } else { json!({}) }}})).unwrap()));
+            st.write_async(|g| drop(create(g, obj::res("nodes"), "", json!({"metadata": {"name": name, "annotations": if own { json!({obj::NETWORK_ANNOTATION: obj::OWN_NETWORK}) } else { json!({}) }}})).unwrap()));
         };
         node("n1", false);
         assert_eq!(ask("networkpolicies", "default", "POST", None, policy("a")), (201, String::new()));
