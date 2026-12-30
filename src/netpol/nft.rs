@@ -919,6 +919,16 @@ impl Kernel {
     }
 }
 
+/// The tables of a node that applies no policy any more, taken away if they are there: what they
+/// say of its Services and its pods is of another time.
+pub fn forget_tables() -> bool {
+    [IPV4, NETDEV].map(|family| {
+        let mut b = Batch::new(TABLE);
+        b.nft(DELTABLE, 0, family, |_| {});
+        b.send().is_ok()
+    }).contains(&true)
+}
+
 /// Broadcasts and multicasts, which the bus gives to every pod without the node seeing them:
 /// refused by a pod policies select, whose namespace this is, each way (and taken back).
 pub fn guard(ingress: bool, egress: bool) -> Result<(), String> {
@@ -1262,6 +1272,7 @@ mod tests {
         k.apply(wish(&[open.clone()], &many, &[])).unwrap();
         k.apply(wish(&[open], &many[1..], &[])).unwrap();
         eprintln!("60,000 addresses written, then one taken off: {:?}", t.elapsed());
+        assert!(forget_tables() && !forget_tables());
         k.clear().unwrap();
         k.clear().unwrap();
         for n in [a, b, c] {

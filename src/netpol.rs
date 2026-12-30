@@ -88,6 +88,14 @@ fn enforcer() -> Option<&'static Arc<Enforcer>> {
     HERE.get()
 }
 
+/// What a kib that applied policies here left, on a node that is to apply none: its network is a
+/// plugin's now, or kib is being taken off it.
+pub fn forget() {
+    if nft::forget_tables() {
+        info!("network policies: the rules an earlier kib left are gone");
+    }
+}
+
 /// Why this node lets everything through whatever the policies say, if it does.
 pub fn cannot() -> Option<String> {
     enforcer().and_then(|e| e.lock().cannot.clone())

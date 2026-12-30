@@ -933,6 +933,8 @@ fn runtime(cfg: &Cfg, net: &rt::Net, up: &Arc<Updates>) -> Result<Arc<rt::Runtim
             Some(place) => crate::netpol::start(cfg.api.clone(), &cfg.name, place),
             None => error!("node {}: its pods' network cannot be read: no network policy is applied", cfg.name),
         }
+    } else {
+        crate::netpol::forget();
     }
     Ok(r)
 }

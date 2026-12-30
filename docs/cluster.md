@@ -90,8 +90,9 @@ and removes what is left of its pods' containers. It never touches another
 cluster, nor `hack/cluster.sh`'s (label `kib.cluster=1`, network `kib`). Deleting
 a cluster that is not there says so and succeeds.
 
-Not removed for a cluster on this host: the `kib0` and `kib0-net` interfaces and kib's iptables
-chains (kept by the kernel until reboot, and taken over by the next `kib serve`).
+Not removed for a cluster on this host: the `kib0` and `kib0-net` interfaces, kib's iptables
+chains, and the nftables rules of its network policies if there are any left (kept by the kernel
+until reboot, and taken over by the next `kib serve`).
 
 ## Measured
 
