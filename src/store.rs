@@ -932,7 +932,9 @@ impl Store {
     /// Tells the writers waiting in `sync` that everything up to `rv` is on disk.
     fn on_disk(&self, rv: u64) {
         self.on_disk.fetch_max(rv, std::sync::atomic::Ordering::SeqCst);
-        let _g = self.disk_lock.lock().unwrap_or_else(|e| e.into_inner());
+        // Taken and let go: one that has just looked at the version is waiting by then. Not held
+        // while they are woken, or all would wait for it again.
+        drop(self.disk_lock.lock().unwrap_or_else(|e| e.into_inner()));
         self.disk.notify_all();
     }
 
