@@ -139,13 +139,19 @@ pub fn table(res: &Res, items: &[Value], rv: u64, include: Option<&str>) -> Valu
     if store == "flowschemas" {
         items.sort_by_key(|o| n(&o["spec"]["matchingPrecedence"])); // the order they apply in
     }
-    let rows: Vec<Value> = items.into_iter().map(|o| {
+    // What is large is put in place, not given to `json!`, which copies all it is given.
+    let rows = items.into_iter().map(|o| {
         let object = match include {
             Some("Object") => o.clone(),
             Some("None") => Value::Null,
-            _ => json!({"kind": "PartialObjectMetadata", "apiVersion": "meta.k8s.io/v1", "metadata": o["metadata"]}),
+            _ => {
+                let mut partial = json!({"kind": "PartialObjectMetadata", "apiVersion": "meta.k8s.io/v1"});
+                partial["metadata"] = o["metadata"].clone();
+                partial
+            }
         };
-        let mut row = json!({"object": object});
+        let mut row = json!({});
+        row["object"] = object;
         row["cells"] = match res.custom {
             Some(custom) => std::iter::once(o["metadata"]["name"].clone()).chain(custom.columns.iter().map(|c| declared(c, o))).collect(),
             None => cells(store, o, default),
@@ -156,8 +162,9 @@ pub fn table(res: &Res, items: &[Value], rv: u64, include: Option<&str>) -> Valu
         }
         row
     }).collect();
-    json!({"kind": "Table", "apiVersion": "meta.k8s.io/v1", "metadata": {"resourceVersion": rv.to_string()},
-        "columnDefinitions": defs, "rows": rows})
+    let mut table = json!({"kind": "Table", "apiVersion": "meta.k8s.io/v1", "metadata": {"resourceVersion": rv.to_string()}, "columnDefinitions": defs});
+    table["rows"] = rows;
+    table
 }
 
 /// A row's cells, each as the JSON it is: `json!` would write the code to serialize every one.
