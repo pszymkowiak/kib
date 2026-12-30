@@ -645,6 +645,8 @@ units() {
     return
   fi
   say "Starting"
+  # The keys and settings just written are on the disk before anything relies on them.
+  run sync
   run systemctl daemon-reload
   for u in "$@"; do
     # A running service is restarted so that it runs the binary just installed.

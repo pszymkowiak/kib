@@ -57,7 +57,13 @@ static KEY: OnceLock<Key> = OnceLock::new();
 
 /// The server's signing key: read from `dir/sa.key` (PKCS#8), made there the first time.
 pub fn init(dir: &Path) -> Result<(), String> {
-    init_at(&dir.join("sa.key"))
+    let path = dir.join("sa.key");
+    // Empty, it never was a key: up to 0.5.72, the power lost within seconds of the first start
+    // left it so, and no start went further.
+    if std::fs::metadata(&path).is_ok_and(|m| m.is_file() && m.len() == 0) {
+        std::fs::remove_file(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    }
+    init_at(&path)
 }
 
 /// `init` with the key at this path (`--service-account-key-file`): the servers of a
@@ -70,8 +76,7 @@ pub fn init_at(path: &Path) -> Result<(), String> {
         Err(_) => {
             let doc = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng).map_err(|_| "cannot make a signing key")?;
             let b = doc.as_ref().to_vec();
-            std::fs::write(&path, &b).map_err(|e| format!("{}: {e}", path.display()))?;
-            let _ = std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o600));
+            crate::util::write_atomic(&path, &b, 0o600).map_err(|e| format!("{}: {e}", path.display()))?;
             b
         }
     };
@@ -201,7 +206,14 @@ mod tests {
     fn tokens_round_trip() {
         let dir = std::env::temp_dir().join(format!("kib-sa-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
+        // What a power cut left of a key that was being made is no key: another is made.
+        std::fs::write(dir.join("sa.key"), "").unwrap();
         init(&dir).unwrap();
+        let mode = std::os::unix::fs::PermissionsExt::mode(&std::fs::metadata(dir.join("sa.key")).unwrap().permissions());
+        assert_eq!((mode & 0o777, std::fs::read_dir(&dir).unwrap().count()), (0o600, 1));
+        // One that is damaged is refused.
+        std::fs::write(dir.join("other.key"), "x").unwrap();
+        assert!(init_at(&dir.join("other.key")).unwrap_err().contains("not an ES256 key"));
         let b = Binding { namespace: "ns", account: "default", account_uid: "u1", pod: Some(("p", "u2")), node: None, secret: None };
         let (t, exp) = issue(&b, &["api".to_string()], 600).unwrap();
         assert!(exp > crate::util::unix());
