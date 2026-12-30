@@ -48,8 +48,6 @@ fn selector_matches(sel: &Value, labels: &Value) -> bool {
     }
 }
 
-/// Runs the admission webhooks for a request. `object` is patched by the mutating ones.
-#[allow(clippy::too_many_arguments)]
 /// The reason of a refusal's code, as the API server words it.
 pub fn reason_of(code: u16) -> &'static str {
     match code {
@@ -63,24 +61,28 @@ pub fn reason_of(code: u16) -> &'static str {
     }
 }
 
-pub fn run(st: &Store, res: &Res, sub: &str, op: &str, ns: &str, name: &str, object: Option<&mut Value>, old: Option<&Value>) -> Result<(), Refusal> {
+/// Runs admission for a request: policies, webhooks, Pod Security. `object` is patched by the
+/// mutating ones. A dry run is admitted as the write it tries, by all of them; those that ask
+/// are told it is one.
+#[allow(clippy::too_many_arguments)]
+pub fn run(st: &Store, res: &Res, sub: &str, op: &str, ns: &str, name: &str, object: Option<&mut Value>, old: Option<&Value>, dry: bool) -> Result<(), Refusal> {
     // Webhook configurations are never sent to webhooks, nor are reviews.
     if res.group == "admissionregistration.k8s.io" || res.review {
         return Ok(());
     }
     let mut object = object;
-    hooks(st, res, sub, op, ns, name, object.as_deref_mut(), old, true)?;
+    hooks(st, res, sub, op, ns, name, object.as_deref_mut(), old, dry, true)?;
     // The pod as the mutating webhooks leave it (a sidecar added), before the others see it.
     crate::podsec::admit(st, res, sub, op, ns, name, object.as_deref(), old)?;
-    hooks(st, res, sub, op, ns, name, object.as_deref_mut(), old, false)?;
-    validating_policies(st, res, sub, op, ns, name, object.as_deref(), old)
+    hooks(st, res, sub, op, ns, name, object.as_deref_mut(), old, dry, false)?;
+    validating_policies(st, res, sub, op, ns, name, object.as_deref(), old, dry)
 }
 
 /// ValidatingAdmissionPolicies: for each binding whose policy and resources match, its
 /// validations (CEL, with variables and params) hold, or the request is refused (Deny),
 /// warned about (Warn) or only audited.
 #[allow(clippy::too_many_arguments)]
-fn validating_policies(st: &Store, res: &Res, sub: &str, op: &str, ns: &str, name: &str, o: Option<&Value>, old: Option<&Value>) -> Result<(), Refusal> {
+fn validating_policies(st: &Store, res: &Res, sub: &str, op: &str, ns: &str, name: &str, o: Option<&Value>, old: Option<&Value>, dry: bool) -> Result<(), Refusal> {
     let (bindings, policies, ns_labels) = {
         let g = st.lock();
         let b: Vec<Value> = g.list("validatingadmissionpolicybindings/").map(|(_, o)| o.value()).collect();
@@ -100,7 +102,7 @@ fn validating_policies(st: &Store, res: &Res, sub: &str, op: &str, ns: &str, nam
     let user = crate::api::request_user();
     let request = json!({"kind": {"group": res.group, "version": res.version, "kind": res.kind},
         "resource": {"group": res.group, "version": res.version, "resource": res.name}, "subResource": sub, "name": name, "namespace": ns,
-        "operation": op, "userInfo": user, "dryRun": false});
+        "operation": op, "userInfo": user, "dryRun": dry});
     let matches = |m: &Value| -> bool {
         if m.is_null() {
             return true;
@@ -225,10 +227,10 @@ pub fn concerns(st: &Store, res: &Res, sub: &str, op: &str) -> bool {
 
 /// The mutating webhooks, after the mutating policies; or the validating ones.
 #[allow(clippy::too_many_arguments)]
-fn hooks(st: &Store, res: &Res, sub: &str, op: &str, ns: &str, name: &str, object: Option<&mut Value>, old: Option<&Value>, mutating: bool) -> Result<(), Refusal> {
+fn hooks(st: &Store, res: &Res, sub: &str, op: &str, ns: &str, name: &str, object: Option<&mut Value>, old: Option<&Value>, dry: bool, mutating: bool) -> Result<(), Refusal> {
     let mut object = object;
     if let Some(o) = object.as_deref_mut().filter(|_| mutating) {
-        mutating_policies(st, res, sub, op, ns, name, o, old)?;
+        mutating_policies(st, res, sub, op, ns, name, o, old, dry)?;
     }
     let (hooks, ns_labels) = {
         let g = st.lock();
@@ -274,7 +276,7 @@ fn hooks(st: &Store, res: &Res, sub: &str, op: &str, ns: &str, name: &str, objec
             vars.insert("oldObject".into(), old.cloned().unwrap_or(Value::Null));
             vars.insert("request".into(), json!({"kind": {"group": res.group, "version": res.version, "kind": res.kind},
                 "resource": {"group": res.group, "version": res.version, "resource": res.name}, "subResource": sub, "name": name, "namespace": ns,
-                "operation": op, "userInfo": crate::api::request_user(), "dryRun": false}));
+                "operation": op, "userInfo": crate::api::request_user(), "dryRun": dry}));
             let mut matched = true;
             for c in conds {
                 match crate::cel::compile(s(&c["expression"])).and_then(|e| crate::cel::test(&e, &vars)) {
@@ -298,16 +300,6 @@ fn hooks(st: &Store, res: &Res, sub: &str, op: &str, ns: &str, name: &str, objec
                 continue;
             }
         }
-        let uid = util::uid();
-        let review = json!({"apiVersion": "admission.k8s.io/v1", "kind": "AdmissionReview", "request": {
-            "uid": uid, "kind": {"group": res.group, "version": res.version, "kind": res.kind},
-            "resource": {"group": res.group, "version": res.version, "resource": res.name}, "subResource": sub,
-            "requestKind": {"group": res.group, "version": res.version, "kind": res.kind},
-            "requestResource": {"group": res.group, "version": res.version, "resource": res.name}, "requestSubResource": sub,
-            "name": name, "namespace": ns, "operation": op,
-            "userInfo": crate::api::request_user(),
-            "object": object.as_deref().cloned().unwrap_or(Value::Null), "oldObject": old.cloned().unwrap_or(Value::Null), "dryRun": false,
-            "options": {"apiVersion": "meta.k8s.io/v1", "kind": format!("{}{}Options", &op[..1], op[1..].to_ascii_lowercase())}}});
         let hook_name = s(&w["name"]).to_string();
         let failure = |e: String| -> Result<(), Refusal> {
             if w["failurePolicy"] == "Ignore" {
@@ -318,6 +310,29 @@ fn hooks(st: &Store, res: &Res, sub: &str, op: &str, ns: &str, name: &str, objec
                 Err((500, format!("Internal error occurred: failed calling webhook \"{hook_name}\": {e}")))
             }
         };
+        // One that may act for real on a dry run is not called: the dry run is refused, whatever
+        // the webhook's failurePolicy.
+        if dry && !matches!(s(&w["sideEffects"]), "None" | "NoneOnDryRun") {
+            if w["sideEffects"].is_null() {
+                failure("Webhook SideEffects is nil".into())?;
+                continue;
+            }
+            return Err((400, format!("admission webhook \"{hook_name}\" does not support dry run")));
+        }
+        let uid = util::uid();
+        let mut options = json!({"apiVersion": "meta.k8s.io/v1", "kind": format!("{}{}Options", &op[..1], op[1..].to_ascii_lowercase())});
+        if dry {
+            options["dryRun"] = json!(["All"]);
+        }
+        let review = json!({"apiVersion": "admission.k8s.io/v1", "kind": "AdmissionReview", "request": {
+            "uid": uid, "kind": {"group": res.group, "version": res.version, "kind": res.kind},
+            "resource": {"group": res.group, "version": res.version, "resource": res.name}, "subResource": sub,
+            "requestKind": {"group": res.group, "version": res.version, "kind": res.kind},
+            "requestResource": {"group": res.group, "version": res.version, "resource": res.name}, "requestSubResource": sub,
+            "name": name, "namespace": ns, "operation": op,
+            "userInfo": crate::api::request_user(),
+            "object": object.as_deref().cloned().unwrap_or(Value::Null), "oldObject": old.cloned().unwrap_or(Value::Null), "dryRun": dry,
+            "options": options}});
         let began = std::time::Instant::now();
         let called = call(st, w, &review);
         trace!("webhook {hook_name} ({}): {op} {} {ns}/{name} answered in {}ms", h.config, res.name, began.elapsed().as_millis());
@@ -369,7 +384,7 @@ fn patch_ops(patch: &str) -> Value {
 /// (resource rules, namespace and object selectors, CEL match conditions), and its mutations in
 /// order, CEL that gives an apply configuration (merged in) or a JSON patch.
 #[allow(clippy::too_many_arguments)]
-fn mutating_policies(st: &Store, res: &Res, sub: &str, op: &str, ns: &str, name: &str, o: &mut Value, old: Option<&Value>) -> Result<(), Refusal> {
+fn mutating_policies(st: &Store, res: &Res, sub: &str, op: &str, ns: &str, name: &str, o: &mut Value, old: Option<&Value>, dry: bool) -> Result<(), Refusal> {
     let (bindings, policies, ns_labels) = {
         let g = st.lock();
         let b: Vec<Value> = g.list("mutatingadmissionpolicybindings/").map(|(_, o)| o.value()).collect();
@@ -382,7 +397,7 @@ fn mutating_policies(st: &Store, res: &Res, sub: &str, op: &str, ns: &str, name:
     };
     let request = json!({"kind": {"group": res.group, "version": res.version, "kind": res.kind},
         "resource": {"group": res.group, "version": res.version, "resource": res.name}, "subResource": sub, "name": name, "namespace": ns,
-        "operation": op, "userInfo": crate::api::request_user(), "dryRun": false});
+        "operation": op, "userInfo": crate::api::request_user(), "dryRun": dry});
     let matches = |m: &Value, o: &Value| -> bool {
         if m.is_null() {
             return true;

@@ -17,6 +17,12 @@
 
 - A pod with `runAsNonRoot: true` and `runAsUser: -1` ran as root. User and group numbers outside 0 to 2147483647 are now refused, as Kubernetes refuses them.
 - A workload whose pods are refused (by a level, by a quota) says so with a `FailedCreate` event: only the server's log did, and a Deployment's status. A DaemonSet, a StatefulSet and a Job now also try again by themselves: once the cause is gone, their pods start.
+- A dry run (`--dry-run=server`, `kubectl diff --server-side`) goes through all the real write goes through, and says what it would say:
+  - Admission webhooks are told it is a dry run. They were told it was a real write, and one with effects elsewhere could act on it. A webhook that does not say it has none (`sideEffects: None` or `NoneOnDryRun`) is not called: the dry run is refused, as in Kubernetes.
+  - An update or a patch goes through webhooks and admission policies; it went through neither.
+  - `kubectl apply --server-side --dry-run=server` of an object that is not there yet works; it answered "not found".
+  - A new object whose name is taken, whose namespace is missing or that a quota refuses is refused; the answer was that it could be made.
+  - A dry run of a pod's binding no longer puts the pod on the node.
 - With several control planes, the API server's warnings reach you whichever one you ask. Only the leader gave them.
 - `hostnameOverride`, `setHostnameAsFQDN`, `procMount: Unmasked` and environment variables read from a file (`fileKeyRef`) do what they say. They were taken without a word and did nothing.
 - kib says what it does not apply: writing a NetworkPolicy while nodes are on kib's own network answers with a warning. It was kept in silence, and holds nothing back. [What kib lacks](https://github.com/pszymkowiak/kib/blob/main/docs/limits.md).
