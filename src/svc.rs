@@ -277,7 +277,8 @@ impl State {
                 continue;
             };
             p.backends = was.backends.clone();
-            p.front = was.front.take_if(|f| p.node_port.is_none_or(|n| n == f.port));
+            // On its node port, or on any if it has none now nor had one: that one is closed.
+            p.front = was.front.take_if(|f| p.node_port.map_or(was.node_port.is_none(), |n| n == f.port));
             self.changed |= was.port != p.port || was.node_port != p.node_port;
             self.stale |= p.front.is_some() && (moved || was.port != p.port);
         }
@@ -493,6 +494,10 @@ mod tests {
         let free = std::net::TcpListener::bind("0.0.0.0:0").unwrap().local_addr().unwrap().port();
         is(&mut g, &web(json!({"ports": [{"name": "http", "port": 8080, "nodePort": free}]})));
         assert_eq!((seen(&mut g), fronts(&g)), ((true, true), vec![free]));
+        // No node port any more: that one is given up, and nobody is answered there.
+        is(&mut g, &web(json!({"type": "ClusterIP", "ports": [{"name": "http", "port": 8080}]})));
+        assert_eq!((seen(&mut g), fronts(&g).len()), ((true, true), 1));
+        assert!(fronts(&g) != [free] && std::net::TcpListener::bind(("0.0.0.0", free)).is_ok());
         // A port that another program has is asked for again later.
         let taken = std::net::TcpListener::bind("0.0.0.0:0").unwrap();
         is(&mut g, &web(json!({"ports": [{"name": "http", "port": 8080, "nodePort": taken.local_addr().unwrap().port()}]})));

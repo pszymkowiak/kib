@@ -6,7 +6,7 @@
 //! it goes through a pipe, which the kernel fills and empties without a copy.
 use std::collections::{HashMap, VecDeque};
 use std::io::{self, ErrorKind::{Interrupted, WouldBlock}, Read, Write};
-use std::net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::SeqCst};
@@ -131,10 +131,11 @@ enum Conn {
     Open { ends: [TcpStream; 2], ways: [Way; 2], asked: [u32; 2] },
 }
 
-/// A UDP client, with a socket of its own to its backend.
+/// A UDP client, with a socket of its own to its backend; the address of this node it asked.
 struct Flow {
     front: Weak<Front>,
     client: SocketAddr,
+    here: Ipv4Addr,
     backend: SocketAddr,
     up: UdpSocket,
     at: Instant,
@@ -204,6 +205,10 @@ impl Relay {
         let (sock, at) = if udp {
             let u = UdpSocket::bind(any)?;
             u.set_nonblocking(true)?;
+            let on: libc::c_int = 1;
+            if unsafe { libc::setsockopt(u.as_raw_fd(), libc::IPPROTO_IP, libc::IP_PKTINFO, (&raw const on).cast(), size_of_val(&on) as u32) } != 0 {
+                return Err(io::Error::last_os_error());
+            }
             let at = u.local_addr()?;
             (Sock::Udp(u), at)
         } else {
@@ -248,6 +253,54 @@ fn nodelay(s: &impl AsRawFd) {
     unsafe { libc::setsockopt(s.as_raw_fd(), libc::IPPROTO_TCP, libc::TCP_NODELAY, (&raw const on).cast(), size_of_val(&on) as u32) };
 }
 
+/// Room for one address of this node beside a datagram, aligned as the kernel wants it.
+type Beside = [u64; 8];
+
+/// A datagram, who sent it, and the address of this node it was sent to.
+fn receive(sock: &UdpSocket, buf: &mut [u8]) -> io::Result<(usize, SocketAddr, Ipv4Addr)> {
+    let (mut from, mut msg): (libc::sockaddr_in, libc::msghdr) = unsafe { std::mem::zeroed() };
+    let (mut beside, mut data) = (Beside::default(), libc::iovec { iov_base: buf.as_mut_ptr().cast(), iov_len: buf.len() });
+    (msg.msg_name, msg.msg_namelen) = ((&raw mut from).cast(), size_of_val(&from) as _);
+    (msg.msg_iov, msg.msg_iovlen) = (&raw mut data, 1);
+    (msg.msg_control, msg.msg_controllen) = (beside.as_mut_ptr().cast(), size_of_val(&beside) as _);
+    let n = unsafe { libc::recvmsg(sock.as_raw_fd(), &mut msg, 0) };
+    if n < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let mut here = Ipv4Addr::UNSPECIFIED;
+    let mut c = unsafe { libc::CMSG_FIRSTHDR(&msg) };
+    while let Some(h) = unsafe { c.as_ref() } {
+        if (h.cmsg_level, h.cmsg_type) == (libc::IPPROTO_IP, libc::IP_PKTINFO) {
+            let i: libc::in_pktinfo = unsafe { std::ptr::read_unaligned(libc::CMSG_DATA(c).cast()) };
+            here = u32::from_be(i.ipi_spec_dst.s_addr).into();
+        }
+        c = unsafe { libc::CMSG_NXTHDR(&msg, c) };
+    }
+    Ok((n as usize, (Ipv4Addr::from(u32::from_be(from.sin_addr.s_addr)), u16::from_be(from.sin_port)).into(), here))
+}
+
+/// Answers from the address that was asked. Left to the routes it could be another of this node's:
+/// no answer to who asked, nor to the kernel, that gives a Service's address back to its answers.
+fn answer(sock: &UdpSocket, data: &[u8], to: SocketAddr, here: Ipv4Addr) -> io::Result<()> {
+    let SocketAddr::V4(to) = to else { return Err(io::ErrorKind::Unsupported.into()) };
+    let (mut at, mut msg, mut i): (libc::sockaddr_in, libc::msghdr, libc::in_pktinfo) = unsafe { std::mem::zeroed() };
+    (at.sin_family, at.sin_port, at.sin_addr.s_addr) = (libc::AF_INET as _, to.port().to_be(), u32::from(*to.ip()).to_be());
+    i.ipi_spec_dst.s_addr = u32::from(here).to_be();
+    let (mut beside, mut data) = (Beside::default(), libc::iovec { iov_base: data.as_ptr().cast_mut().cast(), iov_len: data.len() });
+    (msg.msg_name, msg.msg_namelen) = ((&raw mut at).cast(), size_of_val(&at) as _);
+    (msg.msg_iov, msg.msg_iovlen) = (&raw mut data, 1);
+    (msg.msg_control, msg.msg_controllen) = (beside.as_mut_ptr().cast(), unsafe { libc::CMSG_SPACE(size_of_val(&i) as u32) } as _);
+    unsafe {
+        let c = libc::CMSG_FIRSTHDR(&msg);
+        ((*c).cmsg_level, (*c).cmsg_type, (*c).cmsg_len) = (libc::IPPROTO_IP, libc::IP_PKTINFO, libc::CMSG_LEN(size_of_val(&i) as u32) as _);
+        std::ptr::write_unaligned(libc::CMSG_DATA(c).cast(), i);
+        if libc::sendmsg(sock.as_raw_fd(), &msg, libc::MSG_NOSIGNAL) < 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
 /// A connection on its way, and whether it is made already.
 fn connect(to: &SocketAddr) -> io::Result<(TcpStream, bool)> {
     let (mut v4, mut v6): (libc::sockaddr_in, libc::sockaddr_in6) = unsafe { std::mem::zeroed() };
@@ -288,8 +341,8 @@ struct Work {
     /// Those that wait for their backend, the first to be given up first.
     connecting: VecDeque<(Instant, u64)>,
     flows: HashMap<u64, Flow>,
-    /// The flow of each client of a port.
-    clients: HashMap<(u64, SocketAddr), u64>,
+    /// The flow of each client of a port, at the address of this node it asked.
+    clients: HashMap<(u64, SocketAddr, Ipv4Addr), u64>,
     sweep: Instant,
     buf: Vec<u8>,
     /// An empty one, for the next to need it.
@@ -501,8 +554,8 @@ impl Work {
     fn asked(&mut self, front: &Arc<Front>, sock: &UdpSocket) {
         let now = Instant::now();
         for _ in 0..TURN {
-            let Ok((n, client)) = sock.recv_from(&mut self.buf) else { return };
-            let known = self.clients.get(&(front.id, client)).copied();
+            let Ok((n, client, here)) = receive(sock, &mut self.buf) else { return };
+            let known = self.clients.get(&(front.id, client, here)).copied();
             let kept = known.and_then(|id| self.flows.get_mut(&id)).filter(|f| now.duration_since(f.at) < FLOW_TTL && locked(&front.choice).backends.binary_search(&f.backend).is_ok());
             if let Some(f) = kept {
                 f.at = now;
@@ -516,11 +569,11 @@ impl Work {
                 let up = UdpSocket::bind("0.0.0.0:0").ok()?;
                 up.connect(backend).ok()?;
                 up.set_nonblocking(true).ok()?;
-                Some(Flow { front: Arc::downgrade(front), client, backend, up, at: now })
+                Some(Flow { front: Arc::downgrade(front), client, here, backend, up, at: now })
             });
             let id = self.r.id();
             let Some(f) = made.filter(|f| self.poll.ask(libc::EPOLL_CTL_ADD, f.up.as_raw_fd(), token(id, FLOW), IN).is_ok()) else {
-                self.clients.remove(&(front.id, client));
+                self.clients.remove(&(front.id, client, here));
                 continue;
             };
             let _ = f.up.send(&self.buf[..n]);
@@ -528,7 +581,7 @@ impl Work {
                 self.sweep = now;
             }
             self.flows.insert(id, f);
-            self.clients.insert((front.id, client), id);
+            self.clients.insert((front.id, client, here), id);
         }
     }
 
@@ -538,14 +591,14 @@ impl Work {
             match (f.up.recv(&mut self.buf), f.front.upgrade().as_deref()) {
                 (Ok(n), Some(Front { sock: Sock::Udp(back), .. })) => {
                     f.at = Instant::now();
-                    let _ = back.send_to(&self.buf[..n], f.client);
+                    let _ = answer(back, &self.buf[..n], f.client, f.here);
                 }
                 (Err(e), Some(_)) if matches!(e.kind(), WouldBlock | Interrupted) => return,
                 // Nobody listens there, or the Service is gone.
                 _ => {
                     if let Some(f) = self.flows.remove(&id) {
                         if let Some(front) = f.front.upgrade() {
-                            self.clients.remove(&(front.id, f.client));
+                            self.clients.remove(&(front.id, f.client, f.here));
                         }
                     }
                     return;
@@ -849,6 +902,17 @@ mod tests {
         assert_ne!(a1.split(' ').nth(2), a2.split(' ').nth(2));
         assert_eq!(ask(&c1, "one"), a1);
         assert_eq!(ask(&c2, "two"), a2);
+        // Asked at another address of the node: the answer comes from that one, or the client,
+        // which takes answers of whom it asked alone, has none.
+        let c3 = UdpSocket::bind("0.0.0.0:0").unwrap();
+        c3.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        for here in ["127.0.0.7", "127.0.0.8"] {
+            c3.connect((here, front.port)).unwrap();
+            c3.send(b"three").unwrap();
+            let mut b = [0u8; 64];
+            let n = c3.recv(&mut b).unwrap();
+            assert!(b[..n].starts_with(b"a three "), "{here}");
+        }
         // Their backend gone, they are another's.
         front.leads_to(&[answers("b")].into(), None);
         assert!(ask(&c1, "one").starts_with("b one "));
