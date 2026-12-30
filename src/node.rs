@@ -335,7 +335,10 @@ impl Cfg {
         }
         let kernel = read("/proc/sys/kernel/osrelease");
         let os = read("/etc/os-release").lines().find_map(|l| l.strip_prefix("PRETTY_NAME=")).unwrap_or("Linux").trim_matches('"').to_string();
+        // Whole, like the rest of the status: what a kubelet left there before kib goes.
+        let images = if self.simulate { json!([]) } else { crate::oci::listed(&self.dir.join("images")) };
         json!({
+            "images": images,
             "conditions": [memory_pressure(&cond, self.simulate), disk_pressure(&cond, &self.dir, self.simulate),
                 cond("PIDPressure", "False", "KubeletHasSufficientPID", "kib has sufficient PID available"),
                 cond("Ready", "True", "KubeletReady", "kib is posting ready status")],
