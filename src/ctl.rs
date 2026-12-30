@@ -929,6 +929,39 @@ fn endpoint_labels(sv: &Value, fixed: &[(&str, &str)]) -> Value {
     Value::Object(l)
 }
 
+/// Whether `text` is `v` as it is written: told as it is being written, up to where they differ.
+fn is_text_of(text: &str, v: &Value) -> bool {
+    struct Left<'a>(&'a str);
+    impl std::fmt::Write for Left<'_> {
+        fn write_str(&mut self, part: &str) -> std::fmt::Result {
+            self.0 = self.0.strip_prefix(part).ok_or(std::fmt::Error)?;
+            Ok(())
+        }
+    }
+    let mut left = Left(text);
+    std::fmt::Write::write_fmt(&mut left, format_args!("{v}")).is_ok() && left.0.is_empty()
+}
+
+/// A service's Endpoints or slice with these labels and lists of addresses instead of its own,
+/// its text made; `None` when it has them already. Its lists, long for a large service, are told
+/// from the new ones by their text and not read: the rest of it is short.
+fn republished(k: &str, now: &crate::store::Obj, labels: &Value, lists: Vec<(&str, Value)>) -> Option<crate::store::Ready> {
+    let mut texts: std::collections::BTreeMap<&str, &serde_json::value::RawValue> = serde_json::from_str(&now.raw).unwrap_or_default();
+    let mut same = true;
+    for (f, list) in &lists {
+        same &= texts.remove(f).is_some_and(|t| same && is_text_of(t.get(), list));
+    }
+    let mut o = Value::Object(texts.into_iter().map(|(f, t)| (f.to_string(), serde_json::from_str(t.get()).unwrap_or(Value::Null))).collect());
+    if same && o["metadata"]["labels"] == *labels {
+        return None;
+    }
+    o["metadata"]["labels"] = labels.clone();
+    for (f, list) in lists {
+        o[f] = list;
+    }
+    Some(crate::store::ready(k, o))
+}
+
 /// The Services an EndpointSlice's text names as its own (`"kubernetes.io/service-name":"x"`),
 /// when it names the EndpointSlice controller too: whose the slice is, to the controller.
 fn slice_services(raw: &str) -> Box<[Box<str>]> {
@@ -3221,12 +3254,11 @@ impl Ctl {
         // in each pod's own declared ports, which may differ between pods.
         type Port = (Option<String>, u64, String);
         let mut groups: std::collections::BTreeMap<Vec<Port>, (Vec<Value>, Vec<Value>, Vec<Value>)> = std::collections::BTreeMap::new();
-        for pk in &svc.pods {
-            let Some(p) = self.pods.get(pk) else { continue };
-            if !selects(&svc.selector, &p.labels) || p.phase == Phase::Done {
-                continue;
-            }
-            let Some(ip) = &p.ip else { continue };
+        // By address, and by name on the same one (its node's): the order they are listed in.
+        let mut pods: Vec<(&str, &Arc<str>, &Pod)> = svc.pods.iter().filter_map(|pk| Some((pk, self.pods.get(pk)?)))
+            .filter(|(_, p)| p.phase != Phase::Done && selects(&svc.selector, &p.labels)).filter_map(|(pk, p)| Some((p.ip.as_deref()?, pk, p))).collect();
+        pods.sort_unstable_by_key(|(ip, pk, _)| (*ip, *pk));
+        for (ip, pk, p) in pods {
             let ports: Vec<Port> = svc_ports.iter().filter_map(|sp| {
                 let proto = sp["protocol"].as_str().unwrap_or("TCP").to_string();
                 let target = match &sp["targetPort"] {
@@ -3261,8 +3293,6 @@ impl Ctl {
             if ready { g.0.push(a) } else { g.1.push(a) }
             g.2.push(slice_ep);
         }
-        // (Each one's key written once, not at every comparison; the order is the same.)
-        let sort = |v: &mut Vec<Value>, k: &str| v.sort_by_cached_key(|a| a[k].to_string());
         let port_json = |ports: &[Port]| -> Vec<Value> {
             ports.iter().map(|(n, p, proto)| {
                 // name always there ("" when the port has none), as the EndpointSlice controller writes it.
@@ -3271,10 +3301,7 @@ impl Ctl {
         };
         let mut subsets = Vec::new();
         let mut slices = Vec::new();
-        for (ports, (mut ready, mut not_ready, mut eps)) in groups {
-            sort(&mut ready, "ip");
-            sort(&mut not_ready, "ip");
-            sort(&mut eps, "addresses");
+        for (ports, (ready, not_ready, eps)) in groups {
             if !ready.is_empty() || !not_ready.is_empty() {
                 // (The lists are put in as they are: `json!` would write a copy of each.)
                 let mut subset = json!({"ports": port_json(&ports)});
@@ -3293,53 +3320,53 @@ impl Ctl {
         let svc_uid = s(&sv["metadata"]["uid"]).to_string();
         let labels = endpoint_labels(&sv, &[("endpoints.kubernetes.io/managed-by", "kib")]);
         let slice_labels = endpoint_labels(&sv, &[("kubernetes.io/service-name", &name), ("endpointslice.kubernetes.io/managed-by", "endpointslice-controller.k8s.io")]);
-        let slice_names = &mut self.slice_names;
-        let written: Vec<(String, u64)> = st.write_async(|g| {
-            let mut written = Vec::new();
-            match g.value(&ek) {
-                Some(mut e) => {
-                    if e["subsets"] != subsets || e["metadata"]["labels"] != labels {
-                        e["subsets"] = subsets;
-                        e["metadata"]["labels"] = labels;
-                        g.put(&ek, e);
-                    }
-                }
+        // EndpointSlices: one per group of ports, named after the service, owned by it.
+        if slices.is_empty() {
+            slices.push((Vec::new(), Vec::new()));
+        }
+        let wanted: Vec<String> = (0..slices.len()).map(|i| key("endpointslices", &ns, &format!("{name}-{}", util::hex(&util::sha1(format!("{ns}/{name}/{i}").as_bytes())[..3])))).collect();
+        // What changes is worked out, and its text made, without the lock, which every request
+        // waits for: a large service's lists are long. Each with what it was made from.
+        let olds: Vec<Option<crate::store::O>> = { let g = st.lock(); std::iter::once(&ek).chain(&wanted).map(|k| g.get(k).cloned()).collect() };
+        let mut olds = olds.into_iter();
+        let mut puts = Vec::new();
+        let mut news = Vec::new();
+        match olds.next().flatten() {
+            Some(old) => puts.extend(republished(&ek, &old, &labels, vec![("subsets", subsets)]).map(|r| (ek, old, r))),
+            None => news.push(("endpoints", json!({"metadata": {"name": name, "labels": labels}, "subsets": subsets}))),
+        }
+        for ((sk, old), (ports, eps)) in wanted.iter().zip(olds).zip(slices) {
+            let (eps, ports) = (Value::Array(eps), Value::Array(ports));
+            match old {
+                Some(old) => puts.extend(republished(sk, &old, &slice_labels, vec![("endpoints", eps), ("ports", ports)]).map(|r| (sk.clone(), old, r))),
                 None => {
-                    let e = json!({"metadata": {"name": name, "labels": labels}, "subsets": subsets});
-                    if let Err((_, e)) = api::create(g, obj::res("endpoints"), &ns, e) {
-                        debug!("service {ns}/{name}: no endpoints: {}", e["message"]);
-                    }
+                    let mut slice = json!({"addressType": "IPv4", "metadata": {"name": obj::split_key(sk).1, "labels": slice_labels,
+                        "ownerReferences": [{"apiVersion": "v1", "kind": "Service", "name": name, "uid": svc_uid, "controller": true, "blockOwnerDeletion": true}]}});
+                    (slice["endpoints"], slice["ports"]) = (eps, ports);
+                    news.push(("endpointslices", slice));
                 }
             }
-            // EndpointSlices: one per group of ports, named after the service, owned by it.
-            if slices.is_empty() {
-                slices.push((Vec::new(), Vec::new()));
+        }
+        let slice_names = &mut self.slice_names;
+        let (written, again): (Vec<(String, u64)>, bool) = st.write_async(|g| {
+            let mut written = Vec::new();
+            let mut again = false;
+            for (pk, old, ready) in puts {
+                // One that changed meanwhile is worked out again, from what it is now.
+                if g.get(&pk).is_some_and(|now| crate::store::same(now, &old)) {
+                    let version = g.put_ready(&pk, ready).1;
+                    written.push((pk, version));
+                } else {
+                    again = true;
+                }
             }
-            let mut wanted = Vec::new();
-            for (i, (ports, eps)) in slices.into_iter().enumerate() {
-                let sname = format!("{name}-{}", util::hex(&util::sha1(format!("{ns}/{name}/{i}").as_bytes())[..3]));
-                let sk = key("endpointslices", &ns, &sname);
-                wanted.push(sk.clone());
-                let mut body = json!({"addressType": "IPv4"});
-                body["endpoints"] = Value::Array(eps);
-                body["ports"] = Value::Array(ports);
-                match g.value(&sk) {
-                    Some(mut cur) => {
-                        if cur["endpoints"] != body["endpoints"] || cur["ports"] != body["ports"] || cur["metadata"]["labels"] != slice_labels {
-                            cur["metadata"]["labels"] = slice_labels.clone();
-                            cur["endpoints"] = body["endpoints"].take();
-                            cur["ports"] = body["ports"].take();
-                            let version = g.put(&sk, cur).1;
-                            written.push((sk, version));
-                        }
-                    }
-                    None => {
-                        let mut slice = body;
-                        slice["metadata"] = json!({"name": sname, "labels": slice_labels,
-                            "ownerReferences": [{"apiVersion": "v1", "kind": "Service", "name": name, "uid": svc_uid, "controller": true, "blockOwnerDeletion": true}]});
-                        if api::create(g, obj::res("endpointslices"), &ns, slice).is_ok() {
-                            written.push((sk, g.rv));
-                        }
+            for (res, o) in news {
+                let k = key(res, &ns, s(&o["metadata"]["name"]));
+                match api::create(g, obj::res(res), &ns, o) {
+                    Ok(_) => written.push((k, g.rv)),
+                    Err((_, e)) => {
+                        again |= g.contains(&k); // made meanwhile
+                        debug!("service {ns}/{name}: no {res}: {}", e["message"]);
                     }
                 }
             }
@@ -3368,12 +3395,15 @@ impl Ctl {
                     written.push((sk, version));
                 }
             }
-            written
+            (written, again)
         });
-        if !written.is_empty() {
-            debug!("service {ns}/{name}: {} endpoint slices written", written.len());
+        if again {
+            self.dirty_svc.insert(k.to_string());
         }
-        self.own_slices.extend(written);
+        if !written.is_empty() {
+            debug!("service {ns}/{name}: {} endpoints and slices written", written.len());
+        }
+        self.own_slices.extend(written.into_iter().filter(|(k, _)| k.starts_with("endpointslices/")));
     }
 
     /// The EndpointSlice mirroring controller: a selector-less service's Endpoints, made by
@@ -4393,6 +4423,28 @@ mod tests {
             let d = if k.contains("/web-") { "deployments/default/web" } else { "deployments/default/api" };
             assert_eq!((owner, replicas), (&uid(d), &json!(2)), "{k}");
             assert_eq!(st.get(d).unwrap().value()["status"]["replicas"], 2);
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn endpoints_are_written_again_only_when_they_change() {
+        let (st, dir) = bench_store();
+        let labels = json!({"app": "x"});
+        let eps = |n: usize| json!((0..n).map(|i| json!({"addresses": [format!("10.0.0.{i}")], "conditions": {"ready": true}, "nodeName": null})).collect::<Vec<_>>());
+        let k = "endpointslices/default/x-1";
+        st.write_async(|g| drop(g.put(k, json!({"apiVersion": "discovery.k8s.io/v1", "kind": "EndpointSlice", "addressType": "IPv4", "metadata": {"name": "x-1", "uid": "u", "labels": labels}, "endpoints": eps(2), "ports": []}))));
+        let now = st.get(k).unwrap();
+        assert!(republished(k, &now, &labels, vec![("endpoints", eps(2)), ("ports", json!([]))]).is_none());
+        let v = json!({"b": [1, null, "a\"\u{e9}\n"], "a": {}});
+        let text = v.to_string();
+        assert!(is_text_of(&text, &v) && !is_text_of(&format!("{text} "), &v) && !is_text_of(&text[..text.len() - 1], &v) && !is_text_of(&text.replace('1', "2"), &v));
+        // Another address, another label, a list that was not there: the rest of it stays.
+        for (labels, n, ports) in [(json!({"app": "x"}), 3, "ports"), (json!({"app": "y"}), 2, "ports"), (json!({"app": "x"}), 2, "others")] {
+            let r = republished(k, &now, &labels, vec![("endpoints", eps(n)), (ports, json!([]))]).unwrap();
+            let v = st.write_async(|g| g.put_ready(k, r).0.value());
+            assert_eq!((&v["metadata"]["labels"], &v["endpoints"], &v[ports]), (&labels, &eps(n), &json!([])));
+            assert_eq!((&v["kind"], &v["addressType"], &v["metadata"]["uid"]), (&json!("EndpointSlice"), &json!("IPv4"), &json!("u")));
         }
         let _ = std::fs::remove_dir_all(dir);
     }
