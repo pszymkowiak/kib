@@ -320,7 +320,7 @@ on your VM, with no SLA.
 ## Features
 
 - **The Kubernetes API**, served and stored by kib: workloads and their controllers, RBAC,
-  CRDs with CEL validation, admission webhooks and policies, the aggregation layer, service
+  CRDs with CEL validation, admission webhooks and policies, Pod Security, the aggregation layer, service
   account tokens, CertificateSigningRequests, ResourceQuotas. Nodes join with a key that lets them
   in and nothing more, and are held to their own pods: [docs/join-keys.md](docs/join-keys.md).
 - **Pods as crun containers** with kib as their init: images pulled and unpacked once per

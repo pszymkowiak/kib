@@ -4,9 +4,11 @@
   seccomp profile unless the pod asks for one or the node runs with
   `--seccomp-default`, no AppArmor, and the node's user IDs unless a pod sets
   `hostUsers: false` ([architecture.md](architecture.md)). Not fit for tenants who do not trust each other.
-  kib's API server has no Pod Security admission: a namespace labelled
-  `pod-security.kubernetes.io/enforce` takes every pod all the same, and a warning says so
-  when the label is set.
+- **Pod Security** (kib's own API server) holds by the labels of a namespace, as in Kubernetes 1.37:
+  `pod-security.kubernetes.io/enforce`, `warn` and `audit`, each with its `-version`, at the levels
+  `privileged`, `baseline` and `restricted`. Two differences: what `audit` finds is written in the
+  server's log, as kib has no audit log; and no file sets a level or exemptions for the whole cluster
+  (kube-apiserver's `--admission-control-config-file`), so a namespace without a label takes every pod.
 - **One control plane by default.** With `--raft-peers`, three or five servers
   share the state and elect a leader ([running.md](running.md#several-control-planes-with-election-and-self-repair)); alone, the state is lost with its
   host. A follower answers a consistent read (no resourceVersion) and a client's

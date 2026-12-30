@@ -4,6 +4,9 @@
 
 **Read this first**
 
+- **A namespace's Pod Security labels now hold** (`pod-security.kubernetes.io/enforce`, `warn`, `audit`, and their `-version`), with kib's own API server. They were kept and applied by nothing. In a namespace with `enforce: baseline` or `restricted`, a pod that asks for more is refused, whether you or a Deployment makes it. Those already there keep running, but are refused once they have to be made again. A label with another value than the three levels holds as `restricted`, as in Kubernetes.
+  - Which namespaces have one: `kubectl get ns -L pod-security.kubernetes.io/enforce`.
+  - Which pods there break it, once kib is updated: `kubectl label --dry-run=server --overwrite ns NAME pod-security.kubernetes.io/enforce-version=v1.37` names them and changes nothing.
 - **Settings of a pod that kib took and ignored now hold.** If a pod of yours has one of them, it changes at its next start:
   - The pod's own limits (`spec.resources`, for all its containers together): a pod that went past them is now slowed down (cpu) or has a container killed (memory), as under Kubernetes.
   - A pod that asks for a device by a ResourceClaim ran without it. It now waits, and says why: kib does not allocate them. Ask for the device in the container's resources (`nvidia.com/gpu: 1`).
@@ -12,8 +15,11 @@
 
 **Right**
 
+- A pod with `runAsNonRoot: true` and `runAsUser: -1` ran as root. User and group numbers outside 0 to 2147483647 are now refused, as Kubernetes refuses them.
+- A workload whose pods are refused (by a level, by a quota) says so with a `FailedCreate` event: only the server's log did, and a Deployment's status. A DaemonSet, a StatefulSet and a Job now also try again by themselves: once the cause is gone, their pods start.
+- With several control planes, the API server's warnings reach you whichever one you ask. Only the leader gave them.
 - `hostnameOverride`, `setHostnameAsFQDN`, `procMount: Unmasked` and environment variables read from a file (`fileKeyRef`) do what they say. They were taken without a word and did nothing.
-- kib says what it does not apply: writing a NetworkPolicy while nodes are on kib's own network, or labelling a namespace for Pod Security (`pod-security.kubernetes.io/enforce`), answers with a warning. Both were kept in silence, and hold nothing back. [What kib lacks](https://github.com/pszymkowiak/kib/blob/main/docs/limits.md).
+- kib says what it does not apply: writing a NetworkPolicy while nodes are on kib's own network answers with a warning. It was kept in silence, and holds nothing back. [What kib lacks](https://github.com/pszymkowiak/kib/blob/main/docs/limits.md).
 - A pod's service class (`Guaranteed`, `Burstable`, `BestEffort`) is worked out as Kubernetes does, init containers included.
 - An autoscaler on cpu or memory works with pods that say their requests as a whole.
 - A node says which images it has (`status.images` of the Node), as under Kubernetes: the 50 largest, with their names and sizes. kib gave no list, and a node taken over from kubelet kept showing the one kubelet had left. A cluster's kube-scheduler can prefer again a node that already has a pod's image, and tools that read this list see the truth. The images a node already has appear within a minute or two of the update, those no pod uses at their next use.

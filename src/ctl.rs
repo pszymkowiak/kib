@@ -312,6 +312,8 @@ pub struct Ctl {
     dirty_ns_later: HashSet<String>,
     /// StatefulSets that could not make a pod whose name another pod still has.
     retry_ss: HashSet<String>,
+    /// The workloads whose last pod was refused (Pod Security, a quota), and how many times in a row.
+    refused: HashMap<String, u32>,
     /// The workloads that roll out on a change of their configuration, by key; the keys of
     /// those that refer to each ConfigMap and Secret; those to hash again.
     cfg_users: HashMap<String, config::User>,
@@ -1079,7 +1081,7 @@ impl Ctl {
     fn new(st: Arc<Store>) -> Ctl {
         Ctl { st, next_node: 0, retry_unschedulable: false, crds: crd::Seen::default(), pods_by_ns: HashMap::new(), loose: HashMap::new(), nominated: HashSet::new(), quotas_by_ns: HashMap::new(), pdbs_by_ns: HashMap::new(), recheck: HashSet::new(), rs_by_ns: HashMap::new(), cursor: 0, pods: HashMap::new(), ahead: HashMap::new(), deps: HashMap::new(), owners_of: HashMap::new(), rs_by_uid: HashMap::new(), nodes: HashMap::new(),
             services: HashMap::new(), slice_names: HashMap::new(), own_slices: HashMap::new(), pending: VecDeque::new(), queued: HashSet::new(), unschedulable: HashSet::new(), dirty_rs: HashSet::new(),
-            dirty_deploy: HashSet::new(), dirty_svc: HashSet::new(), dirty_ns: HashSet::new(), dirty_ns_later: HashSet::new(), retry_ss: HashSet::new(),
+            dirty_deploy: HashSet::new(), dirty_svc: HashSet::new(), dirty_ns: HashSet::new(), dirty_ns_later: HashSet::new(), retry_ss: HashSet::new(), refused: HashMap::new(),
             cfg_users: HashMap::new(), cfg_index: HashMap::new(), dirty_cfg: HashSet::new(), gc: heal::Gc::default(), vols: heal::Storage::default(), unbound: claims::Unbound::default(), groups: HashMap::new(), job_backoff: HashMap::new() }
     }
 
@@ -2791,6 +2793,10 @@ impl Ctl {
             let failed = std::cell::RefCell::new(None::<String>);
             let made: Vec<(Arc<str>, Value)> = st.write_async(|g| {
                 (0..n).filter_map(|_| {
+                    // The others are the same pod: refused too.
+                    if failed.borrow().is_some() {
+                        return None;
+                    }
                     let pod = json!({"metadata": {"generateName": format!("{name}-"), "labels": t["metadata"]["labels"], "annotations": t["metadata"]["annotations"],
                         "ownerReferences": [{"apiVersion": api_version, "kind": kind, "name": name, "uid": uid, "controller": true, "blockOwnerDeletion": true}]},
                         "spec": t["spec"]});
@@ -2800,8 +2806,7 @@ impl Ctl {
                             Some((Arc::from(obj::key_of(obj::res("pods"), &v)), v))
                         }
                         Err((_, e)) => {
-                            warn!("replicaset {ns}/{name}: {}", e["message"]);
-                            failed.borrow_mut().get_or_insert_with(|| s(&e["message"]).to_string());
+                            *failed.borrow_mut() = Some(s(&e["message"]).to_string());
                             None
                         }
                     }
@@ -2813,12 +2818,10 @@ impl Ctl {
             for (pk, v) in made {
                 self.observe_own(&pk, &v, true);
             }
-            if short && create_error.is_none() {
-                self.dirty_rs.insert(k.to_string()); // more to make than one pass makes
+            if let Some(why) = &create_error {
+                self.refused(k, &rs, kind, api_version, why);
             } else if short {
-                // Refused (a namespace being deleted, a quota): looked at again later, not in
-                // a loop that would starve every other controller.
-                self.recheck.insert(k.to_string());
+                self.dirty_rs.insert(k.to_string()); // more to make than one pass makes
             }
         } else if active.len() > want {
             // Unscheduled first, then not ready, then the newest.
@@ -4060,6 +4063,60 @@ mod tests {
                 assert_eq!(selects(r, &labels), general, "{r:?} on {set:?}");
             }
         }
+    }
+
+    /// A workload whose pods its namespace refuses says so in events, fewer and fewer, tries one
+    /// pod at a time, and makes them all once they are allowed, with no change of its own.
+    #[test]
+    fn a_workload_whose_pods_are_refused_says_so_and_tries_again() {
+        let (st, dir) = bench_store();
+        let mut c = Ctl::new(st.clone());
+        c.resync();
+        let labels = json!({"app": "a"});
+        let t = |restart: &str| json!({"metadata": {"labels": labels}, "spec": {"restartPolicy": restart, "hostNetwork": true, "containers": [{"name": "c", "image": "i"}]}});
+        let level = |l: &str| {
+            st.write_async(|g| {
+                let mut n = g.value(&key("namespaces", "", "default")).unwrap();
+                n["metadata"]["labels"] = json!({"pod-security.kubernetes.io/enforce": l});
+                g.put(&key("namespaces", "", "default"), n);
+            });
+        };
+        level("baseline");
+        st.write_async(|g| {
+            api::create(g, obj::res("nodes"), "", small_node("n1", "8")).unwrap();
+            for (res, spec) in [("replicasets", json!({"replicas": 5, "selector": {"matchLabels": labels}, "template": t("Always")})),
+                ("daemonsets", json!({"selector": {"matchLabels": labels}, "template": t("Always")})),
+                ("statefulsets", json!({"replicas": 1, "serviceName": "w", "selector": {"matchLabels": labels}, "template": t("Always")})),
+                ("jobs", json!({"parallelism": 3, "completions": 3, "template": t("Never")}))] {
+                api::create(g, obj::res(res), "default", json!({"metadata": {"name": "w"}, "spec": spec})).unwrap();
+            }
+        });
+        pump(&mut c);
+        let events = || -> Vec<(String, String)> {
+            let mut e: Vec<(String, String)> = st.lock().list("events/default/").map(|(_, o)| o.value()).filter(|e| e["reason"] == "FailedCreate")
+                .map(|e| (s(&e["source"]["component"]).to_string(), s(&e["message"]).to_string())).collect();
+            e.sort();
+            e
+        };
+        let first = events();
+        assert_eq!(first.iter().map(|e| e.0.as_str()).collect::<std::collections::BTreeSet<_>>().into_iter().collect::<Vec<_>>(), ["daemonset-controller", "job-controller", "replicaset-controller", "statefulset-controller"]);
+        assert!(first.iter().all(|e| e.1.starts_with("Error creating: pods \"w-") && e.1.ends_with("is forbidden: violates PodSecurity \"baseline:latest\": host namespaces (hostNetwork=true)")), "{first:?}");
+        assert_eq!(st.lock().list("pods/default/").count(), 0);
+        assert!(st.get("jobs/default/w").unwrap().value()["status"]["active"].is_null(), "none of its pods is there");
+        // Ten ticks more, so ten tries or a few more: said at the 1st, 2nd, 4th and 8th only.
+        for _ in 0..10 {
+            c.tick();
+            pump(&mut c);
+        }
+        assert_eq!(events().len(), 4 * 4);
+        level("privileged");
+        c.tick();
+        pump(&mut c);
+        assert_eq!(st.lock().list("pods/default/").count(), 5 + 1 + 1 + 3);
+        c.tick();
+        pump(&mut c);
+        assert!(c.refused.is_empty());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
