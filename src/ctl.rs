@@ -187,6 +187,8 @@ type Event = (u64, Kind, Arc<str>, crate::store::O);
 /// An event's object as the controllers take it in: a pod as their index keeps it, made
 /// from its text in the parallel part of a round; anything else whole.
 enum Seen {
+    /// A pod's change the index has already: the controllers' own write, or one before it.
+    Known,
     Pod(Pod),
     /// An Event no object owns, as most of what a busy cluster writes is: the controllers keep
     /// nothing of it, and read only its uid (what it would be an owner by).
@@ -1123,9 +1125,17 @@ impl Ctl {
 
     /// Takes in a batch of events: read in parallel, observed in order.
     fn digest(&mut self, evs: Vec<Event>) {
-        let seen = par_map(&evs, |(_, _, k, o)| Seen::of(k, o));
+        // Two of the three events of every pod the controllers make and place are their own
+        // writes come back, which are not read again. (What the round adds to `ahead` is later
+        // than its events; a deletion is read for its uid.)
+        let ahead = &self.ahead;
+        let seen = par_map(&evs, |(rv, kind, k, o)| match ahead.get(k) {
+            Some(own) if rv <= own && *kind != Kind::Deleted => Seen::Known,
+            _ => Seen::of(k, o),
+        });
         for ((rv, kind, k, _), v) in evs.into_iter().zip(seen) {
             match v {
+                Seen::Known => self.observe_known(rv, &k),
                 Seen::Pod(p) => self.observe_a_pod(rv, kind, &k, p),
                 Seen::Bare(uid) => self.observe_bare(kind, &k, &uid),
                 Seen::Other(v) => self.observe(kind, &k, &v),
@@ -1233,6 +1243,7 @@ impl Ctl {
         for chunk in all.chunks(20_000) {
             for ((k, _), v) in chunk.iter().zip(read(chunk)) {
                 let v = match v {
+                    Seen::Known => continue, // (never: `Seen::of` does not say so)
                     Seen::Pod(p) => {
                         uids.insert(p.uid.to_string());
                         self.observe_a_pod(self.cursor, Kind::Added, k, p);
@@ -1313,6 +1324,14 @@ impl Ctl {
         }
         if let Some(uid) = gone {
             self.collect(&uid);
+        }
+    }
+
+    /// Takes in the event of a pod's version `rv` that the index has, or has a later one of.
+    fn observe_known(&mut self, rv: u64, k: &Arc<str>) {
+        self.touch_namespace(k, true);
+        if self.ahead.get(k).is_some_and(|own| rv >= *own) {
+            self.ahead.remove(k);
         }
     }
 
