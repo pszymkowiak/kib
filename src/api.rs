@@ -2550,6 +2550,10 @@ fn converted(st: &Store, r: &Req, res: &Res, ns: &str, name: Option<&str>, sub: 
             // A collection deleted by those fields: the converted objects that match go.
             let opts = DelOpts::of(r);
             let keys: Vec<String> = v["items"].as_array().into_iter().flatten().map(|o| key(c.store.as_str(), s(&o["metadata"]["namespace"]), s(&o["metadata"]["name"]))).collect();
+            // Each through DELETE admission, as one by one: those refused stay.
+            let keys: Vec<String> = keys.into_iter().filter(|k| st.get(k).map(|o| o.value()).is_some_and(|v| {
+                crate::admission::run(st, stored, "", "DELETE", s(&v["metadata"]["namespace"]), s(&v["metadata"]["name"]), None, Some(&v), opts.dry).is_ok()
+            })).collect();
             let gone = st.write(|g| keys.iter().filter_map(|k| delete(g, stored, k, &opts).ok()).collect::<Vec<Value>>()).map_err(|e| fail(500, "InternalError", &e))?;
             let gone: Vec<Value> = crate::admission::convert(st, res.group, &c.conversion, gone, res.version).unwrap_or_default();
             return Ok((200, json!({"kind": format!("{}List", res.kind), "apiVersion": res.gv(), "metadata": {}, "items": gone}).to_string()));
@@ -2596,7 +2600,7 @@ fn converted(st: &Store, r: &Req, res: &Res, ns: &str, name: Option<&str>, sub: 
             let out = st.write(|g| -> Result<String, Fail> {
                 let now = g.value(&k).ok_or_else(|| not_found(res, n))?;
                 if now["metadata"]["resourceVersion"] != cur["metadata"]["resourceVersion"] {
-                    return Err(fail(409, "Conflict", &format!("Operation cannot be fulfilled on {} \"{n}\": the object has been modified; please apply your changes to the latest version and try again", res.name)));
+                    return Err(modified(res, n));
                 }
                 if new == now {
                     return Ok(g.get(&k).map(|o| o.raw.to_string()).unwrap_or_default());
@@ -2638,14 +2642,21 @@ fn view(st: &Store, r: &Req, res: &Res, ns: &str, name: Option<&str>, sub: &str,
             let b = body_of(r)?;
             let k = key(core.store(), ns, n);
             for _ in 0..8 {
-                let cur_o = st.get(&k).ok_or_else(|| not_found(res, n))?;
+                let Some(cur_o) = st.get(&k) else {
+                    if !r.ctype.contains("apply-patch") || !sub.is_empty() {
+                        return Err(not_found(res, n));
+                    }
+                    match apply_new(st, res, core, ns, n, from(b.clone()), r.dry())? {
+                        Some(made) => return Ok((201, obj::view_text(to, &made.raw))),
+                        None => continue,
+                    }
+                };
                 let cur = cur_o.value();
                 let mut new = from(change(res, &to(cur.clone()), &b, r, sub, n)?);
                 new["kind"] = json!(core.kind);
                 new["apiVersion"] = json!(core.gv());
                 if new != cur {
-                    crate::admission::run(st, core, sub, "UPDATE", ns, n, Some(&mut new), Some(&cur), r.dry())
-                        .map_err(|(code, msg)| fail(code, crate::admission::reason_of(code), &msg))?;
+                    admit_update(st, core, sub, ns, n, &mut new, &cur, r.dry())?;
                 }
                 if new == cur || r.dry() {
                     return Ok((200, obj::view_text(to, &new.to_string())));
@@ -2659,10 +2670,30 @@ fn view(st: &Store, r: &Req, res: &Res, ns: &str, name: Option<&str>, sub: &str,
                 }
                 // Changed while we worked: again, from the new version.
             }
-            Err(fail(409, "Conflict", &format!("Operation cannot be fulfilled on {} \"{n}\": the object has been modified; please apply your changes to the latest version and try again", res.name)))
+            Err(modified(res, n))
         }
         _ => to_view(act_core(st, &r2, core, ns, name, sub, prefix)),
     }
+}
+
+/// An apply of what is not there: made, the way of every create (admission included), by who may
+/// create it. None if it was made meanwhile. `res`: the kind asked, `core`: the one it is stored as.
+fn apply_new(st: &Store, res: &Res, core: &Res, ns: &str, n: &str, mut made: Value, dry: bool) -> Result<Option<O>, Fail> {
+    may_create(&st.lock(), res, ns, n)?;
+    made["metadata"]["name"] = json!(n);
+    if res.namespaced && made["metadata"]["namespace"].is_null() {
+        made["metadata"]["namespace"] = json!(ns);
+    }
+    match create_shared(st, core, ns, made, dry).map_err(|e| fail(500, "InternalError", &e))? {
+        Ok(o) => Ok(Some(o)),
+        Err(e) if e.0 == 409 => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// The object changed while it was being written, too often to go on.
+fn modified(res: &Res, n: &str) -> Fail {
+    fail(409, "Conflict", &format!("Operation cannot be fulfilled on {} \"{n}\": the object has been modified; please apply your changes to the latest version and try again", res.name))
 }
 
 /// What a client believes it has with a NetworkPolicy and has not, in the words of the answer's
@@ -2684,6 +2715,32 @@ fn may_delete(g: &Inner, node: Option<&str>, res: &Res, k: &str) -> Result<(), F
     let Some(node) = node else { return Ok(()) };
     let Some(cur) = g.value(k) else { return Ok(()) }; // not found, said below
     crate::nodeauth::delete(node, res.store(), &cur).map_err(|e| not_its_own(res, obj::split_key(k).1, e))
+}
+
+/// An update through admission, and made ready to store again if something there may have changed it.
+#[allow(clippy::too_many_arguments)]
+fn admit_update(st: &Store, res: &Res, sub: &str, ns: &str, n: &str, new: &mut Value, cur: &Value, dry: bool) -> Result<(), Fail> {
+    crate::admission::run(st, res, sub, "UPDATE", ns, n, Some(new), Some(cur), dry).map_err(|(code, msg)| fail(code, crate::admission::reason_of(code), &msg))?;
+    if crate::admission::concerns(st, res, sub, "UPDATE") {
+        *new = prepared(res, cur, new.take(), sub, n)?;
+    }
+    Ok(())
+}
+
+/// What is done to a pod by the creation of an object that is not kept (a Binding, an Eviction),
+/// through admission: `b`, as sent, may leave out its kind and name.
+#[allow(clippy::too_many_arguments)]
+fn admit_action(st: &Store, res: &Res, sub: &str, ns: &str, n: &str, (gv, kind): (&str, &str), b: &mut Value, dry: bool) -> Result<(), Fail> {
+    if !b.is_object() {
+        *b = json!({});
+    }
+    b["kind"] = json!(kind);
+    if b["apiVersion"].is_null() {
+        b["apiVersion"] = json!(gv);
+    }
+    b["metadata"]["name"] = json!(n);
+    b["metadata"]["namespace"] = json!(ns);
+    crate::admission::run(st, res, sub, "CREATE", ns, n, Some(b), None, dry).map_err(|(code, msg)| fail(code, crate::admission::reason_of(code), &msg))
 }
 
 fn act_core(st: &Store, r: &Req, res: &Res, ns: &str, name: Option<&str>, sub: &str, prefix: &str) -> Result<(u16, String), Fail> {
@@ -2740,11 +2797,11 @@ fn act_core(st: &Store, r: &Req, res: &Res, ns: &str, name: Option<&str>, sub: &
             Ok((200, out.to_string()))
         }
         ("POST", "binding") if res.store() == "pods" => {
-            let b = body_of(r)?;
-            let target = s_owned(&b["target"]["name"]);
-            if target.is_empty() {
-                return Err(fail(422, "Invalid", "target.name: Required value"));
-            }
+            let target = |b: &Value| Some(s_owned(&b["target"]["name"])).filter(|t| !t.is_empty()).ok_or_else(|| fail(422, "Invalid", "target.name: Required value"));
+            let mut b = body_of(r)?;
+            target(&b)?;
+            admit_action(st, res, sub, ns, n, ("v1", "Binding"), &mut b, r.dry())?;
+            let target = target(&b)?;
             if r.dry() {
                 bindable(&st.lock(), &k)?;
             } else {
@@ -2754,10 +2811,11 @@ fn act_core(st: &Store, r: &Req, res: &Res, ns: &str, name: Option<&str>, sub: &
             Ok((201, success(json!({"name": n, "kind": "pods"}))))
         }
         ("POST", "eviction") if res.store() == "pods" => {
-            let b = body_of(r)?;
+            let mut b = body_of(r)?;
+            let dry = r.dry() || b["deleteOptions"]["dryRun"].as_array().is_some_and(|a| !a.is_empty());
+            admit_action(st, res, sub, ns, n, ("policy/v1", "Eviction"), &mut b, dry)?;
             let (d, pre) = (&b["deleteOptions"], &b["deleteOptions"]["preconditions"]);
-            let opts = DelOpts { grace: d["gracePeriodSeconds"].as_i64(), orphan: false, uid: pre["uid"].as_str().map(String::from), rv: pre["resourceVersion"].as_str().map(String::from),
-                dry: r.dry() || d["dryRun"].as_array().is_some_and(|a| !a.is_empty()) };
+            let opts = DelOpts { grace: d["gracePeriodSeconds"].as_i64(), orphan: false, uid: pre["uid"].as_str().map(String::from), rv: pre["resourceVersion"].as_str().map(String::from), dry };
             let node = who_node();
             st.write(|g| {
                 may_delete(g, node.as_deref(), res, &k)?;
@@ -2801,58 +2859,75 @@ fn act_core(st: &Store, r: &Req, res: &Res, ns: &str, name: Option<&str>, sub: &
                     }
                 }
             }
-            // Services take addresses from what is stored: their updates go under the lock.
-            if sub != "scale" && res.store() != "services" {
-                for _ in 0..8 {
-                    let Some(cur_o) = st.get(&k) else { break };
-                    let cur = cur_o.value();
-                    let mut new = change(res, &cur, &b, r, sub, n)?;
-                    if new == cur {
-                        return Ok((200, cur_o.raw.to_string()));
-                    }
-                    if removes(res, &new) {
-                        break;
-                    }
-                    if sub.is_empty() {
-                        rbac_write(st, res, ns, &new)?;
-                    }
-                    crate::admission::run(st, res, sub, "UPDATE", ns, n, Some(&mut new), Some(&cur), dry)
-                        .map_err(|(code, msg)| fail(code, crate::admission::reason_of(code), &msg))?;
-                    if dry {
-                        return Ok((200, new.to_string()));
-                    }
+            let admit = |new: &mut Value, cur: &Value| -> Result<(), Fail> {
+                if sub != "scale" {
+                    return admit_update(st, res, sub, ns, n, new, cur, dry);
+                }
+                // Of a scale, the Scale is asked about, and what is left of it is done.
+                let mut asked = scale(new);
+                crate::admission::run(st, res, sub, "UPDATE", ns, n, Some(&mut asked), Some(&scale(cur)), dry)
+                    .map_err(|(code, msg)| fail(code, crate::admission::reason_of(code), &msg))?;
+                new["spec"]["replicas"] = json!(replicas_asked(&asked)?);
+                Ok(())
+            };
+            let answer = |o: &Obj| if sub == "scale" { scale(&o.value()).to_string() } else { o.raw.to_string() };
+            // A Service takes addresses from what is stored: given to it under the lock.
+            let service = res.store() == "services" && sub.is_empty();
+            for _ in 0..8 {
+                let Some(cur_o) = st.get(&k) else { break };
+                let cur = cur_o.value();
+                let mut new = change(res, &cur, &b, r, sub, n)?;
+                if new == cur {
+                    return Ok((200, answer(&cur_o)));
+                }
+                if removes(res, &new) {
+                    break;
+                }
+                if sub.is_empty() {
+                    rbac_write(st, res, ns, &new)?;
+                }
+                admit(&mut new, &cur)?;
+                if dry {
+                    let new = if service { allocated(&st.lock(), res, new)? } else { new };
+                    return Ok((200, if sub == "scale" { scale(&new).to_string() } else { new.to_string() }));
+                }
+                let stored = if service {
+                    st.write(|g| match g.get(&k) {
+                        Some(now) if crate::store::same(now, &cur_o) => {
+                            let new = allocated(g, res, new)?;
+                            Ok(Some(if new == cur { cur_o.clone() } else { g.put(&k, new).0 }))
+                        }
+                        _ => Ok(None),
+                    }).map_err(|e| fail(500, "InternalError", &e))??
+                } else {
                     let ready = crate::store::ready(&k, new);
-                    let stored = st.write(|g| match g.get(&k) {
+                    st.write(|g| match g.get(&k) {
                         Some(now) if crate::store::same(now, &cur_o) => Some(g.put_ready(&k, ready).0),
                         _ => None,
-                    }).map_err(|e| fail(500, "InternalError", &e))?;
-                    if let Some(o) = stored {
-                        return Ok((200, o.raw.to_string()));
-                    }
-                    // Changed while we worked: again, from the new version.
+                    }).map_err(|e| fail(500, "InternalError", &e))?
+                };
+                if let Some(o) = stored {
+                    return Ok((200, answer(&o)));
                 }
+                // Changed while we worked: again, from the new version.
             }
             // An apply that creates goes the way of every create (admission included).
             if apply && sub.is_empty() && st.get(&k).is_none() {
-                may_create(&st.lock(), res, ns, n)?;
-                let mut made = b.clone();
-                made["metadata"]["name"] = json!(n);
-                if res.namespaced && made["metadata"]["namespace"].is_null() {
-                    made["metadata"]["namespace"] = json!(ns);
-                }
-                match create_shared(st, res, ns, made, dry).map_err(|e| fail(500, "InternalError", &e))? {
-                    Ok(o) => return Ok((201, o.raw.to_string())),
-                    Err(e) if e.0 == 409 => {} // made meanwhile: applied as a change below
-                    Err(e) => return Err(e),
-                }
+                if let Some(o) = apply_new(st, res, res, ns, n, b.clone(), dry)? {
+                    return Ok((201, o.raw.to_string()));
+                } // made meanwhile: applied as a change below
             }
-            // Services and scale are changed under the lock (addresses, replicas): what admission
-            // says of the change is asked first, of the object as it is now.
+            // One that never stays the same long enough, or goes with this write, is changed under
+            // the lock: what admission says of it is asked first, of the object as it is now. What
+            // admission changes in it would be lost there: the client is to try again.
             if let Some(cur) = st.get(&k).map(|o| o.value()) {
-                let mut preview = change(res, &cur, &b, r, sub, n)?;
-                if preview != cur {
-                    crate::admission::run(st, res, sub, "UPDATE", ns, n, Some(&mut preview), Some(&cur), dry)
-                        .map_err(|(code, msg)| fail(code, crate::admission::reason_of(code), &msg))?;
+                let asked = change(res, &cur, &b, r, sub, n)?;
+                if asked != cur {
+                    let mut new = asked.clone();
+                    admit(&mut new, &cur)?;
+                    if new != asked && !removes(res, &asked) {
+                        return Err(modified(res, n));
+                    }
                 }
             }
             let out = st.write(|g| -> Result<String, Fail> {
@@ -2942,10 +3017,7 @@ fn change_of(res: &Res, cur: &Value, b: &Value, r: &Req, sub: &str, n: &str) -> 
             Value::Null if of_scale => Some(0),
             v => v.as_i64(),
         };
-        match wanted {
-            Some(n) if n >= 0 => new["spec"]["replicas"] = json!(n),
-            _ => return Err(fail(422, "Invalid", "spec.replicas must be a non-negative integer")),
-        }
+        new["spec"]["replicas"] = json!(wanted.filter(|n| *n >= 0).ok_or_else(not_replicas)?);
         return Ok(new);
     }
     // A patch changes a copy of what is stored; an update is what was sent, and copies nothing of it.
@@ -2956,10 +3028,17 @@ fn change_of(res: &Res, cur: &Value, b: &Value, r: &Req, sub: &str, n: &str) -> 
     } else {
         let rv = &b["metadata"]["resourceVersion"];
         if rv.is_string() && *rv != cur["metadata"]["resourceVersion"] {
-            return Err(fail(409, "Conflict", &format!("Operation cannot be fulfilled on {} \"{n}\": the object has been modified; please apply your changes to the latest version and try again", res.name)));
+            return Err(modified(res, n));
         }
         new = b.clone();
     }
+    prepared(res, cur, new, sub, n)
+}
+
+/// What an update makes of the object sent, or patched: what this way of writing does not change is
+/// as it was (its status, or all but it; its uid), its generation follows its spec, and it is checked.
+/// Done again of what admission changed in it, which has no more rights than the client.
+fn prepared(res: &Res, cur: &Value, mut new: Value, sub: &str, n: &str) -> Result<Value, Fail> {
     if !new["metadata"].is_object() {
         return Err(fail(422, "Invalid", "metadata must be an object"));
     }
@@ -3574,6 +3653,15 @@ fn allocated(g: &Inner, res: &Res, mut o: Value) -> Result<Value, Fail> {
         _ => {}
     }
     Ok(o)
+}
+
+fn not_replicas() -> Fail {
+    fail(422, "Invalid", "spec.replicas must be a non-negative integer")
+}
+
+/// The replicas a Scale asks for, as admission left it.
+fn replicas_asked(scale: &Value) -> Result<i64, Fail> {
+    scale["spec"]["replicas"].as_i64().filter(|n| *n >= 0).ok_or_else(not_replicas)
 }
 
 fn scale(o: &Value) -> Value {
@@ -4534,9 +4622,9 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    /// A webhook over TLS that allows all and labels what it is sent: its URL, its CA in base64,
-    /// and the requests it got.
-    fn labelling_webhook() -> (String, String, Arc<std::sync::Mutex<Vec<Value>>>) {
+    /// A webhook over TLS that allows all, labels the objects it is sent and caps a Scale at 4: its
+    /// URL, its CA in base64, and the requests it got (with their path), each given to `on` first.
+    fn labelling_webhook(on: impl Fn(&Value) + Send + 'static) -> (String, String, Arc<std::sync::Mutex<Vec<Value>>>) {
         use rustls::pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer};
         let ca = crate::pki::new_ca("webhooks", 3600).unwrap();
         let (cert, key) = crate::pki::issue_server(&ca.0, &ca.1, "webhook", &["127.0.0.1".parse().unwrap()], &[], 3600).unwrap();
@@ -4544,13 +4632,14 @@ mod tests {
         let tls = Arc::new(rustls::ServerConfig::builder_with_provider(crate::client::provider()).with_safe_default_protocol_versions().unwrap()
             .with_no_client_auth().with_single_cert(chain, PrivateKeyDer::from_pem_slice(key.as_bytes()).unwrap()).unwrap());
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
-        let url = format!("https://127.0.0.1:{}/admit", l.local_addr().unwrap().port());
+        let url = format!("https://127.0.0.1:{}", l.local_addr().unwrap().port());
         let got = Arc::new(std::sync::Mutex::new(Vec::new()));
         let seen = got.clone();
         std::thread::spawn(move || {
             for sock in l.incoming().flatten() {
                 let mut rd = BufReader::new(rustls::StreamOwned::new(rustls::ServerConnection::new(tls.clone()).unwrap(), sock));
-                let mut len = 0;
+                let (mut first, mut len) = (String::new(), 0);
+                rd.read_line(&mut first).unwrap();
                 loop {
                     let mut h = String::new();
                     if rd.read_line(&mut h).unwrap_or(0) == 0 || h.trim().is_empty() {
@@ -4562,12 +4651,23 @@ mod tests {
                 }
                 let mut body = vec![0u8; len];
                 rd.read_exact(&mut body).unwrap();
-                let ask = serde_json::from_slice::<Value>(&body).unwrap()["request"].take();
+                let mut ask = serde_json::from_slice::<Value>(&body).unwrap()["request"].take();
+                ask["path"] = json!(first.split(' ').nth(1));
+                on(&ask);
                 let mut said = json!({"uid": ask["uid"], "allowed": true});
-                if ask["object"].is_object() {
-                    let labels = if ask["object"]["metadata"]["labels"].is_object() { json!([]) } else { json!([{"op": "add", "path": "/metadata/labels", "value": {}}]) };
-                    let mut ops = labels;
+                if ask["path"] != "/validate" && (ask["object"].is_object() || ask["name"] == "patched") {
+                    let o = &ask["object"];
+                    let mut ops = if o["metadata"]["labels"].is_object() { json!([]) } else { json!([{"op": "add", "path": "/metadata/labels", "value": {}}]) };
                     ops.as_array_mut().unwrap().push(json!({"op": "add", "path": "/metadata/labels/hooked", "value": "yes"}));
+                    if ask["name"] == "meddled" {
+                        ops.as_array_mut().unwrap().extend([json!({"op": "add", "path": "/metadata/uid", "value": "another"}), json!({"op": "add", "path": "/metadata/generation", "value": 40})]);
+                        if ask["subResource"] != "status" {
+                            ops.as_array_mut().unwrap().push(json!({"op": "add", "path": "/status", "value": {"readyReplicas": 9}}));
+                        }
+                    }
+                    if o["kind"] == "Scale" {
+                        ops = json!([{"op": "replace", "path": "/spec/replicas", "value": o["spec"]["replicas"].as_u64().unwrap().min(4)}]);
+                    }
                     said["patchType"] = json!("JSONPatch");
                     said["patch"] = json!(util::b64(ops.to_string().as_bytes()));
                 }
@@ -4585,7 +4685,7 @@ mod tests {
     #[test]
     fn a_dry_run_is_admitted_as_the_write_it_tries() {
         let (st, dir) = store();
-        let (url, ca, got) = labelling_webhook();
+        let (url, ca, got) = labelling_webhook(|_| {});
         let hook = |side: Value, policy: &str, conditions: Value| json!({"metadata": {"name": "h"}, "webhooks": [{"name": "h.t.io", "admissionReviewVersions": ["v1"], "sideEffects": side, "failurePolicy": policy,
             "matchConditions": conditions, "clientConfig": {"url": url, "caBundle": ca}, "rules": [{"operations": ["*"], "apiGroups": ["*"], "apiVersions": ["*"], "resources": ["*/*"]}]}]});
         let hooks = |kind: &str, v: Option<Value>| {
@@ -4738,6 +4838,199 @@ mod tests {
             }
         }
         let wrong = wrong.into_inner();
+        assert!(wrong.is_empty(), "{} wrong:\n{}", wrong.len(), wrong.join("\n"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// What admission says and changes holds, for the writes that have a way of their own: a Service
+    /// (its addresses are given under the lock), a scale, a delete, a binding, an eviction, an apply
+    /// that makes a kind stored as another. Who is asked, in which order, of what kind of object.
+    #[test]
+    fn admission_is_asked_and_heard_as_in_kubernetes() {
+        let (st, dir) = store();
+        let busy = st.clone();
+        // A Service "busy" that changes each time the webhook is asked of it.
+        let (url, ca, got) = labelling_webhook(move |ask| {
+            if ask["name"] == "busy" {
+                busy.write(|g| {
+                    let mut o = g.value("services/default/busy").unwrap();
+                    o["metadata"]["annotations"]["n"] = json!(util::hex(&util::random(4)));
+                    g.put("services/default/busy", o);
+                }).unwrap();
+            }
+        });
+        let custom = obj::Custom { store: "gadgets.t.example.com".into(), schema: json!({"type": "object", "x-kubernetes-preserve-unknown-fields": true}), storage: "v1".into(), conversion: Value::Null, versions: 2, columns: crate::table::columns_of(&Value::Null) };
+        let gadget: &'static Res = Box::leak(Box::new(Res { group: "t.example.com", version: "v1beta1", name: "gadgets", kind: "Gadget", namespaced: true, short: &[], status: true, scale: false, review: false, custom: Some(Box::leak(Box::new(custom))) }));
+        st.write(|g| {
+            let of = |ops: Value, resources: Value| json!({"resourceRules": [{"apiGroups": ["*"], "apiVersions": ["*"], "operations": ops, "resources": resources}]});
+            create(g, obj::res("validatingadmissionpolicies"), "", json!({"metadata": {"name": "p"}, "spec": {"failurePolicy": "Fail", "matchConstraints": of(json!(["*"]), json!(["*/*"])),
+                "validations": [{"expression": "!request.name.startsWith('kept')", "message": "no"}, {"expression": "request.subResource != 'scale' || object.kind == 'Scale' && oldObject.kind == 'Scale' && request.kind.kind == 'Scale'", "message": "not a Scale"}]}})).unwrap();
+            create(g, obj::res("validatingadmissionpolicybindings"), "", json!({"metadata": {"name": "p"}, "spec": {"policyName": "p", "validationActions": ["Deny"]}})).unwrap();
+            create(g, obj::res("mutatingadmissionpolicies"), "", json!({"metadata": {"name": "m"}, "spec": {"failurePolicy": "Fail", "matchConstraints": of(json!(["UPDATE"]), json!(["services", "deployments/scale"])), "reinvocationPolicy": "Never",
+                "matchConditions": [{"name": "asked", "expression": "request.name.startsWith('by-policy')"}],
+                "mutations": [{"patchType": "ApplyConfiguration", "applyConfiguration": {"expression": "request.subResource == 'scale' ? {'spec': {'replicas': 2}} : {'metadata': {'annotations': {'policy': 'yes'}}}"}}]}})).unwrap();
+            create(g, obj::res("mutatingadmissionpolicybindings"), "", json!({"metadata": {"name": "m"}, "spec": {"policyName": "m"}})).unwrap();
+            for (kind, path) in [("mutating", "mutate"), ("validating", "validate")] {
+                create(g, obj::res(&format!("{kind}webhookconfigurations")), "", json!({"metadata": {"name": "h"}, "webhooks": [{"name": "h.t.io", "admissionReviewVersions": ["v1"], "sideEffects": "None",
+                    "clientConfig": {"url": format!("{url}/{path}"), "caBundle": ca}, "rules": [{"operations": ["*"], "apiGroups": ["*"], "apiVersions": ["*"], "resources": ["*/*"]}]}]})).unwrap();
+            }
+            for n in ["svc", "other", "busy", "by-policy", "kept"] {
+                create(g, obj::res("services"), "default", json!({"metadata": {"name": n, "annotations": {"n": "0"}}, "spec": {"type": if n == "other" { "NodePort" } else { "ClusterIP" }, "ports": [{"port": 80}]}})).unwrap();
+            }
+            for n in ["dep", "by-policy-dep"] {
+                create(g, obj::res("deployments"), "default", json!({"metadata": {"name": n}, "spec": {"selector": {"matchLabels": {"a": "b"}}, "template": {"metadata": {"labels": {"a": "b"}}, "spec": {"containers": [{"name": "c", "image": "i"}]}}}})).unwrap();
+            }
+            for n in ["pod", "kept", "gone"] {
+                create(g, obj::res("pods"), "default", json!({"metadata": {"name": n}, "spec": {"containers": [{"name": "c", "image": "i"}]}})).unwrap();
+            }
+            for n in ["cm", "patched", "kept"] {
+                create(g, obj::res("configmaps"), "default", json!({"metadata": {"name": n}})).unwrap();
+            }
+            create(g, obj::res("nodes"), "", json!({"metadata": {"name": "n1"}})).unwrap();
+            for n in ["g1", "g2", "kept-g"] {
+                g.put(&format!("gadgets.t.example.com/default/{n}"), json!({"apiVersion": "t.example.com/v1", "kind": "Gadget", "metadata": {"name": n, "namespace": "default", "uid": n}, "spec": {"size": if n == "g2" { "s" } else { "l" }}}));
+            }
+        }).unwrap();
+        let ask = |res: &Res, method: &str, name: Option<&str>, sub: &str, ctype: &str, q: &[(&str, &str)], body: Value| -> (u16, Value) {
+            got.lock().unwrap().clear();
+            let r = Req { method: method.into(), path: String::new(), q: q.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(), ctype: ctype.into(), table: false, proto: false, aggregated: None,
+                header_if_none_match: None, raw_query: String::new(), body: body.to_string().into_bytes(), parsed: std::cell::RefCell::new(None) };
+            act(&st, &r, res, "default", name, sub, &format!("{}/default/", res.store())).map(|(c, b)| (c, serde_json::from_str(&b).unwrap())).unwrap_or_else(|e| (e.0, json!(s(&e.1["message"]))))
+        };
+        // Who was asked, for what, of which kind; what the webhooks were shown.
+        let asked = || -> Vec<String> {
+            got.lock().unwrap().iter().map(|r| format!("{} {} {}{} {} {}/{}", s(&r["path"]), s(&r["operation"]), s(&r["resource"]["resource"]), s(&r["subResource"]), s(&r["kind"]["kind"]), s(&r["object"]["kind"]), s(&r["oldObject"]["kind"]))).collect()
+        };
+        let wrong = std::cell::RefCell::new(Vec::<String>::new());
+        let same = |what: &str, got: Value, want: Value| {
+            if got != want {
+                wrong.borrow_mut().push(format!("{what}:\n    got  {got}\n    want {want}"));
+            }
+        };
+        let both = |what: &str| json!([format!("/mutate {what}"), format!("/validate {what}")]);
+        let stored = |k: &str| st.get(k).map_or(Value::Null, |o| o.value());
+        let (svc, dep, pods, cm) = (obj::res("services"), obj::res("deployments"), obj::res("pods"), obj::res("configmaps"));
+        let dry = [("dryRun", "All")];
+
+        // A Service: what the webhook changed is there, with the addresses.
+        let ip = stored("services/default/svc")["spec"]["clusterIP"].clone();
+        let port = |p: u32| json!({"spec": {"ports": [{"port": p}]}});
+        let before = st.lock().rv;
+        same("a Service patched, tried", ask(svc, "PATCH", Some("svc"), "", MERGE, &dry, port(81)).1["metadata"]["labels"].clone(), json!({"hooked": "yes"}));
+        same("a Service patched, tried: writes", json!(st.lock().rv - before), json!(0));
+        let (code, said) = ask(svc, "PATCH", Some("svc"), "", MERGE, &[], port(81));
+        same("a Service patched: asked", json!(asked()), both("UPDATE services Service Service/Service"));
+        let now = stored("services/default/svc");
+        same("a Service patched", json!([code, said["metadata"]["labels"], now["metadata"]["labels"], now["spec"]["ports"][0]["port"], now["spec"]["clusterIP"]]), json!([200, {"hooked": "yes"}, {"hooked": "yes"}, 81, ip]));
+        let before = st.lock().rv;
+        same("a Service patched with nothing", json!([ask(svc, "PATCH", Some("svc"), "", MERGE, &[], port(81)).0, st.lock().rv - before]), json!([200, 0]));
+        let (code, said) = ask(svc, "PUT", Some("svc"), "", JSON, &[], json!({"apiVersion": "v1", "kind": "Service", "metadata": {"name": "svc"}, "spec": {"type": "NodePort", "ports": [{"port": 82}]}}));
+        same("a Service updated", json!([code, said["metadata"]["labels"], said["spec"]["clusterIP"], said["spec"]["ports"][0]["nodePort"].as_u64().is_some_and(|p| p >= 30000)]), json!([200, {"hooked": "yes"}, ip, true]));
+        let taken = stored("services/default/other")["spec"]["ports"][0]["nodePort"].clone();
+        let (code, _) = ask(svc, "PATCH", Some("svc"), "", MERGE, &[], json!({"spec": {"ports": [{"port": 82, "nodePort": taken}]}}));
+        same("a Service given another's port", json!([code, stored("services/default/svc")["spec"]["ports"][0]["nodePort"] == taken]), json!([422, false]));
+        same("a Service changed by a policy", json!([ask(svc, "PATCH", Some("by-policy"), "", MERGE, &[], port(81)).0, stored("services/default/by-policy")["metadata"]["annotations"]]), json!([200, {"n": "0", "policy": "yes"}]));
+        // Never written without what the webhook changed: the client is to try again.
+        let (code, said) = ask(svc, "PATCH", Some("busy"), "", MERGE, &[], port(81));
+        same("a Service that never stays the same", json!([code, s(&said).ends_with("please apply your changes to the latest version and try again"), stored("services/default/busy")["spec"]["ports"][0]["port"]]), json!([409, true, 80]));
+
+        // A scale: a Scale is asked about, and what is left of it is done.
+        let to = |n: u32| json!({"spec": {"replicas": n}});
+        let replicas = |n: &str| stored(&format!("deployments/default/{n}"))["spec"]["replicas"].clone();
+        same("a scale, tried", json!([ask(dep, "PATCH", Some("dep"), "scale", MERGE, &dry, to(9)).1["spec"]["replicas"], replicas("dep")]), json!([4, 1]));
+        let (code, said) = ask(dep, "PATCH", Some("dep"), "scale", MERGE, &[], to(9));
+        same("a scale", json!([code, said["kind"], said["spec"]["replicas"], replicas("dep")]), json!([200, "Scale", 4, 4]));
+        same("a scale: asked", json!(asked()), both("UPDATE deploymentsscale Scale Scale/Scale"));
+        same("a scale: the kind", got.lock().unwrap().first().map_or(Value::Null, |r| json!([r["kind"], r["resource"]["group"]])), json!([{"group": "autoscaling", "version": "v1", "kind": "Scale"}, "apps"]));
+        same("a scale to 0", json!([ask(dep, "PATCH", Some("dep"), "scale", MERGE, &[], to(0)).0, replicas("dep")]), json!([200, 0]));
+        same("a scale changed by a policy", json!([ask(dep, "PATCH", Some("by-policy-dep"), "scale", MERGE, &[], to(3)).0, replicas("by-policy-dep")]), json!([200, 2]));
+
+        // A delete: all are asked, with what goes; there is nothing to change in it.
+        same("a delete", json!([ask(cm, "DELETE", Some("cm"), "", JSON, &[], json!({})).0, stored("configmaps/default/cm")]), json!([200, null]));
+        same("a delete: asked", json!(asked()), both("DELETE configmaps ConfigMap /ConfigMap"));
+        same("a delete a webhook changes", { let (code, said) = ask(cm, "DELETE", Some("patched"), "", JSON, &[], json!({})); json!([code, said, stored("configmaps/default/patched").is_null()]) },
+            json!([500, "Internal error occurred: admission webhook \"h.t.io\" attempted to modify the object, which is not supported for this operation", false]));
+
+        // The policies speak before the validating webhooks, which are not asked of what is refused.
+        same("refused by a policy", json!(ask(cm, "PATCH", Some("kept"), "", MERGE, &[], json!({"data": {"a": "b"}})).0), json!(422));
+        same("refused by a policy: asked", json!(asked()), json!(["/mutate UPDATE configmaps ConfigMap ConfigMap/ConfigMap"]));
+
+        // A binding, an eviction.
+        let bind = json!({"target": {"kind": "Node", "name": "n1"}});
+        same("a binding refused", json!([ask(pods, "POST", Some("kept"), "binding", JSON, &[], bind.clone()).0, stored("pods/default/kept")["spec"]["nodeName"]]), json!([422, null]));
+        same("a binding", json!([ask(pods, "POST", Some("pod"), "binding", JSON, &[], bind).0, stored("pods/default/pod")["spec"]["nodeName"]]), json!([201, "n1"]));
+        same("a binding: asked", json!(asked()), both("CREATE podsbinding Binding Binding/"));
+        same("an eviction refused", json!([ask(pods, "POST", Some("kept"), "eviction", JSON, &[], json!({})).0, stored("pods/default/kept").is_null()]), json!([422, false]));
+        same("an eviction", json!([ask(pods, "POST", Some("gone"), "eviction", JSON, &[], json!({"metadata": {"name": "gone"}})).0, stored("pods/default/gone")]), json!([201, null]));
+        same("an eviction: asked", json!(asked()), both("CREATE podseviction Eviction Eviction/"));
+
+        // Kinds stored as another: made by an apply, deleted by a field of theirs.
+        for (res, o, k) in [("horizontalpodautoscalers", json!({"apiVersion": "autoscaling/v1", "kind": "HorizontalPodAutoscaler", "metadata": {"name": "a"}, "spec": {"maxReplicas": 3, "targetCPUUtilizationPercentage": 50, "scaleTargetRef": {"kind": "Deployment", "name": "d", "apiVersion": "apps/v1"}}}), "horizontalpodautoscalers/default/a"),
+            ("events", json!({"apiVersion": "events.k8s.io/v1", "kind": "Event", "metadata": {"name": "a"}, "eventTime": "2026-12-30T10:00:00.000000Z", "reason": "R", "action": "A", "type": "Normal", "note": "n", "reportingController": "t.io/c", "reportingInstance": "i", "regarding": {"kind": "Pod", "namespace": "default", "name": "p"}}), "events/default/a")] {
+            let view = obj::all().find(|r| r.name == res && r.gv() == s(&o["apiVersion"])).unwrap();
+            let (code, said) = ask(view, "PATCH", Some("a"), "", APPLY_YAML, &dry, o.clone());
+            same(&format!("{res} applied, tried"), json!([code, said["apiVersion"], stored(k)]), json!([201, o["apiVersion"], null]));
+            let (code, said) = ask(view, "PATCH", Some("a"), "", APPLY_YAML, &[], o.clone());
+            same(&format!("{res} applied"), json!([code, said["apiVersion"], stored(k)["metadata"]["labels"], stored(k)["metadata"]["namespace"]]), json!([201, o["apiVersion"], {"hooked": "yes"}, "default"]));
+            same(&format!("{res} applied again"), json!(ask(view, "PATCH", Some("a"), "", APPLY_YAML, &[], o).0), json!(200));
+            same(&format!("{res} patched, not there"), json!(ask(view, "PATCH", Some("none"), "", MERGE, &[], json!({"metadata": {"labels": {"a": "b"}}})).0), json!(404));
+        }
+        let left = || json!(st.lock().list("gadgets.t.example.com/").map(|(k, _)| k.to_string()).collect::<Vec<_>>());
+        let (code, said) = ask(gadget, "DELETE", None, "", JSON, &[("fieldSelector", "spec.size=l")], json!({}));
+        same("those of a field deleted", json!([code, said["items"].as_array().map(Vec::len), left()]), json!([200, 1, ["gadgets.t.example.com/default/g2", "gadgets.t.example.com/default/kept-g"]]));
+
+        let wrong = wrong.into_inner();
+        assert!(wrong.is_empty(), "{} wrong:\n{}", wrong.len(), wrong.join("\n"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// What a webhook changes in an update leaves the rest of the object as any update does: its
+    /// status, its uid, its generation but for a new spec.
+    #[test]
+    fn a_webhook_that_changes_an_update_keeps_the_rest_of_the_object() {
+        let (st, dir) = store();
+        let (url, ca, _) = labelling_webhook(|_| {});
+        let running = json!({"phase": "Running", "podIP": "10.0.0.9", "conditions": [{"type": "Ready", "status": "True"}]});
+        let ready = json!({"readyReplicas": 1, "replicas": 1, "observedGeneration": 1});
+        let objects = [("pods", "web", json!({"containers": [{"name": "c", "image": "i"}]}), running),
+            ("deployments", "web", json!({"replicas": 1, "selector": {"matchLabels": {"a": "b"}}, "template": {"metadata": {"labels": {"a": "b"}}, "spec": {"containers": [{"name": "c", "image": "i"}]}}}), ready.clone()),
+            ("deployments", "meddled", json!({"replicas": 1, "selector": {"matchLabels": {"a": "b"}}, "template": {"metadata": {"labels": {"a": "b"}}, "spec": {"containers": [{"name": "c", "image": "i"}]}}}), ready),
+            ("services", "web", json!({"type": "LoadBalancer", "ports": [{"port": 80}]}), json!({"loadBalancer": {"ingress": [{"ip": "192.0.2.1"}]}}))];
+        st.write(|g| {
+            create(g, obj::res("mutatingwebhookconfigurations"), "", json!({"metadata": {"name": "h"}, "webhooks": [{"name": "h.t.io", "admissionReviewVersions": ["v1"], "sideEffects": "None",
+                "clientConfig": {"url": format!("{url}/mutate"), "caBundle": ca}, "rules": [{"operations": ["*"], "apiGroups": ["*"], "apiVersions": ["*"], "resources": ["*/*"]}]}]})).unwrap();
+            for (res, n, spec, status) in &objects {
+                create(g, obj::res(res), "default", json!({"metadata": {"name": n}, "spec": spec})).unwrap();
+                let k = format!("{res}/default/{n}");
+                let mut o = g.value(&k).unwrap();
+                o["status"] = status.clone();
+                g.put(&k, o);
+            }
+        }).unwrap();
+        let ask = |res: &str, n: &str, sub: &str, body: Value| -> Value {
+            let r = Req { method: "PATCH".into(), path: String::new(), q: Default::default(), ctype: MERGE.into(), table: false, proto: false, aggregated: None,
+                header_if_none_match: None, raw_query: String::new(), body: body.to_string().into_bytes(), parsed: std::cell::RefCell::new(None) };
+            let k = format!("{res}/default/{n}");
+            act(&st, &r, obj::res(res), "default", Some(n), sub, &format!("{res}/default/")).unwrap_or_else(|e| panic!("{k} {sub}: {} {}", e.0, e.1));
+            st.get(&k).unwrap().value()
+        };
+        let mut wrong = Vec::new();
+        for (res, n, _, status) in &objects {
+            let was = st.get(&format!("{res}/default/{n}")).unwrap().value();
+            let mut same = |what: &str, now: &Value, status: &Value, generation: i64| {
+                let (got, want) = (json!([now["metadata"]["labels"]["hooked"], now["metadata"]["uid"], now["metadata"]["generation"], now["status"]]), json!(["yes", was["metadata"]["uid"], generation, status]));
+                if got != want {
+                    wrong.push(format!("{res} {n}, {what}:\n    got  {got}\n    want {want}"));
+                }
+            };
+            same("annotated", &ask(res, n, "", json!({"metadata": {"annotations": {"a": "b"}}})), status, 1);
+            if *res == "deployments" {
+                same("given another spec", &ask(res, n, "", json!({"spec": {"paused": true}})), status, 2);
+            }
+            let mut other = status.clone();
+            other["conditions"] = json!([{"type": "Other", "status": "True"}]);
+            same("given another status", &ask(res, n, "status", json!({"status": other})), &other, if *res == "deployments" { 2 } else { 1 });
+        }
         assert!(wrong.is_empty(), "{} wrong:\n{}", wrong.len(), wrong.join("\n"));
         std::fs::remove_dir_all(&dir).unwrap();
     }
