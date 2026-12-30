@@ -20,6 +20,7 @@ use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
@@ -87,6 +88,29 @@ impl Obj {
 
     pub fn value(&self) -> Value {
         serde_json::from_str(&self.raw).unwrap_or(Value::Null)
+    }
+
+    /// Where its version and its status are, for `status_at` and `with_status`; None when it lacks one.
+    pub fn places(&self) -> Option<Places> {
+        let parts: Parts = serde_json::from_str(&self.raw).ok()?;
+        // Both borrowed from the text, so within it.
+        let at = |r: &RawValue| {
+            let from = r.get().as_ptr() as usize - self.raw.as_ptr() as usize;
+            from..from + r.get().len()
+        };
+        let places = Places { version: at(parts.metadata.version), status: at(parts.status) };
+        (places.version.end <= places.status.start).then_some(places)
+    }
+
+    pub fn status_at(&self, at: &Places) -> Value {
+        serde_json::from_str(&self.raw[at.status.clone()]).unwrap_or(Value::Null)
+    }
+
+    /// The object made ready as it is but for its status: the rest of its text, most of it, is
+    /// neither read nor written anew.
+    pub fn with_status(&self, at: &Places, status: &Value) -> Ready {
+        let raw = [&self.raw[..at.status.start], &status.to_string(), &self.raw[at.status.end..]].concat();
+        Ready { raw, at: Some(at.version.clone()), node: self.node.clone() }
     }
 
     /// `value`, parsed once and kept with the object: for the few kinds read on every request
@@ -404,9 +428,30 @@ struct SpecOf {
 /// An object's text made outside the store's lock, its resourceVersion still to fill in.
 pub struct Ready {
     raw: String,
-    /// Where the stand-in for the version is in `raw`: found here, not under the lock.
-    at: Option<usize>,
+    /// Where the version goes in `raw`, what is there now being a stand-in or an older one: found
+    /// here, not under the lock.
+    at: Option<Range<usize>>,
     node: Option<Box<str>>,
+}
+
+/// Where an object's text has its version and its status.
+pub struct Places {
+    version: Range<usize>,
+    status: Range<usize>,
+}
+
+#[derive(Deserialize)]
+struct Parts<'a> {
+    #[serde(borrow)]
+    metadata: Version<'a>,
+    #[serde(borrow)]
+    status: &'a RawValue,
+}
+
+#[derive(Deserialize)]
+struct Version<'a> {
+    #[serde(borrow, rename = "resourceVersion")]
+    version: &'a RawValue,
 }
 
 /// The stand-in for the version: random, so no object's own text can hold it; as a value, then as JSON text.
@@ -428,7 +473,8 @@ pub fn ready(key: &str, obj: Value) -> Ready {
 fn ready_of(key: &str, mut obj: Value) -> (Ready, Value) {
     obj["metadata"]["resourceVersion"] = Value::String(mark().0.clone());
     let raw = obj.to_string();
-    (Ready { node: node_of(key, &obj), at: raw.find(mark().1.as_str()), raw }, obj)
+    let at = raw.find(mark().1.as_str()).map(|at| at..at + mark().1.len());
+    (Ready { node: node_of(key, &obj), at, raw }, obj)
 }
 
 fn node_of(key: &str, v: &Value) -> Option<Box<str>> {
@@ -1133,7 +1179,7 @@ impl Inner {
         // `ready` left room for would stay with the object. No search here, where every other
         // writer waits.
         let raw = match r.at {
-            Some(at) => [&r.raw[..at], "\"", &self.rv.to_string(), "\"", &r.raw[at + mark().1.len()..]].concat(),
+            Some(at) => [&r.raw[..at.start], "\"", &self.rv.to_string(), "\"", &r.raw[at.end..]].concat(),
             None => r.raw,
         };
         let o = Arc::new(Obj::new(raw.into(), r.node));
@@ -1342,6 +1388,38 @@ mod tests {
         let d = std::env::temp_dir().join(format!("kib-store-{}", crate::util::hex(&crate::util::random(6))));
         fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    #[test]
+    fn a_status_is_put_in_place_as_the_whole_object_would_be() {
+        let d = tmp();
+        let st = Store::open(&d, None).unwrap();
+        // What looks like a status or a version elsewhere, in names and in texts, is not it.
+        let pod = json!({"apiVersion": "v1", "kind": "Pod", "metadata": {"name": "p", "namespace": "ns", "labels": {"status": "no", "resourceVersion": "7"},
+            "annotations": {"last": "{\"metadata\":{\"resourceVersion\":\"3\"},\"status\":{\"phase\":\"é\u{1}\"}}"}, "ownerReferences": [{"resourceVersion": "8"}]},
+            "spec": {"nodeName": "n1", "status": {"phase": "no"}, "containers": [{"name": "c", "resourceVersion": 1.5}]},
+            "status": {"phase": "Pending", "conditions": [{"type": "Ready", "status": "False"}]}});
+        let kinds = [("pods/ns/p", pod.clone()), ("volumes/v", json!({"metadata": {"name": "v"}, "status": null, "type": "after it"}))];
+        for (key, obj) in kinds {
+            st.write(|g| g.put(key, obj.clone())).unwrap();
+            for status in [json!({"phase": "Running", "podIP": "10.0.0.1"}), json!({}), json!({"message": "\"status\":{", "n": 1e30})] {
+                let cur = st.get(key).unwrap();
+                let at = cur.places().unwrap();
+                assert_eq!(cur.status_at(&at), cur.value()["status"]);
+                let mut whole = cur.value();
+                whole["status"] = status.clone();
+                let stored = st.write(|g| g.put_ready(key, cur.with_status(&at, &status)).0).unwrap();
+                whole["metadata"]["resourceVersion"] = json!(st.lock().rv.to_string());
+                assert_eq!(&*stored.raw, whole.to_string());
+                assert_eq!(stored.node, node_of(key, &whole));
+            }
+        }
+        // Lacking one or the other, nothing is said of where it is.
+        for raw in [r#"{"metadata":{"resourceVersion":"1"}}"#, r#"{"metadata":{},"status":{}}"#, r#"{"status":{}}"#, "null"] {
+            assert!(Obj::new(raw.into(), None).places().is_none(), "{raw}");
+        }
+        drop(st);
+        let _ = fs::remove_dir_all(&d);
     }
 
     #[test]

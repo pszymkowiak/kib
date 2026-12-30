@@ -2848,7 +2848,7 @@ fn act_core(st: &Store, r: &Req, res: &Res, ns: &str, name: Option<&str>, sub: &
             // A dry run goes all the way of the write it tries, and stops where it would be stored.
             let dry = r.dry();
             // A node's status update, the commonest write of all: the patch is merged into
-            // the stored status in place, and nothing else of the object is copied or compared.
+            // the stored status alone, and the rest of the object's text stays as it is.
             let status_only = b.as_object().map_or(false, |m| m.keys().all(|k| matches!(k.as_str(), "status" | "apiVersion" | "kind")));
             // Not those with rules of their own (who approves a certificate, a custom resource's
             // schema), nor those admission has something to say of.
@@ -2857,14 +2857,17 @@ fn act_core(st: &Store, r: &Req, res: &Res, ns: &str, name: Option<&str>, sub: &
                 && !crate::admission::concerns(st, res, sub, "UPDATE") {
                 for _ in 0..8 {
                     let Some(cur_o) = st.get(&k) else { break };
-                    let mut cur = cur_o.value();
+                    let Some(at) = cur_o.places() else { break };
                     if let Some(node) = who_node().filter(|_| res.store() == "pods") {
+                        // Its labels stay as they are, so all there is to ask is whose pod it is.
+                        let cur = json!({"spec": {"nodeName": cur_o.node}});
                         crate::nodeauth::update(&node, res.store(), sub, &cur, &cur).map_err(|e| not_its_own(res, n, e))?;
                     }
-                    if !obj::merge_changed(&mut cur["status"], &b["status"]) {
+                    let mut status = cur_o.status_at(&at);
+                    if !obj::merge_changed(&mut status, &b["status"]) {
                         return Ok((200, cur_o.raw.to_string()));
                     }
-                    let ready = crate::store::ready(&k, cur);
+                    let ready = cur_o.with_status(&at, &status);
                     let stored = st.write(|g| match g.get(&k) {
                         Some(now) if crate::store::same(now, &cur_o) => Some(g.put_ready(&k, ready).0),
                         _ => None,
