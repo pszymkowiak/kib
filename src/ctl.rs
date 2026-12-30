@@ -2898,32 +2898,35 @@ impl Ctl {
             let n = (want - owned.active).min(2_000);
             let t = &rs["spec"]["template"];
             let st = self.st.clone();
-            let failed = std::cell::RefCell::new(None::<String>);
-            let made: Vec<crate::store::O> = st.write_async(|g| {
-                (0..n).filter_map(|_| {
-                    // The others are the same pod: refused too.
-                    if failed.borrow().is_some() {
-                        return None;
-                    }
-                    let pod = json!({"metadata": {"generateName": format!("{name}-"), "labels": t["metadata"]["labels"], "annotations": t["metadata"]["annotations"],
-                        "ownerReferences": [{"apiVersion": api_version, "kind": kind, "name": name, "uid": uid, "controller": true, "blockOwnerDeletion": true}]},
-                        "spec": t["spec"]});
-                    match api::create(g, obj::res("pods"), &ns, pod) {
-                        Ok(o) => Some(o),
-                        Err((_, e)) => {
-                            *failed.borrow_mut() = Some(s(&e["message"]).to_string());
-                            None
+            let mut made = 0;
+            // In slices, each read again once the lock is let go: held for thousands of pods, it
+            // would stall every request meanwhile. Up to the first refused: the others are the
+            // same pod, refused too.
+            for from in (0..n).step_by(256) {
+                let slice: Vec<crate::store::O> = st.write_async(|g| {
+                    (from..n.min(from + 256)).map_while(|_| {
+                        let pod = json!({"metadata": {"generateName": format!("{name}-"), "labels": t["metadata"]["labels"], "annotations": t["metadata"]["annotations"],
+                            "ownerReferences": [{"apiVersion": api_version, "kind": kind, "name": name, "uid": uid, "controller": true, "blockOwnerDeletion": true}]},
+                            "spec": t["spec"]});
+                        match api::create(g, obj::res("pods"), &ns, pod) {
+                            Ok(o) => Some(o),
+                            Err((_, e)) => {
+                                create_error = Some(s(&e["message"]).to_string());
+                                None
+                            }
                         }
-                    }
-                }).collect()
-            });
-            create_error = failed.into_inner();
-            debug!("{kind} {ns}/{name}: {} pods created, {} wanted", made.len(), want);
-            let short = made.len() < n || owned.active + made.len() < want;
-            // Read again without the lock, which every request waits for.
-            for v in par_map(&made, |o| o.value()) {
-                self.observe_own(&Arc::from(obj::key_of(obj::res("pods"), &v)), &v, true);
+                    }).collect()
+                });
+                made += slice.len();
+                for v in par_map(&slice, |o| o.value()) {
+                    self.observe_own(&Arc::from(obj::key_of(obj::res("pods"), &v)), &v, true);
+                }
+                if create_error.is_some() {
+                    break;
+                }
             }
+            debug!("{kind} {ns}/{name}: {made} pods created, {want} wanted");
+            let short = made < n || owned.active + made < want;
             owned = self.count_owned(&uid, &selector, min_ready);
             if let Some(why) = &create_error {
                 self.refused(k, &rs, kind, api_version, why);
