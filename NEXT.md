@@ -12,9 +12,15 @@
   - A pod that asks for a device by a ResourceClaim ran without it. It now waits, and says why: kib does not allocate them. Ask for the device in the container's resources (`nvidia.com/gpu: 1`).
   - `procMount: Unmasked` without `hostUsers: false` is refused, as Kubernetes refuses it.
 - **A pod's requests count its sidecars, its init containers and the overhead of its RuntimeClass**, for the scheduler and the quotas. kib counted its main containers only and could put more on a node than it holds; a pod that just fitted may now wait.
+- **Your admission webhooks and policies are called in more cases**, the same as in Kubernetes. Mutating webhooks are now called for a delete. Webhooks and policies are now called for the eviction of a pod (`kubectl drain`) and for its binding. If one of yours has rules for these (`DELETE`, `pods/eviction`, `pods/binding`, `*/*`) with `failurePolicy: Fail`, they are refused while it does not answer.
 
 **Right**
 
+- **A webhook that changed a running pod no longer takes it out of service.** When a mutating webhook changed anything in an update of a pod, a Deployment, a StatefulSet or a DaemonSet, its status was lost: annotating a running pod left it `Pending`, without an address and out of its Service. If you have a mutating webhook with rules for `UPDATE`, update kib.
+- What a mutating webhook or policy changes in an update of a Service, or in a scale, is kept; it was dropped. For a scale, webhooks and policies now receive the `Scale`, as in Kubernetes, and no longer the whole Deployment: check those of yours that match `deployments/scale`.
+- What a policy refuses is no longer sent to the validating webhooks: they are asked last.
+- `kubectl apply --server-side` makes a HorizontalPodAutoscaler of `autoscaling/v1` and an Event of `events.k8s.io/v1`; it answered "not found".
+- Objects of a CRD deleted together by a field, in another version than the stored one, go through admission; they went through none.
 - A pod with `runAsNonRoot: true` and `runAsUser: -1` ran as root. User and group numbers outside 0 to 2147483647 are now refused, as Kubernetes refuses them.
 - A workload whose pods are refused (by a level, by a quota) says so with a `FailedCreate` event: only the server's log did, and a Deployment's status. A DaemonSet, a StatefulSet and a Job now also try again by themselves: once the cause is gone, their pods start.
 - A dry run (`--dry-run=server`, `kubectl diff --server-side`) goes through all the real write goes through, and says what it would say:
