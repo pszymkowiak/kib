@@ -1411,7 +1411,8 @@ pub fn pod_asks(spec: &Value, kind: &str, what: &str) -> Option<f64> {
 /// A pod's requests, as the scheduler counts them: millicores and bytes.
 pub fn requests(spec: &Value) -> (u64, u64) {
     let get = |k: &str| pod_asks(spec, "requests", k).unwrap_or(0.0);
-    ((get("cpu") * 1000.0).ceil() as u64, get("memory") as u64)
+    // (100m and 50m add up to a hair over 150m: not a millicore more.)
+    ((get("cpu") * 1000.0 - 1e-6).ceil() as u64, get("memory") as u64)
 }
 
 /// An int-or-percent (`25%`, `2`) of `total`, rounded up or down.
@@ -1598,6 +1599,11 @@ mod tests {
         // What the pod says for itself is what counts.
         spec["resources"] = json!({"requests": {"cpu": "1"}, "limits": {"memory": "64Mi"}});
         assert_eq!(requests(&spec), (1050, 74 << 20));
+        // To the millicore, whatever the sum is as a float; a part of one counts as one.
+        for (cpus, sum) in [(vec!["100m", "50m"], 150), (vec!["0.1", "0.2", "0.3"], 600), (vec!["1100m"], 1100), (vec!["0.0001"], 1), (vec!["0"], 0)] {
+            let c: Vec<Value> = cpus.iter().map(|c| json!({"resources": {"requests": {"cpu": c}}})).collect();
+            assert_eq!(requests(&json!({"containers": c})).0, sum, "{cpus:?}");
+        }
         assert_eq!(pod_asks(&json!({"containers": [{"name": "c"}]}), "requests", "cpu"), None);
     }
 

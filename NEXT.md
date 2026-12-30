@@ -19,6 +19,12 @@
 
 - **NetworkPolicy**, on kib's own pod network: ingress and egress, by pods, namespaces and address blocks, ports by number, name or range, TCP, UDP and SCTP. Kubernetes' own 51 tests of it pass. A cluster without a policy works as before; in one that has some, the kernel does the Services instead of kib's proxy. A node that cannot apply them says why in its log, and `kubectl` warns when you write one. [What it does not do](https://github.com/pszymkowiak/kib/blob/main/docs/limits.md).
 
+**Lighter**
+
+- **A node's agent holds a third to a half less memory**, and spends a third less CPU when nothing happens. On a node of 44 pods, some with several containers or a sidecar, 60 Services and a cron job a minute: 21 MiB instead of 35. Each container that ran beside another kept a thread and its memory; and a probe that runs a command made the agent copy itself each time.
+- The API server does less for what a cluster does most. Against 0.5.72, with 10,000 pods: a pod's status change takes 35 % less CPU and a creation 24 % less, a list by label answers a third more requests, and the server holds 5 to 10 % less memory after such a load. A plain read or a full list costs what it did.
+- The controllers take 13 to 40 % fewer instructions to make, update and delete thousands of pods, the most with a Service in front. They no longer hold up other requests meanwhile: the slowest answer during the creation of 5,000 pods takes 29 ms instead of 78.
+
 **Right**
 
 - **A webhook that changed a running pod no longer takes it out of service.** When a mutating webhook changed anything in an update of a pod, a Deployment, a StatefulSet or a DaemonSet, its status was lost: annotating a running pod left it `Pending`, without an address and out of its Service. If you have a mutating webhook with rules for `UPDATE`, update kib.
@@ -38,4 +44,5 @@
 - `hostnameOverride`, `setHostnameAsFQDN`, `procMount: Unmasked` and environment variables read from a file (`fileKeyRef`) do what they say. They were taken without a word and did nothing.
 - A pod's service class (`Guaranteed`, `Burstable`, `BestEffort`) is worked out as Kubernetes does, init containers included.
 - An autoscaler on cpu or memory works with pods that say their requests as a whole.
+- A pod whose containers ask for 100m and 50m of cpu counts for 150m. It counted for 151m, and did not fit on a node with exactly that left.
 - A node says which images it has (`status.images` of the Node), as under Kubernetes: the 50 largest, with their names and sizes. kib gave no list, and a node taken over from kubelet kept showing the one kubelet had left. A cluster's kube-scheduler can prefer again a node that already has a pod's image, and tools that read this list see the truth. The images a node already has appear within a minute or two of the update, those no pod uses at their next use.

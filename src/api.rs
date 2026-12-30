@@ -1078,8 +1078,9 @@ impl Filter {
     fn matches(&self, key: &str, o: &Obj) -> bool {
         use obj::Leaf;
         use std::borrow::Cow;
-        if self.all() {
-            return true;
+        // Labels alone: neither the key nor the text is looked at.
+        if self.fields.is_empty() {
+            return obj::req_matches(&self.labels, |k| o.label(k));
         }
         let (ns, name) = obj::split_key(key);
         let event = key.starts_with("events/");
@@ -1110,9 +1111,6 @@ impl Filter {
             if (got == v.as_str()) != *eq {
                 return false;
             }
-        }
-        if self.labels.is_empty() {
-            return true;
         }
         obj::req_matches(&self.labels, |k| o.label(k))
     }
@@ -1759,18 +1757,18 @@ fn service_account_admission(g: &Inner, ns: &str, o: &mut Value) -> Result<(), F
     let account = spec["serviceAccountName"].as_str().filter(|a| !a.is_empty()).or(spec["serviceAccount"].as_str().filter(|a| !a.is_empty())).unwrap_or("default").to_string();
     spec["serviceAccountName"] = json!(account);
     spec["serviceAccount"] = json!(account);
-    let sa = g.value(&key("serviceaccounts", ns, &account));
+    let sa = g.get(&key("serviceaccounts", ns, &account)).map(|o| o.tree());
     if sa.is_none() && account != "default" {
         return Err(fail(403, "Forbidden", &format!("pods \"{}\" is forbidden: error looking up service account {ns}/{account}: serviceaccount \"{account}\" not found", s(&o["metadata"]["name"]))));
     }
     // The account's pull secrets, for a pod that names none.
     if spec["imagePullSecrets"].as_array().is_none_or(|l| l.is_empty()) {
-        if let Some(l) = sa.as_ref().and_then(|a| a["imagePullSecrets"].as_array()).filter(|l| !l.is_empty()) {
+        if let Some(l) = sa.and_then(|a| a["imagePullSecrets"].as_array()).filter(|l| !l.is_empty()) {
             spec["imagePullSecrets"] = json!(l);
         }
     }
     let automount = spec["automountServiceAccountToken"].as_bool()
-        .or_else(|| sa.as_ref().and_then(|a| a["automountServiceAccountToken"].as_bool())).unwrap_or(true);
+        .or_else(|| sa.and_then(|a| a["automountServiceAccountToken"].as_bool())).unwrap_or(true);
     if !automount {
         return Ok(());
     }
@@ -2149,11 +2147,10 @@ fn body_of(r: &Req) -> Result<Value, Fail> {
     if let Some(v) = r.parsed.borrow_mut().take() {
         return Ok(v);
     }
-    match serde_json::from_slice::<Value>(&r.body) {
-        Ok(v) if v.is_object() || v.is_array() => {
-            let dups = crate::yaml::json_duplicates(&r.body);
-            DUPLICATES.with(|d| d.borrow_mut().extend(dups));
-            Ok(v)
+    match crate::yaml::parse_json(&r.body) {
+        Ok(p) if p.value.is_object() || p.value.is_array() => {
+            DUPLICATES.with(|d| d.borrow_mut().extend(p.duplicates));
+            Ok(p.value)
         }
         Ok(_) => Err(fail(400, "BadRequest", "the body must be a JSON object")),
         // An object written in TOML or TOON (application/toml, application/toon or text/toon).
@@ -2851,7 +2848,7 @@ fn act_core(st: &Store, r: &Req, res: &Res, ns: &str, name: Option<&str>, sub: &
             // A dry run goes all the way of the write it tries, and stops where it would be stored.
             let dry = r.dry();
             // A node's status update, the commonest write of all: the patch is merged into
-            // the stored status in place, and nothing else of the object is copied or compared.
+            // the stored status alone, and the rest of the object's text stays as it is.
             let status_only = b.as_object().map_or(false, |m| m.keys().all(|k| matches!(k.as_str(), "status" | "apiVersion" | "kind")));
             // Not those with rules of their own (who approves a certificate, a custom resource's
             // schema), nor those admission has something to say of.
@@ -2860,14 +2857,17 @@ fn act_core(st: &Store, r: &Req, res: &Res, ns: &str, name: Option<&str>, sub: &
                 && !crate::admission::concerns(st, res, sub, "UPDATE") {
                 for _ in 0..8 {
                     let Some(cur_o) = st.get(&k) else { break };
-                    let mut cur = cur_o.value();
+                    let Some(at) = cur_o.places() else { break };
                     if let Some(node) = who_node().filter(|_| res.store() == "pods") {
+                        // Its labels stay as they are, so all there is to ask is whose pod it is.
+                        let cur = json!({"spec": {"nodeName": cur_o.node}});
                         crate::nodeauth::update(&node, res.store(), sub, &cur, &cur).map_err(|e| not_its_own(res, n, e))?;
                     }
-                    if !obj::merge_changed(&mut cur["status"], &b["status"]) {
+                    let mut status = cur_o.status_at(&at);
+                    if !obj::merge_changed(&mut status, &b["status"]) {
                         return Ok((200, cur_o.raw.to_string()));
                     }
-                    let ready = crate::store::ready(&k, cur);
+                    let ready = cur_o.with_status(&at, &status);
                     let stored = st.write(|g| match g.get(&k) {
                         Some(now) if crate::store::same(now, &cur_o) => Some(g.put_ready(&k, ready).0),
                         _ => None,

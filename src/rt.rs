@@ -194,6 +194,10 @@ struct Sandbox {
     failure: Mutex<Option<(String, String)>>,
     /// Who watches activeDeadlineSeconds.
     deadline: Mutex<Watch>,
+    /// Its containers over for good: with the last of them the pod's life goes on to its end.
+    over: std::sync::atomic::AtomicUsize,
+    /// Its sidecars that run, or are to run again.
+    sidecars: std::sync::atomic::AtomicUsize,
     /// The containers are done: the sidecars stop.
     sidecars_off: AtomicBool,
     /// Why kib stopped a container itself (a failed probe, the pod deleted), by container
@@ -824,11 +828,13 @@ impl Runtime {
                         }
                     }
                     if gathered {
-                        drop(round);
                         anew(&TOKENS);
                         anew(&CERTS);
-                        crate::heap::rest();
                     }
+                    // The ConfigMaps and Secrets read, which may be large, are not kept until the
+                    // next round.
+                    drop(round);
+                    crate::heap::rest();
                     // Claims made larger, once a minute: in a thread of its own, one at a time, as
                     // a driver may take its time.
                     if growing.as_ref().is_none_or(|(begun, t)| begun.elapsed() >= Duration::from_secs(60) && t.is_finished()) {
@@ -1131,34 +1137,44 @@ impl Runtime {
     }
 
     /// A pod's life by this thread, to its end or until nothing is left to do but wait for its
-    /// container: another thread then goes on from there.
+    /// containers: other threads then go on from there.
     fn live(self: Arc<Self>, sb: Arc<Sandbox>, from: From) {
         let pod = lock(&sb.began).clone();
-        match run_pod(&self, &pod, &sb, from) {
-            Some(its) => {
-                drop(pod);
-                // By one of the few threads that take turns: what waits for the container's end is
-                // then kept beside the others', not on pages of this thread's alone.
-                crate::waits::hand(Box::new(move || {
-                    let its = Started { at: its.at.clone(), ..its };
-                    self.at_rest(sb, its)
-                }))
-            }
-            None => {
-                sb.done.store(true, SeqCst);
-                self.reconcile(&sb.key);
-                self.sync_hostports();
-            }
+        if run_pod(&self, &pod, &sb, from) {
+            sb.done.store(true, SeqCst);
+            self.reconcile(&sb.key);
+            self.sync_hostports();
         }
     }
 
-    /// A pod whose container runs, without a thread until its probes are due or it is gone.
-    fn at_rest(self: Arc<Self>, sb: Arc<Sandbox>, mut it: Started) {
+    /// As `live`, for a sidecar: its `i`th init container, `back` its pid when it was found running.
+    fn beside(self: Arc<Self>, sb: Arc<Sandbox>, i: usize, from: From, back: Option<u32>) {
+        let pod = lock(&sb.began).clone();
+        match sidecar(&self, &sb, &pod["spec"]["initContainers"][i], i, from, back) {
+            Some(its) => self.rest(&sb, Kind::Sidecar, i, its),
+            None => drop(sb.sidecars.fetch_sub(1, SeqCst)),
+        }
+    }
+
+    /// The `i`th container of its kind runs: left to itself, without a thread. By one of the few
+    /// that take turns: what waits for its end is then kept beside the others', not on pages of
+    /// this thread's alone.
+    fn rest(self: &Arc<Self>, sb: &Arc<Sandbox>, kind: Kind, i: usize, its: Started) {
+        let (rt, sb) = (self.clone(), sb.clone());
+        crate::waits::hand(Box::new(move || {
+            let its = Started { at: its.at.clone(), ..its };
+            rt.at_rest(sb, kind, i, its)
+        }))
+    }
+
+    /// Looks at its probes when they are due, until it is gone.
+    fn at_rest(self: Arc<Self>, sb: Arc<Sandbox>, kind: Kind, i: usize, mut it: Started) {
         let next = it.look(&self, &sb);
         let Started { its, at, prober } = it;
-        its.once(next, move |its, gone| match gone {
-            true => self.live(sb, From::Ended(at)),
-            false => self.at_rest(sb, Started { its, at, prober }),
+        its.once(next, move |its, gone| match (gone, kind) {
+            (false, _) => self.at_rest(sb, kind, i, Started { its, at, prober }),
+            (true, Kind::Sidecar) => self.beside(sb, i, From::Ended(i, at), None),
+            (true, _) => self.live(sb, From::Ended(i, at)),
         });
     }
 
@@ -2599,7 +2615,7 @@ impl Runner for Arc<Runtime> {
         Some((logdir(&dir).join(if previous { "previous.log" } else { "console.log" }), running))
     }
 
-    fn exec(&self, ns: &str, name: &str, container: &str, cmd: &[String], stdin: bool) -> Option<std::process::Child> {
+    fn exec(&self, ns: &str, name: &str, container: &str, cmd: &[String], stdin: bool) -> Option<(std::process::Child, fs::File)> {
         let key = obj::key("pods", ns, name);
         let sb = lock(&self.boxes).get(&key).cloned()?;
         if !lock(&sb.pids).contains_key(container) || cmd.is_empty() {
@@ -2607,8 +2623,9 @@ impl Runner for Arc<Runtime> {
         }
         // The program only: its arguments may carry secrets.
         debug!("pod {key}: {container}: exec {}", cmd[0]);
-        exec_command(&self.runtime, &sb.config(container), &cid(&sb.uid, container), cmd, None).map_err(|e| warn!("pod {key}: {container}: exec: {e}")).ok()?
-            .stdin(if stdin { Stdio::piped() } else { Stdio::null() }).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().ok()
+        let (mut run, process) = exec_command(&self.runtime, &sb.config(container), &cid(&sb.uid, container), cmd, None).map_err(|e| warn!("pod {key}: {container}: exec: {e}")).ok()?;
+        let child = run.stdin(if stdin { Stdio::piped() } else { Stdio::null() }).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().ok()?;
+        Some((child, process))
     }
 
     fn exec_tty(&self, ns: &str, name: &str, container: &str, cmd: &[String]) -> Result<(std::process::Child, fs::File), String> {
@@ -2621,8 +2638,8 @@ impl Runner for Arc<Runtime> {
         let sock = console_socket();
         let listener = std::os::unix::net::UnixListener::bind(&sock).map_err(|e| format!("console socket: {e}"))?;
         let got = (|| {
-            let mut child = exec_command(&self.runtime, &sb.config(container), &cid(&sb.uid, container), cmd, Some(&sock)).map_err(|e| format!("exec: {e}"))?
-                .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped()).spawn().map_err(|e| format!("{}: {e}", self.runtime))?;
+            let (mut run, _process) = exec_command(&self.runtime, &sb.config(container), &cid(&sb.uid, container), cmd, Some(&sock)).map_err(|e| format!("exec: {e}"))?;
+            let mut child = run.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped()).spawn().map_err(|e| format!("{}: {e}", self.runtime))?;
             console(&listener, &mut child).map(|m| (child, m))
         })();
         let _ = fs::remove_file(&sock);
@@ -2986,7 +3003,7 @@ fn new_box(key: &str, pod: &Arc<Value>, octet: u8, userns: Option<u64>, dir: Pat
     let start = pod["status"]["startTime"].as_str().map_or_else(util::now, String::from);
     Arc::new(Sandbox { key: key.to_string(), uid, octet, userns, dir, grace: AtomicU32::new(grace), stop: AtomicBool::new(false), done: AtomicBool::new(false),
         pids: Mutex::new(HashMap::new()), init: Mutex::new(fresh("initContainers", "PodInitializing")), main: Mutex::new(fresh("containers", if has_inits { "PodInitializing" } else { "ContainerCreating" })), eph_names: Mutex::new(Vec::new()), eph: Mutex::new(Vec::new()), phase: Mutex::new("Pending".into()),
-        initialized: AtomicBool::new(false), started_at: Mutex::new(start), pod: Mutex::new(pod.clone()), began: Mutex::new(pod.clone()), failure: Mutex::new(None), deadline: Mutex::new(Watch::NotYet), reporting: Mutex::new(()), reported_ready: AtomicU8::new(0), settled: AtomicU8::new(0), sidecars_off: AtomicBool::new(false),
+        initialized: AtomicBool::new(false), started_at: Mutex::new(start), pod: Mutex::new(pod.clone()), began: Mutex::new(pod.clone()), failure: Mutex::new(None), deadline: Mutex::new(Watch::NotYet), reporting: Mutex::new(()), reported_ready: AtomicU8::new(0), settled: AtomicU8::new(0), over: Default::default(), sidecars: Default::default(), sidecars_off: AtomicBool::new(false),
         kill_reasons: Mutex::new(HashMap::new()), ip: Mutex::new(ip), begun: Instant::now(), mains_started: Default::default() })
 }
 
@@ -3827,10 +3844,11 @@ fn exec_process(config: &Value, cmd: &[String], tty: bool) -> Value {
 
 /// The runtime's exec of `cmd` in the running container `id`, on a terminal sent to the socket
 /// `console` when there is one. The process is given in a file of its own, in memory, that only
-/// the runtime's process has: the environment may hold secrets.
-fn exec_command(runtime: &str, config: &Value, id: &str, cmd: &[String], console: Option<&Path>) -> std::io::Result<Command> {
-    use std::os::fd::{AsRawFd, FromRawFd};
-    use std::os::unix::process::CommandExt;
+/// kib has: the environment may hold secrets. It is to be kept until the runtime has read it, which
+/// opens it as kib's: were it left open to the runtime, kib would have to be forked first, all its
+/// memory's page tables copied, at each probe.
+fn exec_command(runtime: &str, config: &Value, id: &str, cmd: &[String], console: Option<&Path>) -> std::io::Result<(Command, fs::File)> {
+    use std::os::fd::FromRawFd;
     if !config["process"].is_object() {
         return Err(std::io::Error::other("the container's configuration cannot be read"));
     }
@@ -3845,19 +3863,14 @@ fn exec_command(runtime: &str, config: &Value, id: &str, cmd: &[String], console
     if let Some(socket) = console {
         run.arg("--console-socket").arg(socket);
     }
-    run.arg("--process").arg(format!("/proc/self/fd/{fd}")).arg(id);
-    unsafe {
-        run.pre_exec(move || match libc::fcntl(file.as_raw_fd(), libc::F_SETFD, 0) {
-            0 => Ok(()),
-            _ => Err(std::io::Error::last_os_error()),
-        });
-    }
-    Ok(run)
+    run.arg("--process").arg(format!("/proc/{}/fd/{fd}", std::process::id())).arg(id);
+    Ok((run, file))
 }
 
 /// Runs `cmd` inside a running container of this `config`; its exit code and output.
 fn exec_in(runtime: &str, id: &str, config: &Value, cmd: &[String], timeout: Duration) -> Option<(i32, Vec<u8>)> {
-    let mut child = exec_command(runtime, config, id, cmd, None).ok()?.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().ok()?;
+    let (mut run, _process) = exec_command(runtime, config, id, cmd, None).ok()?;
+    let mut child = run.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().ok()?;
     let pid = child.id() as i32;
     lock(&WAITED).push(pid);
     let out = wait_for(&mut child, timeout);
@@ -4958,9 +4971,9 @@ fn start_container(rt: &Runtime, pod: &Value, sb: &Sandbox, c: &Value, kind: Kin
                 for kv in image_config["Env"].as_array().into_iter().flatten().filter_map(|x| x.as_str()) {
                     put(kv.to_string());
                 }
-                for (k, v) in env.iter() {
-                    put(format!("{k}={}", v.as_str().unwrap_or("")));
-                }
+                // Its own over those, all at once: every Service of the namespace has seven or more.
+                full.retain(|kv| !env.contains_key(kv.split('=').next().unwrap_or("")));
+                full.extend(env.iter().map(|(k, v)| format!("{k}={}", v.as_str().unwrap_or(""))));
                 // HOME, as the runtimes under kubelet set it when nothing did: the user's home in
                 // the image's /etc/passwd, else / (Argo CD's tools stop without one).
                 if !full.iter().any(|kv| kv.starts_with("HOME=")) {
@@ -5537,24 +5550,24 @@ enum From {
     Start,
     /// Its containers found by a new kib, running or ended meanwhile.
     Found,
-    /// Its one container, started at this time and then left to itself, is gone.
-    Ended(String),
+    /// This one of its containers, started at this time and then left to itself, is gone.
+    Ended(usize, String),
 }
 
 /// One pod's life: its sandbox, its init containers in order, then its containers side by side.
-/// A pod of one container is left at rest while that runs: it is given back, for the pod's life to
-/// go on once it ended (`From::Ended`).
-fn run_pod(rt_arc: &Arc<Runtime>, pod: &Value, sb_arc: &Arc<Sandbox>, from: From) -> Option<Started> {
+/// Each is left at rest while it runs, and the pod's life goes on once it ended (`From::Ended`).
+/// True when the pod is over; else the ends of its other containers are to come.
+fn run_pod(rt_arc: &Arc<Runtime>, pod: &Value, sb_arc: &Arc<Sandbox>, from: From) -> bool {
     let (rt, sb): (&Runtime, &Sandbox) = (rt_arc, sb_arc);
     let adopted = matches!(from, From::Found);
     let rested = match from {
-        From::Ended(at) => Some(at),
+        From::Ended(i, at) => Some((i, at)),
         _ => None,
     };
-    let mut sidecars: Vec<std::thread::JoinHandle<()>> = Vec::new();
-    let mut follow = |i: usize, c: &Value, back: Option<u32>| {
-        let (rt, sb, c) = (rt_arc.clone(), sb_arc.clone(), c.clone());
-        sidecars.push(std::thread::spawn(move || sidecar(&rt, &sb, &c, i, adopted, back)));
+    let follow = |i: usize, back: Option<u32>| {
+        let (rt, its) = (rt_arc.clone(), sb_arc.clone());
+        sb.sidecars.fetch_add(1, SeqCst);
+        std::thread::spawn(move || rt.beside(its, i, if adopted { From::Found } else { From::Start }, back));
     };
     // The containers that were found running (adopt_from).
     let back = if adopted { lock(&sb.pids).clone() } else { HashMap::new() };
@@ -5694,7 +5707,7 @@ fn run_pod(rt_arc: &Arc<Runtime>, pod: &Value, sb_arc: &Arc<Sandbox>, from: From
                 *n
             };
             nap(sb, (5u64 << (n - 1).min(6)).min(300));
-            return None;
+            return true;
         }
         lock(&rt.sandbox_failures).remove(&sb.uid);
         info!("pod {}: sandbox ready, address {}", sb.key, sb.ip());
@@ -5715,7 +5728,7 @@ fn run_pod(rt_arc: &Arc<Runtime>, pod: &Value, sb_arc: &Arc<Sandbox>, from: From
                     nap(sb, 2);
                     if sb.stop.load(SeqCst) {
                         rt.teardown(dir, &sb.uid, Some(sb.octet));
-                        return None;
+                        return true;
                     }
                 }
             }
@@ -5728,13 +5741,13 @@ fn run_pod(rt_arc: &Arc<Runtime>, pod: &Value, sb_arc: &Arc<Sandbox>, from: From
             let mut running = back.get(s(&c["name"])).copied();
             if c["restartPolicy"] == "Always" {
                 // A sidecar: running from now on; the next one waits until it has started.
-                follow(i, c, running);
+                follow(i, running);
                 while !sb.stop.load(SeqCst) && !(lock(&sb.init)[i].started && lock(&sb.init)[i].state["running"].is_object()) {
                     std::thread::sleep(Duration::from_millis(50));
                 }
                 if sb.stop.load(SeqCst) {
                     rt.teardown(dir, &sb.uid, Some(sb.octet));
-                    return None;
+                    return true;
                 }
                 continue;
             }
@@ -5749,7 +5762,7 @@ fn run_pod(rt_arc: &Arc<Runtime>, pod: &Value, sb_arc: &Arc<Sandbox>, from: From
                 // One that runs is waited for, even in a pod that is stopping already.
                 if sb.stop.load(SeqCst) && running.is_none() {
                     rt.teardown(dir, &sb.uid, Some(sb.octet));
-                    return None;
+                    return true;
                 }
                 if running.is_none() && unseen.is_none() {
                     lock(&sb.init)[i].state = json!({"running": {"startedAt": util::now()}});
@@ -5765,7 +5778,7 @@ fn run_pod(rt_arc: &Arc<Runtime>, pod: &Value, sb_arc: &Arc<Sandbox>, from: From
                     Some(Exit { state, .. }) => {
                         if sb.stop.load(SeqCst) {
                             rt.teardown(dir, &sb.uid, Some(sb.octet));
-                            return None;
+                            return true;
                         }
                         let back_off = back_off_of(&sb.init, i, &state);
                         {
@@ -5780,7 +5793,7 @@ fn run_pod(rt_arc: &Arc<Runtime>, pod: &Value, sb_arc: &Arc<Sandbox>, from: From
                             }
                             report(rt, sb);
                             rt.teardown(dir, &sb.uid, Some(sb.octet));
-                            return None;
+                            return true;
                         }
                         lock(&sb.init)[i].restarts += 1;
                         crate::telemetry::count("container_restarts");
@@ -5808,7 +5821,7 @@ fn run_pod(rt_arc: &Arc<Runtime>, pod: &Value, sb_arc: &Arc<Sandbox>, from: From
             sb.sidecars_off.store(true, SeqCst);
         }
         for (i, c) in inits_of(pod).iter().enumerate().filter(|(_, c)| c["restartPolicy"] == "Always") {
-            follow(i, c, back.get(s(&c["name"])).copied());
+            follow(i, back.get(s(&c["name"])).copied());
         }
     }
     if rested.is_none() {
@@ -5825,7 +5838,7 @@ fn run_pod(rt_arc: &Arc<Runtime>, pod: &Value, sb_arc: &Arc<Sandbox>, from: From
         }
     }
     // The containers, each with its own life and restarts.
-    let containers: Vec<Value> = pod["spec"]["containers"].as_array().cloned().unwrap_or_default();
+    let containers = pod["spec"]["containers"].as_array().map_or(&[][..], Vec::as_slice);
     let ran = &AtomicBool::new(false);
     if rested.is_none() {
         let mut watch = lock(&sb.deadline);
@@ -5835,12 +5848,11 @@ fn run_pod(rt_arc: &Arc<Runtime>, pod: &Value, sb_arc: &Arc<Sandbox>, from: From
         drop(watch);
         watch_deadline(sb_arc);
     }
-    let alone = containers.len() == 1 && sidecars.is_empty();
     let life = |i: usize, c: &Value| -> Option<Started> {
         let mut adopted_pid = back.get(s(&c["name"])).copied();
         // On adoption, a container that is not running any more had already ended: before
         // kib stopped (its state says so), or since (its exit is still to be handled).
-        let mut unseen = rested.as_ref().map(|at| {
+        let mut unseen = rested.as_ref().map(|(_, at)| {
             lock(&sb.pids).remove(s(&c["name"]));
             ended(rt, sb, c, at, &util::now())
         });
@@ -5864,16 +5876,12 @@ fn run_pod(rt_arc: &Arc<Runtime>, pod: &Value, sb_arc: &Arc<Sandbox>, from: From
             let now_c = image::now(&current, Kind::Main, i, c);
             let image = s(&now_c["image"]);
             let exit = match unseen.take() {
-                None if alone => {
+                None => {
                     ran.store(true, SeqCst);
                     match start_container(rt, &current, sb, &now_c, Kind::Main, i, adopted_pid.take()) {
                         None => None,
                         started => return started,
                     }
-                }
-                None => {
-                    ran.store(true, SeqCst);
-                    run_container(rt, &current, sb, &now_c, Kind::Main, i, adopted_pid.take())
                 }
                 seen => seen,
             };
@@ -5922,20 +5930,25 @@ fn run_pod(rt_arc: &Arc<Runtime>, pod: &Value, sb_arc: &Arc<Sandbox>, from: From
             }
         }
     };
-    let started = std::thread::scope(|scope| {
-        // Each a thread of its own but the last, followed by this one: most pods have one container.
-        let life = &life;
-        let running: Vec<_> = containers.iter().enumerate().rev().skip(1).map(|(i, c)| scope.spawn(move || life(i, c))).collect();
-        let started = containers.last().and_then(|c| life(containers.len() - 1, c));
-        for container in running {
-            if let Err(panic) = container.join() {
-                std::panic::resume_unwind(panic);
-            }
+    // Until it is at rest, or over: whether the pod's others were already.
+    let life = &|i: usize| match life(i, &containers[i]) {
+        Some(started) => {
+            rt_arc.rest(sb_arc, Kind::Main, i, started);
+            false
         }
-        started
-    });
-    if started.is_some() {
-        return started;
+        None => sb.over.fetch_add(1, SeqCst) + 1 == containers.len(),
+    };
+    let over = match &rested {
+        Some((i, _)) => life(*i),
+        None => std::thread::scope(|scope| {
+            // Each started by a thread of its own but the last, by this one: most pods have one container.
+            let others: Vec<_> = (1..containers.len()).map(|i| scope.spawn(move || life(i - 1))).collect();
+            let last = containers.len().checked_sub(1).is_none_or(life);
+            others.into_iter().fold(last, |over, container| over | container.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic)))
+        }),
+    };
+    if !over {
+        return false;
     }
     // The containers over, the deadline's watch is told, not left to find out at its next look.
     let watch = std::mem::replace(&mut *lock(&sb.deadline), Watch::Over);
@@ -5958,7 +5971,8 @@ fn run_pod(rt_arc: &Arc<Runtime>, pod: &Value, sb_arc: &Arc<Sandbox>, from: From
         settle(rt, sb);
     }
     // The containers done, the sidecars go: SIGTERM, then SIGKILL after the grace period.
-    if !sidecars.is_empty() {
+    let some = || sb.sidecars.load(SeqCst) > 0;
+    if some() {
         sb.sidecars_off.store(true, SeqCst);
         let names: Vec<String> = sidecars_of(pod).iter().map(|c| s(&c["name"]).to_string()).collect();
         let pids = |stop: &dyn Fn(&str, u32)| {
@@ -5970,14 +5984,14 @@ fn run_pod(rt_arc: &Arc<Runtime>, pod: &Value, sb_arc: &Arc<Sandbox>, from: From
         };
         pids(&|n, pid| ask_stop(sb, n, pid));
         let until = Instant::now() + Duration::from_secs(sb.grace.load(SeqCst) as u64);
-        while sidecars.iter().any(|h| !h.is_finished()) && Instant::now() < until {
+        while some() && Instant::now() < until {
             std::thread::sleep(Duration::from_millis(50));
         }
         pids(&|_, pid| {
             unsafe { libc::kill(pid as i32, libc::SIGKILL) };
         });
-        for h in sidecars {
-            let _ = h.join();
+        while some() {
+            std::thread::sleep(Duration::from_millis(50));
         }
         report(rt, sb);
     }
@@ -6004,7 +6018,7 @@ fn run_pod(rt_arc: &Arc<Runtime>, pod: &Value, sb_arc: &Arc<Sandbox>, from: From
             }
         }
     }
-    None
+    true
 }
 
 /// The pod's deadline followed by a thread of its own, once its containers run and if it has
@@ -6060,25 +6074,36 @@ fn sidecars_of(pod: &Value) -> Vec<Value> {
 }
 
 /// A sidecar's life: run, and run again when it ends (back-off as kubelet's), until the pod
-/// stops or its containers are done. In a pod taken back over (`adopted`), the one that still
-/// runs is followed by its pid (`back`); one that ended while kib was down is told first.
-fn sidecar(rt: &Runtime, sb: &Sandbox, c: &Value, i: usize, adopted: bool, mut back: Option<u32>) {
+/// stops or its containers are done: none then. It is given back while it runs. In a pod taken back
+/// over (`From::Found`), the one that still runs is followed by its pid (`back`); one that ended
+/// while kib was down is told first.
+fn sidecar(rt: &Runtime, sb: &Sandbox, c: &Value, i: usize, from: From, mut back: Option<u32>) -> Option<Started> {
     let off = || sb.stop.load(SeqCst) || sb.sidecars_off.load(SeqCst);
-    let mut unseen = None;
-    if adopted && back.is_none() {
-        let st = lock(&sb.init)[i].clone();
-        if ended_unseen(&st, &sb.dir.join("c").join(s(&c["name"]))) {
-            unseen = Some(ended_before(rt, sb, c, &st));
+    let mut unseen = match from {
+        From::Ended(_, at) => {
+            lock(&sb.pids).remove(s(&c["name"]));
+            Some(ended(rt, sb, c, &at, &util::now()))
         }
-    }
+        From::Found if back.is_none() => {
+            let st = lock(&sb.init)[i].clone();
+            ended_unseen(&st, &sb.dir.join("c").join(s(&c["name"]))).then(|| ended_before(rt, sb, c, &st))
+        }
+        _ => None,
+    };
     loop {
         if off() && back.is_none() && unseen.is_none() {
-            return;
+            return None;
         }
         let current = lock(&sb.pod).clone();
         let c = &image::now(&current, Kind::Sidecar, i, c);
         let image = s(&c["image"]);
-        let exit = unseen.take().or_else(|| run_container(rt, &current, sb, c, Kind::Sidecar, i, back.take()));
+        let exit = match unseen.take() {
+            None => match start_container(rt, &current, sb, c, Kind::Sidecar, i, back.take()) {
+                None => None,
+                started => return started,
+            },
+            seen => seen,
+        };
         if off() {
             // Stopped with the pod: its last state is how it ended.
             if let Some(Exit { state, .. }) = exit {
@@ -6087,7 +6112,7 @@ fn sidecar(rt: &Runtime, sb: &Sandbox, c: &Value, i: usize, adopted: bool, mut b
                 l[i].started = false;
                 l[i].state = state;
             }
-            return;
+            return None;
         }
         let Some(Exit { state, .. }) = exit else {
             report(rt, sb);
@@ -6117,7 +6142,7 @@ fn sidecar(rt: &Runtime, sb: &Sandbox, c: &Value, i: usize, adopted: bool, mut b
         report(rt, sb);
         for _ in 0..back_off * 10 {
             if off() {
-                return;
+                return None;
             }
             if !image::still(sb, Kind::Sidecar, i, image) {
                 lock(&sb.init)[i].streak = 0;
@@ -6569,6 +6594,14 @@ mod tests {
         assert_eq!(exec_process(&json!({"process": {}}), &["sh".into()], false)["cwd"], "/");
         // Nothing known of the container: not run as root for want of a user.
         assert!(exec_command("crun", &Value::Null, "id", &["sh".into()], None).is_err());
+        // Another process, as the runtime is, reads it while kib has it.
+        let (run, process) = exec_command("crun", &config, "id", &["ls".into(), "-l".into()], None).unwrap();
+        let args: Vec<_> = run.get_args().collect();
+        assert_eq!((args.len(), args[0], args[1], args[3]), (4, "exec".as_ref(), "--process".as_ref(), "id".as_ref()));
+        let read = || Command::new("cat").arg(args[2]).output().unwrap().stdout;
+        assert_eq!(serde_json::from_slice::<Value>(&read()).unwrap(), p);
+        drop(process);
+        assert!(serde_json::from_slice::<Value>(&read()).ok() != Some(p));
     }
 
     #[test]
@@ -7295,7 +7328,7 @@ mod tests {
 
     fn test_runtime_in(dir: PathBuf, api: Api) -> Arc<Runtime> {
         Arc::new(Runtime { dir, runtime: "false".into(), net: Net::new("10.90.3.0/24", "10.90.0.0/16").unwrap(), host_ip: "192.0.2.1".into(),
-            up: Arc::new(Updates::new()), api, boxes: Mutex::new(HashMap::new()), pods: Mutex::new(HashMap::new()), adopted: AtomicBool::new(false), finished: Default::default(), sandbox_failures: Mutex::new(HashMap::new()), pull_failures: Mutex::new(HashMap::new()), pull: Mutex::new(HashMap::new()), pull_gate: PullGate::default(), hostports: Mutex::new(String::from("-")), cni: None })
+            up: Arc::new(Updates::new()), api, boxes: Mutex::new(HashMap::new()), pods: Mutex::new(HashMap::new()), adopted: AtomicBool::new(false), finished: Default::default(), sandbox_failures: Mutex::new(HashMap::new()), pull_failures: Mutex::new(HashMap::new()), pull: Mutex::new(HashMap::new()), pull_gate: PullGate::default(), hostports: Mutex::default(), cni: None })
     }
 
     #[test]
@@ -7558,7 +7591,7 @@ mod tests {
         // Through a pod's life: the exit code told, the pod Failed.
         let p = Arc::new(pod("life", "Never", &[&running, &done], &[Some("7"), Some("0")]));
         let sb = restored(&p, 0, &dir.join("pods/life")); // octet 0: no pod's
-        live_through(&rt, &p, &sb);
+        live_through(&rt, &sb);
         let st = lock(&sb.main)[0].clone();
         let t = &st.state["terminated"];
         assert_eq!((t["exitCode"].as_i64(), s(&t["reason"]), s(&t["startedAt"])), (Some(7), "Error", began), "{}", st.state);
@@ -7656,7 +7689,7 @@ mod tests {
         let (mut side, mut main) = (sleep(), sleep());
         let sb = adopted(&p, &[("side", side.id()), ("main", main.id())]);
         std::thread::scope(|scope| {
-            let life = scope.spawn(|| live_through(&rt, &p, &sb));
+            let life = scope.spawn(|| live_through(&rt, &sb));
             until("followed", &|| !lock(&sb.init)[0].id.is_empty() && !lock(&sb.main)[0].id.is_empty());
             assert_eq!(lock(&sb.pids).get("side"), Some(&side.id()));
             assert!(side.try_wait().unwrap().is_none());
@@ -7680,7 +7713,7 @@ mod tests {
         let mut main = sleep();
         let sb = adopted(&p, &[("main", main.id())]);
         std::thread::scope(|scope| {
-            let life = scope.spawn(|| live_through(&rt, &p, &sb));
+            let life = scope.spawn(|| live_through(&rt, &sb));
             until("its end told", &|| lock(&sb.init)[0].restarts == 1);
             assert_eq!(lock(&sb.init)[0].last["terminated"]["exitCode"], 7);
             assert_eq!(lock(&sb.main)[0].restarts, 0);
@@ -7697,19 +7730,56 @@ mod tests {
         exit("over", "main", "0");
         let sb = adopted(&p, &[]);
         assert!(ended_meanwhile(&sb, &p));
-        live_through(&rt, &p, &sb);
+        live_through(&rt, &sb);
         let st = lock(&sb.init)[0].clone();
         assert_eq!((st.state["terminated"]["exitCode"].as_i64(), st.restarts), (Some(7), 0), "{}", st.state);
         assert_eq!(lock(&sb.phase).as_str(), "Succeeded");
         let _ = fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn a_pod_is_over_with_the_last_of_its_containers() {
+        let dir = std::env::temp_dir().join(format!("kib-two-{}", util::hex(&util::random(6))));
+        let rt = test_runtime_in(dir.clone(), Api { base: crate::client::Url::parse("http://127.0.0.1:1").unwrap(), token: None, tls: None });
+        let its = dir.join("pods/two");
+        fs::create_dir_all(its.join("kib")).unwrap();
+        let status: Vec<Value> = ["a", "b"].iter().map(|c| {
+            fs::create_dir_all(its.join("c").join(c).join("kib")).unwrap();
+            json!({"name": c, "restartCount": 0, "ready": true, "started": true, "state": {"running": {"startedAt": "2026-12-19T10:00:00Z"}}, "lastState": {}})
+        }).collect();
+        let sb = restored(&Arc::new(json!({"metadata": {"name": "two", "namespace": "ns", "uid": "two"},
+            "spec": {"restartPolicy": "Never", "hostNetwork": true, "containers": [{"name": "a", "image": "i"}, {"name": "b", "image": "i"}]},
+            "status": {"phase": "Running", "containerStatuses": status}})), 0, &its);
+        sb.initialized.store(true, SeqCst);
+        let mut both: Vec<_> = ["a", "b"].iter().map(|c| (c, Command::new("sleep").arg("100").spawn().unwrap())).collect();
+        *lock(&sb.pids) = both.iter().map(|(c, p)| (c.to_string(), p.id())).collect();
+        rt.clone().live(sb.clone(), From::Found);
+        // The code each of the two ended with, and whether the pod is over.
+        let seen = |sb: &Sandbox| {
+            let codes: Vec<_> = lock(&sb.main).iter().map(|st| st.state["terminated"]["exitCode"].as_i64()).collect();
+            (codes[0], codes[1], sb.done.load(SeqCst))
+        };
+        let mut ends = |i: usize, code: &str| {
+            let (c, p) = &mut both[i];
+            fs::write(its.join("c").join(c).join("kib/exit"), code).unwrap();
+            p.kill().unwrap();
+        };
+        ends(1, "3");
+        assert!(within(LONG, || seen(&sb) == (None, Some(3), false)), "{:?}", seen(&sb));
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!((seen(&sb), lock(&sb.phase).as_str()), ((None, Some(3), false), "Running"));
+        ends(0, "0");
+        assert!(within(LONG, || seen(&sb) == (Some(0), Some(3), true)), "{:?}", seen(&sb));
+        assert_eq!(lock(&sb.phase).as_str(), "Failed");
+        both.iter_mut().for_each(|(_, p)| drop(p.wait()));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     /// The life of a pod found running, to its end.
-    fn live_through(rt: &Arc<Runtime>, p: &Arc<Value>, sb: &Arc<Sandbox>) {
-        let mut from = From::Found;
-        while let Some(mut it) = run_pod(rt, p, sb, from) {
-            it.follow(rt, sb);
-            from = From::Ended(it.at);
+    fn live_through(rt: &Arc<Runtime>, sb: &Arc<Sandbox>) {
+        rt.clone().live(sb.clone(), From::Found);
+        while !sb.done.load(SeqCst) {
+            std::thread::sleep(Duration::from_millis(5));
         }
     }
 
@@ -8064,7 +8134,7 @@ mod tests {
             lock(&rt.boxes).insert(key.clone(), sb.clone());
             lock(&rt.pods).insert(key.clone(), pod.clone());
             let (rt2, sb2) = (rt.clone(), sb.clone());
-            let life = Some(std::thread::spawn(move || live_through(&rt2, &pod, &sb2)));
+            let life = Some(std::thread::spawn(move || live_through(&rt2, &sb2)));
             let it = Swapped { rt: rt.clone(), sb, key, old, life };
             assert!(within(LONG, || !it.st().id.is_empty()));
             it

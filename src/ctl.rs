@@ -187,6 +187,8 @@ type Event = (u64, Kind, Arc<str>, crate::store::O);
 /// An event's object as the controllers take it in: a pod as their index keeps it, made
 /// from its text in the parallel part of a round; anything else whole.
 enum Seen {
+    /// A pod's change the index has already: the controllers' own write, or one before it.
+    Known,
     Pod(Pod),
     /// An Event no object owns, as most of what a busy cluster writes is: the controllers keep
     /// nothing of it, and read only its uid (what it would be an owner by).
@@ -252,6 +254,18 @@ struct Node {
     ext_used: HashMap<String, u64>,
     /// It gives each volume a directory of its own, and removes it (voldata::knows_own_dirs).
     own_dirs: bool,
+}
+
+/// The pods a ReplicaSet owns, counted (`Ctl::count_owned`).
+#[derive(Default)]
+struct Owned {
+    /// Those that count: neither ended nor being deleted; of them, the Ready ones, and those
+    /// Ready for minReadySeconds.
+    active: usize,
+    ready: usize,
+    available: usize,
+    /// One at least has labels the selector does not match.
+    strays: bool,
 }
 
 struct Svc {
@@ -600,72 +614,84 @@ fn bootstrap(st: &Store, advertise: Option<(String, u16)>) {
     }
 }
 
-/// What the controllers' pod index reads of a pod, and only that, read straight from its
-/// text: a few times cheaper than the whole tree, for the three events of every pod.
+/// The fields of an object that are read (in a list, of each of its elements): the rest is passed
+/// over, for which nothing is allocated.
+enum Keep {
+    Whole,
+    Only(&'static [(&'static str, Keep)]),
+}
+
+/// What the controllers' pod index reads of a pod (`Pod::of`), and only that.
+const OF_A_POD: Keep = {
+    use Keep::*;
+    const CONTAINERS: Keep = Only(&[("resources", Whole), ("ports", Whole), ("restartPolicy", Whole)]);
+    Only(&[
+        ("metadata", Only(&[("uid", Whole), ("labels", Whole), ("ownerReferences", Whole), ("deletionTimestamp", Whole), ("creationTimestamp", Whole),
+            ("annotations", Only(&[("batch.kubernetes.io/job-completion-index", Whole)]))])),
+        ("spec", Only(&[("priority", Whole), ("preemptionPolicy", Whole), ("nodeName", Whole), ("hostname", Whole), ("subdomain", Whole), ("schedulingGroup", Whole),
+            ("resources", Whole), ("overhead", Whole), ("initContainers", CONTAINERS), ("containers", CONTAINERS)])),
+        ("status", Only(&[("phase", Whole), ("podIP", Whole), ("nominatedNodeName", Whole), ("conditions", Only(&[("type", Whole), ("status", Whole), ("lastTransitionTime", Whole)]))])),
+    ])
+};
+
+impl<'de> serde::de::DeserializeSeed<'de> for &Keep {
+    type Value = Value;
+    fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<Value, D::Error> {
+        match self {
+            Keep::Whole => serde::Deserialize::deserialize(d),
+            Keep::Only(_) => d.deserialize_any(self),
+        }
+    }
+}
+
+impl<'de> serde::de::Visitor<'de> for &Keep {
+    type Value = Value;
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("JSON")
+    }
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Value, A::Error> {
+        let Keep::Only(fields) = self else { return Ok(Value::Null) };
+        let mut kept = serde_json::Map::new();
+        while let Some(name) = map.next_key_seed(obj::Text)? {
+            match fields.iter().find(|(f, _)| *f == name) {
+                Some((f, keep)) => drop(kept.insert(f.to_string(), map.next_value_seed(keep)?)),
+                None => drop(map.next_value::<serde::de::IgnoredAny>()?),
+            }
+        }
+        Ok(Value::Object(kept))
+    }
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut list: A) -> Result<Value, A::Error> {
+        let mut kept = Vec::new();
+        while let Some(v) = list.next_element_seed(self)? {
+            kept.push(v);
+        }
+        Ok(Value::Array(kept))
+    }
+    // Not what has fields: as it is.
+    fn visit_unit<E>(self) -> Result<Value, E> {
+        Ok(Value::Null)
+    }
+    fn visit_bool<E>(self, v: bool) -> Result<Value, E> {
+        Ok(v.into())
+    }
+    fn visit_i64<E>(self, v: i64) -> Result<Value, E> {
+        Ok(v.into())
+    }
+    fn visit_u64<E>(self, v: u64) -> Result<Value, E> {
+        Ok(v.into())
+    }
+    fn visit_f64<E>(self, v: f64) -> Result<Value, E> {
+        Ok(v.into())
+    }
+    fn visit_str<E>(self, v: &str) -> Result<Value, E> {
+        Ok(v.into())
+    }
+}
+
+/// A pod without what the index does not read, straight from its text: a few times cheaper than the
+/// whole tree, for the events of every pod.
 fn pod_lite(raw: &str) -> Value {
-    #[derive(serde::Deserialize, Default)]
-    #[serde(default)]
-    struct Lite {
-        metadata: Meta,
-        spec: Spec,
-        status: Status,
-    }
-    #[derive(serde::Deserialize, Default)]
-    #[serde(default, rename_all = "camelCase")]
-    struct Meta {
-        uid: String,
-        labels: serde_json::Map<String, Value>,
-        annotations: serde_json::Map<String, Value>,
-        owner_references: Vec<Value>,
-        deletion_timestamp: Option<String>,
-        creation_timestamp: String,
-    }
-    #[derive(serde::Deserialize, Default)]
-    #[serde(default, rename_all = "camelCase")]
-    struct Spec {
-        priority: Option<i64>,
-        preemption_policy: Option<String>,
-        node_name: String,
-        containers: Vec<Container>,
-        hostname: String,
-        subdomain: String,
-        scheduling_group: Option<Value>,
-    }
-    #[derive(serde::Deserialize, Default)]
-    #[serde(default)]
-    struct Container {
-        resources: Value,
-        ports: Value,
-    }
-    #[derive(serde::Deserialize, Default)]
-    #[serde(default, rename_all = "camelCase")]
-    struct Status {
-        phase: String,
-        #[serde(rename = "podIP")]
-        pod_ip: String,
-        nominated_node_name: String,
-        conditions: Vec<Cond>,
-    }
-    #[derive(serde::Deserialize, Default)]
-    #[serde(default)]
-    struct Cond {
-        #[serde(rename = "type")]
-        kind: String,
-        status: String,
-        #[serde(rename = "lastTransitionTime")]
-        since: String,
-    }
-    // A field the light shape cannot take (`"annotations": null`, say) must not lose the pod:
-    // it is read whole instead.
-    let Ok(l) = serde_json::from_str::<Lite>(raw) else { return serde_json::from_str(raw).unwrap_or(Value::Null) };
-    json!({
-        "metadata": {"uid": l.metadata.uid, "labels": l.metadata.labels, "ownerReferences": l.metadata.owner_references,
-            "annotations": {"batch.kubernetes.io/job-completion-index": l.metadata.annotations.get("batch.kubernetes.io/job-completion-index")},
-            "deletionTimestamp": l.metadata.deletion_timestamp, "creationTimestamp": l.metadata.creation_timestamp},
-        "spec": {"priority": l.spec.priority, "preemptionPolicy": l.spec.preemption_policy, "nodeName": l.spec.node_name, "hostname": l.spec.hostname, "subdomain": l.spec.subdomain, "schedulingGroup": l.spec.scheduling_group, "containers": l.spec.containers.into_iter().map(|c| json!({"resources": c.resources, "ports": c.ports})).collect::<Vec<_>>()},
-        "status": {"phase": l.status.phase, "podIP": l.status.pod_ip, "nominatedNodeName": l.status.nominated_node_name,
-            "conditions": l.status.conditions.into_iter().map(|c| json!({"type": c.kind, "status": c.status, "lastTransitionTime": c.since})).collect::<Vec<_>>()},
-    })
+    serde::de::DeserializeSeed::deserialize(&OF_A_POD, &mut serde_json::Deserializer::from_str(raw)).unwrap_or(Value::Null)
 }
 
 /// Whether `pod` fits on node `n`, which has `extra` (pods, cpu, mem) more than it counts:
@@ -908,6 +934,39 @@ fn endpoint_labels(sv: &Value, fixed: &[(&str, &str)]) -> Value {
     Value::Object(l)
 }
 
+/// Whether `text` is `v` as it is written: told as it is being written, up to where they differ.
+fn is_text_of(text: &str, v: &Value) -> bool {
+    struct Left<'a>(&'a str);
+    impl std::fmt::Write for Left<'_> {
+        fn write_str(&mut self, part: &str) -> std::fmt::Result {
+            self.0 = self.0.strip_prefix(part).ok_or(std::fmt::Error)?;
+            Ok(())
+        }
+    }
+    let mut left = Left(text);
+    std::fmt::Write::write_fmt(&mut left, format_args!("{v}")).is_ok() && left.0.is_empty()
+}
+
+/// A service's Endpoints or slice with these labels and lists of addresses instead of its own,
+/// its text made; `None` when it has them already. Its lists, long for a large service, are told
+/// from the new ones by their text and not read: the rest of it is short.
+fn republished(k: &str, now: &crate::store::Obj, labels: &Value, lists: Vec<(&str, Value)>) -> Option<crate::store::Ready> {
+    let mut texts: std::collections::BTreeMap<&str, &serde_json::value::RawValue> = serde_json::from_str(&now.raw).unwrap_or_default();
+    let mut same = true;
+    for (f, list) in &lists {
+        same &= texts.remove(f).is_some_and(|t| same && is_text_of(t.get(), list));
+    }
+    let mut o = Value::Object(texts.into_iter().map(|(f, t)| (f.to_string(), serde_json::from_str(t.get()).unwrap_or(Value::Null))).collect());
+    if same && o["metadata"]["labels"] == *labels {
+        return None;
+    }
+    o["metadata"]["labels"] = labels.clone();
+    for (f, list) in lists {
+        o[f] = list;
+    }
+    Some(crate::store::ready(k, o))
+}
+
 /// The Services an EndpointSlice's text names as its own (`"kubernetes.io/service-name":"x"`),
 /// when it names the EndpointSlice controller too: whose the slice is, to the controller.
 fn slice_services(raw: &str) -> Box<[Box<str>]> {
@@ -1104,9 +1163,17 @@ impl Ctl {
 
     /// Takes in a batch of events: read in parallel, observed in order.
     fn digest(&mut self, evs: Vec<Event>) {
-        let seen = par_map(&evs, |(_, _, k, o)| Seen::of(k, o));
+        // Two of the three events of every pod the controllers make and place are their own
+        // writes come back, which are not read again. (What the round adds to `ahead` is later
+        // than its events; a deletion is read for its uid.)
+        let ahead = &self.ahead;
+        let seen = par_map(&evs, |(rv, kind, k, o)| match ahead.get(k) {
+            Some(own) if rv <= own && *kind != Kind::Deleted => Seen::Known,
+            _ => Seen::of(k, o),
+        });
         for ((rv, kind, k, _), v) in evs.into_iter().zip(seen) {
             match v {
+                Seen::Known => self.observe_known(rv, &k),
                 Seen::Pod(p) => self.observe_a_pod(rv, kind, &k, p),
                 Seen::Bare(uid) => self.observe_bare(kind, &k, &uid),
                 Seen::Other(v) => self.observe(kind, &k, &v),
@@ -1214,6 +1281,7 @@ impl Ctl {
         for chunk in all.chunks(20_000) {
             for ((k, _), v) in chunk.iter().zip(read(chunk)) {
                 let v = match v {
+                    Seen::Known => continue, // (never: `Seen::of` does not say so)
                     Seen::Pod(p) => {
                         uids.insert(p.uid.to_string());
                         self.observe_a_pod(self.cursor, Kind::Added, k, p);
@@ -1294,6 +1362,14 @@ impl Ctl {
         }
         if let Some(uid) = gone {
             self.collect(&uid);
+        }
+    }
+
+    /// Takes in the event of a pod's version `rv` that the index has, or has a later one of.
+    fn observe_known(&mut self, rv: u64, k: &Arc<str>) {
+        self.touch_namespace(k, true);
+        if self.ahead.get(k).is_some_and(|own| rv >= *own) {
+            self.ahead.remove(k);
         }
     }
 
@@ -2161,10 +2237,21 @@ impl Ctl {
 
     /// Whether an object has an owner other than `gone` that exists and is not being deleted.
     fn other_owner_alive(&self, k: &str, gone: &str) -> bool {
+        // Its owners alone are read of it: the owner of thousands of pods may be going.
+        #[derive(serde::Deserialize)]
+        struct Lite {
+            metadata: Meta,
+        }
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Meta {
+            #[serde(default)]
+            owner_references: Vec<Value>,
+        }
         let g = self.st.lock();
-        let Some(o) = g.value(k) else { return false };
+        let owners = g.get(k).and_then(|o| serde_json::from_str::<Lite>(&o.raw).ok()).map_or(Vec::new(), |o| o.metadata.owner_references);
         let ns = obj::split_key(k).0.to_string();
-        o["metadata"]["ownerReferences"].as_array().into_iter().flatten().filter(|r| r["uid"] != gone).any(|r| {
+        owners.iter().filter(|r| r["uid"] != gone).any(|r| {
             let Some(res) = obj::all().find(|x| x.kind == s(&r["kind"]) && x.gv() == s(&r["apiVersion"])) else { return false };
             let ok = key(res.store(), if res.namespaced { &ns } else { "" }, s(&r["name"]));
             g.value(&ok).map_or(false, |owner| owner["metadata"]["uid"] == r["uid"] && owner["metadata"]["deletionTimestamp"].is_null())
@@ -2716,6 +2803,30 @@ impl Ctl {
         self.deps.get(uid).into_iter().flatten().filter_map(|k| self.pods.get(k).filter(|p| p.owner() == Some(uid)).map(|p| (k.clone(), p))).collect()
     }
 
+    /// The pods of the ReplicaSet of that uid, counted in one pass: it is looked at again at each
+    /// round that one of its pods changes in, and may have thousands.
+    fn count_owned(&self, uid: &str, selector: &[Req], min_ready: i64) -> Owned {
+        let now = util::unix();
+        let mut n = Owned::default();
+        // Pods of one template have the same labels: they are matched once, not for each pod.
+        let mut matched: Option<&str> = None;
+        for p in self.deps.get(uid).into_iter().flatten().filter_map(|k| self.pods.get(k)).filter(|p| p.owner() == Some(uid)) {
+            if matched != Some(&p.labels) {
+                if selects(selector, &p.labels) {
+                    matched = Some(&p.labels);
+                } else {
+                    n.strays = true;
+                }
+            }
+            if p.active() {
+                n.active += 1;
+                n.ready += p.ready as usize;
+                n.available += (p.ready && now - p.ready_at >= min_ready) as usize;
+            }
+        }
+        n
+    }
+
     /// Pods of the namespace that match the selector and have no controller become this one's;
     /// pods it owns that no longer match are let go (the ownerReference removed).
     fn adopt_and_release(&mut self, ns: &str, name: &str, uid: &str, api_version: &str, kind: &str, selector: &[obj::Req]) {
@@ -2779,51 +2890,57 @@ impl Ctl {
         } else {
             obj::selector_reqs(&rs["spec"]["selector"]).unwrap_or_default()
         };
-        if !selector.is_empty() {
+        // Available: ready for minReadySeconds; those not yet are looked at again soon.
+        let min_ready = rs["spec"]["minReadySeconds"].as_i64().unwrap_or(0);
+        let mut owned = self.count_owned(&uid, &selector, min_ready);
+        if !selector.is_empty() && (owned.strays || self.loose.contains_key(&ns)) {
             self.adopt_and_release(&ns, &name, &uid, api_version, kind, &selector);
+            owned = self.count_owned(&uid, &selector, min_ready);
         }
         let want = rs["spec"]["replicas"].as_i64().unwrap_or(1).max(0) as usize;
-        let mut active: Vec<(Arc<str>, bool, bool, i64)> = self.owned_pods(&uid).into_iter().filter(|(_, p)| p.active())
-            .map(|(k, p)| (k, p.node.is_some(), p.ready, p.created)).collect();
         let mut create_error: Option<String> = None;
-        if active.len() < want {
-            let n = (want - active.len()).min(2_000);
+        if owned.active < want {
+            let n = (want - owned.active).min(2_000);
             let t = &rs["spec"]["template"];
             let st = self.st.clone();
-            let failed = std::cell::RefCell::new(None::<String>);
-            let made: Vec<(Arc<str>, Value)> = st.write_async(|g| {
-                (0..n).filter_map(|_| {
-                    // The others are the same pod: refused too.
-                    if failed.borrow().is_some() {
-                        return None;
-                    }
-                    let pod = json!({"metadata": {"generateName": format!("{name}-"), "labels": t["metadata"]["labels"], "annotations": t["metadata"]["annotations"],
-                        "ownerReferences": [{"apiVersion": api_version, "kind": kind, "name": name, "uid": uid, "controller": true, "blockOwnerDeletion": true}]},
-                        "spec": t["spec"]});
-                    match api::create(g, obj::res("pods"), &ns, pod) {
-                        Ok(o) => {
-                            let v = o.value();
-                            Some((Arc::from(obj::key_of(obj::res("pods"), &v)), v))
+            let mut made = 0;
+            // In slices, each read again once the lock is let go: held for thousands of pods, it
+            // would stall every request meanwhile. Up to the first refused: the others are the
+            // same pod, refused too.
+            for from in (0..n).step_by(256) {
+                let slice: Vec<crate::store::O> = st.write_async(|g| {
+                    (from..n.min(from + 256)).map_while(|_| {
+                        let pod = json!({"metadata": {"generateName": format!("{name}-"), "labels": t["metadata"]["labels"], "annotations": t["metadata"]["annotations"],
+                            "ownerReferences": [{"apiVersion": api_version, "kind": kind, "name": name, "uid": uid, "controller": true, "blockOwnerDeletion": true}]},
+                            "spec": t["spec"]});
+                        match api::create(g, obj::res("pods"), &ns, pod) {
+                            Ok(o) => Some(o),
+                            Err((_, e)) => {
+                                create_error = Some(s(&e["message"]).to_string());
+                                None
+                            }
                         }
-                        Err((_, e)) => {
-                            *failed.borrow_mut() = Some(s(&e["message"]).to_string());
-                            None
-                        }
-                    }
-                }).collect()
-            });
-            create_error = failed.into_inner();
-            debug!("{kind} {ns}/{name}: {} pods created, {} wanted", made.len(), want);
-            let short = made.len() < n || active.len() + made.len() < want;
-            for (pk, v) in made {
-                self.observe_own(&pk, &v, true);
+                    }).collect()
+                });
+                made += slice.len();
+                for v in par_map(&slice, |o| o.value()) {
+                    self.observe_own(&Arc::from(obj::key_of(obj::res("pods"), &v)), &v, true);
+                }
+                if create_error.is_some() {
+                    break;
+                }
             }
+            debug!("{kind} {ns}/{name}: {made} pods created, {want} wanted");
+            let short = made < n || owned.active + made < want;
+            owned = self.count_owned(&uid, &selector, min_ready);
             if let Some(why) = &create_error {
                 self.refused(k, &rs, kind, api_version, why);
             } else if short {
                 self.dirty_rs.insert(k.to_string()); // more to make than one pass makes
             }
-        } else if active.len() > want {
+        } else if owned.active > want {
+            let mut active: Vec<(Arc<str>, bool, bool, i64)> = self.owned_pods(&uid).into_iter().filter(|(_, p)| p.active())
+                .map(|(k, p)| (k, p.node.is_some(), p.ready, p.created)).collect();
             // Unscheduled first, then not ready, then the newest.
             active.sort_by_key(|(_, bound, ready, created)| (*bound, *ready, -created));
             let extra: Vec<Arc<str>> = active.iter().take(active.len() - want).map(|(k, ..)| k.clone()).collect();
@@ -2831,14 +2948,9 @@ impl Ctl {
             for pk in extra {
                 self.remove(&pk, &DelOpts::default());
             }
+            owned = self.count_owned(&uid, &selector, min_ready);
         }
-        let owned = self.owned_pods(&uid);
-        let replicas = owned.iter().filter(|(_, p)| p.active()).count();
-        let ready = owned.iter().filter(|(_, p)| p.active() && p.ready).count();
-        // Available: ready for minReadySeconds; those not yet are looked at again soon.
-        let min_ready = rs["spec"]["minReadySeconds"].as_i64().unwrap_or(0);
-        let now_s = util::unix();
-        let available = owned.iter().filter(|(_, p)| p.active() && p.ready && now_s - p.ready_at >= min_ready).count();
+        let Owned { active: replicas, ready, available, .. } = owned;
         if available < ready {
             self.recheck.insert(k.to_string());
         }
@@ -3150,12 +3262,11 @@ impl Ctl {
         // in each pod's own declared ports, which may differ between pods.
         type Port = (Option<String>, u64, String);
         let mut groups: std::collections::BTreeMap<Vec<Port>, (Vec<Value>, Vec<Value>, Vec<Value>)> = std::collections::BTreeMap::new();
-        for pk in &svc.pods {
-            let Some(p) = self.pods.get(pk) else { continue };
-            if !selects(&svc.selector, &p.labels) || p.phase == Phase::Done {
-                continue;
-            }
-            let Some(ip) = &p.ip else { continue };
+        // By address, and by name on the same one (its node's): the order they are listed in.
+        let mut pods: Vec<(&str, &Arc<str>, &Pod)> = svc.pods.iter().filter_map(|pk| Some((pk, self.pods.get(pk)?)))
+            .filter(|(_, p)| p.phase != Phase::Done && selects(&svc.selector, &p.labels)).filter_map(|(pk, p)| Some((p.ip.as_deref()?, pk, p))).collect();
+        pods.sort_unstable_by_key(|(ip, pk, _)| (*ip, *pk));
+        for (ip, pk, p) in pods {
             let ports: Vec<Port> = svc_ports.iter().filter_map(|sp| {
                 let proto = sp["protocol"].as_str().unwrap_or("TCP").to_string();
                 let target = match &sp["targetPort"] {
@@ -3190,8 +3301,6 @@ impl Ctl {
             if ready { g.0.push(a) } else { g.1.push(a) }
             g.2.push(slice_ep);
         }
-        // (Each one's key written once, not at every comparison; the order is the same.)
-        let sort = |v: &mut Vec<Value>, k: &str| v.sort_by_cached_key(|a| a[k].to_string());
         let port_json = |ports: &[Port]| -> Vec<Value> {
             ports.iter().map(|(n, p, proto)| {
                 // name always there ("" when the port has none), as the EndpointSlice controller writes it.
@@ -3200,10 +3309,7 @@ impl Ctl {
         };
         let mut subsets = Vec::new();
         let mut slices = Vec::new();
-        for (ports, (mut ready, mut not_ready, mut eps)) in groups {
-            sort(&mut ready, "ip");
-            sort(&mut not_ready, "ip");
-            sort(&mut eps, "addresses");
+        for (ports, (ready, not_ready, eps)) in groups {
             if !ready.is_empty() || !not_ready.is_empty() {
                 // (The lists are put in as they are: `json!` would write a copy of each.)
                 let mut subset = json!({"ports": port_json(&ports)});
@@ -3222,53 +3328,53 @@ impl Ctl {
         let svc_uid = s(&sv["metadata"]["uid"]).to_string();
         let labels = endpoint_labels(&sv, &[("endpoints.kubernetes.io/managed-by", "kib")]);
         let slice_labels = endpoint_labels(&sv, &[("kubernetes.io/service-name", &name), ("endpointslice.kubernetes.io/managed-by", "endpointslice-controller.k8s.io")]);
-        let slice_names = &mut self.slice_names;
-        let written: Vec<(String, u64)> = st.write_async(|g| {
-            let mut written = Vec::new();
-            match g.value(&ek) {
-                Some(mut e) => {
-                    if e["subsets"] != subsets || e["metadata"]["labels"] != labels {
-                        e["subsets"] = subsets;
-                        e["metadata"]["labels"] = labels;
-                        g.put(&ek, e);
-                    }
-                }
+        // EndpointSlices: one per group of ports, named after the service, owned by it.
+        if slices.is_empty() {
+            slices.push((Vec::new(), Vec::new()));
+        }
+        let wanted: Vec<String> = (0..slices.len()).map(|i| key("endpointslices", &ns, &format!("{name}-{}", util::hex(&util::sha1(format!("{ns}/{name}/{i}").as_bytes())[..3])))).collect();
+        // What changes is worked out, and its text made, without the lock, which every request
+        // waits for: a large service's lists are long. Each with what it was made from.
+        let olds: Vec<Option<crate::store::O>> = { let g = st.lock(); std::iter::once(&ek).chain(&wanted).map(|k| g.get(k).cloned()).collect() };
+        let mut olds = olds.into_iter();
+        let mut puts = Vec::new();
+        let mut news = Vec::new();
+        match olds.next().flatten() {
+            Some(old) => puts.extend(republished(&ek, &old, &labels, vec![("subsets", subsets)]).map(|r| (ek, old, r))),
+            None => news.push(("endpoints", json!({"metadata": {"name": name, "labels": labels}, "subsets": subsets}))),
+        }
+        for ((sk, old), (ports, eps)) in wanted.iter().zip(olds).zip(slices) {
+            let (eps, ports) = (Value::Array(eps), Value::Array(ports));
+            match old {
+                Some(old) => puts.extend(republished(sk, &old, &slice_labels, vec![("endpoints", eps), ("ports", ports)]).map(|r| (sk.clone(), old, r))),
                 None => {
-                    let e = json!({"metadata": {"name": name, "labels": labels}, "subsets": subsets});
-                    if let Err((_, e)) = api::create(g, obj::res("endpoints"), &ns, e) {
-                        debug!("service {ns}/{name}: no endpoints: {}", e["message"]);
-                    }
+                    let mut slice = json!({"addressType": "IPv4", "metadata": {"name": obj::split_key(sk).1, "labels": slice_labels,
+                        "ownerReferences": [{"apiVersion": "v1", "kind": "Service", "name": name, "uid": svc_uid, "controller": true, "blockOwnerDeletion": true}]}});
+                    (slice["endpoints"], slice["ports"]) = (eps, ports);
+                    news.push(("endpointslices", slice));
                 }
             }
-            // EndpointSlices: one per group of ports, named after the service, owned by it.
-            if slices.is_empty() {
-                slices.push((Vec::new(), Vec::new()));
+        }
+        let slice_names = &mut self.slice_names;
+        let (written, again): (Vec<(String, u64)>, bool) = st.write_async(|g| {
+            let mut written = Vec::new();
+            let mut again = false;
+            for (pk, old, ready) in puts {
+                // One that changed meanwhile is worked out again, from what it is now.
+                if g.get(&pk).is_some_and(|now| crate::store::same(now, &old)) {
+                    let version = g.put_ready(&pk, ready).1;
+                    written.push((pk, version));
+                } else {
+                    again = true;
+                }
             }
-            let mut wanted = Vec::new();
-            for (i, (ports, eps)) in slices.into_iter().enumerate() {
-                let sname = format!("{name}-{}", util::hex(&util::sha1(format!("{ns}/{name}/{i}").as_bytes())[..3]));
-                let sk = key("endpointslices", &ns, &sname);
-                wanted.push(sk.clone());
-                let mut body = json!({"addressType": "IPv4"});
-                body["endpoints"] = Value::Array(eps);
-                body["ports"] = Value::Array(ports);
-                match g.value(&sk) {
-                    Some(mut cur) => {
-                        if cur["endpoints"] != body["endpoints"] || cur["ports"] != body["ports"] || cur["metadata"]["labels"] != slice_labels {
-                            cur["metadata"]["labels"] = slice_labels.clone();
-                            cur["endpoints"] = body["endpoints"].take();
-                            cur["ports"] = body["ports"].take();
-                            let version = g.put(&sk, cur).1;
-                            written.push((sk, version));
-                        }
-                    }
-                    None => {
-                        let mut slice = body;
-                        slice["metadata"] = json!({"name": sname, "labels": slice_labels,
-                            "ownerReferences": [{"apiVersion": "v1", "kind": "Service", "name": name, "uid": svc_uid, "controller": true, "blockOwnerDeletion": true}]});
-                        if api::create(g, obj::res("endpointslices"), &ns, slice).is_ok() {
-                            written.push((sk, g.rv));
-                        }
+            for (res, o) in news {
+                let k = key(res, &ns, s(&o["metadata"]["name"]));
+                match api::create(g, obj::res(res), &ns, o) {
+                    Ok(_) => written.push((k, g.rv)),
+                    Err((_, e)) => {
+                        again |= g.contains(&k); // made meanwhile
+                        debug!("service {ns}/{name}: no {res}: {}", e["message"]);
                     }
                 }
             }
@@ -3297,12 +3403,15 @@ impl Ctl {
                     written.push((sk, version));
                 }
             }
-            written
+            (written, again)
         });
-        if !written.is_empty() {
-            debug!("service {ns}/{name}: {} endpoint slices written", written.len());
+        if again {
+            self.dirty_svc.insert(k.to_string());
         }
-        self.own_slices.extend(written);
+        if !written.is_empty() {
+            debug!("service {ns}/{name}: {} endpoints and slices written", written.len());
+        }
+        self.own_slices.extend(written.into_iter().filter(|(k, _)| k.starts_with("endpointslices/")));
     }
 
     /// The EndpointSlice mirroring controller: a selector-less service's Endpoints, made by
@@ -4033,9 +4142,18 @@ mod tests {
             "spec": {"nodeName": "n1", "containers": [{"name": "c", "image": "i", "resources": {"requests": {"cpu": "250m"}}}]},
             "status": {"phase": "Running", "podIP": "10.0.0.2", "conditions": [{"type": "Ready", "status": "True", "lastTransitionTime": "x"}]}});
         let (full, lite) = (Pod::of(&pod), Pod::of(&pod_lite(&pod.to_string())));
-        assert_eq!((&full.uid, &full.node, full.owner(), full.phase, full.ready, full.cpu, &full.ip, &full.labels, full.created, full.deleting),
-            (&lite.uid, &lite.node, lite.owner(), lite.phase, lite.ready, lite.cpu, &lite.ip, &lite.labels, lite.created, lite.deleting));
+        assert_eq!(full, lite);
         assert_eq!(owner_uids(&pod), owner_uids(&pod_lite(&pod.to_string())));
+        // All it may have, and what it should not: of another type, null, with escapes.
+        let mut all = pod.clone();
+        for (at, v) in [("/metadata/annotations", json!({"batch.kubernetes.io/job-completion-index": "3", "other": {"a": [1]}})), ("/metadata/deletionTimestamp", json!("2026-12-13T09:58:20Z")),
+            ("/metadata/labels", json!({"é\"\n": "\u{1}", "n": 1, "z": null})), ("/spec/hostname", json!("h\\")), ("/spec/subdomain", json!("s")), ("/spec/priority", json!(-5)), ("/spec/preemptionPolicy", json!("Never")),
+            ("/spec/containers/0/ports", json!([{"name": "http", "containerPort": 80, "hostPort": 8080}, {"containerPort": 53, "protocol": "UDP"}])), ("/status/nominatedNodeName", json!("n2")), ("/status/phase", json!("Succeeded")),
+            ("/metadata/ownerReferences", Value::Null), ("/status/conditions", json!([null, 1.5, true, [{"type": "Ready"}], {"type": "Ready", "status": "True", "lastTransitionTime": "2026-12-12T10:00:00Z"}])), ("/spec/containers", json!("none")), ("/status", json!(null))] {
+            let (parent, name) = at.rsplit_once('/').unwrap();
+            all.pointer_mut(parent).unwrap()[name] = v;
+            assert_eq!(Pod::of(&all), Pod::of(&pod_lite(&all.to_string())), "{at}");
+        }
         let mut grouped = pod.clone();
         grouped["spec"]["schedulingGroup"] = json!({"podGroupName": "g"});
         assert_eq!((Pod::of(&grouped).group(), Pod::of(&pod_lite(&grouped.to_string())).group(), lite.group()), (Some("g"), Some("g"), None));
@@ -4047,6 +4165,30 @@ mod tests {
         nulls["metadata"]["annotations"] = Value::Null;
         nulls["metadata"]["labels"] = Value::Null;
         assert_eq!(owner_uids(&pod), owner_uids(&pod_lite(&nulls.to_string())));
+    }
+
+    /// What a pod asks beside its containers: its init containers (a sidecar's added, another's as
+    /// a floor), its own `resources`, its RuntimeClass's overhead. Read from its text, as its
+    /// events are, it takes the same room on its node as when the scheduler put it there.
+    #[test]
+    fn the_light_pod_asks_for_as_much_as_the_whole_one() {
+        let c = |cpu: &str| json!({"name": "c", "image": "i", "resources": {"requests": {"cpu": cpu, "memory": "64Mi"}}});
+        let with = |mut c: Value, k: &str, v: Value| { c[k] = v; c };
+        let sidecar = with(with(c("300m"), "restartPolicy", json!("Always")), "resources", json!({"requests": {"cpu": "300m", "example.com/foo": "1"}}));
+        for (spec, cpu) in [
+            (json!({"containers": [c("100m")], "initContainers": [sidecar]}), 400),
+            (json!({"containers": [c("100m")], "initContainers": [c("900m")]}), 900),
+            (json!({"containers": [c("100m")], "overhead": {"cpu": "100m", "memory": "8Mi"}}), 200),
+            (json!({"containers": [c("100m")], "resources": {"requests": {"cpu": "2"}}}), 2000),
+        ] {
+            let pod = json!({"metadata": {"name": "p", "uid": "u", "creationTimestamp": "2026-12-12T09:58:20Z"}, "spec": spec, "status": {"phase": "Pending"}});
+            let (full, lite) = (Pod::of(&pod), Pod::of(&pod_lite(&pod.to_string())));
+            assert_eq!((full.cpu, lite.cpu), (cpu, cpu), "{pod}");
+            assert_eq!(full, lite);
+        }
+        // One that has none, as it is stored, is still read by the light shape (which has no name).
+        let stored = json!({"metadata": {"name": "p"}, "spec": {"containers": [c("100m")], "initContainers": null}});
+        assert_eq!(pod_lite(&stored.to_string())["metadata"].get("name"), None);
     }
 
     #[test]
@@ -4298,6 +4440,28 @@ mod tests {
             let d = if k.contains("/web-") { "deployments/default/web" } else { "deployments/default/api" };
             assert_eq!((owner, replicas), (&uid(d), &json!(2)), "{k}");
             assert_eq!(st.get(d).unwrap().value()["status"]["replicas"], 2);
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn endpoints_are_written_again_only_when_they_change() {
+        let (st, dir) = bench_store();
+        let labels = json!({"app": "x"});
+        let eps = |n: usize| json!((0..n).map(|i| json!({"addresses": [format!("10.0.0.{i}")], "conditions": {"ready": true}, "nodeName": null})).collect::<Vec<_>>());
+        let k = "endpointslices/default/x-1";
+        st.write_async(|g| drop(g.put(k, json!({"apiVersion": "discovery.k8s.io/v1", "kind": "EndpointSlice", "addressType": "IPv4", "metadata": {"name": "x-1", "uid": "u", "labels": labels}, "endpoints": eps(2), "ports": []}))));
+        let now = st.get(k).unwrap();
+        assert!(republished(k, &now, &labels, vec![("endpoints", eps(2)), ("ports", json!([]))]).is_none());
+        let v = json!({"b": [1, null, "a\"\u{e9}\n"], "a": {}});
+        let text = v.to_string();
+        assert!(is_text_of(&text, &v) && !is_text_of(&format!("{text} "), &v) && !is_text_of(&text[..text.len() - 1], &v) && !is_text_of(&text.replace('1', "2"), &v));
+        // Another address, another label, a list that was not there: the rest of it stays.
+        for (labels, n, ports) in [(json!({"app": "x"}), 3, "ports"), (json!({"app": "y"}), 2, "ports"), (json!({"app": "x"}), 2, "others")] {
+            let r = republished(k, &now, &labels, vec![("endpoints", eps(n)), (ports, json!([]))]).unwrap();
+            let v = st.write_async(|g| g.put_ready(k, r).0.value());
+            assert_eq!((&v["metadata"]["labels"], &v["endpoints"], &v[ports]), (&labels, &eps(n), &json!([])));
+            assert_eq!((&v["kind"], &v["addressType"], &v["metadata"]["uid"]), (&json!("EndpointSlice"), &json!("IPv4"), &json!("u")));
         }
         let _ = std::fs::remove_dir_all(dir);
     }

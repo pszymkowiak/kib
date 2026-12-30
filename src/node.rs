@@ -204,8 +204,9 @@ pub trait Runner: Send + Sync {
     fn adopt(&self, pods: &[Value]);
     /// Sends a pod's status again (a static pod's mirror just made: what was sent before it was lost).
     fn report(&self, _key: &str) {}
-    /// A command run in a pod's running container, its streams piped; `None` when it does not run here.
-    fn exec(&self, _ns: &str, _pod: &str, _container: &str, _cmd: &[String], _stdin: bool) -> Option<std::process::Child> {
+    /// A command run in a pod's running container, its streams piped, and the file that says what it
+    /// is, to be kept while it runs; `None` when it does not run here.
+    fn exec(&self, _ns: &str, _pod: &str, _container: &str, _cmd: &[String], _stdin: bool) -> Option<(std::process::Child, std::fs::File)> {
         None
     }
     /// A command run on a terminal in a pod's running container: the runtime's process, and
@@ -1544,7 +1545,7 @@ fn serve_log(mut s: TcpStream, cfg: &Cfg, runner: &dyn Runner, peer: Option<(Str
             }
             return Ok(());
         }
-        let Some(child) = runner.exec(ns, pod, &container, &cmd, stdin) else {
+        let Some((child, _process)) = runner.exec(ns, pod, &container, &cmd, stdin) else {
             debug!("exec {ns}/{pod}/{container}: the container does not run here");
             answer(&mut s, 404, &format!("container {container} is not running in pod {ns}/{pod} on this node"));
             return Ok(());
