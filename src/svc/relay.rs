@@ -1,12 +1,15 @@
 //! The sockets of the Services' proxies, all waited for by one thread: a port that nobody asks
 //! costs its socket, a connection its two, and neither a thread. What arrives goes through one
 //! buffer, the same for all; what the other side does not take at once waits in a connection's own.
+//! A connection that brings more than its turn carries goes to another thread, that ends with the
+//! last it has: the others do not wait for it, and several of the kind have a processor each. There
+//! it goes through a pipe, which the kernel fills and empties without a copy.
 use std::collections::{HashMap, VecDeque};
 use std::io::{self, ErrorKind::{Interrupted, WouldBlock}, Read, Write};
 use std::net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::SeqCst};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
 
@@ -90,10 +93,35 @@ impl Front {
 /// What a client says to its backend, or the other way.
 #[derive(Default)]
 struct Way {
-    /// Read, and not taken by the other side yet.
+    /// Read, and not taken by the other side yet: here, or in a pipe.
     left: Vec<u8>,
+    pipe: Option<Pipe>,
     /// Nothing more comes.
     over: bool,
+}
+
+impl Way {
+    fn waits(&self) -> bool {
+        !self.left.is_empty() || self.pipe.is_some()
+    }
+}
+
+/// Its two ends, and how much is in it.
+struct Pipe(OwnedFd, OwnedFd, usize);
+
+impl Pipe {
+    fn new() -> Option<Pipe> {
+        let mut p = [0; 2];
+        let made = unsafe { libc::pipe2(p.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) } == 0;
+        made.then(|| unsafe { Pipe(OwnedFd::from_raw_fd(p[0]), OwnedFd::from_raw_fd(p[1]), 0) })
+    }
+}
+
+fn splice(from: &impl AsRawFd, to: &impl AsRawFd, n: usize) -> io::Result<usize> {
+    match unsafe { libc::splice(from.as_raw_fd(), std::ptr::null_mut(), to.as_raw_fd(), std::ptr::null_mut(), n, libc::SPLICE_F_MOVE | libc::SPLICE_F_NONBLOCK) } {
+        n if n >= 0 => Ok(n as usize),
+        _ => Err(io::Error::last_os_error()),
+    }
 }
 
 enum Conn {
@@ -112,10 +140,38 @@ struct Flow {
     at: Instant,
 }
 
+/// What a thread waits for.
+struct Poll {
+    fd: OwnedFd,
+    /// The connections another thread gave it, that it has not seen yet.
+    given: Mutex<Vec<(u64, Conn)>>,
+    /// How many it has, these too.
+    load: AtomicUsize,
+}
+
+impl Poll {
+    fn new() -> io::Result<Arc<Poll>> {
+        match unsafe { libc::epoll_create1(libc::EPOLL_CLOEXEC) } {
+            fd if fd >= 0 => Ok(Arc::new(Poll { fd: unsafe { OwnedFd::from_raw_fd(fd) }, given: Mutex::default(), load: AtomicUsize::new(0) })),
+            _ => Err(io::Error::last_os_error()),
+        }
+    }
+
+    fn ask(&self, op: i32, fd: RawFd, token: u64, events: u32) -> io::Result<()> {
+        let mut e = libc::epoll_event { events, u64: token };
+        match unsafe { libc::epoll_ctl(self.fd.as_raw_fd(), op, fd, &mut e) } {
+            0 => Ok(()),
+            _ => Err(io::Error::last_os_error()),
+        }
+    }
+}
+
 pub struct Relay {
-    poll: OwnedFd,
+    poll: Arc<Poll>,
     fronts: Mutex<HashMap<u64, Arc<Front>>>,
     ids: AtomicU64,
+    /// Those of the threads for the connections that carry much.
+    others: Mutex<Vec<Arc<Poll>>>,
 }
 
 /// In an event: the number of what it is about, and which of its sockets.
@@ -127,20 +183,19 @@ const FLOW: usize = 3;
 
 impl Relay {
     pub fn start() -> io::Result<Arc<Relay>> {
-        let poll = unsafe { libc::epoll_create1(libc::EPOLL_CLOEXEC) };
-        if poll < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        let r = Arc::new(Relay { poll: unsafe { OwnedFd::from_raw_fd(poll) }, fronts: Mutex::default(), ids: AtomicU64::new(0) });
-        let it = r.clone();
+        let r = Arc::new(Relay { poll: Poll::new()?, fronts: Mutex::default(), ids: AtomicU64::new(0), others: Mutex::default() });
+        r.clone().thread(r.poll.clone())?;
+        Ok(r)
+    }
+
+    fn thread(self: Arc<Self>, poll: Arc<Poll>) -> io::Result<()> {
         std::thread::Builder::new().name("services".into()).stack_size(128 << 10).spawn(move || {
-            let mut w = Work { r: it, conns: HashMap::new(), connecting: VecDeque::new(), flows: HashMap::new(), clients: HashMap::new(), sweep: Instant::now(), buf: vec![0; BUFFER] };
+            let mut w = Work { r: self, poll, conns: HashMap::new(), connecting: VecDeque::new(), flows: HashMap::new(), clients: HashMap::new(), sweep: Instant::now(), buf: vec![0; BUFFER], pipe: None };
             while catch_unwind(AssertUnwindSafe(|| w.serve())).is_err() {
                 error!("services: a fault in kib stopped the proxies: they start over");
                 std::thread::sleep(Duration::from_secs(1));
             }
-        })?;
-        Ok(r)
+        }).map(drop)
     }
 
     /// Listens on this port of the node, any that is free if 0, until `close`.
@@ -161,7 +216,7 @@ impl Relay {
         };
         let front = Arc::new(Front { id: self.id(), sock, port: at.port(), choice: Mutex::default() });
         locked(&self.fronts).insert(front.id, front.clone());
-        if let Err(e) = self.ask(libc::EPOLL_CTL_ADD, front.fd(), token(front.id, FRONT), IN) {
+        if let Err(e) = self.poll.ask(libc::EPOLL_CTL_ADD, front.fd(), token(front.id, FRONT), IN) {
             locked(&self.fronts).remove(&front.id);
             return Err(e);
         }
@@ -170,20 +225,12 @@ impl Relay {
 
     /// No new client from here on; the connections there are go on.
     pub fn close(&self, front: &Front) {
-        let _ = self.ask(libc::EPOLL_CTL_DEL, front.fd(), 0, 0);
+        let _ = self.poll.ask(libc::EPOLL_CTL_DEL, front.fd(), 0, 0);
         locked(&self.fronts).remove(&front.id);
     }
 
     fn id(&self) -> u64 {
         self.ids.fetch_add(1, SeqCst)
-    }
-
-    fn ask(&self, op: i32, fd: RawFd, token: u64, events: u32) -> io::Result<()> {
-        let mut e = libc::epoll_event { events, u64: token };
-        match unsafe { libc::epoll_ctl(self.poll.as_raw_fd(), op, fd, &mut e) } {
-            0 => Ok(()),
-            _ => Err(io::Error::last_os_error()),
-        }
     }
 }
 
@@ -233,9 +280,10 @@ fn connect(to: &SocketAddr) -> io::Result<(TcpStream, bool)> {
     }
 }
 
-/// What the thread of the proxies works on.
+/// What a thread of the proxies works on.
 struct Work {
     r: Arc<Relay>,
+    poll: Arc<Poll>,
     conns: HashMap<u64, Conn>,
     /// Those that wait for their backend, the first to be given up first.
     connecting: VecDeque<(Instant, u64)>,
@@ -244,6 +292,8 @@ struct Work {
     clients: HashMap<(u64, SocketAddr), u64>,
     sweep: Instant,
     buf: Vec<u8>,
+    /// An empty one, for the next to need it.
+    pipe: Option<Pipe>,
 }
 
 impl Work {
@@ -254,7 +304,7 @@ impl Work {
             let next = self.connecting.front().map(|c| c.0).into_iter().chain(sweep).min();
             // Rounded up: a wait of less than a millisecond is one.
             let wait = next.map_or(-1, |t| t.saturating_duration_since(Instant::now()).as_micros().div_ceil(1000) as i32);
-            let n = unsafe { libc::epoll_wait(self.r.poll.as_raw_fd(), events.as_mut_ptr(), events.len() as i32, wait) };
+            let n = unsafe { libc::epoll_wait(self.poll.fd.as_raw_fd(), events.as_mut_ptr(), events.len() as i32, wait) };
             for e in &events[..n.max(0) as usize] {
                 let (id, side) = (e.u64 >> 2, (e.u64 & 3) as usize);
                 match side {
@@ -273,6 +323,41 @@ impl Work {
             if next.is_some_and(|t| t <= Instant::now()) {
                 self.late();
             }
+            if self.conns.is_empty() && self.is_done() {
+                return;
+            }
+        }
+    }
+
+    /// Whether this was a thread for connections that are all over.
+    fn is_done(&mut self) -> bool {
+        let mut others = locked(&self.r.others);
+        let i = others.iter().position(|p| Arc::ptr_eq(p, &self.poll)).filter(|_| self.poll.load.load(SeqCst) == 0);
+        i.map(|i| others.swap_remove(i)).is_some()
+    }
+
+    /// A connection goes to the least busy of the other threads, a new one while there are
+    /// processors for more.
+    fn hand_over(&mut self, id: u64) {
+        let most = std::thread::available_parallelism().map_or(1, |n| n.get());
+        let mut others = locked(&self.r.others);
+        if others.len() < most {
+            if let Ok(p) = Poll::new().and_then(|p| self.r.clone().thread(p.clone()).map(|()| p)) {
+                others.push(p);
+            }
+        }
+        let Some(p) = others.iter().min_by_key(|p| p.load.load(SeqCst)) else { return };
+        let Some(c) = self.conns.remove(&id) else { return };
+        let Conn::Open { ends, asked, .. } = &c else { return };
+        let (fds, asked) = (ends.each_ref().map(|s| s.as_raw_fd()), *asked);
+        self.poll.load.fetch_sub(1, SeqCst);
+        p.load.fetch_add(1, SeqCst);
+        // Locked until both are asked for: the other thread may be told of one before.
+        let mut given = locked(&p.given);
+        given.push((id, c));
+        for i in [0, 1].into_iter().filter(|i| asked[*i] != 0) {
+            let _ = self.poll.ask(libc::EPOLL_CTL_DEL, fds[i], 0, 0);
+            let _ = p.ask(libc::EPOLL_CTL_ADD, fds[i], token(id, i), asked[i]);
         }
     }
 
@@ -325,7 +410,7 @@ impl Work {
             match connect(&backend) {
                 Ok((to, true)) => return self.joined(id, client, to, libc::EPOLL_CTL_ADD),
                 Ok((to, false)) => {
-                    if self.r.ask(libc::EPOLL_CTL_ADD, to.as_raw_fd(), token(id, 1), OUT).is_ok() {
+                    if self.poll.ask(libc::EPOLL_CTL_ADD, to.as_raw_fd(), token(id, 1), OUT).is_ok() {
                         let until = Instant::now() + CONNECT;
                         self.connecting.push_back((until, id));
                         self.conns.insert(id, Conn::Connecting { client, from, front: Arc::downgrade(front), tried, backend, to, until });
@@ -347,13 +432,26 @@ impl Work {
     }
 
     fn joined(&mut self, id: u64, client: TcpStream, to: TcpStream, op: i32) {
-        if self.r.ask(op, to.as_raw_fd(), token(id, 1), IN).and_then(|()| self.r.ask(libc::EPOLL_CTL_ADD, client.as_raw_fd(), token(id, 0), IN)).is_ok() {
+        if self.poll.ask(op, to.as_raw_fd(), token(id, 1), IN).and_then(|()| self.poll.ask(libc::EPOLL_CTL_ADD, client.as_raw_fd(), token(id, 0), IN)).is_ok() {
             self.conns.insert(id, Conn::Open { ends: [client, to], ways: Default::default(), asked: [IN; 2] });
+            self.poll.load.fetch_add(1, SeqCst);
+        }
+    }
+
+    fn over(&mut self, id: u64) {
+        self.conns.remove(&id);
+        self.poll.load.fetch_sub(1, SeqCst);
+        if self.conns.is_empty() {
+            self.conns = HashMap::new();
         }
     }
 
     /// One of a connection's sockets has something to read, takes more, or failed.
     fn moved(&mut self, id: u64, side: usize) {
+        if !self.conns.contains_key(&id) {
+            self.conns.extend(locked(&self.poll.given).drain(..));
+        }
+        let first = Arc::ptr_eq(&self.poll, &self.r.poll);
         match self.conns.get_mut(&id) {
             None => {}
             Some(Conn::Connecting { to, .. }) => {
@@ -368,21 +466,17 @@ impl Work {
             }
             Some(Conn::Open { ends, ways, asked }) => {
                 // What the socket waited to take first, then what it says.
-                if asked[side] & OUT != 0 {
-                    pump(&ends[1 - side], &ends[side], &mut ways[1 - side], &mut self.buf);
-                }
-                if asked[side] & IN != 0 {
-                    pump(&ends[side], &ends[1 - side], &mut ways[side], &mut self.buf);
+                let mut more = false;
+                for (i, on) in [(1 - side, OUT), (side, IN)] {
+                    if asked[side] & on != 0 {
+                        more |= pump(&ends[i], &ends[1 - i], &mut ways[i], &mut self.buf, (!first).then_some(&mut self.pipe));
+                    }
                 }
                 if ways[0].over && ways[1].over {
-                    self.conns.remove(&id);
-                    if self.conns.is_empty() {
-                        self.conns = HashMap::new();
-                    }
-                    return;
+                    return self.over(id);
                 }
                 for i in [0, 1] {
-                    let want = if ways[i].over || !ways[i].left.is_empty() { 0 } else { IN } | if ways[1 - i].left.is_empty() { 0 } else { OUT };
+                    let want = if ways[i].over || ways[i].waits() { 0 } else { IN } | if ways[1 - i].waits() { OUT } else { 0 };
                     // One of which nothing is awaited is not in the list: its end would be told without end.
                     let op = match (asked[i], want) {
                         (a, w) if a == w => continue,
@@ -390,12 +484,14 @@ impl Work {
                         (_, 0) => libc::EPOLL_CTL_DEL,
                         _ => libc::EPOLL_CTL_MOD,
                     };
-                    if let Err(e) = self.r.ask(op, ends[i].as_raw_fd(), token(id, i), want) {
+                    if let Err(e) = self.poll.ask(op, ends[i].as_raw_fd(), token(id, i), want) {
                         debug!("services: a connection given up: {e}");
-                        self.conns.remove(&id);
-                        return;
+                        return self.over(id);
                     }
                     asked[i] = want;
+                }
+                if more && first {
+                    self.hand_over(id);
                 }
             }
         }
@@ -423,7 +519,7 @@ impl Work {
                 Some(Flow { front: Arc::downgrade(front), client, backend, up, at: now })
             });
             let id = self.r.id();
-            let Some(f) = made.filter(|f| self.r.ask(libc::EPOLL_CTL_ADD, f.up.as_raw_fd(), token(id, FLOW), IN).is_ok()) else {
+            let Some(f) = made.filter(|f| self.poll.ask(libc::EPOLL_CTL_ADD, f.up.as_raw_fd(), token(id, FLOW), IN).is_ok()) else {
                 self.clients.remove(&(front.id, client));
                 continue;
             };
@@ -459,47 +555,75 @@ impl Work {
     }
 }
 
-/// Copies what there is, one way, as much as the other side takes. At the end of `from`, or when
-/// `to` takes no more, `to` is told that nothing follows.
-fn pump(mut from: &TcpStream, mut to: &TcpStream, way: &mut Way, buf: &mut [u8]) {
+/// Carries what there is, one way, as much as the other side takes: by a pipe, the spare one if it
+/// is free, or else by `buf`. At the end of `from`, or when `to` takes no more, `to` is told that
+/// nothing follows. Whether its turn was not enough.
+fn pump(from: &TcpStream, to: &TcpStream, way: &mut Way, buf: &mut [u8], mut pipe: Option<&mut Option<Pipe>>) -> bool {
     for _ in 0..TURN {
-        let fresh = way.left.is_empty();
-        let n = if way.over {
-            return;
-        } else if fresh {
-            match from.read(buf) {
-                Ok(n) => n,
-                Err(e) if e.kind() == Interrupted => continue,
-                Err(e) if e.kind() == WouldBlock => return,
-                Err(_) => 0,
+        match step(from, to, way, buf, pipe.as_deref_mut()) {
+            Ok(true) => {}
+            Ok(false) => return false,
+            Err(e) if e.kind() == Interrupted => {}
+            Err(e) if e.kind() == WouldBlock => return false,
+            Err(_) => {
+                *way = Way { over: true, ..Way::default() };
+                let _ = to.shutdown(Shutdown::Write);
+                return false;
             }
-        } else {
-            way.left.len()
-        };
-        let what = if fresh { &buf[..n] } else { &way.left[..] };
-        let mut done = 0;
-        while done < n {
-            match to.write(&what[done..]) {
-                Ok(k) => done += k,
-                Err(e) if e.kind() == Interrupted => {}
-                Err(e) if e.kind() == WouldBlock => {
-                    way.left = what[done..].to_vec();
-                    return;
-                }
-                Err(_) => break,
-            }
-        }
-        way.left = Vec::new();
-        if n == 0 || done < n {
-            way.over = true;
-            let _ = to.shutdown(Shutdown::Write);
-            return;
-        }
-        // Less than there was room for: that was all.
-        if fresh && n < buf.len() {
-            return;
         }
     }
+    true
+}
+
+/// What waits goes, or else some more comes and goes: whether there may be more.
+fn step(from: &TcpStream, mut to: &TcpStream, way: &mut Way, buf: &mut [u8], mut spare: Option<&mut Option<Pipe>>) -> io::Result<bool> {
+    if way.over {
+        return Ok(false);
+    }
+    let mut came = Ok(BUFFER);
+    if !way.waits() {
+        let Some(mut p) = spare.as_mut().and_then(|s| s.take().or_else(Pipe::new)) else {
+            return copy(from, to, way, buf);
+        };
+        came = splice(from, &p.1, 1 << 20);
+        p.2 = *came.as_ref().unwrap_or(&0);
+        way.pipe = Some(p);
+    }
+    while !way.left.is_empty() {
+        let n = to.write(&way.left)?;
+        way.left.drain(..n);
+    }
+    way.left = Vec::new();
+    if let (Some(p), Some(spare)) = (&mut way.pipe, spare) {
+        while p.2 > 0 {
+            p.2 -= splice(&p.0, to, p.2)?;
+        }
+        *spare = way.pipe.take();
+    }
+    match came? {
+        0 => Err(io::ErrorKind::UnexpectedEof.into()),
+        n => Ok(n >= BUFFER / 4),
+    }
+}
+
+fn copy(mut from: &TcpStream, mut to: &TcpStream, way: &mut Way, buf: &mut [u8]) -> io::Result<bool> {
+    let n = from.read(buf)?;
+    if n == 0 {
+        return Err(io::ErrorKind::UnexpectedEof.into());
+    }
+    let mut done = 0;
+    while done < n {
+        match to.write(&buf[done..n]) {
+            Ok(k) => done += k,
+            Err(e) if e.kind() == Interrupted => {}
+            Err(e) => {
+                way.left = buf[done..n].to_vec();
+                return Err(e);
+            }
+        }
+    }
+    // Less than there was room for: that was all.
+    Ok(n == buf.len())
 }
 
 #[cfg(test)]
@@ -574,6 +698,7 @@ mod tests {
         assert!(c.sticky.capacity() < 100, "{}", c.sticky.capacity());
     }
 
+    /// Several at once that carry much: each to a thread of its own, which ends with it.
     #[test]
     fn a_connection_carries_both_ways_and_passes_the_end_on() {
         let r = Relay::start().unwrap();
@@ -581,21 +706,51 @@ mod tests {
         let front = r.open(false, 0).unwrap();
         let at = to(&front, &[back.local_addr().unwrap()]);
         // The backend answers only once the client's end has come through: all it got, twice.
+        std::thread::spawn(move || for mut c in back.incoming().flatten() {
+            std::thread::spawn(move || {
+                let got = all(&c);
+                c.write_all(&got).unwrap();
+                c.write_all(&got).unwrap();
+            });
+        });
+        let clients: Vec<_> = (0..4usize).map(|k| std::thread::spawn(move || {
+            // More than the sockets hold, so that each side is kept waiting by the other.
+            let sent: Vec<u8> = (0..(24 << 20) + 123).map(|i| ((i + k) * 31 % 251) as u8).collect();
+            let mut c = soon(TcpStream::connect(at).unwrap());
+            c.write_all(&sent).unwrap();
+            c.shutdown(Shutdown::Write).unwrap();
+            std::thread::sleep(Duration::from_millis(200));
+            let got = all(&c);
+            assert_eq!(got.len(), 2 * sent.len());
+            assert!(got[..sent.len()] == sent[..] && got[sent.len()..] == sent[..]);
+        })).collect();
+        clients.into_iter().for_each(|c| c.join().unwrap());
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(locked(&r.others).is_empty() && r.poll.load.load(SeqCst) == 0);
+    }
+
+    /// A thread that was given a connection serves it, whatever it was at.
+    #[test]
+    fn a_connection_handed_over_goes_on() {
+        let r = Relay::start().unwrap();
+        let front = r.open(false, 0).unwrap();
+        // A backend that answers with as many bytes as it is asked, of 64 KiB each time.
+        let back = TcpListener::bind("127.0.0.1:0").unwrap();
+        let at = to(&front, &[back.local_addr().unwrap()]);
         std::thread::spawn(move || {
             let (mut c, _) = back.accept().unwrap();
-            let got = all(&c);
-            c.write_all(&got).unwrap();
-            c.write_all(&got).unwrap();
+            let mut n = [0u8; 2];
+            while c.read_exact(&mut n).is_ok() {
+                c.write_all(&vec![n[0]; usize::from(n[1]) << 16]).unwrap();
+            }
         });
-        // More than the sockets hold, so that each side is kept waiting by the other.
-        let sent: Vec<u8> = (0..(24 << 20) + 123).map(|i| (i * 31 % 251) as u8).collect();
         let mut c = soon(TcpStream::connect(at).unwrap());
-        c.write_all(&sent).unwrap();
-        c.shutdown(Shutdown::Write).unwrap();
-        std::thread::sleep(Duration::from_millis(200));
-        let got = all(&c);
-        assert_eq!(got.len(), 2 * sent.len());
-        assert!(got[..sent.len()] == sent[..] && got[sent.len()..] == sent[..]);
+        for (n, blocks) in [(1u8, 1u8), (2, 200), (3, 1), (4, 255), (5, 0), (6, 2)] {
+            c.write_all(&[n, blocks]).unwrap();
+            let mut got = vec![0; usize::from(blocks) << 16];
+            c.read_exact(&mut got).unwrap();
+            assert!(got.iter().all(|b| *b == n), "{n}");
+        }
     }
 
     /// One that does not read holds up no other, nor does it keep the thread at work.
