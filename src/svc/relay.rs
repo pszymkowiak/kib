@@ -42,7 +42,8 @@ pub struct Front {
 
 #[derive(Default)]
 struct Choice {
-    backends: Vec<SocketAddr>,
+    /// In order.
+    backends: Arc<[SocketAddr]>,
     next: usize,
     /// ClientIP session affinity: for how long a client keeps its backend; the choices.
     affinity: Option<Duration>,
@@ -57,9 +58,9 @@ impl Choice {
             return None;
         }
         let now = Instant::now();
-        let its = self.affinity.filter(|_| refused.is_none()).and_then(|ttl| self.sticky.get(&client).filter(|(b, at)| now.duration_since(*at) < ttl && self.backends.contains(b)));
+        let its = self.affinity.filter(|_| refused.is_none()).and_then(|ttl| self.sticky.get(&client).filter(|(b, at)| now.duration_since(*at) < ttl && self.backends.binary_search(b).is_ok()));
         let b = its.map(|(b, _)| *b).unwrap_or_else(|| {
-            let after = refused.and_then(|r| self.backends.iter().position(|b| *b == r));
+            let after = refused.and_then(|r| self.backends.binary_search(&r).ok());
             self.next = after.unwrap_or(self.next).wrapping_add(1);
             self.backends[self.next % self.backends.len()]
         });
@@ -75,22 +76,14 @@ impl Choice {
 }
 
 impl Front {
-    pub fn udp(&self) -> bool {
-        matches!(self.sock, Sock::Udp(_))
-    }
-
-    /// Whether the backends changed.
-    pub fn leads_to(&self, backends: &[SocketAddr], affinity: Option<Duration>) -> bool {
+    /// To these from here on, which are in order.
+    pub fn leads_to(&self, backends: &Arc<[SocketAddr]>, affinity: Option<Duration>) {
         let mut c = locked(&self.choice);
         c.affinity = affinity;
         if affinity.is_none() {
             c.sticky = HashMap::new();
         }
-        let other = c.backends != backends;
-        if other {
-            c.backends = backends.to_vec();
-        }
-        other
+        c.backends = backends.clone();
     }
 }
 
@@ -414,7 +407,7 @@ impl Work {
         for _ in 0..TURN {
             let Ok((n, client)) = sock.recv_from(&mut self.buf) else { return };
             let known = self.clients.get(&(front.id, client)).copied();
-            let kept = known.and_then(|id| self.flows.get_mut(&id)).filter(|f| now.duration_since(f.at) < FLOW_TTL && locked(&front.choice).backends.contains(&f.backend));
+            let kept = known.and_then(|id| self.flows.get_mut(&id)).filter(|f| now.duration_since(f.at) < FLOW_TTL && locked(&front.choice).backends.binary_search(&f.backend).is_ok());
             if let Some(f) = kept {
                 f.at = now;
                 let _ = f.up.send(&self.buf[..n]);
@@ -514,7 +507,9 @@ mod tests {
     use super::*;
 
     fn to(front: &Front, backends: &[SocketAddr]) -> SocketAddr {
-        front.leads_to(backends, None);
+        let mut l = backends.to_vec();
+        l.sort();
+        front.leads_to(&l.into(), None);
         SocketAddr::from(([127, 0, 0, 1], front.port))
     }
 
@@ -553,7 +548,7 @@ mod tests {
 
     #[test]
     fn affinity_keeps_a_client_on_its_backend() {
-        let mut c = Choice { backends: vec!["10.0.0.1:80".parse().unwrap(), "10.0.0.2:80".parse().unwrap()], affinity: Some(Duration::from_secs(60)), ..Default::default() };
+        let mut c = Choice { backends: ["10.0.0.1:80", "10.0.0.2:80"].map(|b| b.parse().unwrap()).into(), affinity: Some(Duration::from_secs(60)), ..Default::default() };
         let (a, b) = (IpAddr::from([10, 90, 0, 5]), IpAddr::from([10, 90, 0, 6]));
         let first = c.pick(a, None);
         assert!((0..10).all(|_| c.pick(a, None) == first));
@@ -562,17 +557,17 @@ mod tests {
         let second = c.pick(a, first);
         assert!(second != first && c.pick(a, None) == second);
         // One that is gone is nobody's.
-        c.backends.retain(|b| Some(*b) == first);
+        c.backends = [first.unwrap()].into();
         assert_eq!(c.pick(a, None), first);
         c.affinity = None;
-        c.backends.push("10.0.0.3:80".parse().unwrap());
+        c.backends = [first.unwrap(), "10.0.0.3:80".parse().unwrap()].into();
         assert_ne!(c.pick(a, None), c.pick(a, None));
     }
 
     /// The choices whose time is over do not pile up.
     #[test]
     fn affinity_forgets_who_does_not_come_back() {
-        let mut c = Choice { backends: vec!["10.0.0.1:80".parse().unwrap()], affinity: Some(Duration::ZERO), ..Default::default() };
+        let mut c = Choice { backends: ["10.0.0.1:80".parse().unwrap()].into(), affinity: Some(Duration::ZERO), ..Default::default() };
         for i in 0..10_000u32 {
             c.pick(IpAddr::from(i.to_be_bytes()), None);
         }
@@ -700,7 +695,7 @@ mod tests {
         assert_eq!(ask(&c1, "one"), a1);
         assert_eq!(ask(&c2, "two"), a2);
         // Their backend gone, they are another's.
-        front.leads_to(&[answers("b")], None);
+        front.leads_to(&[answers("b")].into(), None);
         assert!(ask(&c1, "one").starts_with("b one "));
     }
 }
