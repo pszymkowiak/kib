@@ -25,7 +25,7 @@ pub(super) fn handle(rt: &Runtime, sb: &Sandbox) {
     // One look at a time: two must not act on the same new value.
     static ONE: Mutex<()> = Mutex::new(());
     let _one = lock(&ONE);
-    let pod = lock(&sb.pod).clone();
+    let pod = sb.pod();
     let file = sb.dir.join(ASKED);
     let now = requests(&pod);
     let before: Option<BTreeMap<String, String>> = fs::read(&file).ok().and_then(|b| serde_json::from_slice(&b).ok());
@@ -97,7 +97,7 @@ fn staggered(owner: &str, spacing: Duration, now: Instant) -> Option<Duration> {
 /// meanwhile are not). Said once per run of failures, when it reaches the threshold; the
 /// probe goes on, and the next failure asks again.
 pub(super) fn spare(sb: &Sandbox, container: &str, kind: &str, fails: u64, failures: u64) -> bool {
-    let pod = lock(&sb.pod).clone();
+    let pod = sb.pod();
     let key = format!("kib.io/{}", kind.to_ascii_lowercase());
     let list = || if inits_of(&pod).iter().any(|c| c["name"] == container) { "initContainers" } else { "containers" };
     if pod["metadata"]["annotations"][&key].as_str().map(str::trim) == Some("paused") {
@@ -532,7 +532,7 @@ mod tests {
 
     #[test]
     fn a_paused_liveness_spares_the_container() {
-        let pod = |ann: Value| Arc::new(json!({"metadata": {"name": "p", "uid": "u", "annotations": ann}, "spec": {"containers": [{"name": "c"}]}}));
+        let pod = |ann: Value| Kept::new(json!({"metadata": {"name": "p", "uid": "u", "annotations": ann}, "spec": {"containers": [{"name": "c"}]}}));
         let sb = new_box("pods/d/p", &pod(json!({"kib.io/liveness": "paused"})), 2, None, PathBuf::from("/nonexistent"), Some(String::new()));
         assert!(spare(&sb, "c", "Liveness", 3, 3));
         assert!(spare(&sb, "c", "Liveness", 4, 3));
@@ -553,7 +553,7 @@ mod tests {
         assert_eq!(staggered("rs-b/c", gap, t0 + Duration::from_secs(10)), None);
         assert_eq!(staggered("rs-a/c", gap, t0 + Duration::from_secs(31)), None);
         // Through spare: a pod of the same ReplicaSet, the next failure; one without a controller never.
-        let pod = |name: &str, owner: Value| Arc::new(json!({"metadata": {"name": name, "uid": name, "ownerReferences": owner}, "spec": {"containers": [{"name": "c"}]}}));
+        let pod = |name: &str, owner: Value| Kept::new(json!({"metadata": {"name": name, "uid": name, "ownerReferences": owner}, "spec": {"containers": [{"name": "c"}]}}));
         let rs = json!([{"kind": "ReplicaSet", "name": "web-1", "uid": "rs-spare", "controller": true}]);
         let one = new_box("pods/d/a", &pod("a", rs.clone()), 2, None, PathBuf::from("/nonexistent"), Some(String::new()));
         let two = new_box("pods/d/b", &pod("b", rs), 3, None, PathBuf::from("/nonexistent"), Some(String::new()));
