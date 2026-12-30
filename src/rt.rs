@@ -4969,9 +4969,9 @@ fn start_container(rt: &Runtime, pod: &Value, sb: &Sandbox, c: &Value, kind: Kin
                 for kv in image_config["Env"].as_array().into_iter().flatten().filter_map(|x| x.as_str()) {
                     put(kv.to_string());
                 }
-                for (k, v) in env.iter() {
-                    put(format!("{k}={}", v.as_str().unwrap_or("")));
-                }
+                // Its own over those, all at once: every Service of the namespace has seven or more.
+                full.retain(|kv| !env.contains_key(kv.split('=').next().unwrap_or("")));
+                full.extend(env.iter().map(|(k, v)| format!("{k}={}", v.as_str().unwrap_or(""))));
                 // HOME, as the runtimes under kubelet set it when nothing did: the user's home in
                 // the image's /etc/passwd, else / (Argo CD's tools stop without one).
                 if !full.iter().any(|kv| kv.starts_with("HOME=")) {
