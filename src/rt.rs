@@ -421,33 +421,70 @@ fn measure_disk(dir: &Path, pod: &Value) -> (Vec<(String, u64, u64)>, Vec<(Strin
     (containers, volumes)
 }
 
-/// How long a pod's disk is left alone after a count that took `took`: a minute, and as much
-/// as it takes for the counts to cost about 1 % of a core at most (a runner's docker data, a
-/// million files, takes seconds), half an hour at most.
-fn disk_rest(took: Duration) -> Duration {
-    (took * 100).clamp(Duration::from_secs(60), Duration::from_secs(30 * 60))
+/// The last count of a pod's disk: when, how long it took, and what each of its containers had
+/// written to a disk by then.
+struct Counted {
+    at: Instant,
+    took: Duration,
+    written: Option<Vec<(u64, u64)>>,
+}
+
+/// Whether a pod's disk is to be counted again: after a minute, and as much as it takes for
+/// the counts to cost about 1 % of a core at most (a runner's docker data, a million files,
+/// takes seconds), half an hour at most. A count that long is not made again before that half
+/// hour for a pod that wrote less since than a fiftieth of the `used` it holds.
+fn disk_due(c: &Counted, used: u64, now: Instant, written: impl FnOnce() -> Option<Vec<(u64, u64)>>) -> bool {
+    let (least, most) = (Duration::from_secs(60), Duration::from_secs(30 * 60));
+    let (rest, age) = ((c.took * 100).clamp(least, most), now.saturating_duration_since(c.at));
+    if age < rest || rest == least || age >= most {
+        return age >= rest;
+    }
+    // Another container, or one started again, counts from nothing: its writes are not known.
+    let since = c.written.as_ref().zip(written()).filter(|(a, b)| a.iter().map(|x| x.0).eq(b.iter().map(|x| x.0)))
+        .map(|(a, b)| b.iter().map(|x| x.1).sum::<u64>().saturating_sub(a.iter().map(|x| x.1).sum()));
+    since.is_none_or(|w| w >= used / 50)
+}
+
+/// What each container of a pod has written to a disk since it started, by its cgroup's inode:
+/// the kernel's count (cgroup v2, its io controller), more than what is left in its files. None
+/// where one has no such count.
+fn written(root: &Path, uid: &str) -> Option<Vec<(u64, u64)>> {
+    use std::os::unix::fs::MetadataExt;
+    let mut all = Vec::new();
+    for (_, name) in pod_cgroups(root).into_iter().filter(|(u, _)| u == uid) {
+        let cg = root.join(name);
+        // A partition and the volume on it both count a write: the most of one, not their sum.
+        let most = fs::read_to_string(cg.join("io.stat")).ok()?.lines()
+            .filter_map(|l| l.split(' ').find_map(|f| f.strip_prefix("wbytes=")?.parse::<u64>().ok())).max().unwrap_or(0);
+        all.push((fs::metadata(&cg).ok()?.ino(), most));
+    }
+    all.sort_unstable();
+    (!all.is_empty()).then_some(all)
 }
 
 /// One round over the pods (key, UID, directory, object), each counted when its rest is over
-/// (`due`). Until then its last figure stands, under the time of this round: Prometheus drops
+/// (`disk_due`). Until then its last figure stands, under the time of this round: Prometheus drops
 /// a sample older than five minutes, and it is still what is known of the pod.
 fn disk_round(pods: impl Iterator<Item = (String, String, PathBuf, Arc<Value>)>, last: &BTreeMap<String, crate::metrics::PodDisk>,
-    due: &mut BTreeMap<String, Instant>) -> BTreeMap<String, crate::metrics::PodDisk> {
+    counted: &mut BTreeMap<String, Counted>, written: impl Fn(&str) -> Option<Vec<(u64, u64)>>) -> BTreeMap<String, crate::metrics::PodDisk> {
     let mut found = BTreeMap::new();
     for (key, uid, dir, pod) in pods {
         let from = Instant::now();
         let d = match last.get(&uid) {
-            Some(d) if due.get(&uid).is_some_and(|t| *t > from) => crate::metrics::PodDisk { at: util::unix(), ..d.clone() },
+            Some(d) if counted.get(&uid).is_some_and(|c| !disk_due(c, d.used(), from, || written(&uid))) => crate::metrics::PodDisk { at: util::unix(), ..d.clone() },
             _ => {
                 let (ns, name) = obj::split_key(&key);
+                // Before the count: what is written meanwhile is of the next.
+                let written = written(&uid);
                 let (containers, volumes) = measure_disk(&dir, &pod);
-                due.insert(uid.clone(), Instant::now() + disk_rest(from.elapsed()));
+                let at = Instant::now();
+                counted.insert(uid.clone(), Counted { at, took: at - from, written });
                 crate::metrics::PodDisk { ns: ns.into(), pod: name.into(), uid: uid.clone(), at: util::unix(), containers, volumes }
             }
         };
         found.insert(uid, d);
     }
-    due.retain(|uid, _| found.contains_key(uid));
+    counted.retain(|uid, _| found.contains_key(uid));
     found
 }
 
@@ -687,17 +724,17 @@ impl Runtime {
             }
         });
         // Each pod's ephemeral storage, measured by this thread alone, every minute unless that
-        // takes long (disk_rest): a page or the Summary API reads what it found, never waits on
+        // takes long (disk_due): a page or the Summary API reads what it found, never waits on
         // a walk of the disk.
         let w = Arc::downgrade(&rt);
-        let mut due = BTreeMap::new();
+        let mut counted = BTreeMap::new();
         std::thread::spawn(move || loop {
             let Some(r) = w.upgrade() else { return };
             let boxes: Vec<Arc<Sandbox>> = lock(&r.boxes).values().cloned().collect();
             drop(r);
             let last = lock(&DISK).clone();
             let pods = boxes.iter().map(|sb| (sb.key.clone(), sb.uid.clone(), sb.dir.clone(), lock(&sb.pod).clone()));
-            let found = disk_round(pods, &last, &mut due);
+            let found = disk_round(pods, &last, &mut counted, |uid| written(Path::new(CGROUP_ROOT), uid));
             for sb in boxes {
                 evict_over_disk(&sb, &found[&sb.uid]);
             }
@@ -6959,15 +6996,45 @@ mod tests {
     }
 
     #[test]
+    fn what_a_pod_wrote_is_read_from_its_containers_cgroups() {
+        let d = std::env::temp_dir().join(format!("kib-written-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        let (a, b) = ("8666adb6-3605-4537-85e1-31b691de0439", "6f397fa0-1713-4e6e-9ce2-ec06abf78c8a");
+        for (name, io) in [(format!("kib-{a}-docker"), "259:0 rbytes=9 wbytes=100 rios=1\n254:0 rbytes=9 wbytes=100 rios=1\n7:0 \n"), (format!("kib-{a}-web"), ""), (format!("kib-{b}-c"), "8:0 wbytes=5\n")] {
+            fs::create_dir_all(d.join(&name)).unwrap();
+            fs::write(d.join(&name).join("io.stat"), io).unwrap();
+        }
+        let sum = |uid: &str| written(&d, uid).map(|w| (w.len(), w.iter().map(|x| x.1).sum::<u64>()));
+        assert_eq!((sum(a), sum(b), sum("no-such-pod")), (Some((2, 100)), Some((1, 5)), None));
+        // No io controller: not known.
+        fs::remove_file(d.join(format!("kib-{a}-web/io.stat"))).unwrap();
+        assert_eq!(sum(a), None);
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
     fn a_long_count_of_a_disk_rests_longer() {
-        let secs = |ms| disk_rest(Duration::from_millis(ms)).as_secs();
+        // The first second it is due at, for a pod of 1,000 bytes that wrote `since` bytes.
+        let now = Instant::now();
+        let secs = |ms, since: Option<u64>| (0..4000).find(|s| {
+            let c = Counted { at: now, took: Duration::from_millis(ms), written: Some(vec![(1, 7), (2, 5)]) };
+            disk_due(&c, 1000, now + Duration::from_secs(*s), || since.map(|w| vec![(1, 7 + w), (2, 5)]))
+        }).unwrap();
         // A small pod every minute; two seconds of counting every 200 s; never over half an hour.
-        assert_eq!((secs(0), secs(500), secs(2_000), secs(60_000)), (60, 60, 200, 1800));
+        assert_eq!([0, 500, 2_000, 60_000].map(|ms| secs(ms, Some(20))), [60, 60, 200, 1800]);
+        assert_eq!(secs(2_000, None), 200);
+        // One that wrote next to nothing: half an hour, but for the small ones.
+        assert_eq!([0, 500, 2_000, 60_000].map(|ms| secs(ms, Some(19))), [60, 60, 1800, 1800]);
+        // A container started again, or one more: what it wrote before is not known.
+        let c = Counted { at: now, took: Duration::from_secs(2), written: Some(vec![(1, 7)]) };
+        for other in [vec![(2, 7)], vec![(1, 7), (2, 0)]] {
+            assert!(disk_due(&c, 1000, now + Duration::from_secs(200), || Some(other)));
+        }
         let d = std::env::temp_dir().join(format!("kib-disk-round-{}", std::process::id()));
         let _ = fs::remove_dir_all(&d);
         fs::create_dir_all(d.join("vol/scratch")).unwrap();
         let pod = Arc::new(json!({"spec": {"volumes": [{"name": "scratch", "emptyDir": {}}]}}));
-        let round = |uid: &str, last: &_, due: &mut _| disk_round([("pods/ns/p".to_string(), uid.to_string(), d.clone(), pod.clone())].into_iter(), last, due);
+        let round = |uid: &str, last: &_, due: &mut _| disk_round([("pods/ns/p".to_string(), uid.to_string(), d.clone(), pod.clone())].into_iter(), last, due, |_| None);
         let mut due = BTreeMap::new();
         let mut first = round("u1", &BTreeMap::new(), &mut due);
         assert_eq!((first["u1"].ns.as_str(), first["u1"].pod.as_str()), ("ns", "p"));
@@ -6978,7 +7045,7 @@ mod tests {
         assert_eq!(resting["u1"].used(), first["u1"].used());
         assert!(resting["u1"].at > 1);
         // Its rest over: counted again.
-        due.insert("u1".into(), Instant::now());
+        due.get_mut("u1").unwrap().at -= Duration::from_secs(61);
         assert!(round("u1", &resting, &mut due)["u1"].used() >= first["u1"].used() + 300_000);
         // Another pod in its place: counted at once, and the one that left is forgotten.
         let next = round("u2", &resting, &mut due);

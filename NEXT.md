@@ -22,6 +22,7 @@
 **Lighter**
 
 - **A node's agent holds a third to a half less memory**, and spends a third less CPU when nothing happens. On a node of 44 pods, some with several containers or a sidecar, 60 Services and a cron job a minute: 21 MiB instead of 35. Each container that ran beside another kept a thread and its memory; and a probe that runs a command made the agent copy itself each time.
+- A pod with hundreds of thousands of files (CI runners, docker's data) is counted again every half hour, no longer every few minutes, as long as it writes next to nothing. On a node with two such runners those counts were most of the agent's CPU.
 - The API server does less for what a cluster does most. Against 0.5.72, with 10,000 pods: a pod's status change takes 35 % less CPU and a creation 24 % less, a list by label answers a third more requests, and the server holds 5 to 10 % less memory after such a load. A plain read or a full list costs what it did.
 - The controllers take 13 to 40 % fewer instructions to make, update and delete thousands of pods, the most with a Service in front. They no longer hold up other requests meanwhile: the slowest answer during the creation of 5,000 pods takes 29 ms instead of 78.
 
