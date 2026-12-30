@@ -1078,8 +1078,9 @@ impl Filter {
     fn matches(&self, key: &str, o: &Obj) -> bool {
         use obj::Leaf;
         use std::borrow::Cow;
-        if self.all() {
-            return true;
+        // Labels alone: neither the key nor the text is looked at.
+        if self.fields.is_empty() {
+            return obj::req_matches(&self.labels, |k| o.label(k));
         }
         let (ns, name) = obj::split_key(key);
         let event = key.starts_with("events/");
@@ -1110,9 +1111,6 @@ impl Filter {
             if (got == v.as_str()) != *eq {
                 return false;
             }
-        }
-        if self.labels.is_empty() {
-            return true;
         }
         obj::req_matches(&self.labels, |k| o.label(k))
     }
