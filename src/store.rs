@@ -30,52 +30,54 @@ use std::time::Duration;
 pub struct Obj {
     pub raw: Box<str>,
     pub node: Option<Box<str>>,
-    /// Its labels packed as `key\0value\0...`, read from `raw` the first time a label selector asks.
+    /// Its labels packed, each as the length of its key and of its value (a character each) then the
+    /// two, read from `raw` the first time a label selector asks.
     labels: std::sync::OnceLock<Box<str>>,
     /// `raw` parsed, the first time `tree` asks.
     tree: std::sync::OnceLock<Box<Value>>,
 }
 
-#[derive(Deserialize)]
-struct LabelsOf {
-    #[serde(default)]
-    metadata: Option<MetaOf>,
+/// Reads what an object's text has at `path`, `metadata.labels`, into `found`, and no further: kib
+/// writes fields in the order of their names, so most of the text (spec, status) comes after. The
+/// parser then finds that the rest was not read, an error that means nothing here.
+struct LabelsOf<'f> {
+    path: &'static [&'static str],
+    found: &'f mut Box<str>,
 }
 
-#[derive(Deserialize)]
-struct MetaOf {
-    #[serde(default, deserialize_with = "de_flat_labels")]
-    labels: Option<Box<str>>,
-}
-
-fn de_flat_labels<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Box<str>>, D::Error> {
-    struct Flat;
-    impl<'de> serde::de::Visitor<'de> for Flat {
-        type Value = Option<Box<str>>;
-        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-            f.write_str("a map of string labels or null")
-        }
-        fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
-            Ok(None)
-        }
-        fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
-            Ok(None)
-        }
-        fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-            let mut buf = String::new();
-            while let Some((k, v)) = map.next_entry::<std::borrow::Cow<'de, str>, std::borrow::Cow<'de, str>>()? {
-                if k.contains('\0') || v.contains('\0') {
-                    return Err(serde::de::Error::custom("NUL in label"));
-                }
-                buf.push_str(&k);
-                buf.push('\0');
-                buf.push_str(&v);
-                buf.push('\0');
-            }
-            Ok(Some(buf.into_boxed_str()))
-        }
+impl<'de> serde::de::DeserializeSeed<'de> for LabelsOf<'_> {
+    type Value = ();
+    fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<(), D::Error> {
+        d.deserialize_any(self)
     }
-    d.deserialize_any(Flat)
+}
+
+impl<'de> serde::de::Visitor<'de> for LabelsOf<'_> {
+    type Value = ();
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("an object with string labels")
+    }
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+        if let Some((part, rest)) = self.path.split_first() {
+            while let Some(key) = map.next_key_seed(crate::obj::Text)? {
+                if key == *part {
+                    return map.next_value_seed(LabelsOf { path: rest, found: self.found });
+                }
+                map.next_value::<serde::de::IgnoredAny>()?;
+            }
+            return Ok(());
+        }
+        let mut buf = String::new();
+        let len = |t: &str| char::from_u32(t.len() as u32).ok_or_else(|| serde::de::Error::custom("a label too long"));
+        while let Some((k, v)) = map.next_entry_seed(crate::obj::Text, crate::obj::Text)? {
+            buf.extend([len(&k)?, len(&v)?]);
+            buf.push_str(&k);
+            buf.push_str(&v);
+        }
+        // Copied: it grew by doubling, and the allocator would leave it the whole of its block.
+        *self.found = buf.as_str().into();
+        Ok(())
+    }
 }
 
 impl Obj {
@@ -95,7 +97,9 @@ impl Obj {
 
     fn labels_raw(&self) -> &str {
         self.labels.get_or_init(|| {
-            serde_json::from_str::<LabelsOf>(&self.raw).ok().and_then(|o| o.metadata?.labels).unwrap_or_default()
+            let mut found = Box::default();
+            let _ = serde::de::DeserializeSeed::deserialize(LabelsOf { path: &["metadata", "labels"], found: &mut found }, &mut serde_json::Deserializer::from_str(&self.raw));
+            found
         })
     }
 
@@ -110,11 +114,14 @@ impl Obj {
 
     /// The value of label `key`, read once however many watches filter on `self`.
     pub fn label(&self, key: &str) -> Option<&str> {
-        let mut it = self.labels_raw().split('\0');
-        while let (Some(k), Some(v)) = (it.next(), it.next()) {
-            if k == key {
-                return Some(v);
+        let mut rest = self.labels_raw().chars();
+        while let (Some(k), Some(v)) = (rest.next(), rest.next()) {
+            let (name, after) = rest.as_str().split_at(k as usize);
+            let (value, next) = after.split_at(v as usize);
+            if name == key {
+                return Some(value);
             }
+            rest = next.chars();
         }
         None
     }
@@ -1643,6 +1650,11 @@ mod tests {
         let some = Obj::new(r#"{"metadata":{"labels":{"app":"web","tier":"front","escaped":"a\"b"}}}"#.into(), None);
         assert!(some.has_labels());
         assert_eq!((some.label("app"), some.label("tier"), some.label("escaped"), some.label("missing")), (Some("web"), Some("front"), Some("a\"b"), None));
+        // As stored: labels among other fields, their names and values of any length and character.
+        let long = "é".repeat(200);
+        let text = json!({"metadata": {"annotations": {"labels": "x"}, "labels": {"a": "", "app": long, "app\0web": "\0", "é": "z"}, "name": "a"}, "spec": {"metadata": {"labels": {"b": "c"}}}}).to_string();
+        let mixed = Obj::new(text.into(), None);
+        assert_eq!((mixed.label("a"), mixed.label("app"), mixed.label("app\0web"), mixed.label("é"), mixed.label("b")), (Some(""), Some(&*long), Some("\0"), Some("z"), None));
         let bad = Obj::new(r#"{"metadata":{"labels":{"app":123}}}"#.into(), None);
         assert!(!bad.has_labels());
         let e = Event { rv: 1, kind: Kind::Added, key: Arc::from("pods/default/a"), obj: Stored::Live(Arc::new(some)), prev: None, proto: std::sync::OnceLock::new() };
