@@ -25,11 +25,14 @@
 //!   `len` counting from `index` on and `fnv` the FNV-1a of those `len` bytes; kind 0 a
 //!   caller's entry, 1 an address-book entry (JSON `{"id":..,"addr":..}`), 2 a leader's empty
 //!   entry, 3/4/5 AddLearner/Promote/Remove of `id`. Synced (fdatasync) after each batch.
+//!   For kinds 0 to 2 `id` is where the record's batch begins in the file, plus one (0 in a log
+//!   from before, which reads all the same): what is before that place was on disk when the
+//!   record was written. After such a record a batch goes over zeros put there ahead, which
+//!   spares the file system most of its work; a crash may then take any page of the last batch.
 //!   Truncation (a follower's conflicting suffix) cuts the file at the record's offset;
 //!   compaction after a snapshot rewrites it (temporary file, rename) with what follows.
-//!   On start a damaged record is dropped only if it is the tail (cut short, or followed only
-//!   by zeros: a crash while appending, never acknowledged); one followed by more refuses the
-//!   start.
+//!   On start a damaged record is dropped, with what follows it, only if it is of the last batch
+//!   (a crash while writing it, never acknowledged); any other refuses the start.
 //! - `snap.N`: the state at index N: `KIBRSNP1 | meta_len u32 | meta JSON | data_len u64 |
 //!   data | fnv u64` (meta: index, term, voters, learners and the address book), written as
 //!   the hard state is; the newest is kept, older ones are removed once it is in place. The
@@ -129,7 +132,7 @@ pub fn peek(dir: &Path) -> io::Result<Option<Peek>> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
         Err(e) => return Err(e),
     };
-    let recs: Vec<Rec> = parse_log(&buf).map_err(io::Error::other)?.0.into_iter().map(|(r, _)| r).filter(|r| r.meta.index > snap.index).collect();
+    let recs: Vec<Rec> = parse_log(&buf).map_err(io::Error::other)?.recs.into_iter().map(|(r, _)| r).filter(|r| r.meta.index > snap.index).collect();
     let (first, last) = ends(recs.iter());
     let (voters, learners) = members_at(&snap, recs.iter());
     Ok(Some(Peek { members: &voters | &learners, snap: (snap.index > 0).then_some(data), first, last }))
@@ -727,6 +730,8 @@ struct SnapMeta {
 
 const REC_HEAD: usize = 12;
 const REC_BODY_MIN: usize = 25;
+/// How far ahead the log's room is made, in bytes.
+const AHEAD: u64 = 1 << 20;
 const SNAP_MAGIC: &[u8; 8] = b"KIBRSNP1";
 
 fn fnv_more(h: u64, b: &[u8]) -> u64 {
@@ -758,8 +763,10 @@ fn kind_of(code: u8, id: u64) -> Option<(EntryKind, bool)> {
     })
 }
 
-fn enc_rec(r: &Rec, out: &mut Vec<u8>) {
+/// `batch`: where the record's batch begins in the log.
+fn enc_rec(r: &Rec, batch: u64, out: &mut Vec<u8>) {
     let (code, id) = kind_code(r.meta.kind, r.internal);
+    let id = if says_its_batch(r) { batch.wrapping_add(1) } else { id };
     let start = out.len();
     out.extend_from_slice(&[0u8; REC_HEAD]);
     out.extend_from_slice(&r.meta.index.to_le_bytes());
@@ -773,44 +780,66 @@ fn enc_rec(r: &Rec, out: &mut Vec<u8>) {
     out[start + 4..start + REC_HEAD].copy_from_slice(&h.to_le_bytes());
 }
 
+/// Whether a record has room to say where its batch begins: all but the membership changes.
+fn says_its_batch(r: &Rec) -> bool {
+    !matches!(r.meta.kind, EntryKind::Conf(_))
+}
+
 fn u64_at(b: &[u8], at: usize) -> u64 {
     u64::from_le_bytes(b[at..at + 8].try_into().unwrap())
 }
 
-/// The records of a log file (with their offsets) and the length of its intact part: a
-/// damaged tail is cut off, damage before more data is an error.
-fn parse_log(buf: &[u8]) -> Result<(Vec<(Rec, u64)>, usize), String> {
-    let (mut pos, n) = (0usize, buf.len());
-    let mut out: Vec<(Rec, u64)> = Vec::new();
-    while pos < n {
-        let tail = |pos: usize| buf[pos..].iter().all(|b| *b == 0);
-        if n - pos < REC_HEAD {
-            break;
-        }
-        let blen = u32::from_le_bytes(buf[pos..pos + 4].try_into().unwrap()) as usize;
-        let h = u64_at(buf, pos + 4);
-        let end = pos + REC_HEAD + blen;
-        if end > n {
-            break;
-        }
-        let body = &buf[pos + REC_HEAD..end];
-        let kind = if blen >= REC_BODY_MIN && fnv(body) == h { kind_of(body[16], u64_at(body, 17)) } else { None };
-        let Some((kind, internal)) = kind else {
-            if end == n || tail(pos) {
+/// The record at `pos`, where its batch begins if it says it, and where it ends; None if it
+/// is not whole.
+fn rec_at(buf: &[u8], pos: usize) -> Option<(EntryMeta, bool, Option<u64>, usize)> {
+    let head = buf.get(pos..pos + REC_HEAD)?;
+    let blen = u32::from_le_bytes(head[..4].try_into().unwrap()) as usize;
+    let end = pos + REC_HEAD + blen;
+    let body = buf.get(pos + REC_HEAD..end).filter(|b| b.len() >= REC_BODY_MIN)?;
+    let id = u64_at(body, 17);
+    let (kind, internal) = kind_of(body[16], id)?;
+    let batch = if matches!(kind, EntryKind::Conf(_)) { None } else { id.checked_sub(1) };
+    (fnv(body) == u64_at(head, 4)).then_some((EntryMeta { index: u64_at(body, 0), term: u64_at(body, 8), kind }, internal, batch, end))
+}
+
+/// What a log file holds.
+struct Parsed {
+    /// The records, with their offsets, and the length they take: what follows is to be cut off.
+    recs: Vec<(Rec, u64)>,
+    len: usize,
+    /// Whether the last one says where its batch begins: the next was written over room ahead.
+    marked: bool,
+}
+
+/// Reads a log file: damage is an error, but for the last batch, which a crash cut short.
+fn parse_log(buf: &[u8]) -> Result<Parsed, String> {
+    let n = buf.iter().rposition(|b| *b != 0).map_or(0, |i| i + 1);
+    let mut p = Parsed { recs: Vec::new(), len: 0, marked: false };
+    while p.len < n {
+        let pos = p.len;
+        let Some((meta, internal, batch, end)) = rec_at(buf, pos) else {
+            // What comes after: written once this was on disk, unless it is of the same batch.
+            let last = p.recs.last().map_or(0, |(r, _)| r.meta.index);
+            let mut whole = (pos + 1..n).filter(|at| buf.get(at + REC_HEAD..at + REC_HEAD + 8).is_some_and(|i| (last + 1..=last + (1 << 32)).contains(&u64_at(i, 0))))
+                .filter_map(|at| rec_at(buf, at)).peekable();
+            let cut = match whole.peek() {
+                Some(_) => p.marked && whole.all(|(_, _, batch, _)| batch.is_some_and(|b| b <= pos as u64)),
+                None => p.marked || buf.get(pos..pos + 4).is_none_or(|l| pos + REC_HEAD + u32::from_le_bytes(l.try_into().unwrap()) as usize >= buf.len()),
+            };
+            if cut {
                 break;
             }
             return Err(format!("raft log: a damaged record at byte {pos}, followed by more"));
         };
-        let meta = EntryMeta { index: u64_at(body, 0), term: u64_at(body, 8), kind };
-        if let Some((prev, _)) = out.last() {
+        if let Some((prev, _)) = p.recs.last() {
             if meta.index != prev.meta.index + 1 {
                 return Err(format!("raft log: entry {} follows {}", meta.index, prev.meta.index));
             }
         }
-        out.push((Rec { meta, internal, payload: Arc::new(body[REC_BODY_MIN..].to_vec()) }, pos as u64));
-        pos = end;
+        p.recs.push((Rec { meta, internal, payload: Arc::new(buf[pos + REC_HEAD + REC_BODY_MIN..end].to_vec()) }, pos as u64));
+        (p.len, p.marked) = (end, batch.is_some());
     }
-    Ok((out, pos))
+    Ok(p)
 }
 
 fn sync_dir(dir: &Path) -> io::Result<()> {
@@ -935,7 +964,11 @@ fn keep_unlogged(st: &mut Storage, id: u64, sm: &dyn StateMachine, snap: &[u8]) 
 struct Storage {
     dir: PathBuf,
     log: File,
+    /// Where the next batch goes, and where the file ends.
     len: u64,
+    room: u64,
+    /// The log's last record says where its batch begins: the next may go over room ahead.
+    marked: bool,
     /// The entries after the snapshot, with their offsets in `log`.
     ents: VecDeque<(Rec, u64)>,
     hard: HardState,
@@ -989,14 +1022,15 @@ impl Storage {
             Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
             Err(e) => return Err(e),
         };
-        let (recs, valid) = parse_log(&buf).map_err(io::Error::other)?;
-        let log = OpenOptions::new().create(true).append(true).open(&path)?;
-        let mut len = buf.len() as u64;
+        let Parsed { recs, len: valid, mut marked } = parse_log(&buf).map_err(io::Error::other)?;
+        let log = OpenOptions::new().create(true).truncate(false).write(true).open(&path)?;
+        let mut len = valid as u64;
         if valid < buf.len() {
-            warn!("raft log {}: a damaged tail of {} bytes dropped (a write cut short)", path.display(), buf.len() - valid);
-            log.set_len(valid as u64)?;
+            if buf[valid..].iter().any(|b| *b != 0) {
+                warn!("raft log {}: a damaged tail dropped, from byte {valid} on (a write cut short)", path.display());
+            }
+            log.set_len(len)?;
             log.sync_all()?;
-            len = valid as u64;
         }
         // The entries after the snapshot, if they continue it (else they are of an older
         // history, superseded by the snapshot installed over them).
@@ -1007,9 +1041,9 @@ impl Storage {
             ents.clear();
             log.set_len(0)?;
             log.sync_all()?;
-            len = 0;
+            (len, marked) = (0, false);
         }
-        Ok((Storage { dir: dir.to_path_buf(), log, len, ents, hard, snap, _lock: lock }, data))
+        Ok((Storage { dir: dir.to_path_buf(), log, len, room: len, marked, ents, hard, snap, _lock: lock }, data))
     }
 
     fn last(&self) -> u64 {
@@ -1025,22 +1059,68 @@ impl Storage {
     }
 
     fn append(&mut self, recs: Vec<Rec>) -> io::Result<()> {
-        let mut buf = Vec::new();
         let mut last = self.last();
-        let mut add = Vec::with_capacity(recs.len());
-        for r in recs {
+        for r in &recs {
             if r.meta.index != last + 1 {
                 return Err(io::Error::other(format!("raft log: appending {} after {last}", r.meta.index)));
             }
             last = r.meta.index;
-            let off = self.len + buf.len() as u64;
-            enc_rec(&r, &mut buf);
-            add.push((r, off));
         }
-        self.log.write_all(&buf)?;
+        // A membership change does not say where its batch begins: it goes in one of its own.
+        let mut recs = recs.into_iter().peekable();
+        while let Some(r) = recs.next() {
+            let (says, mut buf) = (says_its_batch(&r), Vec::new());
+            let mut add = vec![(r, self.len)];
+            enc_rec(&add[0].0, self.len, &mut buf);
+            while let Some(r) = recs.next_if(|r| says && says_its_batch(r)) {
+                let off = self.len + buf.len() as u64;
+                enc_rec(&r, self.len, &mut buf);
+                add.push((r, off));
+            }
+            if let Err(e) = self.put(&buf, says) {
+                let _ = self.cut(self.len);
+                return Err(e);
+            }
+            self.ents.extend(add);
+        }
+        Ok(())
+    }
+
+    /// Writes a batch after the others, on disk once back: over room made ahead where the last
+    /// record and this one's say where their batches begin (`says`), else at the file's end.
+    fn put(&mut self, batch: &[u8], says: bool) -> io::Result<()> {
+        use std::os::unix::fs::FileExt;
+        static NOTHING: [u8; 16 << 10] = [0; 16 << 10];
+        let ahead = self.marked && says;
+        if !ahead && self.room > self.len {
+            self.cut(self.len)?;
+        }
+        self.log.write_all_at(batch, self.len)?;
+        let at = self.len + batch.len() as u64;
+        let mut room = self.room.max(at);
+        if ahead && at >= self.room {
+            let to = (at + 1).next_multiple_of(AHEAD);
+            while room < to {
+                let n = (to - room).min(NOTHING.len() as u64);
+                if self.log.write_all_at(&NOTHING[..n as usize], room).is_err() {
+                    // No place for more than the batch: it goes alone.
+                    self.log.set_len(at)?;
+                    room = at;
+                    break;
+                }
+                room += n;
+            }
+        }
         self.log.sync_data()?;
-        self.len += buf.len() as u64;
-        self.ents.extend(add);
+        (self.len, self.room, self.marked) = (at, room, says);
+        Ok(())
+    }
+
+    /// Ends the file at `len`.
+    fn cut(&mut self, len: u64) -> io::Result<()> {
+        self.log.set_len(len)?;
+        self.log.sync_data()?;
+        (self.len, self.room) = (len, len);
         Ok(())
     }
 
@@ -1054,11 +1134,9 @@ impl Storage {
             return Err(io::Error::other(format!("raft log: truncating from {from}, before the first entry {first}")));
         }
         let pos = (from - first) as usize;
-        let off = self.ents[pos].1;
-        self.log.set_len(off)?;
-        self.log.sync_data()?;
-        self.len = off;
+        self.cut(self.ents[pos].1)?;
         self.ents.truncate(pos);
+        self.marked = self.ents.back().is_some_and(|(r, _)| says_its_batch(r));
         Ok(())
     }
 
@@ -1086,9 +1164,8 @@ impl Storage {
     /// A snapshot received from the leader: it replaces the whole log.
     fn install(&mut self, meta: SnapMeta, data: &[u8]) -> io::Result<()> {
         write_snapshot(&self.dir, &meta, data)?;
-        self.log.set_len(0)?;
-        self.log.sync_all()?;
-        self.len = 0;
+        self.cut(0)?;
+        self.marked = false;
         self.ents.clear();
         self.snap = meta;
         self.drop_old_snapshots();
@@ -1103,12 +1180,14 @@ impl Storage {
         let mut ents = VecDeque::with_capacity(keep.len());
         for r in keep {
             let off = buf.len() as u64;
-            enc_rec(&r, &mut buf);
+            enc_rec(&r, off, &mut buf);
             ents.push_back((r, off));
         }
         write_atomic(&self.dir, "log", &[&buf])?;
-        self.log = OpenOptions::new().append(true).open(self.dir.join("log"))?;
+        self.log = OpenOptions::new().write(true).open(self.dir.join("log"))?;
         self.len = buf.len() as u64;
+        self.room = self.len;
+        self.marked = ents.back().is_some_and(|(r, _)| says_its_batch(r));
         self.ents = ents;
         self.snap = meta;
         self.drop_old_snapshots();
@@ -2856,7 +2935,7 @@ mod tests {
         let log = d.join("log");
         let mut b = fs::read(&log).unwrap();
         let mut more = Vec::new();
-        enc_rec(&rec(6, 2, "torn"), &mut more);
+        enc_rec(&rec(6, 2, "torn"), 0, &mut more);
         b.extend_from_slice(&more[..more.len() - 3]);
         fs::write(&log, &b).unwrap();
         {
@@ -2890,6 +2969,87 @@ mod tests {
         b[REC_HEAD + 20] ^= 0xff; // in the first of the two records
         fs::write(&log, &b).unwrap();
         assert!(Storage::open(&d, boot.clone(), Vec::new()).is_err());
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    /// Every way a crash may leave the last batch, written over zeros: any of its pages there or
+    /// not. What came before is always read; damage there, once a batch followed, is refused.
+    #[test]
+    fn a_batch_of_the_log_cut_by_a_crash_is_told_from_damage() {
+        let d = tmpdir("torn");
+        let boot = SnapMeta { index: 0, term: 0, voters: vec![1], learners: vec![], addrs: BTreeMap::new(), set: 0 };
+        let rec = |i: u64, n: usize| Rec { meta: EntryMeta { index: i, term: 1, kind: EntryKind::Normal }, internal: false, payload: Arc::new(vec![b'x'; n]) };
+        let conf = |i: u64| Rec { meta: EntryMeta { index: i, term: 1, kind: EntryKind::Conf(ConfChange::AddLearner(9)) }, internal: false, payload: Arc::new(Vec::new()) };
+        let log = d.join("log");
+        let (mut s, _) = Storage::open(&d, boot.clone(), Vec::new()).unwrap();
+        let size = || fs::metadata(&log).unwrap().len();
+        // The first batch, and one with a membership change, go at the file's end; then over room.
+        s.append(vec![rec(1, 10)]).unwrap();
+        assert_eq!((size(), s.marked), (s.len, true));
+        s.append(vec![rec(2, 700), conf(3), rec(4, 700)]).unwrap();
+        assert_eq!((size(), s.marked), (s.len, true));
+        s.append(vec![rec(5, 3000), rec(6, 3000)]).unwrap();
+        assert_eq!(size(), AHEAD);
+        let (before, old) = (s.len as usize, fs::read(&log).unwrap());
+        s.append((7..=16).map(|i| rec(i, if i % 3 == 0 { 9000 } else { 1500 })).collect()).unwrap();
+        let (end, new) = (s.len as usize, fs::read(&log).unwrap());
+        assert_eq!(new.len() as u64, AHEAD);
+        let pages: Vec<usize> = (before / 4096..=(end - 1) / 4096).collect();
+        assert!(pages.len() > 8);
+        let all = |text: &[u8]| parse_log(text).map(|p| (p.recs.len(), p.len));
+        assert_eq!(all(&new), Ok((16, end)));
+        let some = |of: &[u8], there: u32| {
+            let mut text = old.clone();
+            for (_, p) in pages.iter().enumerate().filter(|(i, _)| there >> i & 1 == 1) {
+                text[p * 4096..(p + 1) * 4096].copy_from_slice(&of[p * 4096..(p + 1) * 4096]);
+            }
+            text
+        };
+        for there in 0..1u32 << pages.len() {
+            let text = some(&new, there);
+            let (n, len) = all(&text).unwrap();
+            assert!(n >= 6 && len >= before && text[..len] == new[..len], "{there:b}: {n} {len}");
+        }
+        // Followed by another batch, it was on disk: its loss is damage. The same with a
+        // membership change after it, which does not say where its batch begins.
+        for next in [rec(17, 5), conf(17)] {
+            s.append(vec![next]).unwrap();
+            let mut after = fs::read(&log).unwrap();
+            after.resize(AHEAD as usize, 0);
+            assert_eq!(all(&after).unwrap().0, 17);
+            for i in 0..pages.len() - 1 {
+                let text = some(&after, !(1 << i));
+                assert!(parse_log(&text).err().unwrap().contains("followed by more"), "page {i}");
+            }
+            s.truncate_from(17).unwrap();
+            assert_eq!((size(), s.marked), (end as u64, true));
+        }
+        // So is damage in a log from before, whose records do not say it, but in its last record.
+        let mut from_before = Vec::new();
+        let mut at = Vec::new();
+        for i in 1..=3 {
+            at.push(from_before.len());
+            enc_rec(&rec(i, 50), u64::MAX, &mut from_before);
+        }
+        assert_eq!(parse_log(&from_before).map(|p| (p.recs.len(), p.marked)), Ok((3, false)));
+        for (i, whole) in [(0, None), (1, None), (2, Some(2))] {
+            for damage in [4, 40] {
+                let mut text = from_before.clone();
+                text[at[i] + damage] ^= 0x41;
+                assert_eq!(parse_log(&text).ok().map(|p| p.recs.len()), whole, "record {i}, byte {damage}");
+            }
+        }
+        // Written on by this version: at its end first, then over room.
+        drop(s);
+        fs::write(&log, &from_before).unwrap();
+        let (mut s, _) = Storage::open(&d, boot.clone(), Vec::new()).unwrap();
+        s.append(vec![rec(4, 1)]).unwrap();
+        assert_eq!(size(), s.len);
+        s.append(vec![rec(5, 1)]).unwrap();
+        assert_eq!(size(), AHEAD);
+        drop(s);
+        let (s, _) = Storage::open(&d, boot, Vec::new()).unwrap();
+        assert_eq!((s.last(), size()), (5, s.len));
         let _ = fs::remove_dir_all(&d);
     }
 
