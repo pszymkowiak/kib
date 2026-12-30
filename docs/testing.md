@@ -39,6 +39,9 @@ Against a running cluster:
   (`FOCUS=Netpol hack/conformance.sh`, 51 passed): Services and node ports, the client's address
   kept, probes, DNS let out alone, pods isolated from their first moment, kib killed meanwhile,
   labels changed, no rule left with the last policy. In a cluster of two nodes of its own.
+  What the kernel does with the rules is a unit test too, with real packets between namespaces
+  (`cargo test netpol`): run in virtual machines on Linux 5.10 (Debian 11), 5.15 (Ubuntu 22.04),
+  6.1 (Debian 12) and 6.8 (Ubuntu 24.04), and on 6.18.
 - `hack/pid1-e2e.sh`: an s6-overlay image (linuxserver/openssh-server) in a cluster
   of its own, in a user namespace too, and what a command that is PID 1 keeps:
   exit codes, log, terminal, signals, kib killed and back ([pid1.md](pid1.md)).
