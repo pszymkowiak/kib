@@ -2199,10 +2199,21 @@ impl Ctl {
 
     /// Whether an object has an owner other than `gone` that exists and is not being deleted.
     fn other_owner_alive(&self, k: &str, gone: &str) -> bool {
+        // Its owners alone are read of it: the owner of thousands of pods may be going.
+        #[derive(serde::Deserialize)]
+        struct Lite {
+            metadata: Meta,
+        }
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Meta {
+            #[serde(default)]
+            owner_references: Vec<Value>,
+        }
         let g = self.st.lock();
-        let Some(o) = g.value(k) else { return false };
+        let owners = g.get(k).and_then(|o| serde_json::from_str::<Lite>(&o.raw).ok()).map_or(Vec::new(), |o| o.metadata.owner_references);
         let ns = obj::split_key(k).0.to_string();
-        o["metadata"]["ownerReferences"].as_array().into_iter().flatten().filter(|r| r["uid"] != gone).any(|r| {
+        owners.iter().filter(|r| r["uid"] != gone).any(|r| {
             let Some(res) = obj::all().find(|x| x.kind == s(&r["kind"]) && x.gv() == s(&r["apiVersion"])) else { return false };
             let ok = key(res.store(), if res.namespaced { &ns } else { "" }, s(&r["name"]));
             g.value(&ok).map_or(false, |owner| owner["metadata"]["uid"] == r["uid"] && owner["metadata"]["deletionTimestamp"].is_null())
