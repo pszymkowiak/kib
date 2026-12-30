@@ -404,6 +404,119 @@ fn scheduling_policy(errs: &mut Errs, p: &Value, at: &str) {
     }
 }
 
+/// A NetworkPolicy (pkg/apis/networking/validation): its selectors, its ports and its blocks. One
+/// that is wrong would let through less, or more, than whoever wrote it believes.
+pub fn network_policy(o: &Value) -> Result<(), String> {
+    let mut errs = Errs(Vec::new());
+    let spec = &o["spec"];
+    let list = |v: &Value| v.as_array().cloned().unwrap_or_default();
+    let selector = |errs: &mut Errs, sel: &Value, at: &str| {
+        if !sel.is_null() && crate::obj::selector_reqs(sel).is_none() {
+            errs.0.push(format!("{at}: Invalid value: {sel}: not a valid label selector"));
+        }
+    };
+    selector(&mut errs, &spec["podSelector"], "spec.podSelector");
+    for (way, peers) in [("ingress", "from"), ("egress", "to")] {
+        for (i, rule) in list(&spec[way]).iter().enumerate() {
+            for (j, p) in list(&rule["ports"]).iter().enumerate() {
+                policy_port(&mut errs, p, &format!("spec.{way}[{i}].ports[{j}]"));
+            }
+            for (j, p) in list(&rule[peers]).iter().enumerate() {
+                let at = format!("spec.{way}[{i}].{peers}[{j}]");
+                selector(&mut errs, &p["podSelector"], &format!("{at}.podSelector"));
+                selector(&mut errs, &p["namespaceSelector"], &format!("{at}.namespaceSelector"));
+                let others = !p["podSelector"].is_null() || !p["namespaceSelector"].is_null();
+                if p["ipBlock"].is_object() {
+                    ip_block(&mut errs, &p["ipBlock"], &format!("{at}.ipBlock"));
+                    if others {
+                        errs.0.push(format!("{at}: Forbidden: may not specify both ipBlock and another peer"));
+                    }
+                } else if !others {
+                    errs.0.push(format!("{at}: Required value: must specify a peer"));
+                }
+            }
+        }
+    }
+    let types = list(&spec["policyTypes"]);
+    if types.len() > 2 {
+        errs.0.push(format!("spec.policyTypes: Invalid value: {}: may not specify more than two policyTypes", spec["policyTypes"]));
+    }
+    for (i, t) in types.iter().enumerate().filter(|(_, t)| !matches!(s(t), "Ingress" | "Egress")) {
+        errs.unsupported(&format!("spec.policyTypes[{i}]"), s(t), &["Ingress", "Egress"]);
+    }
+    errs.result()
+}
+
+fn policy_port(errs: &mut Errs, p: &Value, at: &str) {
+    if p["protocol"].as_str().is_some_and(|t| !matches!(t, "TCP" | "UDP" | "SCTP")) {
+        errs.unsupported(&format!("{at}.protocol"), s(&p["protocol"]), &["TCP", "UDP", "SCTP"]);
+    }
+    let (port, end) = (&p["port"], &p["endPort"]);
+    let mut wrong = |field: &str, v: &Value, why: &str| errs.0.push(format!("{at}.{field}: Invalid value: {v}: {why}"));
+    let number = |n: &Value| n.as_i64().is_some_and(|n| (1..=65535).contains(&n));
+    const RANGE: &str = "must be between 1 and 65535, inclusive";
+    match port {
+        Value::Null if !end.is_null() => wrong("endPort", end, "may not be specified when `port` is not specified"),
+        Value::Null => {}
+        Value::String(name) => {
+            if !end.is_null() {
+                wrong("endPort", end, "may not be specified when `port` is non-numeric");
+            }
+            let b = name.as_bytes();
+            for (bad, why) in [(b.len() > 15, "must be no more than 15 characters"),
+                (!b.iter().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'-'), "must contain only alphanumeric characters (a-z, 0-9), and hyphens (-)"),
+                (!b.iter().any(u8::is_ascii_lowercase), "must contain at least one letter (a-z)"), (name.contains("--"), "must not contain consecutive hyphens"),
+                (name.starts_with('-') || name.ends_with('-'), "must not begin or end with a hyphen")] {
+                if bad {
+                    wrong("port", port, why);
+                }
+            }
+        }
+        n => {
+            if !number(n) {
+                wrong("port", n, RANGE);
+            }
+            if !end.is_null() {
+                if end.as_i64() < n.as_i64() {
+                    wrong("endPort", end, "must be greater than or equal to `port`");
+                }
+                if !number(end) {
+                    wrong("endPort", end, RANGE);
+                }
+            }
+        }
+    }
+}
+
+fn ip_block(errs: &mut Errs, b: &Value, at: &str) {
+    // As numbers of 128 bits, the version aside: (version, network, length of the prefix).
+    let parse = |c: &str| -> Option<(bool, u128, u32)> {
+        let (ip, len) = c.split_once('/')?;
+        let (ip, len, bits) = match ip.parse::<std::net::IpAddr>().ok()? {
+            std::net::IpAddr::V4(a) => (u128::from(u32::from(a)) << 96, len.parse::<u32>().ok()?, 32),
+            std::net::IpAddr::V6(a) => (u128::from(a), len.parse::<u32>().ok()?, 128),
+        };
+        (len <= bits).then(|| (bits == 32, ip & u128::MAX.checked_shl(128 - len).unwrap_or(0), len))
+    };
+    const CIDR: &str = "must be a valid CIDR value, (e.g. 10.9.8.0/24 or 2001:db8::/64)";
+    let cidr = s(&b["cidr"]);
+    if cidr.is_empty() {
+        return errs.required(&format!("{at}.cidr"));
+    }
+    let whole = parse(cidr);
+    if whole.is_none() {
+        errs.invalid(&format!("{at}.cidr"), cidr, CIDR);
+    }
+    for (i, e) in b["except"].as_array().into_iter().flatten().map(s).enumerate() {
+        match (whole, parse(e)) {
+            (_, None) => errs.invalid(&format!("{at}.except[{i}]"), e, CIDR),
+            (Some((v4, net, len)), Some((also, part, more))) if v4 != also || more <= len || part & u128::MAX.checked_shl(128 - len).unwrap_or(0) != net =>
+                errs.invalid(&format!("{at}.except[{i}]"), e, "must be a strict subset of `cidr`"),
+            _ => {}
+        }
+    }
+}
+
 /// A Workload (scheduling.k8s.io/v1alpha3): its PodGroup templates, at most 8, named.
 pub fn workload(o: &Value) -> Result<(), String> {
     let mut errs = Errs(Vec::new());
@@ -596,5 +709,40 @@ mod tests {
         let spec = serde_json::json!({"containers": [{"name": "pg", "image": "postgres", "volumeMounts": [{"name": "data", "mountPath": "/data"}]}]});
         assert!(super::pod_spec(&spec, "spec.template.spec").is_err());
         assert!(super::pod_spec_with(&spec, "spec.template.spec", &["data"]).is_ok());
+    }
+
+    #[test]
+    fn a_network_policy_says_what_it_means() {
+        let check = |ingress: serde_json::Value| network_policy(&json!({"spec": {"podSelector": {}, "ingress": [ingress]}}));
+        let port = |p: serde_json::Value| check(json!({"ports": [p]})).err().unwrap_or_default();
+        let peer = |p: serde_json::Value| check(json!({"from": [p]})).err().unwrap_or_default();
+        for ok in [json!({"port": 80}), json!({"port": 80, "endPort": 90, "protocol": "SCTP"}), json!({"port": "serve-80"}), json!({"protocol": "UDP"}), json!({})] {
+            assert_eq!(port(ok.clone()), "", "{ok}");
+        }
+        for (bad, why) in [(json!({"port": 0}), "spec.ingress[0].ports[0].port: Invalid value: 0: must be between 1 and 65535, inclusive"),
+            (json!({"port": 80, "endPort": 79}), "spec.ingress[0].ports[0].endPort: Invalid value: 79: must be greater than or equal to `port`"),
+            (json!({"port": "web", "endPort": 79}), "spec.ingress[0].ports[0].endPort: Invalid value: 79: may not be specified when `port` is non-numeric"),
+            (json!({"endPort": 79}), "spec.ingress[0].ports[0].endPort: Invalid value: 79: may not be specified when `port` is not specified"),
+            (json!({"port": "80"}), "spec.ingress[0].ports[0].port: Invalid value: \"80\": must contain at least one letter (a-z)"),
+            (json!({"port": 80, "protocol": "ICMP"}), "spec.ingress[0].ports[0].protocol: Unsupported value: \"ICMP\": supported values: \"TCP\", \"UDP\", \"SCTP\"")] {
+            assert_eq!(port(bad), why);
+        }
+        for ok in [json!({"podSelector": {}}), json!({"namespaceSelector": {}, "podSelector": {"matchLabels": {"a": "b"}}}), json!({"ipBlock": {"cidr": "10.0.0.0/8", "except": ["10.1.0.0/16"]}}), json!({"ipBlock": {"cidr": "2001:db8::/32", "except": ["2001:db8:1::/48"]}}), json!({"ipBlock": {"cidr": "0.0.0.0/0", "except": ["10.0.0.0/8"]}})] {
+            assert_eq!(peer(ok.clone()), "", "{ok}");
+        }
+        for (bad, why) in [(json!({}), "spec.ingress[0].from[0]: Required value: must specify a peer"),
+            (json!({"podSelector": {}, "ipBlock": {"cidr": "10.0.0.0/8"}}), "spec.ingress[0].from[0]: Forbidden: may not specify both ipBlock and another peer"),
+            (json!({"ipBlock": {"cidr": ""}}), "spec.ingress[0].from[0].ipBlock.cidr: Required value"),
+            (json!({"ipBlock": {"cidr": "10.0.0.0"}}), "spec.ingress[0].from[0].ipBlock.cidr: Invalid value: \"10.0.0.0\": must be a valid CIDR value, (e.g. 10.9.8.0/24 or 2001:db8::/64)"),
+            (json!({"ipBlock": {"cidr": "10.0.0.0/8", "except": ["11.0.0.0/16"]}}), "spec.ingress[0].from[0].ipBlock.except[0]: Invalid value: \"11.0.0.0/16\": must be a strict subset of `cidr`"),
+            (json!({"ipBlock": {"cidr": "10.0.0.0/8", "except": ["10.0.0.0/8"]}}), "spec.ingress[0].from[0].ipBlock.except[0]: Invalid value: \"10.0.0.0/8\": must be a strict subset of `cidr`")] {
+            assert_eq!(peer(bad), why);
+        }
+        assert!(peer(json!({"podSelector": {"matchExpressions": [{"key": "a", "operator": "Near"}]}})).contains("podSelector: Invalid value"));
+        assert!(network_policy(&json!({"spec": {"podSelector": {}, "policyTypes": ["Ingress", "Out"]}})).unwrap_err().starts_with("spec.policyTypes[1]: Unsupported value: \"Out\""));
+        // What is not said, as the API server fills it in.
+        let mut o = json!({"metadata": {"name": "p"}, "spec": {"podSelector": {}, "egress": [{"ports": [{"port": 53}, {"port": 53, "protocol": "UDP"}]}]}});
+        crate::obj::admit(crate::obj::res("networkpolicies"), &mut o).unwrap();
+        assert_eq!((&o["spec"]["policyTypes"], &o["spec"]["egress"][0]["ports"]), (&json!(["Ingress", "Egress"]), &json!([{"port": 53, "protocol": "TCP"}, {"port": 53, "protocol": "UDP"}])));
     }
 }

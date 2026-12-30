@@ -1329,6 +1329,7 @@ impl Runtime {
             }
             let _ = fs::remove_file(dir.join("kib/cni.json"));
         }
+        crate::netpol::gone(uid);
         if let Some(o) = octet {
             crate::link::unwire(&format!("kib{o}"), self.cni.is_none());
         }
@@ -2570,6 +2571,9 @@ impl Runner for Arc<Runtime> {
     }
 
     fn sync(&self, key: &str, pod: Option<Value>) {
+        if let Some(p) = &pod {
+            crate::netpol::seen(p);
+        }
         {
             let mut pods = lock(&self.pods);
             match pod {
@@ -2762,6 +2766,7 @@ impl Runtime {
                     self.keep_netns(&pod, &uid, sb.octet);
                     if self.cni.is_none() && pod["spec"]["hostNetwork"] != true {
                         set_mtu_of(sb.octet, self.net.mtu);
+                        crate::netpol::found(&pod, sb.octet, &sb.ip(), mac_of(sb.octet));
                     }
                     // Known before the sandbox is: a pod deleted at once stops them with SIGTERM.
                     *lock(&sb.pids) = pids;
@@ -2789,6 +2794,7 @@ impl Runtime {
         }
         info!("node: {taken} pods still running taken back over, {cleared} cleared away, {} known", pods.len());
         self.adopted.store(true, SeqCst);
+        crate::netpol::all_found();
     }
 }
 
@@ -3962,10 +3968,24 @@ fn user_namespace(pod: &Value, sb: &Sandbox) -> Result<(), String> {
     Ok(())
 }
 
+/// A pod's MAC address on kib's own network: always the same for an address.
+fn mac_of(octet: u8) -> [u8; 6] {
+    [0x06, 0x00, 0x0a, 0x5a, 0x00, octet]
+}
+
+/// Where this node's pods are, for the network policies.
+pub fn place(net: &Net) -> Option<crate::netpol::Place> {
+    let mut mac = [0u8; 6];
+    for (b, x) in mac.iter_mut().zip(fs::read_to_string(format!("/sys/class/net/{BRIDGE}/address")).ok()?.trim().split(':')) {
+        *b = u8::from_str_radix(x, 16).ok()?;
+    }
+    Some(crate::netpol::Place { bridge: BRIDGE, mac, bus: BUS, here: crate::nodeauth::range(&format!("{}.0/24", net.prefix))?, cluster: crate::nodeauth::range(&net.cluster)? })
+}
+
 /// A network namespace for the pod, wired to the bridge by a veth pair of that MTU.
 fn network(octet: u8, ip: &str, gateway: &str, mtu: u32) -> Result<(), String> {
     let address = |a: &str| a.parse::<std::net::Ipv4Addr>().map_err(|e| format!("network: {a}: {e}"));
-    crate::link::wire(&crate::link::Wire { name: &format!("kib{octet}"), bridge: BRIDGE, mac: [0x06, 0x00, 0x0a, 0x5a, 0x00, octet],
+    crate::link::wire(&crate::link::Wire { name: &format!("kib{octet}"), bridge: BRIDGE, mac: mac_of(octet),
         ip: address(ip)?, prefix: 24, gateway: address(gateway)?, mtu })
 }
 
@@ -5599,7 +5619,18 @@ fn run_pod(rt_arc: &Arc<Runtime>, pod: &Value, sb_arc: &Arc<Sandbox>, from: From
             let net = || -> Result<(), String> {
                 if pod["spec"]["hostNetwork"] != true {
                     match &rt.cni {
-                        None => network(sb.octet, &sb.ip(), &rt.net.gateway(), rt.net.mtu)?,
+                        None => {
+                            network(sb.octet, &sb.ip(), &rt.net.gateway(), rt.net.mtu)?;
+                            // Isolated before anything of it runs, as the policies say.
+                            let current = lock(&sb.pod).clone();
+                            crate::netpol::admit(&current, sb.octet, &sb.ip(), mac_of(sb.octet), !is_static(pod), || sb.stop.load(SeqCst)).map_err(|e| {
+                                let e = format!("Failed to create pod sandbox: {e}");
+                                if !sb.stop.load(SeqCst) {
+                                    event(pod, None, true, "FailedCreatePodSandBox", &e);
+                                }
+                                e
+                            })?;
+                        }
                         Some(cni) => {
                             // The cluster's network plugins make it, in a namespace kib names.
                             let ns = format!("kib{}", sb.octet);

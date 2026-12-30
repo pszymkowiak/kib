@@ -21,6 +21,8 @@ pub struct Attrs {
     pub path: Option<String>,
     /// The node a list or a watch of pods is limited to (`fieldSelector=spec.nodeName=...`).
     pub on: String,
+    /// Pods or namespaces asked for as network policies need them, no more of them (podview.rs).
+    pub network_view: bool,
 }
 
 /// The attributes of a request, as kube-apiserver's RequestInfoFactory reads them.
@@ -64,6 +66,7 @@ pub fn attrs(method: &str, path: &str, q: &dyn Fn(&str) -> Option<String>) -> At
         m => return Attrs { verb: m.to_ascii_lowercase(), ..a },
     }
     .into();
+    a.network_view = matches!(a.resource.as_str(), "pods" | "namespaces") && q(crate::podview::PARAMETER).is_some_and(|v| v == crate::podview::NETWORK);
     // A list or watch of one object by name, through a field selector, is about that name.
     if a.name.is_empty() && matches!(a.verb.as_str(), "list" | "watch") {
         for (k, v, eq) in q("fieldSelector").map(|f| obj::parse_fields(&f)).unwrap_or_default() {

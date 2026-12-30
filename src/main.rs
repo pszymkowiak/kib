@@ -55,6 +55,8 @@ mod link;
 #[cfg(target_os = "linux")]
 mod node;
 mod nodeauth;
+#[cfg(target_os = "linux")]
+mod netpol;
 mod obj;
 #[cfg(target_os = "linux")]
 mod oci;
@@ -62,6 +64,7 @@ mod oci;
 mod pid1;
 mod pki;
 #[cfg(target_os = "linux")]
+mod podview;
 mod promote;
 mod proto;
 mod quota;

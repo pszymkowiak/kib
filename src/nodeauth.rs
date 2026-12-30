@@ -7,8 +7,9 @@
 //!
 //! Where kib differs from Kubernetes: a node reads every Node (kib's agents route the pods'
 //! networks themselves, with no network plugin to do it), the Services and their endpoints (the
-//! service proxy is in the agent), and may delete its own Node (`delete`), so that a machine of
-//! an autoscaling group leaves by itself.
+//! service proxy is in the agent), the NetworkPolicies, the namespaces' labels and where every pod
+//! is on the network (podview.rs: the agent applies the policies), and may delete its own Node
+//! (`delete`), so that a machine of an autoscaling group leaves by itself.
 
 use crate::obj::{self, s};
 use crate::rbac::Attrs;
@@ -42,6 +43,7 @@ fn rules() -> &'static [Value] {
             rule(&["authentication.k8s.io"], &["tokenreviews"], &["create"]),
             rule(&["authorization.k8s.io"], &["subjectaccessreviews", "localsubjectaccessreviews"], &["create"]),
             rule(&[""], &["nodes", "services", "endpoints"], read),
+            rule(&["networking.k8s.io"], &["networkpolicies"], read),
             rule(&["discovery.k8s.io"], &["endpointslices"], read),
             rule(&["storage.k8s.io"], &["csidrivers", "storageclasses"], read),
             rule(&["node.k8s.io"], &["runtimeclasses"], read),
@@ -74,13 +76,14 @@ pub fn allows(g: &Inner, node: &str, a: &Attrs) -> bool {
         ("", "pods") => match a.sub.as_str() {
             "" => match a.verb.as_str() {
                 "create" | "delete" => true,
-                "list" | "watch" if a.on == node => true,
+                "list" | "watch" if a.on == node || a.network_view => true,
                 _ => read && g.get(&obj::key("pods", &a.ns, &a.name)).is_some_and(|p| p.node.as_deref() == Some(node)),
             },
             "status" => change,
             "eviction" => a.verb == "create",
             _ => false,
         },
+        ("", "namespaces") => a.network_view && matches!(a.verb.as_str(), "list" | "watch"),
         ("", "secrets") => read && uses_secret(g, node, &a.ns, &a.name),
         ("", "configmaps") => read && names_it(g, node, &a.ns, &a.name, false),
         ("", "persistentvolumeclaims") => (read || change && a.sub == "status") && uses_claim(g, node, &a.ns, &a.name),
@@ -518,6 +521,7 @@ mod tests {
             ("GET", "/api/v1/namespaces/app/persistentvolumeclaims/disk"), ("GET", "/api/v1/namespaces/app/persistentvolumeclaims/web-scratch"), ("PATCH", "/api/v1/namespaces/app/persistentvolumeclaims/disk/status"),
             ("GET", "/api/v1/persistentvolumes/pv-app"), ("PATCH", "/api/v1/persistentvolumes/pv-app"), ("GET", "/api/v1/persistentvolumes/pvc-gone"), ("PATCH", "/api/v1/persistentvolumes/pvc-gone"), ("GET", "/api/v1/namespaces/app/serviceaccounts/web"), ("POST", "/api/v1/namespaces/app/serviceaccounts/web/token"),
             ("GET", "/apis/storage.k8s.io/v1/volumeattachments/a1"), ("PUT", "/apis/storage.k8s.io/v1/csinodes/n1"), ("PATCH", "/apis/coordination.k8s.io/v1/namespaces/kube-node-lease/leases/n1"),
+            ("GET", "/api/v1/pods?kibView=network"), ("GET", "/api/v1/pods?watch=1&kibView=network"), ("GET", "/api/v1/namespaces?watch=1&kibView=network"), ("GET", "/apis/networking.k8s.io/v1/networkpolicies"),
             ("GET", "/api/v1/services"), ("GET", "/apis/discovery.k8s.io/v1/endpointslices?watch=1"), ("POST", "/api/v1/namespaces/app/events"), ("GET", "/raft/v1/status"),
             ("POST", "/apis/authentication.k8s.io/v1/tokenreviews"), ("POST", "/apis/certificates.k8s.io/v1/certificatesigningrequests"),
         ] {
