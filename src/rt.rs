@@ -335,23 +335,87 @@ fn anew<T: Clone>(held: &Mutex<T>) {
 /// The ConfigMaps and Secrets read during one round over the pods' volumes, each read once however
 /// many pods have it: every pod has `kube-root-ca.crt`.
 #[derive(Default)]
-struct Round(std::cell::RefCell<HashMap<String, (Instant, Result<Option<Data>, String>)>>);
+struct Round {
+    read: std::cell::RefCell<HashMap<String, Source>>,
+    /// What the volumes looked at last were made from, by its path and its print; nothing when a
+    /// part of it was not had, or is another thing, that every round asks for.
+    from: std::cell::RefCell<Option<Vec<(String, u64)>>>,
+}
+
+/// One of them, when it was read.
+struct Source {
+    at: Instant,
+    /// What tells its text from another; none when it was not had.
+    print: Option<u64>,
+    /// None when no more than its print was wanted.
+    data: Option<Result<Option<Data>, String>>,
+}
+
+/// The text of an object of the API's: none when there is no such object.
+type Text = Result<Option<Vec<u8>>, String>;
+
+fn print_of(text: &Option<Vec<u8>>) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::hash::DefaultHasher::new();
+    text.hash(&mut h);
+    h.finish()
+}
 
 impl Round {
     /// What `path` was a moment ago, else what it is now: a round may take long, and a pod started
     /// meanwhile is not given back what was there before.
-    fn data(&self, path: &str, read: impl FnOnce() -> Result<Option<Data>, String>) -> Result<Option<Data>, String> {
-        let known = self.0.borrow().get(path).filter(|(at, _)| at.elapsed() < Duration::from_secs(1)).map(|(_, d)| d.clone());
-        known.unwrap_or_else(|| {
-            let (at, data) = (Instant::now(), read());
-            self.0.borrow_mut().insert(path.to_string(), (at, data.clone()));
-            data
-        })
+    fn data(&self, path: &str, kind: &str, ask: impl FnOnce() -> Text) -> Result<Option<Data>, String> {
+        let known = self.read.borrow().get(path).filter(|s| s.at.elapsed() < Duration::from_secs(1)).and_then(|s| Some((s.print, s.data.clone()?)));
+        let (print, data) = known.unwrap_or_else(|| {
+            let (at, text) = (Instant::now(), ask());
+            let print = text.as_ref().ok().map(print_of);
+            let data = text.and_then(|t| t.map(|t| data_of(kind, &t)).transpose());
+            self.read.borrow_mut().insert(path.to_string(), Source { at, print, data: Some(data.clone()) });
+            (print, data)
+        });
+        match print {
+            Some(print) => drop(self.from.borrow_mut().as_mut().map(|from| from.push((path.to_string(), print)))),
+            None => self.ask_again(),
+        }
+        data
+    }
+
+    /// Whether `path` is what had this print, by this round's reading of it.
+    fn same(&self, path: &str, print: u64, ask: impl FnOnce() -> Text) -> bool {
+        let mut read = self.read.borrow_mut();
+        let source = read.entry(path.to_string()).or_insert_with(|| {
+            let (at, text) = (Instant::now(), ask());
+            Source { at, print: text.as_ref().ok().map(print_of), data: text.err().map(Err) }
+        });
+        source.print == Some(print)
+    }
+
+    /// The volumes looked at now are to be looked at in the next round too, whatever they are made from.
+    fn ask_again(&self) {
+        *self.from.borrow_mut() = None;
     }
 }
 
+/// How long what is in a pod's volumes is taken to be what was written there, as long as nothing
+/// it was made from changes: kubelet too looks at the files, and at the age of the tokens, about
+/// once a minute.
+const VOLUMES_LOOK: Duration = Duration::from_secs(55);
+
 /// A ConfigMap's or a Secret's data, as bytes per key.
 type Data = std::rc::Rc<BTreeMap<String, Vec<u8>>>;
+
+fn data_of(kind: &str, text: &[u8]) -> Result<Data, String> {
+    let o: Value = serde_json::from_slice(text).map_err(|e| format!("{kind}: {e}"))?;
+    let mut out = BTreeMap::new();
+    for (k, v) in o["data"].as_object().into_iter().flatten() {
+        let bytes = if kind == "secrets" { util::unb64(s(v)).unwrap_or_default() } else { s(v).as_bytes().to_vec() };
+        out.insert(k.clone(), bytes);
+    }
+    for (k, v) in o["binaryData"].as_object().into_iter().flatten() {
+        out.insert(k.clone(), util::unb64(s(v)).unwrap_or_default());
+    }
+    Ok(out.into())
+}
 
 /// The node's events (kubelet's: Pulled, Created, Started, Killing, Failed, BackOff), sent
 /// by a thread of their own so that no container waits on the API for them.
@@ -769,6 +833,8 @@ impl Runtime {
             let mut measuring: Option<std::thread::JoinHandle<()>> = None;
             // The version of each running pod last seen here, and whether it is gathered.
             let mut seen: HashMap<String, (usize, bool)> = HashMap::new();
+            // What each pod's volumes were last made from, and when.
+            let mut made: HashMap<String, (Instant, Arc<Kept>, Vec<(String, u64)>)> = HashMap::new();
             loop {
                 // Anything a missed event left behind; every 10 s, volumes brought up to date.
                 std::thread::sleep(Duration::from_secs(1));
@@ -862,10 +928,20 @@ impl Runtime {
                         }
                     }
                     let round = Round::default();
+                    made.retain(|uid, _| known.contains(uid));
                     for b in boxes.iter().filter(|b| !b.stop.load(SeqCst) && !b.done.load(SeqCst)) {
-                        let pod = b.pod();
-                        if let Err(e) = r.volumes(&pod, &b.dir, Some(&round), &|| b.stop.load(SeqCst)) {
-                            warn!("pod {}: volumes: {e}", b.key);
+                        let pod = lock(&b.pod).clone();
+                        let as_made = |(at, then, from): &(Instant, Arc<Kept>, Vec<(String, u64)>)| at.elapsed() < VOLUMES_LOOK && Arc::ptr_eq(then, &pod)
+                            && from.iter().all(|(path, print)| round.same(path, *print, || r.text(path)));
+                        if made.get(&b.uid).is_some_and(as_made) {
+                            continue;
+                        }
+                        made.remove(&b.uid);
+                        // Until it runs, what starts it writes them too.
+                        let (at, runs) = (Instant::now(), *lock(&b.phase) == "Running");
+                        match r.volumes(&pod.read(), &b.dir, Some(&round), &|| b.stop.load(SeqCst)) {
+                            Ok(()) => drop(round.from.take().filter(|_| runs).map(|from| made.insert(b.uid.clone(), (at, pod, from)))),
+                            Err(e) => warn!("pod {}: volumes: {e}", b.key),
                         }
                     }
                     // What is held of the pods nothing happened to for ten seconds, put together.
@@ -1418,8 +1494,12 @@ impl Runtime {
     /// One read of the API. None is the API's own word that there is no such thing; anything else
     /// that went wrong, an error.
     fn look(&self, path: &str) -> Result<Option<Value>, String> {
-        match self.api.lent().json("GET", path, None) {
-            Ok(v) => Ok(Some(v)),
+        self.text(path)?.map(|t| serde_json::from_slice(&t).map_err(|e| format!("{}: {e}", path.split('?').next().unwrap_or("")))).transpose()
+    }
+
+    fn text(&self, path: &str) -> Text {
+        match self.api.lent().call("GET", path, "", &[]) {
+            Ok((_, text)) => Ok(Some(text)),
             Err(e) if e.code == 404 => Ok(None),
             Err(e) => Err(format!("{}: {e}", path.split('?').next().unwrap_or(""))),
         }
@@ -1525,20 +1605,7 @@ impl Runtime {
     /// A ConfigMap's or a Secret's data, as bytes per key; none when there is no such object, an
     /// error when that is not known: one that is optional is not taken for absent then.
     fn source(&self, kind: &str, ns: &str, name: &str) -> Result<Option<Data>, String> {
-        self.source_at(kind, &format!("/api/v1/namespaces/{ns}/{kind}/{}", crate::client::q(name)))
-    }
-
-    fn source_at(&self, kind: &str, path: &str) -> Result<Option<Data>, String> {
-        let Some(o) = self.look(path)? else { return Ok(None) };
-        let mut out = BTreeMap::new();
-        for (k, v) in o["data"].as_object().into_iter().flatten() {
-            let bytes = if kind == "secrets" { util::unb64(s(v)).unwrap_or_default() } else { s(v).as_bytes().to_vec() };
-            out.insert(k.clone(), bytes);
-        }
-        for (k, v) in o["binaryData"].as_object().into_iter().flatten() {
-            out.insert(k.clone(), util::unb64(s(v)).unwrap_or_default());
-        }
-        Ok(Some(out.into()))
+        self.text(&format!("/api/v1/namespaces/{ns}/{kind}/{}", crate::client::q(name)))?.map(|t| data_of(kind, &t)).transpose()
     }
 
     /// The node's part of the pod's claims made larger (crate::volumes::grow).
@@ -1567,7 +1634,7 @@ impl Runtime {
         let data = match round {
             Some(round) => {
                 let path = format!("/api/v1/namespaces/{ns}/{kind}/{}", crate::client::q(name));
-                round.data(&path, || self.source_at(kind, &path))?
+                round.data(&path, kind, || self.text(&path))?
             }
             None => self.source(kind, ns, name)?,
         };
@@ -1585,6 +1652,10 @@ impl Runtime {
     /// `gone`: the pod stops, an image volume is waited for no more.
     fn volumes(&self, pod: &Value, dir: &Path, round: Option<&Round>, gone: &dyn Fn() -> bool) -> Result<(), String> {
         let first = round.is_none();
+        if let Some(round) = round {
+            *round.from.borrow_mut() = Some(Vec::new());
+        }
+        let ask_again = || round.into_iter().for_each(Round::ask_again);
         let ns = s(&pod["metadata"]["namespace"]);
         let gid = pod["spec"]["securityContext"]["fsGroup"].as_u64().map(|g| g as u32);
         'volumes: for spec in pod["spec"]["volumes"].as_array().into_iter().flatten() {
@@ -1687,6 +1758,7 @@ impl Runtime {
                     }
                     if p["podCertificate"].is_object() {
                         // A key made here, its certificate from the signer through a PodCertificateRequest.
+                        ask_again();
                         let pc = &p["podCertificate"];
                         match self.pod_certificate(pod, pc) {
                             Some((key_pem, chain)) => {
@@ -1710,11 +1782,15 @@ impl Runtime {
                         match self.account_token(pod, t) {
                             Some(token) => all.push((s(&t["path"]).to_string(), token.into_bytes(), mode)),
                             None if first => return Err(format!("cannot get a token for service account {}", s(&pod["spec"]["serviceAccountName"]))),
-                            None => continue 'volumes,
+                            None => {
+                                ask_again();
+                                continue 'volumes;
+                            }
                         }
                     }
                     if p["clusterTrustBundle"].is_object() {
                         // The bundles named, or of a signer and a selector, in one PEM file.
+                        ask_again();
                         let ctb = &p["clusterTrustBundle"];
                         let found = match ctb["name"].as_str() {
                             Some(n) => self.look(&format!("/apis/certificates.k8s.io/v1/clustertrustbundles/{}", crate::client::q(n))),
@@ -7553,6 +7629,17 @@ mod tests {
                     rt.volumes(&pod, &d, Some(&round), &|| false).unwrap();
                 }
                 assert_eq!(reads.load(SeqCst) - before, 2);
+                // What they were made from is known, unless a part of it could not be read.
+                let from = round.from.take();
+                assert_eq!(from.as_ref().map(Vec::len), (status == 200).then_some(3));
+                let text = |p: &str| rt.text(p);
+                for (path, print) in from.iter().flatten() {
+                    assert!(round.same(path, *print, || text(path)) && !round.same(path, print + 1, || text(path)));
+                    assert!(Round::default().same(path, *print, || text(path)), "the same the next time");
+                    assert!(!Round::default().same(path, *print, || Ok(None)) && !Round::default().same(path, *print, || Err("503".into())));
+                }
+                assert_eq!(reads.load(SeqCst) - before, if status == 200 { 5 } else { 2 });
+                let before = reads.load(SeqCst) - 2;
                 // One that lasts does not go by what it read long before.
                 if status == 200 {
                     std::thread::sleep(Duration::from_millis(1050));
