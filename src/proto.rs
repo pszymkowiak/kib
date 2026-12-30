@@ -952,7 +952,9 @@ pub fn encode_raw(raw: &str, kind: &str, api_version: &str) -> Option<Vec<u8>> {
     close(at, &mut out);
     put_bytes(3, b"", &mut out);
     put_bytes(4, b"", &mut out);
-    Some(out)
+    // Copied into a block of its own size, half the text's or so: the store's events keep it for the
+    // other watches, and the allocator would leave it the whole of the one it was written in.
+    Some(out.as_slice().into())
 }
 
 /// An object in Kubernetes' protobuf envelope, from its JSON; `None` for a kind kib has no schema of.
