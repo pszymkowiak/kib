@@ -1222,16 +1222,14 @@ fn serving(cfg: &Cfg) -> Option<(Arc<rustls::ServerConfig>, String)> {
 fn serving_config(cfg: &Cfg) -> Option<(Arc<rustls::ServerConfig>, String)> {
     {
         use rustls::pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer};
-        use std::os::unix::fs::OpenOptionsExt;
         let (crt, key) = (cfg.dir.join("serving.crt"), cfg.dir.join("serving.key"));
         if !crt.exists() || !key.exists() {
             let ips: Vec<std::net::IpAddr> = cfg.address.parse().into_iter().collect();
             let (c, k) = crate::pki::self_signed(&format!("system:node:{}", cfg.name), &ips, &[cfg.name.clone()], 20 * 365 * 86400).ok()?;
             info!("node {}: serving certificate made in {}", cfg.name, crt.display());
-            let _ = std::fs::create_dir_all(&cfg.dir);
-            let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&key).ok()?;
-            f.write_all(k.as_bytes()).ok()?;
-            std::fs::write(&crt, c).ok()?;
+            // Whole or not at all: one cut short would be read, and refused, at each start.
+            crate::util::write_atomic(&key, k.as_bytes(), 0o600).ok()?;
+            crate::util::write_atomic(&crt, c.as_bytes(), 0o644).ok()?;
         }
         let chain: Vec<CertificateDer<'static>> = CertificateDer::pem_file_iter(&crt).ok()?.collect::<Result<_, _>>().ok()?;
         let pk = PrivateKeyDer::from_pem_file(&key).ok()?;

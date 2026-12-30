@@ -1111,8 +1111,11 @@ mod tests {
         // The plugin goes away: nothing allocatable, its capacity kept for the grace.
         f.stop();
         wait("no device allocatable", || m.capacity() == [("example.com/fake".to_string(), 3, 0)]);
-        let seen = *lock(&m.changes);
-        assert!(m.wait_change(seen, Duration::from_millis(10)) == seen);
+        // The state shows just before its change is counted.
+        wait("nothing more to say", || {
+            let seen = *lock(&m.changes);
+            m.wait_change(seen, Duration::from_millis(10)) == seen
+        });
         m.stop();
         let _ = std::fs::remove_dir_all(&base);
     }

@@ -274,6 +274,23 @@ pub fn suffix() -> String {
     random(5).iter().map(|b| A[*b as usize % A.len()] as char).collect()
 }
 
+/// Writes a file whole or not at all: beside it, on the disk, then under its name.
+pub fn write_atomic(path: &std::path::Path, data: &[u8], mode: u32) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    if let Some(d) = path.parent() {
+        std::fs::create_dir_all(d)?;
+    }
+    let tmp = path.with_extension(format!("tmp{}", std::process::id()));
+    let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(mode).open(&tmp)?;
+    f.write_all(data)?;
+    f.sync_all()?;
+    drop(f);
+    std::fs::rename(&tmp, path)?;
+    // The name too: else a crash may leave the file under neither.
+    path.parent().map_or(Ok(()), |d| std::fs::File::open(if d.as_os_str().is_empty() { std::path::Path::new(".") } else { d })?.sync_all())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -44,5 +44,6 @@
 - `hostnameOverride`, `setHostnameAsFQDN`, `procMount: Unmasked` and environment variables read from a file (`fileKeyRef`) do what they say. They were taken without a word and did nothing.
 - A pod's service class (`Guaranteed`, `Burstable`, `BestEffort`) is worked out as Kubernetes does, init containers included.
 - An autoscaler on cpu or memory works with pods that say their requests as a whole.
+- A server that loses its power within seconds of its first start starts again. Its signing key could be left empty, and it then refused to start; such an empty key is made anew.
 - A pod whose containers ask for 100m and 50m of cpu counts for 150m. It counted for 151m, and did not fit on a node with exactly that left.
 - A node says which images it has (`status.images` of the Node), as under Kubernetes: the 50 largest, with their names and sizes. kib gave no list, and a node taken over from kubelet kept showing the one kubelet had left. A cluster's kube-scheduler can prefer again a node that already has a pod's image, and tools that read this list see the truth. The images a node already has appear within a minute or two of the update, those no pod uses at their next use.

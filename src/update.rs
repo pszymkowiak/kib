@@ -179,18 +179,7 @@ pub fn until_next(now: i64, minute: u32) -> i64 {
     if at > now { at - now } else { at + 86400 - now }
 }
 
-pub fn write_atomic(path: &Path, data: &[u8], mode: u32) -> std::io::Result<()> {
-    use std::os::unix::fs::OpenOptionsExt;
-    if let Some(d) = path.parent() {
-        std::fs::create_dir_all(d)?;
-    }
-    let tmp = path.with_extension(format!("tmp{}", std::process::id()));
-    let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(mode).open(&tmp)?;
-    f.write_all(data)?;
-    f.sync_all()?;
-    drop(f);
-    std::fs::rename(&tmp, path)
-}
+pub use crate::util::write_atomic;
 
 /// One line in the update history, beside the logs: what was decided and when.
 fn note(state: &Path, what: &str) {
