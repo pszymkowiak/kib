@@ -99,6 +99,10 @@ impl Obj {
         })
     }
 
+    pub fn same_labels(&self, other: &Obj) -> bool {
+        self.labels_raw() == other.labels_raw()
+    }
+
     /// Whether the object has any string labels in `metadata.labels`.
     pub fn has_labels(&self) -> bool {
         !self.labels_raw().is_empty()

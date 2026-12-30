@@ -2232,6 +2232,7 @@ fn list(st: &Store, r: &Req, res: &Res, prefix: &str) -> Result<(u16, String), F
     let mut last: Option<&Arc<str>> = None;
     let mut more = false;
     let mut rest = g.list_after(prefix, &after);
+    let view = network_view(r, res);
     for (k, o) in rest.by_ref() {
         if !f.matches(k, o) {
             continue;
@@ -2249,7 +2250,8 @@ fn list(st: &Store, r: &Req, res: &Res, prefix: &str) -> Result<(u16, String), F
     let last = last.filter(|_| more).cloned();
     drop(g);
     st.sync(rv).map_err(|e| fail(500, "InternalError", &e))?;
-    if r.table {
+    // The view whatever form is asked for: a table may carry the whole objects.
+    if r.table && view.is_none() {
         let vals: Vec<Value> = items.iter().map(|o| o.value()).collect();
         let mut t = table(res, &vals, rv, r.q("includeObject"));
         if let Some(k) = &last {
@@ -2266,6 +2268,12 @@ fn list(st: &Store, r: &Req, res: &Res, prefix: &str) -> Result<(u16, String), F
         out.push_str(&format!(",\"remainingItemCount\":{n}"));
     }
     out.push_str("},\"items\":[");
+    if let Some(pods) = view {
+        let seen: Vec<String> = items.iter().filter_map(|o| crate::podview::of(&o.raw, pods)).collect();
+        out.push_str(&seen.join(","));
+        out.push_str("]}");
+        return Ok((200, out));
+    }
     for (i, o) in items.iter().enumerate() {
         if i > 0 {
             out.push(',');
@@ -2274,6 +2282,16 @@ fn list(st: &Store, r: &Req, res: &Res, prefix: &str) -> Result<(u16, String), F
     }
     out.push_str("]}");
     Ok((200, out))
+}
+
+/// Pods (said true) or namespaces as network policies need them, not whole: what a node may have.
+fn network_view(r: &Req, res: &Res) -> Option<bool> {
+    (r.q(crate::podview::PARAMETER) == Some(crate::podview::NETWORK)).then_some(())?;
+    match res.store() {
+        "pods" => Some(true),
+        "namespaces" => Some(false),
+        _ => None,
+    }
 }
 
 /// How a delete is to be done: from the query and the DeleteOptions body.
@@ -2699,15 +2717,15 @@ fn modified(res: &Res, n: &str) -> Fail {
 /// What a client believes it has with a NetworkPolicy and has not, in the words of the answer's
 /// Warning: rules kib keeps and nothing here applies.
 fn not_enforced(g: &Inner) -> Option<String> {
-    // By their text: a cluster may have very many nodes, and this is under the store's lock.
-    let said = format!("\"{}\":\"{}\"", obj::NETWORK_ANNOTATION, obj::OWN_NETWORK);
+    // A node that cannot apply policies says so. By their text: a cluster may have very many
+    // nodes, and this is under the store's lock.
+    let said = format!("\"{}\":\"{}\"", obj::POLICY_ANNOTATION, obj::NOT_ENFORCED);
     let (mut n, mut all) = (0, 0);
     for (_, node) in g.list("nodes//") {
         all += 1;
         n += node.raw.contains(&said) as usize;
     }
-    (n > 0).then(|| format!("NetworkPolicy is not enforced on {n} of {all} nodes: their pods are on kib's own network, which applies none; \
-        a network plugin that does (Calico, Cilium) is given to a node with --cni-conf-dir"))
+    (n > 0).then(|| format!("NetworkPolicy is not enforced on {n} of {all} nodes, those with the annotation {}={}: why is in their logs", obj::POLICY_ANNOTATION, obj::NOT_ENFORCED))
 }
 
 /// Whether a node (none: anyone else) may delete or evict what is stored under this key.
@@ -3854,6 +3872,12 @@ fn watch(s: &mut dyn Write, raw: &TcpStream, st: &Store, r: &Req, res: &Res, pre
         out.extend_from_slice(json!({"type": "BOOKMARK", "object": o}).to_string().as_bytes());
         out.push(b'\n');
     };
+    let view = network_view(r, res);
+    let viewed = |out: &mut Vec<u8>, kind: &str, text: &str| {
+        opening(out, kind);
+        out.extend_from_slice(text.as_bytes());
+        out.extend_from_slice(b"}\n");
+    };
     let bookmarks = r.q("allowWatchBookmarks") == Some("true");
     let deadline = r.q("timeoutSeconds").and_then(|t| t.parse::<u64>().ok()).map(|t| Instant::now() + Duration::from_secs(t));
     let initial = r.q("sendInitialEvents") == Some("true");
@@ -3869,7 +3893,10 @@ fn watch(s: &mut dyn Write, raw: &TcpStream, st: &Store, r: &Req, res: &Res, pre
     if let Some(now) = now {
         out.reserve(now.iter().map(|o| o.raw.len() + 32).sum());
         for o in &now {
-            event(&mut out, "ADDED", o, cur, None);
+            match view {
+                Some(pods) => crate::podview::of(&o.raw, pods).iter().for_each(|t| viewed(&mut out, "ADDED", t)),
+                None => event(&mut out, "ADDED", o, cur, None),
+            }
         }
         trace!("watch {prefix}: {} initial events at {cur}", now.len());
         if initial {
@@ -3961,7 +3988,7 @@ fn watch(s: &mut dyn Write, raw: &TcpStream, st: &Store, r: &Req, res: &Res, pre
         // it sends: every reference taken here is a count the other watches' threads take too.
         let mut todo: Vec<(&'static str, crate::store::Stored, u64, Option<Arc<std::sync::OnceLock<Option<Box<[u8]>>>>>)> = Vec::new();
         let mut mine: Vec<Event> = Vec::new();
-        let all = f.all();
+        let all = f.all() && view.is_none();
         for e in events {
             cur = e.rv;
             if !e.key.starts_with(prefix) {
@@ -3990,6 +4017,7 @@ fn watch(s: &mut dyn Write, raw: &TcpStream, st: &Store, r: &Req, res: &Res, pre
             }
             Ok(())
         };
+        let mut seen = Vec::new();
         for (kind, o, rv, cache) in todo {
             let o = o.to_obj();
             send(kind, &o, rv, cache.as_deref())?;
@@ -3997,10 +4025,20 @@ fn watch(s: &mut dyn Write, raw: &TcpStream, st: &Store, r: &Req, res: &Res, pre
         for e in mine {
             let o = e.obj();
             let prev = e.prev();
+            if let Some(pods) = view {
+                if let Some((kind, text)) = crate::podview::event(e.kind, &o, prev.as_deref(), e.rv, pods).filter(|_| f.matches(&e.key, &o)) {
+                    viewed(&mut seen, kind, &text);
+                }
+                continue;
+            }
             if let Some(kind) = seen_objs(e.kind, &e.key, &o, prev.as_deref(), f) {
                 let cache = proto.then(|| e.proto());
                 send(kind, &o, e.rv, cache.as_deref())?;
             }
+        }
+        if !seen.is_empty() {
+            chunk(s, &seen)?;
+            sent = true;
         }
         if sent {
             last_send = Some(Instant::now());
@@ -4482,7 +4520,7 @@ mod tests {
         };
         let policy = |name: &str| json!({"metadata": {"name": name}, "spec": {"podSelector": {}}});
         let node = |name: &str, own: bool| {
-            st.write_async(|g| drop(create(g, obj::res("nodes"), "", json!({"metadata": {"name": name, "annotations": if own { json!({obj::NETWORK_ANNOTATION: obj::OWN_NETWORK}) } else { json!({}) }}})).unwrap()));
+            st.write_async(|g| drop(create(g, obj::res("nodes"), "", json!({"metadata": {"name": name, "annotations": if own { json!({obj::POLICY_ANNOTATION: obj::NOT_ENFORCED}) } else { json!({}) }}})).unwrap()));
         };
         node("n1", false);
         assert_eq!(ask("networkpolicies", "default", "POST", None, policy("a")), (201, String::new()));
@@ -5417,6 +5455,38 @@ mod tests {
                 }
                 assert_eq!(sent, made.join().unwrap(), "{store}");
             });
+        });
+    }
+
+    /// What a node may have of the other nodes' pods: where they are, whatever form it asks for.
+    #[test]
+    fn the_network_view_of_pods_tells_nothing_else() {
+        watching_pods(|st, open, store| {
+            let put = |name: &str, ip: &str, label: &str, restarts: u32| {
+                st.write(|g| g.put(&format!("pods/d/{name}"), json!({"metadata": {"name": name, "namespace": "d", "labels": {"app": label}, "annotations": {"token": "s3cret"}},
+                    "spec": {"nodeName": "n1", "containers": [{"name": "c", "image": "i", "env": [{"name": "KEY", "value": "s3cret"}]}]}, "status": {"phase": "Running", "podIP": ip, "containerStatuses": [{"restartCount": restarts}]}})).1).unwrap()
+            };
+            put("a", "10.90.1.2", "x", 0);
+            put("waiting", "", "x", 0);
+            let (c, _ended) = open(&[("kibView", "network")]);
+            let mut lines = BufReader::new(c).lines().map(|l| l.expect("no event")).filter(|l| l.starts_with('{')).map(|l| {
+                assert!(!l.contains("s3cret"), "{l}");
+                let v: Value = serde_json::from_str(&l).unwrap();
+                format!("{} {} {}", obj::s(&v["type"]), obj::s(&v["object"]["metadata"]["name"]), obj::s(&v["object"]["status"]["podIP"]))
+            });
+            assert_eq!(lines.next().unwrap(), "ADDED a 10.90.1.2", "{store}");
+            // A status written again says nothing new; an address, a label, an end do.
+            (1..5).for_each(|n| { put("a", "10.90.1.2", "x", n); });
+            put("waiting", "10.90.1.3", "x", 0);
+            put("a", "10.90.1.2", "y", 5);
+            st.write(|g| g.del("pods/d/a").map(|_| ())).unwrap();
+            assert_eq!([lines.next(), lines.next(), lines.next()].map(Option::unwrap), ["ADDED waiting 10.90.1.3", "MODIFIED a 10.90.1.2", "DELETED a "], "{store}");
+            for table in [false, true] {
+                let q = HashMap::from([("kibView".to_string(), "network".to_string()), ("includeObject".to_string(), "Object".to_string())]);
+                let r = Req { method: "GET".into(), path: String::new(), q, ctype: String::new(), table, proto: false, aggregated: None, header_if_none_match: None, raw_query: String::new(), body: Vec::new(), parsed: std::cell::RefCell::new(None) };
+                let (_, text) = list(st, &r, obj::res("pods"), "pods/").unwrap();
+                assert!(text.contains("10.90.1.3") && !text.contains("s3cret"), "{text}");
+            }
         });
     }
 

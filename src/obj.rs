@@ -842,8 +842,8 @@ fn set_default(o: &mut Value, k: &str, v: Value) {
 
 /// On a Node: who makes its pods' network when no plugin does. The API server reads it to say
 /// that a NetworkPolicy is applied by nobody there.
-pub const NETWORK_ANNOTATION: &str = "kib.io/pod-network";
-pub const OWN_NETWORK: &str = "kib";
+pub const POLICY_ANNOTATION: &str = "kib.io/network-policy";
+pub const NOT_ENFORCED: &str = "not-enforced";
 
 /// The pod's own requests, not said beside its limits: what its containers ask, else the limits
 /// (kube-apiserver's defaultPodRequests). Of pods alone: a controller's template stays as written.
@@ -1046,6 +1046,7 @@ pub fn validate(res: &Res, o: &Value) -> Result<(), String> {
         "horizontalpodautoscalers" if res.custom.is_none() => crate::hpa::validate(o),
         "workloads" if res.custom.is_none() => crate::valid::workload(o),
         "podgroups" if res.custom.is_none() => crate::valid::pod_group(o),
+        "networkpolicies" => crate::valid::network_policy(o),
         "configmaps" => crate::valid::config("ConfigMap", o),
         "secrets" => crate::valid::config("Secret", o),
         "pods" => crate::valid::pod_spec(&o["spec"], "spec"),
@@ -1156,6 +1157,17 @@ pub fn admit(res: &Res, o: &mut Value) -> Result<(), String> {
             }
         }
         "horizontalpodautoscalers" if spec_obj(o) => set_default(&mut o["spec"], "minReplicas", json!(1)),
+        "networkpolicies" if spec_obj(o) => {
+            for rule in ["ingress", "egress"].iter().flat_map(|k| o["spec"][*k].as_array().cloned().unwrap_or_default().into_iter().enumerate().map(move |(i, _)| (*k, i))).collect::<Vec<_>>() {
+                for p in items_mut(&mut o["spec"][rule.0][rule.1], "ports") {
+                    set_default(p, "protocol", json!("TCP"));
+                }
+            }
+            if o["spec"]["policyTypes"].as_array().is_none_or(Vec::is_empty) {
+                let out = o["spec"]["egress"].as_array().is_some_and(|l| !l.is_empty());
+                o["spec"]["policyTypes"] = if out { json!(["Ingress", "Egress"]) } else { json!(["Ingress"]) };
+            }
+        }
         "daemonsets" | "statefulsets" => {
             if !spec_obj(o) || !o["spec"]["template"].is_object() {
                 return Err("spec.template: Required value".into());

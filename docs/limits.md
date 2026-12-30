@@ -28,9 +28,34 @@
   with its fsGroup, then detached (in a container, as with kind, Longhorn's
   iSCSI attach cannot work). Install Longhorn with `csi.kubeletRootDir=/var/lib/kubelet`
   (or the node's `--root-dir`).
-  Block-mode volumes are not supported yet. No NetworkPolicy enforcement of kib's own: on kib's
-  own pod network a policy holds nothing back, and kib's API server says so in a warning
-  (`kubectl` prints it) when one is written, with how many nodes that is.
+  Block-mode volumes are not supported yet.
+- **NetworkPolicy.** On kib's own pod network the nodes apply policies themselves
+  ([architecture.md](architecture.md)); with `--cni-conf-dir` it is the plugin's work.
+  Where it is not done:
+  - A node whose `kib0` is a bridge (made by 0.5.68 or before) applies none until it restarts,
+    nor does one whose kernel lacks what kib needs of nftables, nor one whose API server refuses
+    it the reads (tried again every minute). Such a node has the annotation
+    `kib.io/network-policy: not-enforced`, its log says why, and kib's API server answers with a
+    warning (`kubectl` prints it), with how many nodes that is, when a policy is written. A node
+    still on 0.5.72 or before applies none and does not say so.
+  - In a cluster of another API server, the nodes need the right to list and watch
+    `networkpolicies`, `namespaces` and `pods`: `system:node` does not have it there. kib's own
+    gives its nodes the policies, and of other nodes' pods the names, labels, addresses and named
+    ports only.
+  - As upstream leaves open: a connection already open when a policy comes goes on; a
+    host-network pod is not selected and counts as its node; a pod's own node always reaches it
+    (probes).
+  - By a node port, a pod sees the client's address if it runs on the node that was asked, and
+    that node's address otherwise (`externalTrafficPolicy` is not read): a policy that admits
+    outside clients by `ipBlock` must admit the nodes too.
+  - A pod that a policy selects gets no broadcast, multicast or IPv6 from the other pods,
+    whatever the policy allows. One isolated for egress that has `NET_ADMIN` or `NET_RAW` can
+    still send broadcasts to the pods of its node that no policy selects.
+  - A pod with `NET_RAW`, which Docker's default capabilities include, can send packets under
+    the address of another pod of its node; the answers do not come back to it. Drop the
+    capability in pods you do not trust.
+  - To go back to 0.5.72 or before, delete the policies first: it knows nothing of the rules and
+    would leave them as they were. `kib network-policies-forget` takes them away on a node.
 - **Volumes made by hand** (kib's own API server). A claim is bound to the volume it names
   (`volumeName`), else to one kept for it (`claimRef`), else to the smallest Available one of its
   class that is large enough and has its access modes, volume mode and labels, as Kubernetes does;

@@ -53,6 +53,8 @@ mod jsonpath;
 #[cfg(target_os = "linux")]
 mod link;
 #[cfg(target_os = "linux")]
+mod netpol;
+#[cfg(target_os = "linux")]
 mod node;
 mod nodeauth;
 mod obj;
@@ -62,6 +64,7 @@ mod oci;
 mod pid1;
 mod pki;
 mod podsec;
+mod podview;
 #[cfg(target_os = "linux")]
 mod promote;
 mod proto;
@@ -775,6 +778,12 @@ fn main() {
     #[cfg(target_os = "linux")]
     if std::env::args().nth(1).as_deref() == Some("pid1-hold") {
         pid1::hold(std::env::args().skip(2).collect());
+    }
+    // The network policies' rules taken away, by install.sh --uninstall: `nft` may not be there.
+    #[cfg(target_os = "linux")]
+    if std::env::args().nth(1).as_deref() == Some("network-policies-forget") {
+        netpol::forget();
+        return;
     }
     // A device plugin for end-to-end checks of --device-plugins, in builds made for them.
     #[cfg(all(target_os = "linux", feature = "fake-device-plugin"))]

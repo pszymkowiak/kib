@@ -65,6 +65,9 @@ container's start apply from its next start.
   gone, the next failure restarts as before. `kib.io/startup: "paused"` does the
   same for startup probes. For debugging a container in place.
 
+One that kib writes, on a Node: `kib.io/network-policy: "not-enforced"`, when that node cannot apply
+network policies ([limits.md](limits.md)); its log says why.
+
 Not an annotation, a node flag: when the pods of one controller (a ReplicaSet,
 a StatefulSet...) on a node fail their liveness probes together (#66230: the
 database they all check is down), kib restarts them one at a time, one per

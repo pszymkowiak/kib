@@ -531,21 +531,17 @@ fn register(cfg: &Cfg, c: &mut Conn, runtime_version: &str) -> Result<Option<Str
     };
     if !cfg.simulate {
         annotations[crate::volumes::OWN_DIRS] = json!(env!("CARGO_PKG_VERSION"));
-        if cfg.cni.is_none() {
-            annotations[obj::NETWORK_ANNOTATION] = json!(obj::OWN_NETWORK);
-        }
+        // What the policies are on this node; nothing, once it has a network plugin.
+        annotations[obj::POLICY_ANNOTATION] = crate::netpol::annotation();
     }
     let before = match c.json("GET", &path, None) {
         Ok(node) => {
             debug!("node {}: the Node exists, taken over", cfg.name);
-            // Moved to a network plugin since: no longer said.
-            if !cfg.simulate && cfg.cni.is_some() && node["metadata"]["annotations"][obj::NETWORK_ANNOTATION].is_string() {
-                annotations[obj::NETWORK_ANNOTATION] = Value::Null;
-            }
             c.merge_patch(&path, &json!({"metadata": {"labels": labels, "annotations": annotations}}))?;
             node["status"]["conditions"].clone()
         }
         Err(e) if e.code == 404 => {
+            annotations.as_object_mut().map(|a| a.retain(|_, v| !v.is_null()));
             let mut node = json!({"apiVersion": "v1", "kind": "Node", "metadata": {"name": cfg.name, "labels": labels, "annotations": annotations}, "spec": {}});
             if !cfg.taints.is_empty() {
                 node["spec"]["taints"] = json!(cfg.taints);
@@ -705,9 +701,25 @@ pub fn follow(api: &Api, path: &str, mut relisted: impl FnMut(Vec<(String, Value
 /// As `follow`, but hands over the list a page at a time (`last` on the final one), so a
 /// node with many pods never holds all of them at once.
 pub fn follow_pages(api: &Api, path: &str, mut page: impl FnMut(Vec<(String, Value)>, bool), mut on: impl FnMut(&str, &str, Value)) {
+    follow_while(api, path, &mut page, &mut on, &|| false)
+}
+
+/// As `follow`, until `over`: looked at before each request and at each event, a bookmark a
+/// minute if nothing else.
+pub fn follow_until(api: &Api, path: &str, relisted: &mut dyn FnMut(Vec<(String, Value)>), on: &mut dyn FnMut(&str, &str, Value), over: &dyn Fn() -> bool) {
+    let mut all = Vec::new();
+    follow_while(api, path, &mut |page, last| {
+        all.extend(page);
+        if last {
+            relisted(std::mem::take(&mut all));
+        }
+    }, on, over)
+}
+
+fn follow_while(api: &Api, path: &str, page: &mut dyn FnMut(Vec<(String, Value)>, bool), on: &mut dyn FnMut(&str, &str, Value), over: &dyn Fn() -> bool) {
     let sep = if path.contains('?') { '&' } else { '?' };
     let mut backoff = 1;
-    loop {
+    while !over() {
         let mut c = api.conn();
         // The first page's version: watching from there replays whatever changed while
         // the later pages were read, which is harmless; starting later could miss it.
@@ -739,7 +751,7 @@ pub fn follow_pages(api: &Api, path: &str, mut page: impl FnMut(Vec<(String, Val
         let mut rv = rv.unwrap_or_default();
         debug!("list {path}: done at version {rv}, watching");
         drop(c); // the watch has its own
-        loop {
+        while !over() {
             let w = format!("{path}{sep}watch=1&allowWatchBookmarks=true&timeoutSeconds=1800&resourceVersion={rv}");
             let stream = match api.stream(&w) {
                 Ok(s) => s,
@@ -757,6 +769,9 @@ pub fn follow_pages(api: &Api, path: &str, mut page: impl FnMut(Vec<(String, Val
             let mut expired = false;
             for ev in client::lines(stream) {
                 let Ok(mut ev) = ev else { break };
+                if over() {
+                    return;
+                }
                 // The object is taken out of the event, not copied.
                 let o = ev.get_mut("object").map(Value::take).unwrap_or(Value::Null);
                 let ty = s(&ev["type"]);
@@ -910,6 +925,17 @@ fn other_agent_in(proc: &std::path::Path) -> Option<String> {
     (shims > 0).then(|| format!("{shims} containerd shims of kubelet's pods (namespace k8s.io) still run here"))
 }
 
+/// What runs this node's pods, and on kib's own network what the network policies say of them.
+fn runtime(cfg: &Cfg, net: &rt::Net, up: &Arc<Updates>) -> Result<Arc<rt::Runtime>, String> {
+    let r = rt::Runtime::new(cfg.dir.clone(), cfg.runtime.clone(), net.clone(), cfg.address.clone(), up.clone(), cfg.api.clone(), cfg.cni.clone())?;
+    if cfg.cni.is_none() {
+        crate::netpol::start(cfg.api.clone(), &cfg.name, rt::place(net));
+    } else {
+        crate::netpol::forget();
+    }
+    Ok(r)
+}
+
 pub fn run(cfg: Cfg) -> Result<(), String> {
     let cfg = Arc::new(cfg);
     if cfg.simulate && cfg.nodes > 1 {
@@ -950,7 +976,7 @@ pub fn run(cfg: Cfg) -> Result<(), String> {
                 crate::dns::runs_at(net.gateway());
             }
             rt::keep_logs_in(PathBuf::from("/var/log"));
-            let r = rt::Runtime::new(cfg.dir.clone(), cfg.runtime.clone(), net.clone(), cfg.address.clone(), up.clone(), cfg.api.clone(), cfg.cni.clone())?;
+            let r = runtime(&cfg, &net, &up)?;
             let pods = crate::staticpods::read(dir, &cfg.name);
             info!("static pods: {} in {}", pods.len(), dir.display());
             r.adopt_static(&pods);
@@ -1004,7 +1030,7 @@ pub fn run(cfg: Cfg) -> Result<(), String> {
                     crate::dns::runs_at(net.gateway());
                 }
                 rt::keep_logs_in(PathBuf::from("/var/log"));
-                (rt::Runtime::new(cfg.dir.clone(), cfg.runtime.clone(), net.clone(), cfg.address.clone(), up.clone(), cfg.api.clone(), cfg.cni.clone())?, net)
+                (runtime(&cfg, &net, &up)?, net)
             }
         };
         // CSI drivers: registered as they come (node-driver-registrar's sockets), as kubelet does.
@@ -1021,8 +1047,11 @@ pub fn run(cfg: Cfg) -> Result<(), String> {
         if cfg.proxy {
             let (api, gateway) = (cfg.api.clone(), net.gateway());
             std::thread::spawn(move || svc::run(api, gateway, names.map(|n| n as Arc<dyn svc::Also>)));
-        } else if let Some(names) = names {
-            names.follow(&cfg.api);
+        } else {
+            svc::another_does_it();
+            if let Some(names) = names {
+                names.follow(&cfg.api);
+            }
         }
         // Routes to the other nodes' pods: kib's network's own; the CNI plugins route theirs.
         if cfg.cni.is_none() {
