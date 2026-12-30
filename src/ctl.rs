@@ -726,6 +726,13 @@ enum Plan {
     Hold(String),
 }
 
+/// Why a pod that asks for devices by ResourceClaims (dynamic resource allocation) stays without a
+/// node: nothing here allocates them, and it would run without what it asked for.
+fn claims_devices(pod: &Value) -> Option<&'static str> {
+    pod["spec"]["resourceClaims"].as_array().is_some_and(|l| !l.is_empty())
+        .then_some("the pod names ResourceClaims, which kib does not allocate (ask for the devices in the containers' resources, from a device plugin)")
+}
+
 /// Node `n` as a pod of priority `prio` sees it: with the room owed to the pods of at least
 /// its priority that a preemption nominated there (`reserved`), but for pod `k` itself.
 fn owed<'n>(n: &'n Node, name: &str, k: &str, prio: i64, reserved: &[(Arc<str>, String, Pod)]) -> std::borrow::Cow<'n, Node> {
@@ -943,14 +950,10 @@ fn is_extended(k: &str) -> bool {
 /// A pod spec's extended resource requests (limits when none), in thousandths.
 fn extended(spec: &Value) -> Vec<(Box<str>, u64)> {
     let mut out: Vec<(Box<str>, u64)> = Vec::new();
-    for c in spec["containers"].as_array().into_iter().flatten() {
-        let r = &c["resources"];
-        let src = if r["requests"].is_object() { &r["requests"] } else { &r["limits"] };
-        for (k, v) in src.as_object().into_iter().flatten().filter(|(k, _)| is_extended(k)) {
-            let q = (obj::quantity(v).unwrap_or(0.0) * 1000.0) as u64;
-            match out.iter_mut().find(|(x, _)| &**x == k.as_str()) {
-                Some(e) => e.1 += q,
-                None => out.push((k.as_str().into(), q)),
+    for c in ["containers", "initContainers"].iter().flat_map(|l| spec[l].as_array().into_iter().flatten()) {
+        for (k, _) in ["requests", "limits"].iter().flat_map(|f| c["resources"][f].as_object().into_iter().flatten()).filter(|(k, _)| is_extended(k)) {
+            if !out.iter().any(|(x, _)| &**x == k.as_str()) {
+                out.push((k.as_str().into(), (obj::containers_ask(spec, "requests", k).unwrap_or(0.0) * 1000.0) as u64));
             }
         }
     }
@@ -2370,6 +2373,10 @@ impl Ctl {
                 Plan::On(n) => (Some(n), None),
                 Plan::Hold(m) => (None, Some(m)),
                 Plan::Search => (None, None),
+            };
+            let (node, held) = match claims_devices(&pod) {
+                Some(m) => (None, Some(format!("0/{} nodes are available: {m}.", self.nodes.len()))),
+                None => (node, held),
             };
             let node = node.or_else(|| {
                 if held.is_some() {
@@ -4588,6 +4595,30 @@ mod tests {
         assert_eq!(staying(&st, "web"), ["pods/default/alone"], "another was made");
         pump(&mut c);
         assert_eq!(staying(&st, "web"), ["pods/default/alone"]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_pod_that_asks_for_devices_by_claim_waits_and_says_why() {
+        let (st, dir) = bench_store();
+        st.write_async(|g| {
+            let node = json!({"metadata": {"name": "n1"}, "status": {"allocatable": {"cpu": "1", "memory": "1Gi", "pods": "10"},
+                "conditions": [{"type": "Ready", "status": "True", "lastHeartbeatTime": util::now()}]}});
+            api::create(g, obj::res("nodes"), "", node).unwrap();
+            for (name, claims) in [("gpu", json!([{"name": "gpu", "resourceClaimName": "one"}])), ("plain", Value::Null)] {
+                let p = json!({"metadata": {"name": name}, "spec": {"resourceClaims": claims, "containers": [{"name": "c", "image": "i"}]}});
+                api::create(g, obj::res("pods"), "default", p).unwrap();
+            }
+        });
+        let mut c = Ctl::new(st.clone());
+        c.resync();
+        c.schedule();
+        let pod = |name: &str| st.get(&key("pods", "default", name)).unwrap().value();
+        assert_eq!(pod("plain")["spec"]["nodeName"], "n1");
+        let held = pod("gpu");
+        assert_eq!(held["spec"]["nodeName"], Value::Null);
+        assert_eq!(held["status"]["conditions"][0]["reason"], "Unschedulable");
+        assert!(s(&held["status"]["conditions"][0]["message"]).starts_with("0/1 nodes are available: the pod names ResourceClaims"), "{}", held["status"]);
         let _ = std::fs::remove_dir_all(dir);
     }
 

@@ -4,6 +4,9 @@
   seccomp profile unless the pod asks for one or the node runs with
   `--seccomp-default`, no AppArmor, and the node's user IDs unless a pod sets
   `hostUsers: false` ([architecture.md](architecture.md)). Not fit for tenants who do not trust each other.
+  kib's API server has no Pod Security admission: a namespace labelled
+  `pod-security.kubernetes.io/enforce` takes every pod all the same, and a warning says so
+  when the label is set.
 - **One control plane by default.** With `--raft-peers`, three or five servers
   share the state and elect a leader ([running.md](running.md#several-control-planes-with-election-and-self-repair)); alone, the state is lost with its
   host. A follower answers a consistent read (no resourceVersion) and a client's
@@ -23,7 +26,9 @@
   with its fsGroup, then detached (in a container, as with kind, Longhorn's
   iSCSI attach cannot work). Install Longhorn with `csi.kubeletRootDir=/var/lib/kubelet`
   (or the node's `--root-dir`).
-  Block-mode volumes are not supported yet. No NetworkPolicy enforcement of kib's own.
+  Block-mode volumes are not supported yet. No NetworkPolicy enforcement of kib's own: on kib's
+  own pod network a policy holds nothing back, and kib's API server says so in a warning
+  (`kubectl` prints it) when one is written, with how many nodes that is.
 - **Volumes made by hand** (kib's own API server). A claim is bound to the volume it names
   (`volumeName`), else to one kept for it (`claimRef`), else to the smallest Available one of its
   class that is large enough and has its access modes, volume mode and labels, as Kubernetes does;
@@ -74,13 +79,13 @@
   [pid1.md](pid1.md).
 - **Devices**: device plugins and CDI only with `--device-plugins` and
   `--runtime-handler` (above). No topology manager (NUMA alignment of devices),
-  no DRA (ResourceClaims), no CDI intelRdt or netDevices; `cdi.k8s.io/`
+  no DRA (a pod naming a ResourceClaim is not started), no CDI intelRdt or netDevices; `cdi.k8s.io/`
   annotations are taken from a device plugin's answer only, never from a pod's
   own annotations (a pod cannot name devices itself). A plugin's socket is not
   removed by kib's start (kubelet removes every socket of the directory): only
   `kubelet.sock` is made anew. Device health changes reach a pod's status at
-  its next status report. Checked end to end with a fake device plugin, not on
-  a GPU yet.
+  its next status report. Checked end to end with a fake device plugin, and in
+  use with NVIDIA's on a node whose GPU several pods share.
 - **Services are a userspace proxy** on each node (an iptables DNAT to a
   listener per port), not kube-proxy's kernel rules.
 
@@ -97,8 +102,6 @@ the pod-resources socket, the CSI items):
 
 **Stable in 1.36 or 1.37**
 
-- A pod's `hostnameOverride` (1.37) is taken and ignored: the pod keeps its usual hostname.
-- `securityContext.procMount: Unmasked` (1.36) is taken and ignored: `/proc` stays masked.
 - StorageVersionMigration (1.37) objects are kept, and nothing is migrated.
 - An init container cannot be resized in place (1.37), but for sidecars: the request changes nothing.
 - A node does not list its `declaredFeatures` (1.37). In a kubeadm cluster of 1.36 or later,
@@ -109,7 +112,8 @@ the pod-resources socket, the CSI items):
   and `nodes/configz` give access to (1.36).
 - Dynamic resource allocation, stable since 1.34, and what 1.36 and 1.37 add to it (admin access,
   prioritized lists, device taints, extended resources): the objects are kept, nothing
-  allocates them. A pod naming a ResourceClaim **runs without its device**.
+  allocates them. A pod naming a ResourceClaim waits without a node and says why; put on a kib node
+  by another scheduler, it is not started (`FailedPrepareDynamicResources`).
 - No SELinux labels (`seLinuxChangePolicy`, 1.36; `SELinuxMount`, 1.37), no pod-resources
   socket (`Get`, 1.36), no service account token for CSI drivers (in secrets, 1.36), no periodic
   update of a CSI driver's volume limit (1.36).
@@ -124,9 +128,9 @@ the pod-resources socket, the CSI items):
 
 **Older, and worth knowing beside a 1.37**
 
-- A pod's own `resources` (pod-level, beta since 1.34) are taken and ignored: **its limits do not hold**.
-  Set them on the containers.
-- An environment variable from `fileKeyRef` (beta since 1.35) is empty.
+- A pod's own `resources` (pod-level, beta since 1.34) are not resized in place: the request is
+  refused. Its containers' are. On a node still on cgroup v1 each container is held to the pod's
+  limits, and the pod as a whole is not.
 - A node short of memory or disk says so (`MemoryPressure`, `DiskPressure`) and evicts no pod for it.
   A pod past its own disk limits is evicted ([architecture.md](architecture.md)).
 

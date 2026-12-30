@@ -35,7 +35,7 @@ container's start apply from its next start.
   0.9; the node's memory without a limit): past it the kernel reclaims and
   slows the container instead of the OOM killer ending it at the limit. None
   when the request equals the limit (Guaranteed), nor for BestEffort. Per
-  container (kib has no pod cgroup: no pod-level memory.min).
+  container; a pod with resources of its own (`spec.resources`) has its request kept as a whole too.
 - `kib.io/cpu-burst: "<quantity>"` (#104516): cgroup v2's `cpu.max.burst` for
   the containers with a cpu limit: `200m` lets a container run 20 ms more in a
   100 ms period out of what it left unused before, instead of being throttled

@@ -505,6 +505,11 @@ pub fn name_of(given: Option<&str>, hostname: &str) -> Result<String, String> {
     Ok(name)
 }
 
+/// On a Node: who makes its pods' network when no plugin does. The API server reads it to say
+/// that a NetworkPolicy is applied by nobody there.
+pub const NETWORK_ANNOTATION: &str = "kib.io/pod-network";
+pub const OWN_NETWORK: &str = "kib";
+
 /// Registers the Node, or takes over an existing one; returns its pod network.
 fn register(cfg: &Cfg, c: &mut Conn, runtime_version: &str) -> Result<Option<String>, client::Failure> {
     let path = format!("/api/v1/nodes/{}", cfg.name);
@@ -528,10 +533,17 @@ fn register(cfg: &Cfg, c: &mut Conn, runtime_version: &str) -> Result<Option<Str
     };
     if !cfg.simulate {
         annotations[crate::volumes::OWN_DIRS] = json!(env!("CARGO_PKG_VERSION"));
+        if cfg.cni.is_none() {
+            annotations[NETWORK_ANNOTATION] = json!(OWN_NETWORK);
+        }
     }
     let before = match c.json("GET", &path, None) {
         Ok(node) => {
             debug!("node {}: the Node exists, taken over", cfg.name);
+            // Moved to a network plugin since: no longer said.
+            if !cfg.simulate && cfg.cni.is_some() && node["metadata"]["annotations"][NETWORK_ANNOTATION].is_string() {
+                annotations[NETWORK_ANNOTATION] = Value::Null;
+            }
             c.merge_patch(&path, &json!({"metadata": {"labels": labels, "annotations": annotations}}))?;
             node["status"]["conditions"].clone()
         }
