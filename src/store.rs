@@ -107,6 +107,11 @@ impl Obj {
         self.labels_raw() == other.labels_raw()
     }
 
+    /// The same object in memory of its own.
+    fn copied(&self) -> Obj {
+        Obj { raw: self.raw.clone(), node: self.node.clone(), labels: self.labels.clone(), tree: self.tree.clone() }
+    }
+
     /// Whether the object has any string labels in `metadata.labels`.
     pub fn has_labels(&self) -> bool {
         !self.labels_raw().is_empty()
@@ -303,6 +308,8 @@ const COOL_AGE: Duration = Duration::from_secs(5);
 const COOL_EVERY: Duration = Duration::from_secs(5);
 const COOL_MIN_BYTES: usize = 128 << 10;
 const COOL_MIN_OBJ: usize = 512;
+/// In how many parts the live objects are put together: how much of the store is held twice meanwhile.
+const GATHER_PARTS: usize = 8;
 
 /// Where writers' time goes, for KIB_STORE_STATS: waiting for the lock, holding it, waiting for the log.
 struct Stats {
@@ -988,42 +995,49 @@ impl Store {
         }
     }
 
-    /// Re-allocates `objs` (keys, values, and BTreeMap nodes) contiguously on the calling thread,
+    /// Re-allocates `objs` (values, keys, and BTreeMap nodes) contiguously on the calling thread,
     /// updating live references in `events` to match, so abandoned writer-thread pages can return
-    /// to the OS. Copying runs outside the store lock.
+    /// to the OS. Copying runs outside the store lock, a part of the objects at a time: the old
+    /// ones of a part go before the next is copied, or the store would be held twice.
     fn gather_live(&self) -> bool {
+        let keys: Vec<Arc<str>> = self.lock().objs.keys().cloned().collect();
+        if keys.is_empty() {
+            return false;
+        }
+        for part in keys.chunks(keys.len().div_ceil(GATHER_PARTS)) {
+            let old: Vec<O> = {
+                let g = self.lock();
+                part.iter().filter_map(|k| g.objs.get(k).cloned()).collect()
+            };
+            let moved: HashMap<usize, O> = old.iter().map(|o| (Arc::as_ptr(o) as usize, Arc::new(o.copied()))).collect();
+            let put = |o: &mut O| {
+                if let Some(n) = moved.get(&(Arc::as_ptr(o) as usize)) {
+                    *o = n.clone();
+                }
+            };
+            // What was written meanwhile is not in `moved`: it stays as it is. Nothing is freed
+            // here, under the lock: `old` holds them all.
+            let mut g = self.lock();
+            for k in part {
+                g.objs.get_mut(k).map(put);
+            }
+            for e in &mut g.events {
+                for slot in [Some(&mut e.obj), e.prev.as_mut()].into_iter().flatten() {
+                    if let Stored::Live(o) = slot {
+                        put(o);
+                    }
+                }
+            }
+        }
+        drop(keys);
+        // Then the map and its keys, small beside the objects.
         let (snap_rv, restores, snap): (u64, u64, Vec<(Arc<str>, O)>) = {
             let g = self.lock();
-            if g.objs.is_empty() {
-                return false;
-            }
             (g.rv, g.restores, g.objs.iter().map(|(k, o)| (k.clone(), o.clone())).collect())
         };
-        let mut fresh: BTreeMap<Arc<str>, O> = BTreeMap::new();
-        let mut repacked: HashMap<usize, O> = HashMap::with_capacity(snap.len());
-        let mut rekeys: HashMap<usize, Arc<str>> = HashMap::with_capacity(snap.len());
-        for (k, o) in &snap {
-            let nk: Arc<str> = Arc::from(&**k);
-            let labels = std::sync::OnceLock::new();
-            if let Some(l) = o.labels.get() {
-                let _ = labels.set(Box::from(&**l));
-            }
-            let tree = std::sync::OnceLock::new();
-            if let Some(t) = o.tree.get() {
-                let _ = tree.set(Box::new((**t).clone()));
-            }
-            let no: O = Arc::new(Obj {
-                raw: Box::from(&*o.raw),
-                node: o.node.as_deref().map(Box::from),
-                labels,
-                tree,
-            });
-            rekeys.insert(k.as_ptr() as usize, nk.clone());
-            repacked.insert(Arc::as_ptr(o) as usize, no.clone());
-            fresh.insert(nk, no);
-        }
+        let mut fresh: BTreeMap<Arc<str>, O> = snap.iter().map(|(k, o)| (Arc::from(&**k), o.clone())).collect();
+        let rekeys: HashMap<usize, Arc<str>> = snap.iter().zip(fresh.keys()).map(|((k, _), nk)| (k.as_ptr() as usize, nk.clone())).collect();
         let old_objs;
-        let mut old_dropped: Vec<O> = Vec::new();
         let mut old_keys: Vec<Arc<str>> = Vec::new();
         {
             let mut g = self.lock();
@@ -1044,23 +1058,10 @@ impl Store {
                 if let Some(nk) = rekeys.get(&(e.key.as_ptr() as usize)) {
                     old_keys.push(std::mem::replace(&mut e.key, nk.clone()));
                 }
-                for slot in [Some(&mut e.obj), e.prev.as_mut()].into_iter().flatten() {
-                    let Some(o) = slot.live() else { continue };
-                    if let Some(no) = repacked.get(&(Arc::as_ptr(o) as usize)) {
-                        let old = std::mem::replace(slot, Stored::Live(no.clone()));
-                        if let Stored::Live(o) = old {
-                            old_dropped.push(o);
-                        }
-                    }
-                }
             }
         }
         drop(old_objs);
-        drop(old_dropped);
         drop(old_keys);
-        drop(snap);
-        drop(repacked);
-        drop(rekeys);
         true
     }
 }
