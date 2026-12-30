@@ -226,6 +226,25 @@ pub fn pod_spec_with(spec: &Value, path: &str, claims: &[&str]) -> Result<(), St
             errs.duplicate(&f, n);
         }
     }
+    // Users and groups are of 31 bits: the node would read another as none, or as root.
+    let ids = |errs: &mut Errs, at: &str, v: &Value| {
+        if !v.is_null() && !v.as_i64().is_some_and(|n| (0..=i64::from(i32::MAX)).contains(&n)) {
+            errs.0.push(format!("{at}: Invalid value: {v}: must be between 0 and 2147483647, inclusive"));
+        }
+    };
+    for f in ["runAsUser", "runAsGroup", "fsGroup"] {
+        ids(&mut errs, &format!("{path}.securityContext.{f}"), &spec["securityContext"][f]);
+    }
+    for (i, g) in spec["securityContext"]["supplementalGroups"].as_array().into_iter().flatten().enumerate() {
+        ids(&mut errs, &format!("{path}.securityContext.supplementalGroups[{i}]"), g);
+    }
+    for list in ["initContainers", "containers", "ephemeralContainers"] {
+        for (i, c) in spec[list].as_array().into_iter().flatten().enumerate() {
+            for f in ["runAsUser", "runAsGroup"] {
+                ids(&mut errs, &format!("{path}.{list}[{i}].securityContext.{f}"), &c["securityContext"][f]);
+            }
+        }
+    }
     // A user namespace with one of the node's: refused, as kube-apiserver does (validateHostUsers).
     if spec["hostUsers"] == false {
         for (f, name) in [("hostNetwork", "hostNetwork"), ("hostPID", "HostPID"), ("hostIPC", "HostIPC")] {
@@ -627,6 +646,17 @@ mod tests {
         ] {
             let e = of(own, c).unwrap_err();
             assert!(e.contains(why), "{e}");
+        }
+    }
+
+    #[test]
+    fn users_and_groups_are_of_31_bits() {
+        let of = |pod: Value, c: Value| pod_spec(&json!({"securityContext": pod, "containers": [{"name": "c", "image": "i", "securityContext": c}]}), "spec").err().unwrap_or_default();
+        assert_eq!(of(json!({"runAsUser": 0, "runAsGroup": 2147483647, "fsGroup": 1, "supplementalGroups": [1, 2]}), json!({"runAsUser": 1000, "runAsGroup": null})), "");
+        assert_eq!(of(json!({"runAsUser": -1}), json!({})), "spec.securityContext.runAsUser: Invalid value: -1: must be between 0 and 2147483647, inclusive");
+        assert_eq!(of(json!({"supplementalGroups": [1, 2147483648u64]}), json!({})), "spec.securityContext.supplementalGroups[1]: Invalid value: 2147483648: must be between 0 and 2147483647, inclusive");
+        for v in [json!(4294967296u64), json!("0"), json!(0.5)] {
+            assert_eq!(of(json!({}), json!({"runAsUser": v})), format!("spec.containers[0].securityContext.runAsUser: Invalid value: {v}: must be between 0 and 2147483647, inclusive"));
         }
     }
 

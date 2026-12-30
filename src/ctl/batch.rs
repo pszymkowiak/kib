@@ -193,11 +193,17 @@ impl Ctl {
         for pk in &to_delete {
             self.remove(pk, &DelOpts { grace: Some(0), ..Default::default() });
         }
+        let mut started = 0;
         if !to_create.is_empty() {
             let t = spec["template"].clone();
             let st = self.st.clone();
+            let failed = std::cell::RefCell::new(None::<String>);
             let made: Vec<(Arc<str>, Value)> = st.write_async(|g| {
                 to_create.iter().filter_map(|idx| {
+                    // The others are the same pod: refused too.
+                    if failed.borrow().is_some() {
+                        return None;
+                    }
                     let mut pod = json!({"metadata": {"generateName": format!("{name}-"), "labels": t["metadata"]["labels"], "annotations": t["metadata"]["annotations"],
                         "ownerReferences": [{"apiVersion": "batch/v1", "kind": "Job", "name": name, "uid": uid, "controller": true, "blockOwnerDeletion": true}]},
                         "spec": t["spec"]});
@@ -228,17 +234,21 @@ impl Ctl {
                             Some((Arc::from(obj::key_of(obj::res("pods"), &v)), v))
                         }
                         Err((_, e)) => {
-                            warn!("job {ns}/{name}: {}", e["message"]);
+                            *failed.borrow_mut() = Some(s(&e["message"]).to_string());
                             None
                         }
                     }
                 }).collect()
             });
+            started = made.len() as i64;
             for (pk, v) in made {
                 self.observe_own(&pk, &v, true);
             }
+            if let Some(why) = failed.into_inner() {
+                self.refused(k, &job, "Job", "batch/v1", &why);
+            }
         }
-        let still = if to_delete.is_empty() { active.len() as i64 + to_create.len() as i64 } else { 0 };
+        let still = if to_delete.is_empty() { active.len() as i64 + started } else { 0 };
         new_status["active"] = json!(still);
         new_status["succeeded"] = json!(succeeded_n);
         new_status["failed"] = json!(failed);
@@ -314,8 +324,10 @@ impl Ctl {
         // Namespaces still emptying.
         let ns: Vec<String> = self.dirty_ns_later.drain().collect();
         self.dirty_ns.extend(ns);
-        // ReplicaSets waiting for their pods' minReadySeconds.
-        let again: Vec<String> = self.recheck.drain().collect();
+        // ReplicaSets waiting for their pods' minReadySeconds, workloads whose pods were refused
+        // (those not refused since are no longer counted).
+        let again = std::mem::take(&mut self.recheck);
+        self.refused.retain(|k, _| again.contains(k));
         self.dirty_rs.extend(again);
         // CronJobs run on the clock.
         let crons: Vec<String> = self.st.lock().list("cronjobs/").map(|(k, _)| k.to_string()).collect();

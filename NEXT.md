@@ -4,12 +4,16 @@
 
 **Read this first**
 
+- **A namespace's Pod Security labels now hold** (`pod-security.kubernetes.io/enforce`, `warn`, `audit`, and their `-version`), with kib's own API server. They were kept and applied by nothing. In a namespace with `enforce: baseline` or `restricted`, a pod that asks for more is refused, whether you or a Deployment makes it. Those already there keep running, but are refused once they have to be made again. A label with another value than the three levels holds as `restricted`, as in Kubernetes.
+  - Which namespaces have one: `kubectl get ns -L pod-security.kubernetes.io/enforce`.
+  - Which pods there break it, once kib is updated: `kubectl label --dry-run=server --overwrite ns NAME pod-security.kubernetes.io/enforce-version=v1.37` names them and changes nothing.
 - **Settings of a pod that kib took and ignored now hold.** If a pod of yours has one of them, it changes at its next start:
   - The pod's own limits (`spec.resources`, for all its containers together): a pod that went past them is now slowed down (cpu) or has a container killed (memory), as under Kubernetes.
   - A pod that asks for a device by a ResourceClaim ran without it. It now waits, and says why: kib does not allocate them. Ask for the device in the container's resources (`nvidia.com/gpu: 1`).
   - `procMount: Unmasked` without `hostUsers: false` is refused, as Kubernetes refuses it.
 - **NetworkPolicies hold on kib's own network.** kib kept them and applied nothing. If your cluster has some (a Helm chart often brings its own), they take effect as each node updates: look at them before (`kubectl get networkpolicy -A`), and delete those you do not want. Nodes that use a CNI plugin (`--cni-conf-dir`) are not concerned.
 - **A pod's requests count its sidecars, its init containers and the overhead of its RuntimeClass**, for the scheduler and the quotas. kib counted its main containers only and could put more on a node than it holds; a pod that just fitted may now wait.
+- **Your admission webhooks and policies are called in more cases**, the same as in Kubernetes. Mutating webhooks are now called for a delete. Webhooks and policies are now called for the eviction of a pod (`kubectl drain`) and for its binding. If one of yours has rules for these (`DELETE`, `pods/eviction`, `pods/binding`, `*/*`) with `failurePolicy: Fail`, they are refused while it does not answer.
 
 **New**
 
@@ -17,8 +21,21 @@
 
 **Right**
 
+- **A webhook that changed a running pod no longer takes it out of service.** When a mutating webhook changed anything in an update of a pod, a Deployment, a StatefulSet or a DaemonSet, its status was lost: annotating a running pod left it `Pending`, without an address and out of its Service. If you have a mutating webhook with rules for `UPDATE`, update kib.
+- What a mutating webhook or policy changes in an update of a Service, or in a scale, is kept; it was dropped. For a scale, webhooks and policies now receive the `Scale`, as in Kubernetes, and no longer the whole Deployment: check those of yours that match `deployments/scale`.
+- What a policy refuses is no longer sent to the validating webhooks: they are asked last.
+- `kubectl apply --server-side` makes a HorizontalPodAutoscaler of `autoscaling/v1` and an Event of `events.k8s.io/v1`; it answered "not found".
+- Objects of a CRD deleted together by a field, in another version than the stored one, go through admission; they went through none.
+- A pod with `runAsNonRoot: true` and `runAsUser: -1` ran as root. User and group numbers outside 0 to 2147483647 are now refused, as Kubernetes refuses them.
+- A workload whose pods are refused (by a level, by a quota) says so with a `FailedCreate` event: only the server's log did, and a Deployment's status. A DaemonSet, a StatefulSet and a Job now also try again by themselves: once the cause is gone, their pods start.
+- A dry run (`--dry-run=server`, `kubectl diff --server-side`) goes through all the real write goes through, and says what it would say:
+  - Admission webhooks are told it is a dry run. They were told it was a real write, and one with effects elsewhere could act on it. A webhook that does not say it has none (`sideEffects: None` or `NoneOnDryRun`) is not called: the dry run is refused, as in Kubernetes.
+  - An update or a patch goes through webhooks and admission policies; it went through neither.
+  - `kubectl apply --server-side --dry-run=server` of an object that is not there yet works; it answered "not found".
+  - A new object whose name is taken, whose namespace is missing or that a quota refuses is refused; the answer was that it could be made.
+  - A dry run of a pod's binding no longer puts the pod on the node.
+- With several control planes, the API server's warnings reach you whichever one you ask. Only the leader gave them.
 - `hostnameOverride`, `setHostnameAsFQDN`, `procMount: Unmasked` and environment variables read from a file (`fileKeyRef`) do what they say. They were taken without a word and did nothing.
-- kib says what it does not apply: labelling a namespace for Pod Security (`pod-security.kubernetes.io/enforce`) answers with a warning. The label was kept in silence, and holds nothing back. [What kib lacks](https://github.com/pszymkowiak/kib/blob/main/docs/limits.md).
 - A pod's service class (`Guaranteed`, `Burstable`, `BestEffort`) is worked out as Kubernetes does, init containers included.
 - An autoscaler on cpu or memory works with pods that say their requests as a whole.
 - A node says which images it has (`status.images` of the Node), as under Kubernetes: the 50 largest, with their names and sizes. kib gave no list, and a node taken over from kubelet kept showing the one kubelet had left. A cluster's kube-scheduler can prefer again a node that already has a pod's image, and tools that read this list see the truth. The images a node already has appear within a minute or two of the update, those no pod uses at their next use.
