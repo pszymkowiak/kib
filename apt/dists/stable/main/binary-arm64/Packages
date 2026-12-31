@@ -1,14 +1,14 @@
 Package: kib
-Version: 0.5.72
+Version: 0.5.73
 Architecture: arm64
 Maintainer: kib maintainers <noreply@github.com>
-Installed-Size: 7620
+Installed-Size: 8154
 Recommends: crun, iproute2, iptables
-Filename: pool/kib_0.5.72_arm64.deb
-Size: 4066130
-MD5sum: 59e2badb2276d1d2f92aea1c1461e5e7
-SHA1: 5311833e0c15aad673b5ddb733a7cc9dcb637108
-SHA256: e2c14b96e6a1dc9942a28fd07443cb4c55485378c1321136e137922ac184ee60
+Filename: pool/kib_0.5.73_arm64.deb
+Size: 4326694
+MD5sum: a6526b450c76495f2ef742bc1f77eb04
+SHA1: c441413fd33599791aa2864847e58af1f5c0da49
+SHA256: dace6952b9819ea840f90c34db6fa6be72bce1a2d6fcdd65d7f8148c0bb585b7
 Section: admin
 Priority: optional
 Homepage: https://github.com/pszymkowiak/kib
