@@ -12,6 +12,7 @@ use crate::obj::{self, s};
 use crate::waits::Followed;
 use crate::{oci, util};
 use serde_json::{json, Value};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::io::{Read, Write};
@@ -1846,24 +1847,22 @@ impl Runtime {
         };
         // The services' variables first (the pod's own env wins): the kubernetes service's
         // always, those of the pod's namespace when enableServiceLinks.
-        let mut svcs: Vec<Value> = Vec::new();
+        let linked = pod["spec"]["enableServiceLinks"] != false;
         // Without them a container would not find the API: it waits until they are read, unless
         // the pod is a static one, which may be the API server itself.
-        let look = |path: &str| self.look(path).or_else(|e| if is_static(pod) { Ok(None) } else { Err(format!("services: {e}")) });
-        if pod["spec"]["enableServiceLinks"] != false {
-            if let Some(l) = look(&format!("/api/v1/namespaces/{ns}/services"))? {
-                svcs.extend(l["items"].as_array().cloned().unwrap_or_default());
-            }
+        let text = |path: &str| self.text(path).or_else(|e| if is_static(pod) { Ok(None) } else { Err(format!("services: {e}")) });
+        let all = if linked { text(&format!("/api/v1/namespaces/{ns}/services"))? } else { None };
+        let api = if ns != "default" || !linked { text("/api/v1/namespaces/default/services/kubernetes")? } else { None };
+        let bad = |e: serde_json::Error| format!("services: {e}");
+        let mut svcs = all.as_ref().map(|t| serde_json::from_slice::<Services>(t)).transpose().map_err(bad)?.and_then(|l| l.items).unwrap_or_default();
+        if let Some(k) = &api {
+            svcs.retain(|x| x.metadata.name != "kubernetes");
+            svcs.push(serde_json::from_slice(k).map_err(bad)?);
         }
-        if ns != "default" || pod["spec"]["enableServiceLinks"] == false {
-            if let Some(k) = look("/api/v1/namespaces/default/services/kubernetes")? {
-                svcs.retain(|x| x["metadata"]["name"] != "kubernetes");
-                svcs.push(k);
-            }
-        }
-        for (k, v) in service_env(&svcs) {
+        for (k, v) in service_env(svcs) {
             put(k, v, &mut out);
         }
+        drop((all, api));
         for f in c["envFrom"].as_array().into_iter().flatten() {
             let prefix = s(&f["prefix"]);
             let (src, kind) = if f["configMapRef"].is_object() { (&f["configMapRef"], "configmaps") } else { (&f["secretRef"], "secrets") };
@@ -5002,9 +5001,11 @@ fn start_container(rt: &Runtime, pod: &Value, sb: &Sandbox, c: &Value, kind: Kin
             let sc = |k: &str| c["securityContext"][k].as_u64().or(pod["spec"]["securityContext"][k].as_u64());
             let groups: Vec<u64> = pod["spec"]["securityContext"]["supplementalGroups"].as_array().into_iter().flatten().filter_map(Value::as_u64)
                 .chain(pod["spec"]["securityContext"]["fsGroup"].as_u64()).collect();
-            let mut spec = json!({"ip": ip, "command": c["command"], "args": c["args"], "env": env, "image": image_config, "workingDir": c["workingDir"],
+            let mut spec = json!({"ip": ip, "command": c["command"], "args": c["args"], "image": image_config, "workingDir": c["workingDir"],
                 "uid": sc("runAsUser"), "gid": sc("runAsGroup"), "groups": groups, "tty": c["tty"].as_bool() == Some(true),
                 "stopSignal": c["lifecycle"]["stopSignal"]});
+            // Put in, not copied: every Service of the namespace has its part in it.
+            spec["env"] = Value::Object(env);
             // Whether the command is PID 1, not kib's init; restored, as it was checkpointed.
             let tty = c["tty"].as_bool() == Some(true);
             let (wanted, wrong) = crate::pid1::wanted(pod, name, &spec, &lower);
@@ -5102,8 +5103,8 @@ fn start_container(rt: &Runtime, pod: &Value, sb: &Sandbox, c: &Value, kind: Kin
                     put(kv.to_string());
                 }
                 // Its own over those, all at once: every Service of the namespace has seven or more.
-                full.retain(|kv| !env.contains_key(kv.split('=').next().unwrap_or("")));
-                full.extend(env.iter().map(|(k, v)| format!("{k}={}", v.as_str().unwrap_or(""))));
+                full.retain(|kv| spec["env"].get(kv.split('=').next().unwrap_or("")).is_none());
+                full.extend(spec["env"].as_object().into_iter().flatten().map(|(k, v)| format!("{k}={}", v.as_str().unwrap_or(""))));
                 // HOME, as the runtimes under kubelet set it when nothing did: the user's home in
                 // the image's /etc/passwd, else / (Argo CD's tools stop without one).
                 if !full.iter().any(|kv| kv.starts_with("HOME=")) {
@@ -5113,7 +5114,7 @@ fn start_container(rt: &Runtime, pod: &Value, sb: &Sandbox, c: &Value, kind: Kin
                         .filter(|h| !h.is_empty()).unwrap_or_else(|| "/".into());
                     full.push(format!("HOME={home}"));
                 }
-                b["process"]["env"] = json!(full);
+                b["process"]["env"] = Value::Array(full.into_iter().map(Value::String).collect());
                 // The runtime enters the working directory, as root before it sets the user (as
                 // runc does): one the user may not enter itself still works. It makes one
                 // the image lacks, after the volumes are mounted.
@@ -6295,34 +6296,77 @@ fn settle(rt: &Runtime, sb: &Sandbox) {
     report(rt, sb);
 }
 
+/// Of the Services what a container's environment is made from. A namespace may have many, read at
+/// each container's start: as trees of maps they took ten times the size of their text.
+#[derive(serde::Deserialize, Default)]
+#[serde(default)]
+struct Services<'a> {
+    /// None of an API that writes an empty list as null.
+    #[serde(borrow)]
+    items: Option<Vec<Service<'a>>>,
+}
+
+#[derive(serde::Deserialize, Default)]
+#[serde(default)]
+struct Service<'a> {
+    #[serde(borrow)]
+    metadata: ServiceMeta<'a>,
+    #[serde(borrow)]
+    spec: ServiceSpec<'a>,
+}
+
+#[derive(serde::Deserialize, Default)]
+#[serde(default)]
+struct ServiceMeta<'a> {
+    #[serde(borrow)]
+    name: Cow<'a, str>,
+}
+
+#[derive(serde::Deserialize, Default)]
+#[serde(default, rename_all = "camelCase")]
+struct ServiceSpec<'a> {
+    #[serde(borrow, rename = "clusterIP")]
+    cluster_ip: Option<Cow<'a, str>>,
+    #[serde(borrow)]
+    ports: Option<Vec<ServicePort<'a>>>,
+}
+
+#[derive(serde::Deserialize, Default)]
+#[serde(default)]
+struct ServicePort<'a> {
+    #[serde(borrow)]
+    name: Option<Cow<'a, str>>,
+    port: Value,
+    #[serde(borrow)]
+    protocol: Option<Cow<'a, str>>,
+}
+
 /// The docker-link variables of services, as kubelet sets them: FOO_SERVICE_HOST,
 /// FOO_SERVICE_PORT(_NAME), FOO_PORT and FOO_PORT_<port>_<PROTO>(_PROTO, _PORT, _ADDR), for
 /// the services with a cluster IP.
-pub fn service_env(svcs: &[Value]) -> Vec<(String, String)> {
+fn service_env(mut svcs: Vec<Service>) -> Vec<(String, String)> {
     let mut out = Vec::new();
-    let mut svcs: Vec<&Value> = svcs.iter().collect();
-    svcs.sort_by(|a, b| s(&a["metadata"]["name"]).cmp(s(&b["metadata"]["name"])));
-    for v in svcs {
-        let ip = s(&v["spec"]["clusterIP"]);
+    svcs.sort_by(|a, b| a.metadata.name.cmp(&b.metadata.name));
+    for v in &svcs {
+        let ip = v.spec.cluster_ip.as_deref().unwrap_or("");
         if ip.is_empty() || ip == "None" {
             continue;
         }
-        let name = s(&v["metadata"]["name"]).to_uppercase().replace('-', "_");
-        let ports: Vec<&Value> = v["spec"]["ports"].as_array().into_iter().flatten().collect();
+        let name = v.metadata.name.to_uppercase().replace('-', "_");
+        let ports = v.spec.ports.as_deref().unwrap_or(&[]);
         let Some(first) = ports.first() else { continue };
         let url_host = if ip.contains(':') { format!("[{ip}]") } else { ip.to_string() };
         out.push((format!("{name}_SERVICE_HOST"), ip.to_string()));
-        out.push((format!("{name}_SERVICE_PORT"), first["port"].to_string()));
-        for p in &ports {
-            let pn = s(&p["name"]);
-            if !pn.is_empty() {
-                out.push((format!("{name}_SERVICE_PORT_{}", pn.to_uppercase().replace('-', "_")), p["port"].to_string()));
+        out.push((format!("{name}_SERVICE_PORT"), first.port.to_string()));
+        for p in ports {
+            if let Some(pn) = p.name.as_deref().filter(|n| !n.is_empty()) {
+                out.push((format!("{name}_SERVICE_PORT_{}", pn.to_uppercase().replace('-', "_")), p.port.to_string()));
             }
         }
-        let proto = |p: &Value| p["protocol"].as_str().unwrap_or("TCP").to_string();
-        out.push((format!("{name}_PORT"), format!("{}://{url_host}:{}", proto(first).to_lowercase(), first["port"])));
-        for p in &ports {
-            let (pr, port) = (proto(p), p["port"].to_string());
+        let proto = |p: &ServicePort| p.protocol.as_deref().unwrap_or("TCP").to_string();
+        out.push((format!("{name}_PORT"), format!("{}://{url_host}:{}", proto(first).to_lowercase(), first.port)));
+        for p in ports {
+            let (pr, port) = (proto(p), p.port.to_string());
             let base = format!("{name}_PORT_{port}_{}", pr.to_uppercase());
             out.push((base.clone(), format!("{}://{url_host}:{port}", pr.to_lowercase())));
             out.push((format!("{base}_PROTO"), pr.to_lowercase()));
@@ -7324,13 +7368,18 @@ mod tests {
     fn variables_expand() {
         let vars = vec![("FOO".to_string(), "foo-value".to_string()), ("BAR".to_string(), "bar-value".to_string())];
         assert_eq!(expand_vars("$(FOO);;$(BAR)", &vars), "foo-value;;bar-value");
-        let env = service_env(&[serde_json::json!({"metadata": {"name": "fooservice"}, "spec": {"clusterIP": "10.0.0.11", "ports": [{"port": 8765, "protocol": "TCP"}]}}),
-            serde_json::json!({"metadata": {"name": "headless"}, "spec": {"clusterIP": "None", "ports": [{"port": 1}]}})]);
+        let list = json!({"items": [{"metadata": {"name": "headless"}, "spec": {"clusterIP": "None", "ports": [{"port": 1}]}}, {"metadata": {"name": "bare"}, "spec": {"clusterIP": "10.0.0.12", "ports": null}},
+            {"metadata": {"name": "fooservice"}, "spec": {"clusterIP": "10.0.0.11", "ports": [{"port": 8765, "protocol": "TCP", "name": "my-port"}]}}, {"metadata": {"name": "external"}, "spec": {"externalName": "a.b"}}]}).to_string();
+        // An escape in the text is read as what it stands for.
+        let list = list.replace("my-port", r"my-\u0070ort");
+        assert!(serde_json::from_str::<Services>(r#"{"items": null}"#).unwrap().items.is_none());
+        let env = service_env(serde_json::from_str::<Services>(&list).unwrap().items.unwrap());
         let get = |k: &str| env.iter().find(|(a, _)| a == k).map(|(_, v)| v.as_str());
         assert_eq!(get("FOOSERVICE_SERVICE_HOST"), Some("10.0.0.11"));
         assert_eq!(get("FOOSERVICE_PORT"), Some("tcp://10.0.0.11:8765"));
         assert_eq!(get("FOOSERVICE_PORT_8765_TCP_ADDR"), Some("10.0.0.11"));
-        assert!(get("HEADLESS_SERVICE_HOST").is_none());
+        assert_eq!(get("FOOSERVICE_SERVICE_PORT_MY_PORT"), Some("8765"));
+        assert_eq!(env.len(), 8, "of the one with an address and a port alone: {env:?}");
         assert_eq!(expand_vars("$(NOPE)-$$(FOO)-$", &vars), "$(NOPE)-$(FOO)-$");
     }
 
