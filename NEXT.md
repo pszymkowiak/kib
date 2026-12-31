@@ -22,3 +22,4 @@
 - A Service that goes from `NodePort` to `ClusterIP` gives its node port up. It stayed open, and no other Service could have it.
 - **An event that comes again is counted, not written again.** A pod that waited for a Secret left two new events every five seconds, for as long as it waited, on the API server's disk: `kubectl describe` now shows one, `(x12 over 1m)`. A pod that never stops is heard 25 times, then once every five minutes, as with kubelet.
 - A pod whose container never started (its image or a Secret is missing) is still `Pending` after its node's kib starts again. It was said to be `Running`.
+- **`stringData` written to a Secret by an update reaches the pods**, with kib's own API server. `kubectl patch secret s -p '{"stringData": {"token": "t"}}'` answered "patched", but the text stayed beside `data`, readable as it was, and no pod saw it. It now lands in `data`, as at a creation. What was left so is put right at the Secret's next update.
