@@ -911,6 +911,9 @@ impl Runtime {
                         m.retain(&live);
                     }
                     lock(&r.pull_failures).retain(|k, _| k.split('/').next().is_some_and(|uid| known.contains(uid)));
+                    // The mounts, read once for the pods that go together: they are over, and
+                    // nothing is mounted for them any more.
+                    let mut mounts: Option<(Instant, String)> = None;
                     for e in fs::read_dir(r.dir.join("pods")).into_iter().flatten().flatten().filter(|_| r.adopted.load(SeqCst)) {
                         let uid = e.file_name().to_string_lossy().into_owned();
                         // A pod made since `known` was read, or only just: not a leftover.
@@ -919,11 +922,15 @@ impl Runtime {
                         }
                         // What a teardown left mounted there, detached first (lazily: a busy
                         // mount goes from the tree at once); the directory goes after.
-                        let n = detach_under(&e.path());
+                        if mounts.as_ref().is_none_or(|(at, _)| at.elapsed() > Duration::from_secs(1)) {
+                            mounts = fs::read_to_string("/proc/self/mountinfo").ok().map(|m| (Instant::now(), m));
+                        }
+                        let none = mounts.as_ref().is_some_and(|(_, m)| mounts_at_or_under(&e.path(), m).is_empty());
+                        let n = if none { 0 } else { detach_under(&e.path()) };
                         if n > 0 {
                             warn!("pod {uid}: {n} mounts left in its directory, detached lazily");
                         }
-                        if !mounts_under(&e.path()) {
+                        if none || !mounts_under(&e.path()) {
                             drop_logs(&uid);
                             let _ = fs::remove_dir_all(e.path());
                         }
@@ -3560,10 +3567,7 @@ fn drop_logs_in(root: Option<&Path>, uid: &str) {
 
 /// Whether anything is mounted at or under `dir`.
 fn mounts_under(dir: &Path) -> bool {
-    let d = dir.to_string_lossy();
-    let under = format!("{d}/");
-    fs::read_to_string("/proc/self/mountinfo").unwrap_or_default().lines()
-        .filter_map(|l| l.split(' ').nth(4)).map(|m| m.replace("\\040", " ")).any(|m| m == d || m.starts_with(&under))
+    !mounts_at_or_under(dir, &fs::read_to_string("/proc/self/mountinfo").unwrap_or_default()).is_empty()
 }
 
 /// How long the runtime's delete of a container may take.
@@ -3581,6 +3585,16 @@ fn cgroups_named(root: &Path, id: &str) -> Vec<PathBuf> {
     out
 }
 
+/// Where the runtime makes a container's cgroup under v2: at the root, or in its pod's own (podlevel).
+fn cgroup_places(root: &Path, id: &str) -> Vec<PathBuf> {
+    let pod = uid_in(id).map(|uid| root.join(format!("kib-{uid}")).join(id));
+    std::iter::once(root.join(id)).chain(pod).collect()
+}
+
+/// A container just started had its cgroup in one of those places: no need to look for another's in
+/// every cgroup of the node, one or more for each container.
+static CGROUPS_SEEN: AtomicBool = AtomicBool::new(false);
+
 /// A cgroup and those under it, the deepest first.
 fn cgroup_tree(cg: &Path) -> Vec<PathBuf> {
     let mut out = Vec::new();
@@ -3596,12 +3610,16 @@ fn cgroup_tree(cg: &Path) -> Vec<PathBuf> {
 /// What is left of a container in its cgroups once the runtime deleted it (a runtime that
 /// failed, or gave up): killed, and the cgroups removed. How many processes were killed.
 fn kill_leftovers(id: &str) -> usize {
-    kill_cgroups(Path::new(CGROUP_ROOT), id)
+    let root = Path::new(CGROUP_ROOT);
+    kill_cgroups(match CGROUPS_SEEN.load(SeqCst) {
+        true => cgroup_places(root, id).into_iter().filter(|p| p.exists()).collect(),
+        false => cgroups_named(root, id),
+    })
 }
 
-fn kill_cgroups(root: &Path, id: &str) -> usize {
+fn kill_cgroups(all: Vec<PathBuf>) -> usize {
     let mut killed = 0;
-    for cg in cgroups_named(root, id) {
+    for cg in all {
         let tree = cgroup_tree(&cg);
         let pids: Vec<i32> = tree.iter().flat_map(|c| fs::read_to_string(c.join("cgroup.procs")).unwrap_or_default()
             .split_whitespace().filter_map(|p| p.parse().ok()).collect::<Vec<i32>>()).filter(|p| *p > 0).collect();
@@ -3631,17 +3649,20 @@ fn kill_cgroups(root: &Path, id: &str) -> usize {
     killed
 }
 
+/// The pod's uid in a container's id.
+fn uid_in(name: &str) -> Option<&str> {
+    let rest = name.strip_prefix("kib-")?;
+    // A uid from the API (36 characters with dashes), or a static pod's (32 hex digits).
+    let len = if rest.as_bytes().get(8) == Some(&b'-') { 36 } else { 32 };
+    let uid = rest.get(..len)?;
+    let shaped = uid.bytes().enumerate().all(|(i, b)| if len == 36 && matches!(i, 8 | 13 | 18 | 23) { b == b'-' } else { b.is_ascii_hexdigit() });
+    (shaped && (rest.len() == len || rest.as_bytes()[len] == b'-')).then_some(uid)
+}
+
 /// The pod uids of the containers' cgroups on the node (`kib-<uid>-<name>`, and `kib-<uid>`
 /// of pods from before sandboxes), with each cgroup's name.
 fn pod_cgroups(root: &Path) -> Vec<(String, String)> {
-    let uid_of = |name: &str| {
-        let rest = name.strip_prefix("kib-")?;
-        // A uid from the API (36 characters with dashes), or a static pod's (32 hex digits).
-        let len = if rest.as_bytes().get(8) == Some(&b'-') { 36 } else { 32 };
-        let uid = rest.get(..len)?;
-        let shaped = uid.bytes().enumerate().all(|(i, b)| if len == 36 && matches!(i, 8 | 13 | 18 | 23) { b == b'-' } else { b.is_ascii_hexdigit() });
-        (shaped && (rest.len() == len || rest.as_bytes()[len] == b'-')).then(|| uid.to_string())
-    };
+    let uid_of = |name: &str| uid_in(name).map(String::from);
     let mut out: Vec<(String, String)> = Vec::new();
     let mut others = Vec::new();
     for e in fs::read_dir(root).into_iter().flatten().flatten().filter(|e| e.file_type().is_ok_and(|t| t.is_dir())) {
@@ -3665,6 +3686,10 @@ fn pod_cgroups(root: &Path) -> Vec<(String, String)> {
 /// The mounts at or under `dir`, the deepest first.
 fn mounts_at_or_under(dir: &Path, mountinfo: &str) -> Vec<String> {
     let d = dir.to_string_lossy();
+    // Nearly always none, which the list as it is tells, unless it writes that name otherwise.
+    if !d.contains([' ', '\t', '\n', '\\', '#']) && !mountinfo.contains(&*d) {
+        return Vec::new();
+    }
     let under = format!("{d}/");
     let mut m: Vec<String> = mountinfo.lines().filter_map(|l| l.split(' ').nth(4)).map(|m| m.replace("\\040", " "))
         .filter(|m| *m == d || m.starts_with(&under)).collect();
@@ -5325,6 +5350,10 @@ fn start_container(rt: &Runtime, pod: &Value, sb: &Sandbox, c: &Value, kind: Kin
                     if !RECORDS_SEEN.load(SeqCst) && record_of(&rt.runtime, &id).is_some_and(|r| r.is_dir()) {
                         RECORDS_SEEN.store(true, SeqCst);
                     }
+                    let root = Path::new(CGROUP_ROOT);
+                    if !CGROUPS_SEEN.load(SeqCst) && root.join("cgroup.controllers").exists() && cgroup_places(root, &id).iter().any(|p| p.is_dir()) {
+                        CGROUPS_SEEN.store(true, SeqCst);
+                    }
                     info!("pod {}: {name}: {} (pid {pid}{})", sb.key, if restore.is_some() { "restored from its checkpoint" } else { "started" },
                         if pid1 { ", its command as PID 1" } else { "" });
                     // Its init was checkpointed holding no log: given this one.
@@ -6709,11 +6738,14 @@ mod tests {
         found.sort();
         assert_eq!(found, vec![(uid.to_string(), format!("kib-{uid}")), (uid.to_string(), id.clone()),
             ("e34190c22c1e6c9eca795ed865ec9519".to_string(), "kib-e34190c22c1e6c9eca795ed865ec9519-web".to_string())]);
-        assert_eq!(super::kill_cgroups(&root, &id), 1);
+        assert_eq!(super::kill_cgroups(super::cgroups_named(&root, &id)), 1);
         let st = child.wait().unwrap();
         use std::os::unix::process::ExitStatusExt;
         assert_eq!(st.signal(), Some(libc::SIGKILL));
-        assert_eq!(super::kill_cgroups(&root, "kib-none"), 0);
+        assert_eq!(super::kill_cgroups(super::cgroups_named(&root, "kib-none")), 0);
+        // Under v2, two places to look in.
+        assert_eq!(super::cgroup_places(&root, &id), [root.join(&id), root.join(format!("kib-{uid}")).join(&id)]);
+        assert_eq!(super::cgroup_places(&root, "kib-none"), [root.join("kib-none")]);
         let _ = std::fs::remove_dir_all(root);
     }
 
