@@ -29,6 +29,7 @@ mod envfile;
 mod image;
 mod kept;
 mod podlevel;
+mod said;
 
 use kept::Kept;
 
@@ -765,7 +766,7 @@ impl Runtime {
         if EVENTS.set(Mutex::new(tx)).is_ok() {
             let api = rt.api.clone();
             std::thread::spawn(move || {
-                let mut rested = true;
+                let (mut rested, mut said) = (true, said::Said::default());
                 loop {
                     let ev = if !rested {
                         match rx.recv_timeout(Duration::from_secs(2)) {
@@ -784,8 +785,10 @@ impl Runtime {
                         }
                     };
                     rested = false;
-                    let path = format!("/api/v1/namespaces/{}/events", s(&ev["metadata"]["namespace"]));
-                    let _ = api.lent().json("POST", &path, Some(&ev));
+                    said.send(ev, |method, path, body| match method {
+                        "PATCH" => api.lent().merge_patch_quiet(path, body),
+                        _ => api.lent().call(method, path, "application/json", body.to_string().as_bytes()).map(drop),
+                    });
                 }
             });
         }

@@ -20,4 +20,5 @@
 
 - **UDP Services answer from the address that was asked.** From a node itself to a Service, or from a pod to a node's address, the answer came from another address and was lost: a DNS query to a Service timed out there.
 - A Service that goes from `NodePort` to `ClusterIP` gives its node port up. It stayed open, and no other Service could have it.
+- **An event that comes again is counted, not written again.** A pod that waited for a Secret left two new events every five seconds, for as long as it waited, on the API server's disk: `kubectl describe` now shows one, `(x12 over 1m)`. A pod that never stops is heard 25 times, then once every five minutes, as with kubelet.
 - A pod whose container never started (its image or a Secret is missing) is still `Pending` after its node's kib starts again. It was said to be `Running`.
