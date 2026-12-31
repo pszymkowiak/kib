@@ -3005,6 +3005,12 @@ fn last_status<'a>(pod: &'a Value, dir: &Path) -> std::borrow::Cow<'a, Value> {
     kept.map_or(std::borrow::Cow::Borrowed(&pod["status"]), std::borrow::Cow::Owned)
 }
 
+/// The last end a container's status tells, null when it tells none: written `{}`, it was taken for
+/// one, and a container that never ran for one that had.
+fn last_end(status: &Value) -> Value {
+    Some(&status["lastState"]).filter(|l| l.as_object().is_some_and(|o| !o.is_empty())).cloned().unwrap_or_default()
+}
+
 /// A pod started anew whose containers ran before (the machine stopped, and its sandbox is gone):
 /// they are started again, not for the first time. One restart more for each that ran, its end as
 /// containerd tells it for a container it finds dead: exit code 255, Unknown.
@@ -3015,7 +3021,7 @@ fn count_the_stop(sb: &Sandbox, pod: &Value) {
         for (st, c) in l.iter_mut().zip(pod["spec"][spec].as_array().into_iter().flatten()) {
             let Some(was) = status[field].as_array().into_iter().flatten().find(|w| w["name"] == c["name"]) else { continue };
             st.restarts = was["restartCount"].as_u64().unwrap_or(0);
-            st.last = was["lastState"].clone();
+            st.last = last_end(was);
             if was["state"]["terminated"].is_object() {
                 st.last = was["state"].clone();
             } else if was["state"]["running"].is_object() {
@@ -3045,7 +3051,7 @@ fn restored(held: &Arc<Kept>, octet: u8, dir: &Path) -> Arc<Sandbox> {
                 c.restarts = st["restartCount"].as_u64().unwrap_or(0);
                 // The back-off goes on from where it was, not from 1 s again.
                 c.streak = c.restarts.min(7) as u32;
-                c.last = st["lastState"].clone();
+                c.last = last_end(st);
                 c.state = st["state"].clone();
                 c.id = s(&st["containerID"]).trim_start_matches("crun://").to_string();
                 c.image_id = s(&st["imageID"]).to_string();
@@ -7637,6 +7643,25 @@ mod tests {
         assert_eq!(look(&pod(done(0), done(0), true), &["proxy"]), (true, true));
         assert_eq!(look(&pod(done(0), done(0), false), &["proxy"]), (true, false));
         assert_eq!(look(&pod(done(0), done(1), true), &["proxy"]), (true, false));
+    }
+
+    /// A pod taken back whose container waits (a Secret that is not there) was said to run, though it
+    /// never did; one whose container ran before does.
+    #[test]
+    fn a_pod_that_never_ran_is_still_pending_once_taken_back() {
+        let dir = std::env::temp_dir().join(format!("kib-never-{}", util::hex(&util::random(6))));
+        let rt = test_runtime_in(dir.clone(), Api { base: crate::client::Url::parse("http://127.0.0.1:1").unwrap(), token: None, tls: None });
+        for (last, phase) in [(json!({}), "Pending"), (Value::Null, "Pending"), (json!({"terminated": {"exitCode": 1}}), "Running")] {
+            // A static pod's: what is reported of it is kept in a file.
+            let pod = json!({"metadata": {"name": "p", "namespace": "ns", "uid": "u", "annotations": {"kubernetes.io/config.source": "file"}}, "spec": {"containers": [{"name": "c"}]},
+                "status": {"phase": "Pending", "containerStatuses": [{"name": "c", "restartCount": 0, "state": {"waiting": {"reason": "CreateContainerConfigError"}}, "lastState": last}]}});
+            let sb = restored(&Kept::new(pod), 7, &dir.join("pods/u"));
+            *lock(&sb.phase) = "Running".into();
+            report(&rt, &sb);
+            let said: Value = serde_json::from_str(&fs::read_to_string(dir.join("pods/u/kib/status.json")).unwrap()).unwrap();
+            assert_eq!((said["phase"].as_str(), &said["containerStatuses"][0]["lastState"]), (Some(phase), &if last.is_null() { json!({}) } else { last }));
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 
     /// An API that cannot say whether an optional ConfigMap is there: the pod waits, rather than
