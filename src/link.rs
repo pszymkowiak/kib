@@ -319,10 +319,15 @@ pub fn unwire(ns: &str, link: bool) {
     let path = Path::new(NETNS).join(ns);
     let host_link = link && index_of(ns).is_ok();
     if link && !host_link && path.exists() {
+        // Asked from here, by a socket opened there: the kernel does these one at a time, and takes
+        // its time; as many threads as pods that end would wait for it.
+        let mut there = None;
         let _ = aside(|| {
             enter(ns)?;
-            Kernel::open().map_err(failed("netlink"))?.ask(vec![("eth0's removal", Request::new(libc::RTM_DELLINK, 0, &interface(0, false)).with(libc::IFLA_IFNAME, &name("eth0")))])
+            there = Some(Kernel::open().map_err(failed("netlink"))?);
+            Ok(())
         });
+        let _ = there.map(|k| k.ask(vec![("eth0's removal", Request::new(libc::RTM_DELLINK, 0, &interface(0, false)).with(libc::IFLA_IFNAME, &name("eth0")))]));
     }
     if path.exists() {
         if let Ok(p) = CString::new(path.as_os_str().as_encoded_bytes()) {

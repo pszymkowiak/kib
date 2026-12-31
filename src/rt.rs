@@ -1419,7 +1419,9 @@ impl Runtime {
         // (kubelet waits, and the pod stays Terminating for as long as a driver or server is gone).
         let pod = self.pod_of(uid);
         let id = uid.to_string();
-        match util::bounded(RELEASE_WAIT, move || crate::volumes::release(&id)) {
+        // A thread for it only when there is something to give back: most pods have no such volume.
+        let released = if crate::volumes::has(uid) { util::bounded(RELEASE_WAIT, move || crate::volumes::release(&id)) } else { Some(Ok(Vec::new())) };
+        match released {
             Some(Ok(detached)) => {
                 for d in detached {
                     if let Some(p) = &pod {
@@ -3651,7 +3653,7 @@ fn terminate(rt: &Arc<Runtime>, sb: &Arc<Sandbox>, pod: Option<&Value>) {
     }
     let (rt, sb, pod) = (rt.clone(), sb.clone(), pod.cloned().unwrap_or(Value::Null));
     info!("pod {}: stopping (grace {}s)", sb.key, sb.grace.load(SeqCst));
-    std::thread::spawn(move || {
+    crate::waits::hand(Box::new(move || {
         let deadline = Instant::now() + Duration::from_secs(sb.grace.load(SeqCst) as u64);
         let pids: Vec<(String, u32)> = lock(&sb.pids).iter().map(|(k, v)| (k.clone(), *v)).collect();
         // The containers first, their preStop hooks included; the sidecars once they are gone
@@ -3673,40 +3675,44 @@ fn terminate(rt: &Arc<Runtime>, sb: &Arc<Sandbox>, pod: Option<&Value>) {
                     std::thread::sleep(Duration::from_millis(20));
                 }
             }
+            let stop = &|name: &str, pid: u32| {
+                let c = ["containers", "initContainers"].iter().find_map(|l| pod["spec"][*l].as_array()?.iter().find(|c| c["name"] == name)).unwrap_or(&Value::Null);
+                if c["lifecycle"]["preStop"].is_object() {
+                    let left = deadline.saturating_duration_since(Instant::now());
+                    hook(&rt, &sb, c, &c["lifecycle"]["preStop"], left);
+                }
+                killing(&sb, &pod, if phase == 1 { "initContainers" } else { "containers" }, name, &stop_reason(&pod, name));
+                // The container's init passes it on as its stop signal (lifecycle.stopSignal,
+                // the image's STOPSIGNAL, or SIGTERM).
+                debug!("pod {}: {name}: asked to stop (pid {pid})", sb.key);
+                ask_stop(&sb, name, pid);
+            };
+            // Each by a thread of its own but the last, by this one: most pods have one container.
             std::thread::scope(|scope| {
-                for (name, pid) in &list {
-                    let (rt, sb, pod) = (&rt, &sb, &pod);
-                    scope.spawn(move || {
-                        let c = ["containers", "initContainers"].iter().find_map(|l| pod["spec"][*l].as_array().and_then(|cs| cs.iter().find(|c| c["name"] == name.as_str())).cloned()).unwrap_or(Value::Null);
-                        if c["lifecycle"]["preStop"].is_object() {
-                            let left = deadline.saturating_duration_since(Instant::now());
-                            hook(rt, sb, &c, &c["lifecycle"]["preStop"], left);
-                        }
-                        killing(sb, pod, if phase == 1 { "initContainers" } else { "containers" }, name, &stop_reason(pod, name));
-                        // The container's init passes it on as its stop signal (lifecycle.stopSignal,
-                        // the image's STOPSIGNAL, or SIGTERM).
-                        debug!("pod {}: {name}: asked to stop (pid {pid})", sb.key);
-                        ask_stop(sb, name, *pid);
-                    });
+                if let Some(((name, pid), others)) = list.split_last() {
+                    others.iter().for_each(|(name, pid)| drop(scope.spawn(move || stop(name, *pid))));
+                    stop(name, *pid);
                 }
             });
         }
-        while !sb.done.load(SeqCst) && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(20));
+        // Those that run until the grace period is over are killed then. No thread waits for it.
+        let asked: Vec<(String, u32)> = lock(&sb.pids).iter().map(|(name, pid)| (name.clone(), *pid)).collect();
+        for (name, pid) in asked {
+            let sb = sb.clone();
+            Followed::new(pid).once(Some(deadline.saturating_duration_since(Instant::now())), move |its, gone| {
+                if gone {
+                    return;
+                }
+                // Asked with no grace (a forced delete): as asked, not a warning.
+                if sb.grace.load(SeqCst) == 0 {
+                    info!("pod {}: SIGKILL to {name} (no grace period)", sb.key);
+                } else {
+                    warn!("pod {}: grace period over, SIGKILL to {name}", sb.key);
+                }
+                unsafe { libc::kill(its.pid as i32, libc::SIGKILL) };
+            });
         }
-        let left: Vec<String> = lock(&sb.pids).keys().cloned().collect();
-        if !left.is_empty() {
-            // Asked with no grace (a forced delete): as asked, not a warning.
-            if sb.grace.load(SeqCst) == 0 {
-                info!("pod {}: SIGKILL to {} (no grace period)", sb.key, left.join(", "));
-            } else {
-                warn!("pod {}: grace period over, SIGKILL to {}", sb.key, left.join(", "));
-            }
-        }
-        for pid in lock(&sb.pids).values() {
-            unsafe { libc::kill(*pid as i32, libc::SIGKILL) };
-        }
-    });
+    }));
 }
 
 /// Sleeps, but returns early once the pod is going.
@@ -8006,6 +8012,43 @@ mod tests {
         assert!(within(LONG, || seen(&sb) == (Some(0), Some(3), true)), "{:?}", seen(&sb));
         assert_eq!(lock(&sb.phase).as_str(), "Failed");
         both.iter_mut().for_each(|(_, p)| drop(p.wait()));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Asked to stop, a container that does not is killed when the grace period is over, not before;
+    /// one that does is left alone.
+    #[test]
+    fn a_container_that_does_not_stop_is_killed_after_the_grace_period() {
+        let dir = std::env::temp_dir().join(format!("kib-grace-{}", util::hex(&util::random(6))));
+        let rt = test_runtime_in(dir.clone(), Api { base: crate::client::Url::parse("http://127.0.0.1:1").unwrap(), token: None, tls: None });
+        for (grace, both) in [(1u64, true), (0, false)] {
+            let pod = json!({"metadata": {"name": "p", "namespace": "ns", "uid": "p"}, "spec": {"terminationGracePeriodSeconds": grace, "containers": [{"name": "deaf"}, {"name": "good"}]}});
+            let sb = new_box("pods/ns/p", &Kept::new(pod.clone()), 7, None, dir.join("pods/p"), Some("10.90.0.7".into()));
+            let file = dir.join("ready");
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            let mut deaf = Command::new("sh").args(["-c", &format!("trap '' TERM; echo > {}; while :; do sleep 0.05; done", file.display())]).spawn().unwrap();
+            let mut good = lasting();
+            assert!(within(LONG, || file.exists()));
+            *lock(&sb.pids) = [("deaf", deaf.id()), ("good", good.id())].into_iter().filter(|(n, _)| both || *n == "deaf").map(|(n, p)| (n.to_string(), p)).collect();
+            let begun = Instant::now();
+            terminate(&rt, &sb, Some(&pod));
+            // Reaped by whoever comes first, the wait for its end or this one: gone in any case.
+            let gone = |pid: u32| !Path::new(&format!("/proc/{pid}")).exists();
+            if both {
+                assert!(within(Duration::from_millis(700), || gone(good.id())), "asked at once");
+                assert!(!gone(deaf.id()));
+            }
+            // Its end is waited for by the test too, should nobody else reap it.
+            let limit = Duration::from_secs(grace);
+            while !gone(deaf.id()) && deaf.try_wait().is_ok_and(|st| st.is_none()) {
+                assert!(begun.elapsed() < limit + LONG, "it goes on");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert!(begun.elapsed() >= limit, "{:?}", begun.elapsed());
+            let _ = good.kill();
+            let _ = good.wait();
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 
