@@ -222,21 +222,31 @@ pub fn process(p: &mut Page) {
     p.sample("process_threads", &[], field(20), None);
 }
 
-/// Probe results, by probe kind, result and container: kubelet's prober_probe_total.
-type ProbeKey = (String, String, String, String, String, &'static str, &'static str);
-static PROBES: Mutex<Option<HashMap<ProbeKey, u64>>> = Mutex::new(None);
+/// Probe results by container (`namespace/pod/uid/container`), kind and result: kubelet's
+/// prober_probe_total.
+static PROBES: Mutex<Option<HashMap<Box<str>, [[u64; 2]; 3]>>> = Mutex::new(None);
+const PROBE_KINDS: [&str; 3] = ["Liveness", "Readiness", "Startup"];
 
 /// A probe was run: `kind` Readiness, Liveness or Startup.
 pub fn probed(ns: &str, pod: &str, uid: &str, container: &str, kind: &'static str, ok: bool) {
+    let Some(kind) = PROBE_KINDS.iter().position(|k| *k == kind) else { return };
+    let key = format!("{ns}/{pod}/{uid}/{container}").into_boxed_str();
     let mut g = PROBES.lock().unwrap_or_else(|e| e.into_inner());
-    let key = (ns.to_string(), pod.to_string(), uid.to_string(), container.to_string(), String::new(), kind, if ok { "successful" } else { "failed" });
-    *g.get_or_insert_with(HashMap::new).entry(key).or_insert(0) += 1;
+    g.get_or_insert_with(HashMap::new).entry(key).or_default()[kind][ok as usize] += 1;
 }
 
 /// A pod is gone: its probes are no longer counted.
 pub fn forget(uid: &str) {
     if let Some(m) = PROBES.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
-        m.retain(|k, _| k.2 != uid);
+        m.retain(|k, _| k.split('/').nth(2) != Some(uid));
+    }
+}
+
+/// What is kept of a pod copied (`Runtime::gather`).
+pub fn gather(uid: &str) {
+    if let Some(m) = PROBES.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        let its: Vec<_> = m.extract_if(|k, _| k.split('/').nth(2) == Some(uid)).collect();
+        m.extend(its.iter().map(|(k, n)| (k.clone(), *n)));
     }
 }
 
@@ -244,10 +254,15 @@ pub fn probes() -> String {
     let mut p = Page::default();
     p.family("prober_probe_total", "counter", "Cumulative number of a liveness, readiness or startup probe for a container by result.");
     let g = PROBES.lock().unwrap_or_else(|e| e.into_inner());
-    let mut all: Vec<_> = g.iter().flat_map(|m| m.iter()).collect();
+    let mut all: Vec<(Vec<&str>, &[[u64; 2]; 3])> = g.iter().flat_map(|m| m.iter()).map(|(k, n)| (k.split('/').collect(), n)).collect();
     all.sort();
-    for ((ns, pod, uid, container, _, kind, result), n) in all {
-        p.sample("prober_probe_total", &[("container", container), ("namespace", ns), ("pod", pod), ("pod_uid", uid), ("probe_type", kind), ("result", result)], *n as f64, None);
+    for (who, n) in all {
+        let [ns, pod, uid, container] = who[..] else { continue };
+        for (kind, n) in PROBE_KINDS.iter().zip(n) {
+            for (result, n) in ["failed", "successful"].iter().zip(n).filter(|(_, n)| **n > 0) {
+                p.sample("prober_probe_total", &[("container", container), ("namespace", ns), ("pod", pod), ("pod_uid", uid), ("probe_type", kind), ("result", result)], *n as f64, None);
+            }
+        }
     }
     p.text()
 }
@@ -616,6 +631,24 @@ pub fn kubelet(node: &str, pods: usize, containers: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn probes_are_counted_by_container() {
+        for (container, kind, ok) in [("web", "Readiness", false), ("web", "Readiness", true), ("web", "Readiness", true), ("db", "Liveness", true), ("db", "Startup", true)] {
+            probed("ns", "p", "u-1", container, kind, ok);
+        }
+        probed("ns", "p", "u-2", "web", "Liveness", true);
+        let of = |uid: &str| probes().lines().filter(|l| l.contains(uid)).map(String::from).collect::<Vec<_>>();
+        let line = |c: &str, uid: &str, kind: &str, result: &str, n: u32| format!("prober_probe_total{{container=\"{c}\",namespace=\"ns\",pod=\"p\",pod_uid=\"{uid}\",probe_type=\"{kind}\",result=\"{result}\"}} {n}");
+        let all = [line("db", "u-1", "Liveness", "successful", 1), line("db", "u-1", "Startup", "successful", 1), line("web", "u-1", "Readiness", "failed", 1), line("web", "u-1", "Readiness", "successful", 2)];
+        assert_eq!(of("u-1"), all);
+        gather("u-1");
+        assert_eq!(of("u-1"), all);
+        forget("u-1");
+        assert!(of("u-1").is_empty());
+        assert_eq!(of("u-2"), [line("web", "u-2", "Liveness", "successful", 1)]);
+        forget("u-2");
+    }
 
     #[test]
     fn ephemeral_storage() {

@@ -453,6 +453,14 @@ impl Shared {
         self.0.insert(l.clone());
         l
     }
+
+    /// A pod's labels copied, unless others have the same: where they are is then not this pod's matter.
+    pub fn gather(&mut self, l: &mut Labels) {
+        if Arc::strong_count(l) == 2 && self.0.remove(l) {
+            *l = Arc::new((**l).clone());
+            self.0.insert(l.clone());
+        }
+    }
 }
 
 #[cfg(test)]
@@ -670,6 +678,14 @@ pub mod tests {
         let l = |v: &str| BTreeMap::from([("a".to_string(), v.to_string())]);
         let (one, two) = (shared.of(l("1")), shared.of(l("1")));
         assert!(Arc::ptr_eq(&one, &two) && !Arc::ptr_eq(&one, &shared.of(l("2"))));
+        // Copied when a single pod has them, and still found by the next.
+        let (mut mine, held) = (one.clone(), one);
+        shared.gather(&mut mine);
+        assert!(Arc::ptr_eq(&mine, &held));
+        drop((two, held));
+        let was = Arc::as_ptr(&mine);
+        shared.gather(&mut mine);
+        assert!(was != Arc::as_ptr(&mine) && Arc::ptr_eq(&mine, &shared.of(l("1"))) && *mine == l("1"));
         (0..1000).for_each(|i| drop(shared.of(l(&i.to_string()))));
         assert!(shared.0.len() < 50, "{}", shared.0.len());
     }

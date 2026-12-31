@@ -1289,23 +1289,25 @@ impl Runtime {
         }
     }
 
-    /// The `i`th container of its kind runs: left to itself, without a thread. By one of the few
-    /// that take turns: what waits for its end is then kept beside the others', not on pages of
-    /// this thread's alone.
+    /// The `i`th container of its kind runs: left to itself, without a thread.
     fn rest(self: &Arc<Self>, sb: &Arc<Sandbox>, kind: Kind, i: usize, its: Started) {
         let (rt, sb) = (self.clone(), sb.clone());
-        crate::waits::hand(Box::new(move || {
-            let its = Started { at: its.at.clone(), ..its };
-            rt.at_rest(sb, kind, i, its)
-        }))
+        crate::waits::hand(Box::new(move || rt.at_rest(sb, kind, i, its)))
     }
 
     /// Looks at its probes when they are due, until it is gone.
     fn at_rest(self: Arc<Self>, sb: Arc<Sandbox>, kind: Kind, i: usize, mut it: Started) {
-        let next = it.look(&self, &sb);
-        let Started { its, at, prober } = it;
+        let mut next = it.look(&self, &sb);
+        if let Some(since) = it.fresh {
+            if since.elapsed() < CALM {
+                next = Some(next.unwrap_or(CALM).min(CALM));
+            } else {
+                it = Started { its: it.its, at: it.at.clone(), prober: it.prober.clone(), fresh: None };
+            }
+        }
+        let Started { its, at, prober, fresh } = it;
         its.once(next, move |its, gone| match (gone, kind) {
-            (false, _) => self.at_rest(sb, kind, i, Started { its, at, prober }),
+            (false, _) => self.at_rest(sb, kind, i, Started { its, at, prober, fresh }),
             (true, Kind::Sidecar) => self.beside(sb, i, From::Ended(i, at), None),
             (true, _) => self.live(sb, From::Ended(i, at)),
         });
@@ -1331,6 +1333,8 @@ impl Runtime {
         [&sb.init, &sb.main, &sb.eph].into_iter().for_each(anew);
         [&sb.phase, &sb.started_at, &sb.ip].into_iter().for_each(anew);
         anew(&sb.pids);
+        crate::netpol::gather(&sb.uid);
+        crate::metrics::gather(&sb.uid);
     }
 
     /// The pid of a container's init, if the runtime says it runs.
@@ -3715,6 +3719,7 @@ fn nap(sb: &Sandbox, seconds: u64) {
     }
 }
 
+#[derive(Clone)]
 enum Check {
     /// `host` as the probe names it (empty: the pod's address), from the node as kubelet asks.
     Http { path: String, port: u16, scheme: String, headers: Vec<(String, String)>, host: String },
@@ -3724,6 +3729,7 @@ enum Check {
     Grpc { port: u16, service: String },
 }
 
+#[derive(Clone)]
 struct Probe {
     check: Check,
     delay: u64,
@@ -5330,7 +5336,7 @@ fn start_container(rt: &Runtime, pod: &Value, sb: &Sandbox, c: &Value, kind: Kin
         None => Duration::ZERO,
     };
     let prober = (matches!(kind, Kind::Main | Kind::Sidecar) && has_probes(c)).then(|| Prober::new(sb, c, idx, kind == Kind::Sidecar, ip, since));
-    Some(Started { its: Followed::new(pid), at: started_at, prober })
+    Some(Started { its: Followed::new(pid), at: started_at, prober, fresh: Some(Instant::now()) })
 }
 
 /// A container that runs.
@@ -5338,7 +5344,14 @@ struct Started {
     its: Followed,
     at: String,
     prober: Option<Prober>,
+    /// Since when it runs, until what is above is copied: once the threads that started the pods
+    /// are gone, by one of the few left, beside the others'. Else each small piece keeps a page
+    /// of the thread it was made by, for as long as the container runs (`Runtime::gather`).
+    fresh: Option<Instant>,
 }
+
+/// Longer than the threads of a busier moment stay (crate::waits).
+const CALM: Duration = Duration::from_secs(20);
 
 impl Started {
     /// Looks at its probes, if any and unless its pod stops: how long until the next look.
@@ -5453,6 +5466,7 @@ fn probed(sb: &Sandbox, container: &str, kind: &'static str, ok: bool) {
 /// half as long again each time, up to a second, for the container's first minute. A server that
 /// listens 50 ms after its container started is ready then, not a whole period (10 s) later.
 /// These looks only count when they pass: the thresholds, events and metrics are the regular ones'.
+#[derive(Clone)]
 struct Eager {
     next: Option<Duration>,
     step: Duration,
@@ -5485,6 +5499,7 @@ impl Eager {
 }
 
 /// The readiness, liveness and startup probes of a container: what they found so far.
+#[derive(Clone)]
 struct Prober {
     name: String,
     idx: usize,
@@ -8005,7 +8020,7 @@ mod tests {
     /// The probes of a container, to its end.
     fn probes(rt: &Runtime, sb: &Sandbox, c: &Value, its: u32, since: Duration) {
         let prober = Some(Prober::new(sb, c, 0, false, "127.0.0.1".into(), since));
-        Started { its: Followed::new(its), at: util::now(), prober }.follow(rt, sb);
+        Started { its: Followed::new(its), at: util::now(), prober, fresh: None }.follow(rt, sb);
     }
 
     /// A container's process, for as long as it is not killed.
