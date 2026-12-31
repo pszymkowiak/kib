@@ -3368,6 +3368,28 @@ pub fn create(g: &mut Inner, res: &Res, ns: &str, o: Value) -> Result<O, Fail> {
     finish(g, res, &k, &ns, o)
 }
 
+/// An Event a controller makes, ready to be stored: its checks, its defaults and its text need
+/// nothing of what is stored, and are done before the store's lock is taken.
+pub struct NewEvent {
+    key: String,
+    ns: String,
+    ready: crate::store::Ready,
+}
+
+pub fn new_event(ns: &str, event: Value) -> Result<NewEvent, Fail> {
+    let (key, ns, o) = prepare(obj::res("events"), ns, event)?;
+    let ready = crate::store::ready(&key, o);
+    Ok(NewEvent { key, ns, ready })
+}
+
+/// Stores it, unless its namespace is gone. Not for a namespace with quotas, which may count its
+/// Events: `create` looks at them.
+pub fn put_event(g: &mut Inner, e: NewEvent) -> Result<(), Fail> {
+    check_new(g, obj::res("events"), &e.key, &e.ns)?;
+    g.put_ready(&e.key, e.ready);
+    Ok(())
+}
+
 /// The Priority admission plugin: a pod's priority (and preemption policy) from its
 /// PriorityClass, the global default one when it names none; the two system classes built in.
 fn priority_admission(g: &Inner, o: &mut Value) -> Result<(), Fail> {
