@@ -89,7 +89,7 @@ jobs:
   # Pushed with the workflow's own token, which starts no other workflow.
   next:
     needs: [plan, release]
-    if: ${{ !failure() && !cancelled() && needs.plan.outputs.prerelease == 'false' }}
+    if: ${{ !failure() && !cancelled() && needs.release.result == 'success' && needs.plan.outputs.prerelease == 'false' }}
     runs-on: ubuntu-24.04
     permissions:
       contents: write

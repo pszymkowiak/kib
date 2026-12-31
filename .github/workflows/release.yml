@@ -209,7 +209,9 @@ jobs:
 
   release:
     needs: [binaries, darwin, packages]
-    if: ${{ !failure() && !cancelled() }}
+    # A Mac build that waited too long for a machine is cancelled, which is no failure: the release
+    # then waits for it to be run again.
+    if: ${{ !failure() && !cancelled() && (inputs.prerelease || needs.darwin.result == 'success') }}
     runs-on: ubuntu-24.04
     permissions:
       contents: write
