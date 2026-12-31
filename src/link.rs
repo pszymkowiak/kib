@@ -193,6 +193,11 @@ pub fn enter(name: &str) -> Result<File, String> {
     Ok(ns)
 }
 
+/// What a pod's macvlan is called as it is made. Before Linux 6.15 the kernel looks for the name
+/// asked for in the namespace of who asks, not in the one the interface is made in: `eth0` was
+/// refused on every machine that has an `eth0` of its own.
+const UNNAMED: &str = "kib-new";
+
 /// The dummy bus behind `bridge`, when the node uses macvlan instead of a Linux bridge: looked up
 /// in this network namespace by name, never through /sys (which may be another namespace's).
 fn bus_of(bridge: &str) -> Option<u32> {
@@ -213,7 +218,7 @@ fn wire_here(w: &Wire) -> Result<(), String> {
         // second interface on the node, no bridge port.
         let mut link = Request::new(libc::RTM_NEWLINK, libc::NLM_F_CREATE | libc::NLM_F_EXCL, &interface(0, false))
             .with(libc::IFLA_LINK, &parent.to_ne_bytes())
-            .with(libc::IFLA_IFNAME, &name("eth0"))
+            .with(libc::IFLA_IFNAME, &name(UNNAMED))
             // Fixed per address: a later pod on the same IP needs no fresh ARP from the node.
             .with(libc::IFLA_ADDRESS, &w.mac)
             .with(libc::IFLA_MTU, &w.mtu.to_ne_bytes())
@@ -257,6 +262,9 @@ fn wire_here(w: &Wire) -> Result<(), String> {
     }
     // From here on in the pod's namespace.
     let pod = Kernel::open().map_err(failed("netlink"))?;
+    if bus.is_some() {
+        pod.ask(vec![("eth0's name", Request::new(libc::RTM_NEWLINK, 0, &interface(index_of(UNNAMED)?, false)).with(libc::IFLA_IFNAME, &name("eth0")))])?;
+    }
     let eth0 = index_of("eth0")?;
     let mut address = [libc::AF_INET as u8, w.prefix, 0, 0, 0, 0, 0, 0];
     address[4..].copy_from_slice(&eth0.to_ne_bytes());
@@ -405,7 +413,8 @@ mod tests {
         let (_, left) = sh("ip netns list; ip link; ls /run/netns");
         assert!(!left.contains("kib7") && !left.contains("kib8"), "{left}");
         // The macvlan bus: one interface per pod, no host-side peer, rapid reuse of the same MAC,
-        // and only one mount per namespace in /proc/self/mountinfo.
+        // and only one mount per namespace in /proc/self/mountinfo. On a machine that has an eth0.
+        assert!(sh("ip link add eth0 type dummy").0);
         assert!(sh("ip link add mv9-net type dummy && ip link set mv9-net mtu 65535 up && ip link add link mv9-net name mv9 address 06:00:0a:5b:00:01 type macvlan mode bridge && ip addr add 10.91.9.1/24 dev mv9 && ip link set mv9 up").0);
         let mw = |ip: [u8; 4], name: &'static str| Wire { name, bridge: "mv9", mac: [6, 0, 10, 91, 0, ip[3]], ip: ip.into(), prefix: 24, gateway: [10, 91, 9, 1].into(), mtu: 1400 };
         for _ in 0..5 {
@@ -420,7 +429,7 @@ mod tests {
         for want in ["link/ether 06:00:0a:5b:00:07", "inet 10.91.9.7/24 scope global eth0", "default via 10.91.9.1 dev eth0", "macvlan mode bridge"] {
             assert!(seen.contains(want), "{want}: {seen}");
         }
-        assert!(!seen.contains("kib7@"), "no host-side veth expected: {seen}");
+        assert!(!seen.contains("kib7@") && !seen.contains(UNNAMED), "no host-side veth expected: {seen}");
         for m in [1300, 9000] {
             set_mtu("kib7", m).unwrap();
             assert_eq!(sh("ip -n kib7 link show eth0").1.split(" mtu ").nth(1).and_then(|x| x.split(' ').next()?.parse::<u32>().ok()), Some(m));

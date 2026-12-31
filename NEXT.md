@@ -28,6 +28,7 @@
 
 **Right**
 
+- **Pods start again on machines whose own interface is called `eth0`, with a Linux older than 6.15.** From 0.5.69 to 0.5.72, on kib's own network, they stayed at `ContainerCreating` there: "network: the interface: File exists". Many cloud machines are such, and so are the nodes of `kib cluster create --docker` on Debian 12 and 13 or Ubuntu 24.04. Nodes that use a CNI plugin were not concerned.
 - **A webhook that changed a running pod no longer takes it out of service.** When a mutating webhook changed anything in an update of a pod, a Deployment, a StatefulSet or a DaemonSet, its status was lost: annotating a running pod left it `Pending`, without an address and out of its Service. If you have a mutating webhook with rules for `UPDATE`, update kib.
 - What a mutating webhook or policy changes in an update of a Service, or in a scale, is kept; it was dropped. For a scale, webhooks and policies now receive the `Scale`, as in Kubernetes, and no longer the whole Deployment: check those of yours that match `deployments/scale`.
 - What a policy refuses is no longer sent to the validating webhooks: they are asked last.
