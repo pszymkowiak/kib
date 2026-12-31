@@ -13,6 +13,7 @@
 
 **Faster**
 
+- **Many pods made at once are all running a third sooner**: 100,000 pods on 10,000 simulated nodes in 10.7 s instead of 15.9, with 13 % less CPU on the API server. A pod's creation queued seven times for the same lock, mostly to find that there was no webhook, no policy and no quota; it now takes it twice.
 - **The API server writes some 70 % more a second** with a single server, and twice as much with three: 1,684 creations a second became 3,794, and half of them are done in 3.8 ms instead of 9.3. Its logs are now written over room made ahead, which spares the disk a second write each time. What is acknowledged is on disk as before: hundreds of power cuts were replayed on it, with one server and with three.
   - On a disk that wears, know that many writes at once now put more bytes on it (409 MiB instead of 262 for the same load of 10,000 pods). Few writes at a time put fewer: 6 kB each instead of 20.
   - 0.5.73 reads these logs: you can go back to it.
