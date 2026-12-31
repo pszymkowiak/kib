@@ -394,7 +394,9 @@ impl Work {
     fn hand_over(&mut self, id: u64) {
         let most = std::thread::available_parallelism().map_or(1, |n| n.get());
         let mut others = locked(&self.r.others);
-        if others.len() < most {
+        // One that has none is about to end, and takes this one instead: a new one would then be
+        // given nothing, and wait for ever.
+        if others.len() < most && others.iter().all(|p| p.load.load(SeqCst) > 0) {
             if let Ok(p) = Poll::new().and_then(|p| self.r.clone().thread(p.clone()).map(|()| p)) {
                 others.push(p);
             }
@@ -778,8 +780,41 @@ mod tests {
             assert!(got[..sent.len()] == sent[..] && got[sent.len()..] == sent[..]);
         })).collect();
         clients.into_iter().for_each(|c| c.join().unwrap());
-        std::thread::sleep(Duration::from_millis(100));
-        assert!(locked(&r.others).is_empty() && r.poll.load.load(SeqCst) == 0);
+        assert!(alone(&r));
+    }
+
+    /// Whether its other threads end, and its own has no connection any more.
+    fn alone(r: &Relay) -> bool {
+        (0..500).any(|_| {
+            std::thread::sleep(Duration::from_millis(10));
+            locked(&r.others).is_empty() && r.poll.load.load(SeqCst) == 0
+        })
+    }
+
+    /// One comes while a thread has just carried its last: that one takes it, and none is left
+    /// that waits for ever.
+    #[test]
+    fn a_thread_about_to_end_takes_the_next() {
+        let r = Relay::start().unwrap();
+        let idle = Poll::new().unwrap();
+        r.clone().thread(idle.clone()).unwrap();
+        locked(&r.others).push(idle);
+        let back = TcpListener::bind("127.0.0.1:0").unwrap();
+        let front = r.open(false, 0).unwrap();
+        let at = to(&front, &[back.local_addr().unwrap()]);
+        std::thread::spawn(move || for c in back.incoming().flatten() {
+            all(&c);
+        });
+        // One whose reader keeps up may stay where it is: until one was handed over.
+        let ended = (0..100).any(|_| {
+            let mut c = soon(TcpStream::connect(at).unwrap());
+            c.write_all(&vec![7; 8 << 20]).unwrap();
+            c.shutdown(Shutdown::Write).unwrap();
+            all(&c);
+            std::thread::sleep(Duration::from_millis(20));
+            locked(&r.others).is_empty()
+        });
+        assert!(ended && alone(&r));
     }
 
     /// A thread that was given a connection serves it, whatever it was at.
