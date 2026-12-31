@@ -30,6 +30,7 @@ mod image;
 mod kept;
 mod line;
 mod podlevel;
+pub mod points;
 mod said;
 
 use kept::Kept;
@@ -771,6 +772,7 @@ impl Runtime {
 
     /// The rest of the start, once the runtime is made.
     fn started(rt: Arc<Runtime>) -> Result<Arc<Runtime>, String> {
+        points::sweep(&rt.dir, &fs::read_to_string("/proc/self/mountinfo").unwrap_or_default());
         let (tx, rx) = std::sync::mpsc::channel::<Value>();
         if EVENTS.set(Mutex::new(tx)).is_ok() {
             let api = rt.api.clone();
@@ -1402,6 +1404,9 @@ impl Runtime {
     /// `crun delete -f`, waited for at most RUNTIME_DELETE: a runtime stuck on a container (a
     /// process in uninterruptible sleep) must not hold its pod's teardown, and its deletion.
     fn runtime_delete(&self, id: &str) {
+        if RECORDS_SEEN.load(SeqCst) && record_of(&self.runtime, id).is_some_and(|r| !r.exists()) {
+            return; // deleted already: a pod's teardown goes over its containers again
+        }
         let child = Command::new(&self.runtime).args(["delete", "-f", id]).stdin(Stdio::null()).stderr(Stdio::null()).stdout(Stdio::null()).spawn();
         if let Ok(c) = child {
             if let Err(e) = util::output_within(c, RUNTIME_DELETE) {
@@ -1975,6 +1980,18 @@ fn pem(label: &str, der: &[u8]) -> String {
     let lines: Vec<&str> = b.as_bytes().chunks(64).map(|c| std::str::from_utf8(c).unwrap_or("")).collect();
     format!("-----BEGIN {label}-----\n{}\n-----END {label}-----\n", lines.join("\n"))
 }
+
+/// Where crun keeps what it knows of a container for as long as it is not deleted.
+fn record_of(runtime: &str, id: &str) -> Option<PathBuf> {
+    if Path::new(runtime).file_name()? != "crun" {
+        return None;
+    }
+    let run = std::env::var_os("XDG_RUNTIME_DIR").filter(|d| !d.is_empty()).map_or_else(|| PathBuf::from("/run"), PathBuf::from);
+    Some(run.join("crun").join(id))
+}
+
+/// A container just started had its record there: where there is none, there is nothing to delete.
+static RECORDS_SEEN: AtomicBool = AtomicBool::new(false);
 
 /// Children that kib waits for by polling: the reaper leaves them alone.
 static WAITED: Mutex<Vec<i32>> = Mutex::new(Vec::new());
@@ -3668,7 +3685,7 @@ fn held_images(pods: &Path, mountinfo: &str) -> oci::Held {
         let Some(cdir) = at.parent().filter(|_| at.starts_with(pods) && at.ends_with("rootfs")) else { continue };
         match fs::read_to_string(cdir.join(IMAGE_ROOTS)) {
             Ok(ids) => held.roots.extend(ids.lines().filter_map(|i| i.parse::<u64>().ok())),
-            Err(_) => held.names.extend(l.split("lowerdir=").nth(1).and_then(|r| r.split(',').next())
+            Err(_) => held.names.extend(l.split("lowerdir=").nth(1).and_then(|r| r.split([',', ':']).next())
                 .and_then(|r| Path::new(r).file_name()?.to_str()?.strip_suffix(".root")).map(String::from)),
         }
     }
@@ -5237,7 +5254,10 @@ fn start_container(rt: &Runtime, pod: &Value, sb: &Sandbox, c: &Value, kind: Kin
                     own_as(&cdir.join("upper"), Some(base as u32), Some(base as u32));
                     layer = at;
                 }
-                let opts = format!("lowerdir={},upperdir={},workdir={}", layer.display(), cdir.join("upper").display(), cdir.join("work").display());
+                // Where the runtime mounts what the image has no place for: a layer under it.
+                let below = if layer == lower { points::layer(&rt.dir, &lower, &b["mounts"]) } else { None };
+                let below = below.map_or_else(String::new, |p| format!(":{}", p.display()));
+                let opts = format!("lowerdir={}{below},upperdir={},workdir={}", layer.display(), cdir.join("upper").display(), cdir.join("work").display());
                 // The roots it is on, for the image GC: a tag may move meanwhile, before the mount
                 // or after, and both are then kept.
                 let roots = || std::iter::once(lower.clone()).chain(image_volumes(dir, pod, c)).filter_map(|r| oci::root_id(&r)).map(|i| format!("{i}\n")).collect::<String>();
@@ -5302,6 +5322,9 @@ fn start_container(rt: &Runtime, pod: &Value, sb: &Sandbox, c: &Value, kind: Kin
             let pid = fs::read_to_string(cdir.join("pid")).ok().and_then(|p| p.trim().parse::<u32>().ok());
             match (started, pid) {
                 (Ok(st), Some(pid)) if st.success() => {
+                    if !RECORDS_SEEN.load(SeqCst) && record_of(&rt.runtime, &id).is_some_and(|r| r.is_dir()) {
+                        RECORDS_SEEN.store(true, SeqCst);
+                    }
                     info!("pod {}: {name}: {} (pid {pid}{})", sb.key, if restore.is_some() { "restored from its checkpoint" } else { "started" },
                         if pid1 { ", its command as PID 1" } else { "" });
                     // Its init was checkpointed holding no log: given this one.
