@@ -8,6 +8,7 @@
   - A pod nothing happens to is kept as text, no longer as a tree of objects, and what its start leaves behind is put together.
   - The volumes made from ConfigMaps and Secrets are still followed every ten seconds, but only those whose source changed are looked at. Their files are checked once a minute.
 - **Services cost far less** on kib's own network, whose proxy has one thread instead of two for each connection. A short connection takes a third to a fifth of the CPU, and 500 connections at rest take next to no memory instead of some 48 MiB. Large transfers take half the CPU for each GB. Nodes that use kube-proxy are not concerned.
+- **HTTPS health probes take 60 % less CPU**: 0.37 ms each instead of 0.93. They exchange their keys as kubelet's do; what goes to and from the API server keeps the slower kind, which its TLS library prefers for secrets.
 - A node's DNS keeps of the Services what it answers from: with 500 of them, its agent takes a third less memory at rest.
 
 **Faster**

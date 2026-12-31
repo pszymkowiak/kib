@@ -185,6 +185,24 @@ pub fn tls_from_pem(ca: &[u8], cert: &[u8], key: &[u8], insecure: bool) -> io::R
     Ok(Arc::new(config))
 }
 
+/// For HTTPS probes, whose certificate is not checked, as kubelet's. Their keys are X25519's when the
+/// server has it, as kubelet's too: P-384, which rustls proposes first for what must stay secret for
+/// long, takes several times the work of all the rest, and a probe has no secret nor knows whom it
+/// speaks to.
+pub fn tls_of_probes() -> Arc<rustls::ClientConfig> {
+    static ONE: std::sync::OnceLock<Arc<rustls::ClientConfig>> = std::sync::OnceLock::new();
+    ONE.get_or_init(|| {
+        let mut p = rustls::crypto::CryptoProvider::clone(&provider());
+        p.kx_groups.sort_by_key(|g| g.name() != rustls::NamedGroup::X25519);
+        let p = Arc::new(p);
+        let mut config = rustls::ClientConfig::builder_with_provider(p.clone()).with_safe_default_protocol_versions().expect("ring has TLS 1.2 and 1.3")
+            .dangerous().with_custom_certificate_verifier(Arc::new(NoVerify(p))).with_no_client_auth();
+        // Each from the start, as kubelet's: a session taken up again saves next to nothing.
+        config.resumption = rustls::client::Resumption::disabled();
+        Arc::new(config)
+    }).clone()
+}
+
 /// For `insecure-skip-tls-verify`: any certificate goes.
 #[derive(Debug)]
 struct NoVerify(Arc<rustls::crypto::CryptoProvider>);

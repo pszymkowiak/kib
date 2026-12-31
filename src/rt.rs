@@ -3900,10 +3900,8 @@ fn check(rt: &Runtime, sb: &Sandbox, name: &str, ip: &str, p: &Check, timeout: D
             let _ = tcp.set_read_timeout(Some(timeout));
             // HTTPS: the certificate is not checked, as kubelet's probes and hooks.
             let mut s: Box<dyn ReadWrite> = if scheme == "https" {
-                let tls = crate::client::tls_from_pem(b"", b"", b"", true).ok().and_then(|cfg| {
-                    let name = rustls::pki_types::ServerName::try_from(ip.to_string()).ok()?;
-                    rustls::ClientConnection::new(cfg, name).ok()
-                });
+                let tls = rustls::pki_types::ServerName::try_from(ip.to_string()).ok()
+                    .and_then(|name| rustls::ClientConnection::new(crate::client::tls_of_probes(), name).ok());
                 match tls {
                     Some(conn) => Box::new(rustls::StreamOwned::new(conn, tcp)),
                     None => return false,
@@ -8101,6 +8099,35 @@ mod tests {
     /// A container's process, for as long as it is not killed.
     fn lasting() -> std::process::Child {
         Command::new("sleep").arg("600").spawn().unwrap()
+    }
+
+    /// Whatever certificate the server has, by the cheap key exchange; one that lacks it is probed
+    /// all the same.
+    #[test]
+    fn an_https_probe_costs_little() {
+        use rustls::pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer};
+        use rustls::NamedGroup::{secp256r1, X25519};
+        let (cert, key) = crate::pki::self_signed("app", &[], &["elsewhere".into()], 3600).unwrap();
+        let rt = test_runtime(Api { base: crate::client::Url::parse("http://127.0.0.1:1").unwrap(), token: None, tls: None });
+        let pod = json!({"metadata": {"name": "p", "namespace": "ns", "uid": "u1"}, "spec": {"containers": [{"name": "c"}]}});
+        let sb = new_box("pods/ns/p", &Kept::new(pod), 7, None, PathBuf::from("/nonexistent"), Some("127.0.0.1".into()));
+        for (has, status, passes) in [(None, 200, true), (None, 503, false), (Some(secp256r1), 200, true)] {
+            let mut p = rustls::crypto::CryptoProvider::clone(&crate::client::provider());
+            p.kx_groups.retain(|g| has.is_none_or(|h| g.name() == h));
+            let chain = CertificateDer::pem_slice_iter(cert.as_bytes()).collect::<Result<_, _>>().unwrap();
+            let cfg = rustls::ServerConfig::builder_with_provider(Arc::new(p)).with_safe_default_protocol_versions().unwrap()
+                .with_no_client_auth().with_single_cert(chain, PrivateKeyDer::from_pem_slice(key.as_bytes()).unwrap()).unwrap();
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let p = probe(&json!({"httpGet": {"port": l.local_addr().unwrap().port(), "scheme": "HTTPS"}, "timeoutSeconds": 5}), &json!({})).unwrap();
+            let server = std::thread::spawn(move || {
+                let mut s = rustls::StreamOwned::new(rustls::ServerConnection::new(Arc::new(cfg)).unwrap(), l.accept().unwrap().0);
+                let _ = s.read(&mut [0; 1024]);
+                write!(s, "HTTP/1.1 {status} X\r\nContent-Length: 0\r\n\r\n").unwrap();
+                s.conn.negotiated_key_exchange_group().unwrap().name()
+            });
+            assert_eq!(check(&rt, &sb, "c", "127.0.0.1", &p.check, p.timeout), passes);
+            assert_eq!(server.join().unwrap(), has.unwrap_or(X25519));
+        }
     }
 
     #[test]
