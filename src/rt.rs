@@ -6796,8 +6796,12 @@ mod tests {
         assert_eq!((args.len(), args[0], args[1], args[3]), (4, "exec".as_ref(), "--process".as_ref(), "id".as_ref()));
         let read = || Command::new("cat").arg(args[2]).output().unwrap().stdout;
         assert_eq!(serde_json::from_slice::<Value>(&read()).unwrap(), p);
+        // Closed, its number may be another test's already: looked at, not read, as one of a pipe
+        // would be waited for without end.
+        let file = || { use std::os::unix::fs::MetadataExt; fs::metadata(args[2]).ok().map(|m| (m.dev(), m.ino())) };
+        let was = file();
         drop(process);
-        assert!(serde_json::from_slice::<Value>(&read()).ok() != Some(p));
+        assert!(was.is_some() && file() != was);
     }
 
     #[test]
