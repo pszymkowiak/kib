@@ -22,7 +22,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -273,6 +273,55 @@ impl Event {
     }
 }
 
+/// What goes into the log, in order. The committer writes it out as lines, hashes included: who
+/// holds the lock only leaves the object there.
+enum Entry {
+    /// An object stored at a version; none, its deletion.
+    Object(u64, Arc<str>, Option<O>),
+    /// How far the replicated log is applied.
+    Applied(u64),
+}
+
+fn write_lines(out: &mut Vec<u8>, entries: &[Entry]) {
+    for e in entries {
+        // Into memory: it cannot fail.
+        let _ = match e {
+            Entry::Object(rv, k, o) => {
+                let raw = o.as_ref().map(|o| &*o.raw);
+                // Room for the whole line first, not found by doubling.
+                out.reserve(k.len() + raw.map_or(4, str::len) + 48);
+                line(out, *rv, k, raw)
+            }
+            Entry::Applied(index) => raft_line(out, *index),
+        };
+    }
+}
+
+/// What the committer takes at once: what to write, up to which version, and the events the ring
+/// let go of since, to be freed without the lock.
+struct Batch {
+    entries: Vec<Entry>,
+    gone: Vec<Event>,
+    rv: u64,
+}
+
+/// Resources of which there are few objects, mostly none, and that a request looks for: how many
+/// there are is known without the lock, which a request would else queue for to find nothing.
+const LOOKED_FOR: [&str; 6] = ["mutatingwebhookconfigurations", "validatingwebhookconfigurations", "mutatingadmissionpolicybindings",
+    "validatingadmissionpolicybindings", "resourcequotas", "limitranges"];
+type Counts = [AtomicUsize; LOOKED_FOR.len()];
+
+fn looked_for(resource: &str) -> Option<usize> {
+    LOOKED_FOR.iter().position(|r| *r == resource)
+}
+
+fn count_all(counts: &Counts, objs: &BTreeMap<Arc<str>, O>) {
+    let resources = objs.keys().filter_map(|k| looked_for(k.split('/').next()?));
+    let mut n = [0; LOOKED_FOR.len()];
+    resources.for_each(|i| n[i] += 1);
+    counts.iter().zip(n).for_each(|(c, n)| c.store(n, Ordering::SeqCst));
+}
+
 pub struct Inner {
     /// Keyed `resource/namespace/name`; the namespace is empty for cluster-scoped kinds.
     objs: BTreeMap<Arc<str>, O>,
@@ -288,8 +337,12 @@ pub struct Inner {
     restores: u64,
     /// The last version given out, and the last one on disk.
     pub rv: u64,
+    /// (The store's `on_disk` as it was when the lock was taken: it does not move meanwhile.)
     pub durable: u64,
-    pending: Vec<u8>,
+    pending: Vec<Entry>,
+    /// Events the ring let go of, for the committer to free.
+    gone: Vec<Event>,
+    counts: Arc<Counts>,
     live_bytes: u64,
     /// Uids whose dependents are to be orphaned rather than deleted with them.
     pub orphans: HashSet<String>,
@@ -311,11 +364,12 @@ pub struct Store {
     pub changed: Condvar,
     work: Condvar,
     dir: PathBuf,
-    /// The durable version again, for writers waiting on their own write: they wait
+    /// The durable version, for writers waiting on their own write: they wait
     /// on a lock of their own, so a commit does not set them all upon `inner`.
-    on_disk: std::sync::atomic::AtomicU64,
+    on_disk: AtomicU64,
     disk_lock: Mutex<()>,
     disk: Condvar,
+    counts: Arc<Counts>,
 }
 
 /// The ring of recent events, for watches that resume from a resource version: at most
@@ -839,16 +893,20 @@ impl Store {
         sync_dir(dir);
         let live_bytes = objs.values().map(|o| o.raw.len() as u64).sum();
         info!("store: {} objects ({} kB) at version {rv} in {}{}", objs.len(), live_bytes / 1024, dir.display(), if raft > 0 { format!(", raft applied up to {raft}") } else { String::new() });
-        let inner = Inner { objs, events: VecDeque::new(), event_meta: VecDeque::new(), event_bytes: 0, uncooled_bytes: 0, cooled_bytes: 0, restores: 0, rv, durable: rv, pending: Vec::new(), live_bytes, orphans: HashSet::new(), failed: None, raft_applied: raft, rotate: None };
+        let counts = Arc::new(Counts::default());
+        count_all(&counts, &objs);
+        let inner = Inner { objs, events: VecDeque::new(), event_meta: VecDeque::new(), event_bytes: 0, uncooled_bytes: 0, cooled_bytes: 0, restores: 0, rv, durable: rv, pending: Vec::new(), gone: Vec::new(), counts: counts.clone(), live_bytes, orphans: HashSet::new(), failed: None, raft_applied: raft, rotate: None };
         let st = Arc::new(Store { replicate: std::sync::OnceLock::new(), inner: Mutex::new(inner), changed: Condvar::new(), work: Condvar::new(), dir: dir.to_path_buf(),
-            on_disk: std::sync::atomic::AtomicU64::new(rv), disk_lock: Mutex::new(()), disk: Condvar::new() });
+            on_disk: AtomicU64::new(rv), disk_lock: Mutex::new(()), disk: Condvar::new(), counts });
         let s = st.clone();
         std::thread::Builder::new().name("commit".into()).spawn(move || s.commit(log))?;
         Ok(st)
     }
 
     pub fn lock(&self) -> MutexGuard<'_, Inner> {
-        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.durable = self.on_disk.load(Ordering::SeqCst);
+        g
     }
 
     /// The committer: writes what is pending, syncs it, tells everyone waiting.
@@ -864,13 +922,17 @@ impl Store {
         let mut last_sync = std::time::Instant::now();
         // In buffered mode: written but not yet synced.
         let mut dirty = false;
-        // The buffer of the batch before, given back to the writers: they then fill it
+        // The list of the batch before, given back to the writers: they then fill it
         // without growing it, which they would do under the lock.
-        let mut spare: Vec<u8> = Vec::new();
+        let mut spare: Vec<Entry> = Vec::new();
+        // The batch's lines; after an error, those that did not get written, to be tried again.
+        let mut buf: Vec<u8> = Vec::new();
+        // What was already waiting when the batch before was done.
+        let mut next: Option<Batch> = None;
         loop {
-            let (mut buf, rv) = {
+            let Batch { mut entries, gone, rv } = if let Some(b) = next.take() { b } else {
                 let mut g = self.lock();
-                while g.pending.is_empty() {
+                while g.pending.is_empty() && buf.is_empty() {
                     let cool_wait = (g.uncooled_bytes >= COOL_MIN_BYTES && !cooling.load(Ordering::Relaxed)).then(|| {
                         COOL_AGE.saturating_sub(last_big.elapsed()).max(COOL_EVERY.saturating_sub(last_cool.elapsed()))
                     });
@@ -904,6 +966,7 @@ impl Store {
                 }
                 // A snapshot restored: what follows goes into a log of its own, after it.
                 if let Some(at) = g.rotate.take() {
+                    buf.clear();
                     match log.finish().and_then(|_| Log::open(&self.dir.join(format!("log.{at}")), log_sync())) {
                         Ok(l) => {
                             log = l;
@@ -912,8 +975,14 @@ impl Store {
                         Err(e) => error!("new state log: {e}"),
                     }
                 }
-                (std::mem::replace(&mut g.pending, std::mem::take(&mut spare)), g.rv)
+                g.hand_over(&mut spare)
             };
+            drop(gone);
+            write_lines(&mut buf, &entries);
+            entries.clear();
+            if entries.capacity() <= 4096 {
+                spare = entries;
+            }
             if buf.len() >= 4096 {
                 last_big = std::time::Instant::now();
             }
@@ -942,40 +1011,36 @@ impl Store {
                     (n, bytes, busy, since) = (0, 0, Duration::ZERO, std::time::Instant::now());
                 }
             }
-            let mut g = self.lock();
-            match res {
-                Ok(()) => {
-                    g.durable = rv;
-                    g.failed = None;
-                }
-                Err(e) => {
-                    // Nothing more is acknowledged until the disk takes writes again; what part
-                    // of the batch got written is cut off, so the batch is written again whole.
-                    let _ = log.cut();
-                    error!("state log: {e}");
-                    g.failed = Some(e.to_string());
-                    let mut back = buf;
-                    back.extend_from_slice(&g.pending);
-                    g.pending = back;
-                    drop(g);
-                    std::thread::sleep(Duration::from_millis(500));
-                    continue;
-                }
+            if let Err(e) = res {
+                // Nothing more is acknowledged until the disk takes writes again; what part
+                // of the batch got written is cut off, so the batch is written again whole.
+                let _ = log.cut();
+                error!("state log: {e}");
+                self.lock().failed = Some(e.to_string());
+                std::thread::sleep(Duration::from_millis(500));
+                continue;
             }
-            // Written: the buffer goes back, unless a burst made it large.
+            // Written: the buffer is kept, unless a burst made it large.
             if buf.capacity() <= 1 << 20 {
                 buf.clear();
-                spare = buf;
+            } else {
+                buf = Vec::new();
             }
+            // Its writers first: they do not wait for the lock too, which others queue for.
+            self.on_disk(rv);
+            let mut g = self.lock();
+            g.failed = None;
             let big = log.len > (64 << 20).max(g.live_bytes);
             let free = compacting.try_lock().is_ok();
             // The snapshot and what is still pending are taken together: the old log then ends exactly at `at`.
             let snapshot = (big && free).then(|| (g.rv, g.objs.iter().map(|(k, o)| (k.clone(), o.clone())).collect::<Vec<_>>(), std::mem::take(&mut g.pending), g.raft_applied));
             let cool_now = g.uncooled_bytes >= EVENTS_BYTES / 2 && last_cool.elapsed() >= Duration::from_secs(10) && !cooling.load(Ordering::Relaxed);
-            let durable = g.durable;
             let live = g.live_bytes;
+            if snapshot.is_none() && g.rotate.is_none() && !g.pending.is_empty() {
+                next = Some(g.hand_over(&mut spare));
+            }
+            // (The lock was taken since `on_disk`: who looked before waits by now.)
             drop(g);
-            self.on_disk(durable);
             self.changed.notify_all();
             if cool_now {
                 last_cool = std::time::Instant::now();
@@ -983,25 +1048,23 @@ impl Store {
             }
             if let Some((at, objs, tail, raft)) = snapshot {
                 info!("store: compacting at version {at}: the log is {} MB, {} objects ({} MB) live", log.len >> 20, objs.len(), live >> 20);
-                if let (false, Some(r)) = (tail.is_empty(), self.replicate.get()) {
-                    if let Err(e) = r(&tail) {
+                write_lines(&mut buf, &tail);
+                if let (false, Some(r)) = (buf.is_empty(), self.replicate.get()) {
+                    if let Err(e) = r(&buf) {
                         error!("state log: the batch up to version {at} was not replicated ({e}); this server stops");
                         std::process::exit(75);
                     }
                 }
-                if !tail.is_empty() {
-                    if let Err(e) = log.put(&tail, true) {
-                        // Put it back for the next round (what got written cut off); compaction waits.
+                if !buf.is_empty() {
+                    if let Err(e) = log.put(&buf, true) {
+                        // Kept for the next round (what got written cut off); compaction waits.
                         let _ = log.cut();
                         error!("state log: {e}");
-                        let mut g = self.lock();
-                        let mut back = tail;
-                        back.extend_from_slice(&g.pending);
-                        g.pending = back;
                         continue;
                     }
-                    self.lock().durable = at;
+                    buf.clear();
                     self.on_disk(at);
+                    drop(self.lock());
                     self.changed.notify_all();
                 }
                 match log.finish().and_then(|_| Log::open(&self.dir.join(format!("log.{at}")), log_sync())) {
@@ -1050,6 +1113,11 @@ impl Store {
         // while they are woken, or all would wait for it again.
         drop(self.disk_lock.lock().unwrap_or_else(|e| e.into_inner()));
         self.disk.notify_all();
+    }
+
+    /// Whether there is any object of this resource, one of `LOOKED_FOR`, without the lock.
+    pub fn any(&self, resource: &str) -> bool {
+        looked_for(resource).is_none_or(|i| self.counts[i].load(Ordering::SeqCst) > 0)
     }
 
     pub fn get(&self, key: &str) -> Option<O> {
@@ -1258,10 +1326,12 @@ impl Inner {
     }
 
     fn record(&mut self, kind: Kind, key: Arc<str>, obj: O, prev: Option<O>) {
-        let raw = (kind != Kind::Deleted).then(|| &*obj.raw);
-        // Into memory: it cannot fail. Room for the whole line first, not found by doubling.
-        self.pending.reserve(key.len() + raw.map_or(4, str::len) + 48);
-        let _ = line(&mut self.pending, self.rv, &key, raw);
+        if kind != Kind::Modified {
+            if let Some(i) = key.split('/').next().and_then(looked_for) {
+                if kind == Kind::Added { self.counts[i].fetch_add(1, Ordering::SeqCst) } else { self.counts[i].fetch_sub(1, Ordering::SeqCst) };
+            }
+        }
+        self.pending.push(Entry::Object(self.rv, key.clone(), (kind != Kind::Deleted).then(|| obj.clone())));
         let bytes = obj.raw.len() + prev.as_ref().map_or(0, |p| p.raw.len());
         if let Some(p) = prev.as_ref().filter(|p| p.raw.len() >= COOL_MIN_OBJ) {
             self.uncooled_bytes += p.raw.len();
@@ -1277,7 +1347,7 @@ impl Inner {
             if !(n > EVENTS || (n > EVENTS_MIN && (self.event_bytes > EVENTS_BYTES || at.elapsed() > EVENTS_AGE))) {
                 break;
             }
-            self.events.pop_front();
+            self.gone.extend(self.events.pop_front());
             self.event_meta.pop_front();
             self.event_bytes -= b;
         }
@@ -1383,7 +1453,7 @@ impl Inner {
     pub fn mark_applied(&mut self, index: u64) {
         if index > self.raft_applied {
             self.raft_applied = index;
-            let _ = raft_line(&mut self.pending, index);
+            self.pending.push(Entry::Applied(index));
         }
     }
 
@@ -1408,6 +1478,11 @@ impl Inner {
         let skip = (rv + 1).saturating_sub(first) as usize;
         let durable = self.durable;
         Some(self.events.iter().skip(skip).take_while(move |e| e.rv <= durable))
+    }
+
+    /// What there is to write, for the committer; `spare`, an empty list, takes its place.
+    fn hand_over(&mut self, spare: &mut Vec<Entry>) -> Batch {
+        Batch { entries: std::mem::replace(&mut self.pending, std::mem::take(spare)), gone: std::mem::take(&mut self.gone), rv: self.rv }
     }
 
     /// Tells the committer there is something to write.
@@ -1439,6 +1514,7 @@ impl Store {
         sync_dir(&self.dir);
         let mut g = self.lock();
         g.live_bytes = objs.values().map(|o| o.raw.len() as u64).sum();
+        count_all(&g.counts, &objs);
         g.objs = objs;
         g.events.clear();
         g.event_meta.clear();
@@ -1448,6 +1524,7 @@ impl Store {
         g.pending.clear();
         g.rv = rv;
         g.durable = rv;
+        self.on_disk.store(rv, Ordering::SeqCst);
         g.raft_applied = raft;
         g.rotate = Some(rv);
         drop(g);
@@ -1855,6 +1932,98 @@ mod tests {
             let e = g.events.back().unwrap();
             assert_eq!((e.kind, e.obj().value(), e.obj().node.as_deref(), e.prev().map(|p| p.value()["metadata"]["resourceVersion"].clone())), (Kind::Deleted, last, Some("n1"), Some(json!("1"))));
         }).unwrap();
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn a_batch_the_disk_refuses_is_written_again_whole_and_in_order() {
+        use std::os::fd::AsRawFd;
+        let d = tmp();
+        let st = Store::open(&d, None).unwrap();
+        let put = |k: &str| st.write_async(|g| g.put(&format!("pods/default/{k}"), json!({"metadata": {"name": k}})).1);
+        st.sync(put("a")).unwrap();
+        let log = numbered(&d, "log.").pop().unwrap().1;
+        let fd: i32 = fs::read_dir("/proc/self/fd").unwrap().flatten().find(|f| fs::read_link(f.path()).is_ok_and(|p| p == log)).unwrap()
+            .file_name().to_str().unwrap().parse().unwrap();
+        // The log's descriptor, for a while, is one that cannot be written to.
+        let (closed, open) = (File::open(&log).unwrap(), unsafe { libc::dup(fd) });
+        assert!(open >= 0 && unsafe { libc::dup2(closed.as_raw_fd(), fd) } == fd);
+        let b = put("b");
+        while st.lock().failed.is_none() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let c = st.write_async(|g| {
+            g.del("pods/default/a");
+            g.put("pods/default/c", json!({"metadata": {"name": "c"}})).1
+        });
+        assert!(st.lock().durable < b && st.lock().since(0).unwrap().count() == 1);
+        assert_eq!(unsafe { (libc::dup2(open, fd), libc::close(open)) }, (fd, 0));
+        st.sync(c).unwrap();
+        while st.lock().failed.is_some() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(st.lock().durable, c);
+        let mut objs = BTreeMap::new();
+        assert_eq!(replay(&log, 0, &mut objs, true, &mut 0).unwrap().0, c);
+        assert_eq!(objs.keys().map(|k| &**k).collect::<Vec<_>>(), ["pods/default/b", "pods/default/c"]);
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn what_requests_look_for_is_counted_beside_the_lock() {
+        let (d, e) = (tmp(), tmp());
+        let st = Store::open(&d, None).unwrap();
+        let (quota, range) = ("resourcequotas/default/q", "limitranges/default/l");
+        let _held = st.lock(); // not waited for
+        assert!(!st.any("resourcequotas") && !st.any("limitranges") && st.any("pods"));
+        drop(_held);
+        for n in 0..3 {
+            st.write(|g| drop(g.put(quota, json!({"n": n})))).unwrap();
+        }
+        assert!(st.any("resourcequotas") && !st.any("limitranges"));
+        // As another server has it: from its log, then from its snapshot.
+        let other = Store::open(&e, None).unwrap();
+        let mut batch = Vec::new();
+        write_lines(&mut batch, &[Entry::Object(1, range.into(), Some(Arc::new(Obj::new("{}".into(), None))))]);
+        other.write(|g| g.apply_replicated(&batch)).unwrap().unwrap();
+        assert!(other.any("limitranges") && !other.any("resourcequotas"));
+        let snapshot = st.lock().snapshot_bytes();
+        other.restore(&snapshot).unwrap();
+        assert!(!other.any("limitranges") && other.any("resourcequotas"));
+        batch.clear();
+        write_lines(&mut batch, &[Entry::Object(9, quota.into(), None)]);
+        other.write(|g| g.apply_replicated(&batch)).unwrap().unwrap();
+        st.write(|g| drop(g.del(quota))).unwrap();
+        assert!(!other.any("resourcequotas") && !st.any("resourcequotas"));
+        fs::remove_dir_all(&d).unwrap();
+        fs::remove_dir_all(&e).unwrap();
+    }
+
+    #[test]
+    fn who_follows_the_events_misses_none_while_others_write() {
+        let d = tmp();
+        let st = Store::open(&d, None).unwrap();
+        let writers: Vec<_> = (0..4).map(|w| {
+            let st = st.clone();
+            std::thread::spawn(move || (0..250).for_each(|i| drop(st.write(|g| g.put(&format!("pods/default/p{w}-{i}"), json!({}))).unwrap())))
+        }).collect();
+        // As a watch does: what is on disk, then on from there.
+        let (mut cur, mut seen) = (0, 0);
+        while cur < 1000 {
+            let mut g = st.lock();
+            while g.durable <= cur {
+                let (now, late) = st.changed.wait_timeout(g, Duration::from_secs(5)).unwrap();
+                assert!(!late.timed_out(), "{cur} seen, not told of more");
+                g = now;
+            }
+            for e in g.since(cur).unwrap() {
+                std::thread::yield_now();
+                (cur, seen) = (e.rv, seen + 1);
+            }
+            cur = cur.max(g.durable);
+        }
+        writers.into_iter().for_each(|w| w.join().unwrap());
+        assert_eq!((cur, seen), (1000, 1000));
         fs::remove_dir_all(&d).unwrap();
     }
 

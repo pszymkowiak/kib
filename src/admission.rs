@@ -95,6 +95,9 @@ fn kind_of(res: &Res, sub: &str, o: Option<&Value>) -> Value {
 /// warned about (Warn) or only audited.
 #[allow(clippy::too_many_arguments)]
 fn validating_policies(st: &Store, res: &Res, sub: &str, op: &str, ns: &str, name: &str, o: Option<&Value>, old: Option<&Value>, dry: bool) -> Result<(), Refusal> {
+    if !st.any("validatingadmissionpolicybindings") {
+        return Ok(());
+    }
     let (bindings, policies, ns_labels) = {
         let g = st.lock();
         let b: Vec<Value> = g.list("validatingadmissionpolicybindings/").map(|(_, o)| o.value()).collect();
@@ -231,10 +234,15 @@ fn validating_policies(st: &Store, res: &Res, sub: &str, op: &str, ns: &str, nam
 
 /// Whether a webhook, or any admission policy, may have something to say of such a request.
 pub fn concerns(st: &Store, res: &Res, sub: &str, op: &str) -> bool {
+    let hooks = ["mutatingwebhookconfigurations", "validatingwebhookconfigurations"];
+    if st.any("mutatingadmissionpolicybindings") || st.any("validatingadmissionpolicybindings") {
+        return true;
+    }
+    if !hooks.iter().any(|r| st.any(r)) {
+        return false;
+    }
     let g = st.lock();
-    ["mutatingadmissionpolicybindings/", "validatingadmissionpolicybindings/"].iter().any(|p| g.list(p).next().is_some())
-        || ["mutatingwebhookconfigurations/", "validatingwebhookconfigurations/"].iter()
-            .any(|p| g.list(p).any(|(_, o)| o.value()["webhooks"].as_array().into_iter().flatten().any(|h| rule_matches(h, res, sub, op))))
+    hooks.iter().any(|r| g.list(&format!("{r}/")).any(|(_, o)| o.value()["webhooks"].as_array().into_iter().flatten().any(|h| rule_matches(h, res, sub, op))))
 }
 
 /// The mutating webhooks, after the mutating policies; or the validating ones.
@@ -244,10 +252,14 @@ fn hooks(st: &Store, res: &Res, sub: &str, op: &str, ns: &str, name: &str, objec
     if let Some(o) = object.as_deref_mut().filter(|_| mutating) {
         mutating_policies(st, res, sub, op, ns, name, o, old, dry)?;
     }
+    let configs = if mutating { "mutatingwebhookconfigurations" } else { "validatingwebhookconfigurations" };
+    if !st.any(configs) {
+        return Ok(());
+    }
     let (hooks, ns_labels) = {
         let g = st.lock();
         let mut hooks = Vec::new();
-        let mut configs: Vec<Value> = g.list(if mutating { "mutatingwebhookconfigurations/" } else { "validatingwebhookconfigurations/" }).map(|(_, o)| o.value()).collect();
+        let mut configs: Vec<Value> = g.list(&format!("{configs}/")).map(|(_, o)| o.value()).collect();
         configs.sort_by(|a, b| s(&a["metadata"]["name"]).cmp(s(&b["metadata"]["name"])));
         for c in configs {
             for h in c["webhooks"].as_array().into_iter().flatten() {
@@ -418,6 +430,9 @@ fn patch_ops(patch: &str) -> Value {
 /// order, CEL that gives an apply configuration (merged in) or a JSON patch.
 #[allow(clippy::too_many_arguments)]
 fn mutating_policies(st: &Store, res: &Res, sub: &str, op: &str, ns: &str, name: &str, o: &mut Value, old: Option<&Value>, dry: bool) -> Result<(), Refusal> {
+    if !st.any("mutatingadmissionpolicybindings") {
+        return Ok(());
+    }
     let (bindings, policies, ns_labels) = {
         let g = st.lock();
         let b: Vec<Value> = g.list("mutatingadmissionpolicybindings/").map(|(_, o)| o.value()).collect();

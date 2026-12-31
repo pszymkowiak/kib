@@ -2691,6 +2691,17 @@ impl Ctl {
             return;
         }
         let st = self.st.clone();
+        // The Events of a namespace with quotas are counted as they are stored.
+        let counted: HashSet<String> = st.lock().list("resourcequotas/").map(|(k, _)| obj::split_key(k).0.to_string()).collect();
+        let store_event = |g: &mut crate::store::Inner, k: &str, ev: Result<Result<api::NewEvent, api::Fail>, (String, Value)>| {
+            let stored = match ev {
+                Ok(e) => e.and_then(|e| api::put_event(g, e)),
+                Err((ns, e)) => api::create(g, obj::res("events"), &ns, e).map(drop),
+            };
+            if let Err((_, e)) = stored {
+                debug!("scheduler: {k}: no event: {}", e["message"]);
+            }
+        };
         let readies = par_map_into(writes, |(k, o, v)| {
             // The scheduler's event: Scheduled to its node, or FailedScheduling and why.
             let (ns, name) = (s(&v["metadata"]["namespace"]).to_string(), s(&v["metadata"]["name"]).to_string());
@@ -2708,7 +2719,8 @@ impl Ctl {
                 "action": if warning { "Scheduling" } else { "Binding" }, "reportingComponent": "default-scheduler", "reportingInstance": "default-scheduler-kib",
                 "source": {"component": "default-scheduler"}, "count": 1, "firstTimestamp": util::now(), "lastTimestamp": util::now()});
             let r = crate::store::ready(&k, v);
-            (k, o, r, (ns, ev))
+            let ev = if counted.contains(&ns) { Err((ns, ev)) } else { Ok(api::new_event(&ns, ev)) };
+            (k, o, r, ev)
         });
         if whole {
             // A group's pods: all bound, or none (one changed meanwhile). Those not written
@@ -2716,15 +2728,13 @@ impl Ctl {
             let mut g = st.lock();
             let all = readies.iter().all(|(k, o, _, _)| g.get(k).is_some_and(|now| crate::store::same(now, o)));
             let mut back = Vec::new();
-            for (k, o, r, (ns, ev)) in readies {
+            for (k, o, r, ev) in readies {
                 if all {
                     let (now, rv) = g.put_ready(&k, r);
                     if now.node.is_some() {
                         self.mark_ahead(&k, rv);
                     }
-                    if let Err((_, e)) = api::create(&mut g, obj::res("events"), &ns, ev) {
-                        debug!("scheduler: {k}: no event: {}", e["message"]);
-                    }
+                    store_event(&mut g, &k, ev);
                 } else if let Some(v) = g.value(&k) {
                     back.push((k, v));
                 } else {
@@ -2747,7 +2757,7 @@ impl Ctl {
         let mut readies = readies.into_iter().peekable();
         while readies.peek().is_some() {
             let mut g = st.lock();
-            for (k, o, r, (ns, ev)) in readies.by_ref().take(256) {
+            for (k, o, r, ev) in readies.by_ref().take(256) {
                 // A pod that changed meanwhile is left alone: its change comes back as an
                 // event, which queues it again if it still needs a node. (Later than what
                 // `ahead` has of it, as it came after: it is taken in.)
@@ -2756,9 +2766,7 @@ impl Ctl {
                     if now.node.is_some() {
                         self.mark_ahead(&k, rv);
                     }
-                    if let Err((_, e)) = api::create(&mut g, obj::res("events"), &ns, ev) {
-                        debug!("scheduler: {k}: no event: {}", e["message"]);
-                    }
+                    store_event(&mut g, &k, ev);
                 } else {
                     trace!("scheduler: {k} changed meanwhile: left to its next event");
                 }

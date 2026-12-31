@@ -64,6 +64,7 @@ pub(super) fn stays<'a>(sb: &'a Sandbox, kind: Kind, i: usize, image: &'a str) -
 /// Waits before a container is tried again from `image`, unless its pod stops, or has another
 /// image for it: false then, what it failed for being of the one before.
 pub(super) fn nap(sb: &Sandbox, kind: Kind, i: usize, image: &str, seconds: u64) -> bool {
+    sb.others_start();
     let mut stays = stays(sb, kind, i, image);
     for _ in 0..seconds * 10 {
         if sb.stop.load(SeqCst) {
@@ -92,6 +93,9 @@ pub(super) fn fetch(rt: &Runtime, sb: &Sandbox, pod: &Value, c: &Value, here: bo
     // Wanted from now on: the pull another pod began goes on though that pod stops
     // while this one waits its turn.
     let want = rt.want(image);
+    if !here {
+        sb.others_start();
+    }
     let turn = (!here).then(|| rt.pull_gate.enter(critical(pod), &format!("pod {}: {name}: {image}", sb.key), gone));
     if matches!(turn, Some(None)) {
         return Err(GONE.into());

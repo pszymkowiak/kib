@@ -1610,12 +1610,11 @@ pub const SA_MOUNT: &str = "/var/run/secrets/kubernetes.io/serviceaccount";
 /// The LimitRanger admission plugin: the namespace's LimitRanges' defaults set on a new pod's
 /// containers (limits, then requests), then their min, max and maxLimitRequestRatio checked,
 /// per container and for the pod; a claim's storage against PersistentVolumeClaim limits.
-fn limit_range_admission(g: &Inner, res: &Res, ns: &str, o: &mut Value) -> Result<(), Fail> {
-    let ranges: Vec<Value> = g.list(&format!("limitranges/{ns}/")).map(|(_, v)| v.value()).collect();
+fn limit_range_admission(ranges: &[O], res: &Res, o: &mut Value) -> Result<(), Fail> {
     if ranges.is_empty() {
         return Ok(());
     }
-    let items: Vec<&Value> = ranges.iter().flat_map(|r| r["spec"]["limits"].as_array().into_iter().flatten()).collect();
+    let items: Vec<&Value> = ranges.iter().flat_map(|r| r.tree()["spec"]["limits"].as_array().into_iter().flatten()).collect();
     let name = s_owned(&o["metadata"]["name"]);
     let q = |v: &Value| obj::quantity(v);
     let mut errs: Vec<String> = Vec::new();
@@ -1714,10 +1713,10 @@ fn limit_range_admission(g: &Inner, res: &Res, ns: &str, o: &mut Value) -> Resul
 
 /// The RuntimeClass admission plugin: the class a pod asks for must exist; its pod overhead
 /// is set on the pod, and its scheduling's node selector and tolerations added.
-fn runtime_class_admission(g: &Inner, o: &mut Value) -> Result<(), Fail> {
+fn runtime_class_admission(rc: Option<&O>, o: &mut Value) -> Result<(), Fail> {
     let Some(class) = o["spec"]["runtimeClassName"].as_str().filter(|c| !c.is_empty()).map(String::from) else { return Ok(()) };
     let pod = s_owned(&o["metadata"]["name"]);
-    let rc = g.value(&key("runtimeclasses", "", &class))
+    let rc = rc.map(|c| c.tree())
         .ok_or_else(|| fail(403, "Forbidden", &format!("pods \"{pod}\" is forbidden: pod rejected: RuntimeClass \"{class}\" not found")))?;
     if let Some(fixed) = rc["overhead"]["podFixed"].as_object() {
         if o["spec"]["overhead"].is_object() && o["spec"]["overhead"] != Value::Object(fixed.clone()) {
@@ -1747,17 +1746,23 @@ fn runtime_class_admission(g: &Inner, o: &mut Value) -> Result<(), Fail> {
 /// The ServiceAccount admission plugin: a pod runs as `default` unless it names an account,
 /// and gets the account's API credentials as a projected volume (kube-api-access-*):
 /// a token, the cluster's CA and the namespace, unless it or its account opts out.
-fn service_account_admission(g: &Inner, ns: &str, o: &mut Value) -> Result<(), Fail> {
+/// The service account a pod runs as.
+fn account_of(spec: &Value) -> &str {
+    let named = |f: &str| spec[f].as_str().filter(|a| !a.is_empty());
+    named("serviceAccountName").or(named("serviceAccount")).unwrap_or("default")
+}
+
+fn service_account_admission(sa: Option<&O>, ns: &str, o: &mut Value) -> Result<(), Fail> {
     // The mirror of a static pod runs from its file: it is given no account, whose token and pull
     // secrets the node that writes the mirror would then have a right to.
     if o["metadata"]["annotations"]["kubernetes.io/config.mirror"].is_string() {
         return Ok(());
     }
     let spec = &mut o["spec"];
-    let account = spec["serviceAccountName"].as_str().filter(|a| !a.is_empty()).or(spec["serviceAccount"].as_str().filter(|a| !a.is_empty())).unwrap_or("default").to_string();
+    let account = account_of(spec).to_string();
     spec["serviceAccountName"] = json!(account);
     spec["serviceAccount"] = json!(account);
-    let sa = g.get(&key("serviceaccounts", ns, &account)).map(|o| o.tree());
+    let sa = sa.map(|o| o.tree());
     if sa.is_none() && account != "default" {
         return Err(fail(403, "Forbidden", &format!("pods \"{}\" is forbidden: error looking up service account {ns}/{account}: serviceaccount \"{account}\" not found", s(&o["metadata"]["name"]))));
     }
@@ -3363,21 +3368,43 @@ fn pod_cidr(g: &Inner) -> Option<String> {
 pub fn create(g: &mut Inner, res: &Res, ns: &str, o: Value) -> Result<O, Fail> {
     let (k, ns, mut o) = prepare(res, ns, o)?;
     // What controllers make goes through the same built-in admission (a pod's token volume).
-    builtin_admission(g, res, &ns, &mut o)?;
+    builtin_admission(&Around::of(g, res, &ns, &o), res, &ns, &mut o)?;
     crate::podsec::admit_made(g, res, &ns, &o).map_err(|(code, msg)| fail(code, crate::admission::reason_of(code), &msg))?;
     finish(g, res, &k, &ns, o)
 }
 
+/// An Event a controller makes, ready to be stored: its checks, its defaults and its text need
+/// nothing of what is stored, and are done before the store's lock is taken.
+pub struct NewEvent {
+    key: String,
+    ns: String,
+    ready: crate::store::Ready,
+}
+
+pub fn new_event(ns: &str, event: Value) -> Result<NewEvent, Fail> {
+    let (key, ns, o) = prepare(obj::res("events"), ns, event)?;
+    let ready = crate::store::ready(&key, o);
+    Ok(NewEvent { key, ns, ready })
+}
+
+/// Stores it, unless its namespace is gone. Not for a namespace with quotas, which may count its
+/// Events: `create` looks at them.
+pub fn put_event(g: &mut Inner, e: NewEvent) -> Result<(), Fail> {
+    check_new(g, obj::res("events"), &e.key, &e.ns)?;
+    g.put_ready(&e.key, e.ready);
+    Ok(())
+}
+
 /// The Priority admission plugin: a pod's priority (and preemption policy) from its
 /// PriorityClass, the global default one when it names none; the two system classes built in.
-fn priority_admission(g: &Inner, o: &mut Value) -> Result<(), Fail> {
+fn priority_admission(classes: &[O], o: &mut Value) -> Result<(), Fail> {
     let name = s_owned(&o["spec"]["priorityClassName"]);
     let pod = s_owned(&o["metadata"]["name"]);
     let class = match name.as_str() {
         "system-node-critical" => Some(json!({"value": 2000001000})),
         "system-cluster-critical" => Some(json!({"value": 2000000000})),
-        "" => g.list("priorityclasses/").map(|(_, x)| x.value()).find(|c| c["globalDefault"] == true),
-        n => Some(g.value(&key("priorityclasses", "", n)).ok_or_else(|| fail(403, "Forbidden", &format!("pods \"{pod}\" is forbidden: no PriorityClass with name {n} was found")))?),
+        "" => classes.iter().map(|c| c.tree().clone()).find(|c| c["globalDefault"] == true),
+        n => Some(classes.first().map(|c| c.tree().clone()).ok_or_else(|| fail(403, "Forbidden", &format!("pods \"{pod}\" is forbidden: no PriorityClass with name {n} was found")))?),
     };
     if let Some(c) = class {
         let value = c["value"].as_i64().unwrap_or(0);
@@ -3398,19 +3425,54 @@ pub fn default_class(g: &Inner) -> Option<Value> {
     obj::default_class(&all).cloned()
 }
 
+/// What the API server's own admission plugins look at beside the object: taken from the store at
+/// once, as references, for the work to be done without its lock.
+#[derive(Default)]
+struct Around {
+    account: Option<O>,
+    runtime_class: Option<O>,
+    /// The priority class the pod names; all of them when it names none.
+    priority: Vec<O>,
+    limits: Vec<O>,
+    storage_class: Option<Value>,
+}
+
+impl Around {
+    fn of(g: &Inner, res: &Res, ns: &str, o: &Value) -> Around {
+        let mut a = Around::default();
+        let all = |prefix: &str| -> Vec<O> { g.list(prefix).map(|(_, x)| x.clone()).collect() };
+        if res.store() == "pods" {
+            let spec = &o["spec"];
+            a.account = g.get(&key("serviceaccounts", ns, account_of(spec))).cloned();
+            a.runtime_class = spec["runtimeClassName"].as_str().filter(|c| !c.is_empty()).and_then(|c| g.get(&key("runtimeclasses", "", c))).cloned();
+            a.priority = match s(&spec["priorityClassName"]) {
+                "" => all("priorityclasses/"),
+                named => g.get(&key("priorityclasses", "", named)).cloned().into_iter().collect(),
+            };
+        }
+        if res.store() == "pods" || res.store() == "persistentvolumeclaims" {
+            a.limits = all(&format!("limitranges/{ns}/"));
+        }
+        if res.store() == "persistentvolumeclaims" && obj::class_of(o).is_none() {
+            a.storage_class = default_class(g);
+        }
+        a
+    }
+}
+
 /// The API server's own admission plugins: ServiceAccount, RuntimeClass, LimitRanger, DefaultStorageClass.
-fn builtin_admission(g: &Inner, res: &Res, ns: &str, o: &mut Value) -> Result<(), Fail> {
+fn builtin_admission(a: &Around, res: &Res, ns: &str, o: &mut Value) -> Result<(), Fail> {
     if res.store() == "pods" {
-        service_account_admission(g, ns, o)?;
-        runtime_class_admission(g, o)?;
-        priority_admission(g, o)?;
+        service_account_admission(a.account.as_ref(), ns, o)?;
+        runtime_class_admission(a.runtime_class.as_ref(), o)?;
+        priority_admission(&a.priority, o)?;
     }
     if res.store() == "pods" || res.store() == "persistentvolumeclaims" {
-        limit_range_admission(g, res, ns, o)?;
+        limit_range_admission(&a.limits, res, o)?;
     }
     // DefaultStorageClass: a claim that says no class is of the default one, if there is one.
     if res.store() == "persistentvolumeclaims" && obj::class_of(o).is_none() {
-        if let Some(c) = default_class(g) {
+        if let Some(c) = &a.storage_class {
             o["spec"]["storageClassName"] = c["metadata"]["name"].clone();
         }
     }
@@ -3459,10 +3521,14 @@ fn create_shared(st: &Store, res: &Res, ns: &str, o: Value, dry: bool) -> Result
         Err(e) => return Ok(Err(e)),
     };
     let name = s_owned(&o["metadata"]["name"]);
-    if let Err(e) = requester_admission(&st.lock(), res, &ns, &mut o) {
-        return Ok(Err(e));
-    }
-    if let Err(e) = builtin_admission(&st.lock(), res, &ns, &mut o) {
+    let around = {
+        let g = st.lock();
+        if let Err(e) = requester_admission(&g, res, &ns, &mut o) {
+            return Ok(Err(e));
+        }
+        Around::of(&g, res, &ns, &o)
+    };
+    if let Err(e) = builtin_admission(&around, res, &ns, &mut o) {
         return Ok(Err(e));
     }
     // A request is of who sent it: the API server fills in the user, never the client. And it
@@ -3486,7 +3552,7 @@ fn create_shared(st: &Store, res: &Res, ns: &str, o: Value, dry: bool) -> Result
     if dry {
         return Ok(checked(&st.lock(), res, &k, &ns, o).map(|o| Arc::new(Obj::new(o.to_string().into(), None))));
     }
-    let quotas = res.namespaced && st.lock().list(&format!("resourcequotas/{ns}/")).next().is_some();
+    let quotas = res.namespaced && st.any("resourcequotas") && st.lock().list(&format!("resourcequotas/{ns}/")).next().is_some();
     if matches!(res.store(), "services" | "nodes") || quotas {
         // These take addresses from what is stored, or count against a quota: under the lock.
         return st.write(|g| finish(g, res, &k, &ns, o));
@@ -4394,10 +4460,10 @@ mod tests {
         let g = st.lock();
         let mut mirror = json!({"metadata": {"name": "etcd", "annotations": {"kubernetes.io/config.mirror": "x"}}, "spec": {"containers": [{"name": "c"}]}});
         let before = mirror.clone();
-        service_account_admission(&g, "default", &mut mirror).unwrap();
+        service_account_admission(g.get("serviceaccounts/default/default"), "default", &mut mirror).unwrap();
         assert_eq!(mirror, before);
         mirror["metadata"]["annotations"] = json!({});
-        service_account_admission(&g, "default", &mut mirror).unwrap();
+        service_account_admission(g.get("serviceaccounts/default/default"), "default", &mut mirror).unwrap();
         assert_eq!(mirror["spec"]["serviceAccountName"], "default");
         drop(g);
         std::fs::remove_dir_all(&dir).unwrap();
