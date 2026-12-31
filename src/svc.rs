@@ -16,7 +16,7 @@ use crate::netpol::protocol;
 use crate::node::follow_pages;
 use crate::obj::s;
 use relay::{Front, Relay};
-use serde_json::{json, Value};
+use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::Write;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -414,6 +414,7 @@ fn iptables(rules: &str, hook: bool) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     fn at(a: &str) -> SocketAddr {
         a.parse().unwrap()
