@@ -10,11 +10,15 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Component, Path, PathBuf};
+use std::time::Duration;
 
 use serde_json::Value;
 
 use crate::obj::s;
 use crate::util;
+
+/// How long a layer without a container is kept while kib runs.
+pub(super) const UNUSED: Duration = Duration::from_secs(3600);
 
 /// Links followed for one path, at most.
 const LINKS: usize = 40;
@@ -29,7 +33,11 @@ pub(super) fn layer(state: &Path, image: &Path, mounts: &Value) -> Option<PathBu
     let text: String = wanted.iter().map(|(p, dir)| format!("{}{}\n", p.display(), if *dir { "/" } else { "" })).collect();
     let all = state.join("points");
     let at = all.join(&util::hex(&<sha2::Sha256 as sha2::Digest>::digest(text.as_bytes()))[..32]);
-    if at.is_dir() {
+    if let Ok(m) = fs::metadata(&at) {
+        // Its date tells the sweep that it is of use: not written at each start.
+        if m.modified().ok().and_then(|t| t.elapsed().ok()).is_some_and(|e| e > UNUSED / 4) {
+            let _ = fs::File::open(&at).and_then(|d| d.set_modified(std::time::SystemTime::now()));
+        }
         return Some(at);
     }
     // Whole or not there: made aside, then named.
@@ -56,11 +64,16 @@ fn make(new: &Path, wanted: &BTreeMap<PathBuf, bool>) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Layers no root of a container is on any more, by what is mounted, are removed: at kib's start
-/// only, before it starts any.
-pub(super) fn sweep(state: &Path, mountinfo: &str) {
+/// Layers no root of a container is on any more, by what is mounted, are removed: at kib's start,
+/// before it starts any, and as it runs those no container was started on for `unused`, as one
+/// may be about to be.
+pub(super) fn sweep(state: &Path, mountinfo: &str, unused: Duration) {
+    if mountinfo.is_empty() {
+        return; // the list was not to be read: nothing says which are of use
+    }
     for e in fs::read_dir(state.join("points")).into_iter().flatten().flatten() {
-        if !mountinfo.contains(&*e.path().to_string_lossy()) {
+        let old = || e.metadata().ok().and_then(|m| m.modified().ok()?.elapsed().ok()).is_some_and(|t| t >= unused);
+        if !mountinfo.contains(&*e.path().to_string_lossy()) && (unused.is_zero() || old()) {
             let _ = fs::remove_dir_all(e.path());
         }
     }
@@ -221,7 +234,19 @@ mod tests {
         assert_eq!(of(&root, &info), Some(at.clone()));
         assert_eq!(of(&root, &info.replace(&format!(":{}", at.display()), "")), None);
         assert_eq!(of(&d, &info), None);
-        sweep(&d, &info);
+        // While kib runs, only one that has not been of use for long.
+        let aged = |p: &Path| fs::File::open(p).unwrap().set_modified(std::time::SystemTime::now() - UNUSED * 2).unwrap();
+        let there = || fs::read_dir(d.join("points")).unwrap().count();
+        sweep(&d, &info, UNUSED);
+        assert_eq!(there(), 3);
+        (aged(&at), aged(&other));
+        assert_eq!(layer(&d, &d.join("none"), &json!([mounts[1]])).as_ref(), Some(&other));
+        sweep(&d, &info, UNUSED);
+        assert_eq!(there(), 3);
+        aged(&other);
+        sweep(&d, &info, UNUSED);
+        assert!(there() == 2 && !other.exists());
+        sweep(&d, &info, Duration::ZERO);
         assert_eq!(fs::read_dir(d.join("points")).unwrap().flatten().map(|e| e.path()).collect::<Vec<_>>(), [at]);
         fs::remove_dir_all(&d).unwrap();
     }

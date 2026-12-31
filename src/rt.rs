@@ -772,7 +772,7 @@ impl Runtime {
 
     /// The rest of the start, once the runtime is made.
     fn started(rt: Arc<Runtime>) -> Result<Arc<Runtime>, String> {
-        points::sweep(&rt.dir, &fs::read_to_string("/proc/self/mountinfo").unwrap_or_default());
+        points::sweep(&rt.dir, &fs::read_to_string("/proc/self/mountinfo").unwrap_or_default(), Duration::ZERO);
         let (tx, rx) = std::sync::mpsc::channel::<Value>();
         if EVENTS.set(Mutex::new(tx)).is_ok() {
             let api = rt.api.clone();
@@ -1030,9 +1030,11 @@ impl Runtime {
             return;
         }
         let keep: std::collections::HashSet<String> = self.images_named().iter().map(|i| oci::safe_name(i)).collect();
-        let (cache, pods) = (self.dir.join("images"), self.dir.join("pods"));
+        let (dir, cache, pods) = (self.dir.clone(), self.dir.join("images"), self.dir.join("pods"));
         std::thread::spawn(move || {
-            let held = held_images(&pods, &fs::read_to_string("/proc/self/mountinfo").unwrap_or_default());
+            let mounts = fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
+            points::sweep(&dir, &mounts, points::UNUSED);
+            let held = held_images(&pods, &mounts);
             let removed = oci::gc(&cache, &keep, &held, 85, 80);
             if !removed.is_empty() {
                 info!("node: image GC removed {}", removed.join(", "));
