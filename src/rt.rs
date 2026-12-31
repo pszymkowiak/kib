@@ -28,6 +28,7 @@ pub mod asks;
 mod envfile;
 mod image;
 mod kept;
+mod line;
 mod podlevel;
 mod said;
 
@@ -227,6 +228,8 @@ struct Sandbox {
     /// the usage report's pod start durations.
     begun: Instant,
     mains_started: std::sync::atomic::AtomicUsize,
+    /// Its place among the pods that start.
+    place: Mutex<Option<line::Place>>,
 }
 
 /// The watch of a pod's activeDeadlineSeconds: a thread only for a pod that has one, which may
@@ -242,6 +245,11 @@ enum Watch {
 }
 
 impl Sandbox {
+    /// Its start is done, or waits for something else: another pod may start.
+    fn others_start(&self) {
+        drop(lock(&self.place).take());
+    }
+
     /// What the runtime was given for a container.
     fn config(&self, container: &str) -> Value {
         fs::read(self.dir.join("c").join(container).join("config.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
@@ -316,6 +324,7 @@ pub struct Runtime {
     /// The order downloads take: the node's critical pods' first (its network, its proxy, its
     /// control plane), the others a few at a time once none of those is downloading.
     pull_gate: PullGate,
+    line: Arc<line::Line>,
     /// The hostPort rules last written (iptables nat chain KIB-HOSTPORTS).
     hostports: Mutex<String>,
     /// The cluster's network plugins, when they make the pods' networks (kib's bridge otherwise).
@@ -756,7 +765,7 @@ impl Runtime {
             error!("cannot run {runtime}: pods will not start");
         }
         let rt = Arc::new(Runtime { dir, runtime, net, host_ip, up, api, boxes: Mutex::new(HashMap::new()), pods: Mutex::new(HashMap::new()), adopted: AtomicBool::new(false), finished: Default::default(), sandbox_failures: Mutex::new(HashMap::new()), pull_failures: Mutex::new(HashMap::new()),
-            pull: Mutex::new(HashMap::new()), pull_gate: PullGate::default(), hostports: Mutex::new(String::from("-")), cni });
+            pull: Mutex::new(HashMap::new()), pull_gate: PullGate::default(), line: Default::default(), hostports: Mutex::new(String::from("-")), cni });
         Self::started(rt)
     }
 
@@ -1269,14 +1278,28 @@ impl Runtime {
             info!("pod {}: starting (uid {})", sb.key, sb.uid);
         }
         let rt = self.clone();
-        let _ = std::thread::Builder::new().stack_size(512 << 10).spawn(move || rt.live(sb, if adopted { From::Found } else { From::Start }));
+        let live = |rt: Arc<Runtime>, sb, from| drop(std::thread::Builder::new().stack_size(512 << 10).spawn(move || rt.live(sb, from)));
+        if adopted {
+            return live(rt, sb, From::Found);
+        }
+        // What the node cannot do without (its network, its proxy) does not wait for the others.
+        if critical(&sb.began()) {
+            return live(rt, sb, From::Start);
+        }
+        let uid = sb.uid.clone();
+        self.line.enter(&uid, move |place| {
+            *lock(&sb.place) = place;
+            live(rt, sb, From::Start);
+        });
     }
 
     /// A pod's life by this thread, to its end or until nothing is left to do but wait for its
     /// containers: other threads then go on from there.
     fn live(self: Arc<Self>, sb: Arc<Sandbox>, from: From) {
         let pod = sb.began();
-        if run_pod(&self, &pod, &sb, from) {
+        let over = run_pod(&self, &pod, &sb, from);
+        sb.others_start();
+        if over {
             sb.done.store(true, SeqCst);
             self.reconcile(&sb.key);
             self.sync_hostports();
@@ -1961,6 +1984,25 @@ fn a_child_ended() -> bool {
     let mut ended: libc::siginfo_t = unsafe { std::mem::zeroed() };
     let r = unsafe { libc::waitid(libc::P_ALL, 0, &mut ended, libc::WEXITED | libc::WNOHANG | libc::WNOWAIT) };
     r == 0 && unsafe { ended.si_pid() } != 0
+}
+
+/// Reaps the processes the runtime leaves as it starts a container (its first child, that made the
+/// second), right after a start: they are ours once it exits, a thousand of them in the ten seconds
+/// before `reap_zombies` as a node fills up, and each start goes through them (pivot_root). They
+/// are told from what kib started itself, which someone waits for, and from the containers' own
+/// first processes, by their session: neither kib's nor one of their own.
+fn reap_the_runtimes() {
+    let session = |pid: i32| unsafe { libc::getsid(pid) };
+    let mine = session(0);
+    for _ in 0..64 {
+        let mut ended: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        let r = unsafe { libc::waitid(libc::P_ALL, 0, &mut ended, libc::WEXITED | libc::WNOHANG | libc::WNOWAIT) };
+        let pid = unsafe { ended.si_pid() };
+        if r != 0 || pid == 0 || [-1, pid, mine].contains(&session(pid)) || lock(&WAITED).contains(&pid) {
+            return;
+        }
+        unsafe { libc::waitpid(pid, std::ptr::null_mut(), libc::WNOHANG) };
+    }
 }
 
 /// Reaps this process's zombie children that have been so for a while (see Runtime::new).
@@ -3146,7 +3188,7 @@ fn new_box(key: &str, held: &Arc<Kept>, octet: u8, userns: Option<u64>, dir: Pat
     Arc::new(Sandbox { key: key.to_string(), uid, octet, userns, dir, grace: AtomicU32::new(grace), stop: AtomicBool::new(false), done: AtomicBool::new(false),
         pids: Mutex::new(HashMap::new()), init: Mutex::new(fresh("initContainers", "PodInitializing")), main: Mutex::new(fresh("containers", if has_inits { "PodInitializing" } else { "ContainerCreating" })), eph_names: Mutex::new(Vec::new()), eph: Mutex::new(Vec::new()), phase: Mutex::new("Pending".into()),
         initialized: AtomicBool::new(false), started_at: Mutex::new(start), pod: Mutex::new(held.clone()), began: Mutex::new(held.clone()), host_ports: host_ports(&pod), host_network: pod["spec"]["hostNetwork"] == true, failure: Mutex::new(None), deadline: Mutex::new(Watch::NotYet), reporting: Mutex::new(()), reported_ready: AtomicU8::new(0), settled: AtomicU8::new(0), over: Default::default(), sidecars: Default::default(), sidecars_off: AtomicBool::new(false),
-        kill_reasons: Mutex::new(HashMap::new()), ip: Mutex::new(ip), begun: Instant::now(), mains_started: Default::default() })
+        kill_reasons: Mutex::new(HashMap::new()), ip: Mutex::new(ip), begun: Instant::now(), mains_started: Default::default(), place: Default::default() })
 }
 
 /// A pod's hostname: spec.hostnameOverride, else spec.hostname, else its name, cut to 63
@@ -3662,6 +3704,7 @@ fn terminate(rt: &Arc<Runtime>, sb: &Arc<Sandbox>, pod: Option<&Value>) {
     }
     let (rt, sb, pod) = (rt.clone(), sb.clone(), pod.cloned().unwrap_or(Value::Null));
     info!("pod {}: stopping (grace {}s)", sb.key, sb.grace.load(SeqCst));
+    rt.line.pass(&sb.uid);
     crate::waits::hand(Box::new(move || {
         let deadline = Instant::now() + Duration::from_secs(sb.grace.load(SeqCst) as u64);
         let pids: Vec<(String, u32)> = lock(&sb.pids).iter().map(|(k, v)| (k.clone(), *v)).collect();
@@ -3726,6 +3769,7 @@ fn terminate(rt: &Arc<Runtime>, sb: &Arc<Sandbox>, pod: Option<&Value>) {
 
 /// Sleeps, but returns early once the pod is going.
 fn nap(sb: &Sandbox, seconds: u64) {
+    sb.others_start();
     for _ in 0..seconds * 10 {
         if sb.stop.load(SeqCst) {
             return;
@@ -5253,6 +5297,8 @@ fn start_container(rt: &Runtime, pod: &Value, sb: &Sandbox, c: &Value, kind: Kin
                 run.arg("--console-socket").arg(socket);
             }
             let started = run.arg("--pid-file").arg(cdir.join("pid")).arg("--bundle").arg(&cdir).arg(&id).stdin(stdin).stdout(out).stderr(err).status();
+            sb.others_start();
+            reap_the_runtimes();
             let pid = fs::read_to_string(cdir.join("pid")).ok().and_then(|p| p.trim().parse::<u32>().ok());
             match (started, pid) {
                 (Ok(st), Some(pid)) if st.success() => {
@@ -5737,6 +5783,11 @@ fn run_pod(rt_arc: &Arc<Runtime>, pod: &Value, sb_arc: &Arc<Sandbox>, from: From
     // (CNI assigning an IP, volume retry messages, or init containers completing).
     let mut status_changed = adopted || rt.cni.is_some() || !inits_of(pod).is_empty() || lock(&sb.main).is_empty();
     if !adopted && rested.is_none() {
+        // Deleted while it waited for its turn to start.
+        if sb.stop.load(SeqCst) {
+            rt.teardown(dir, &sb.uid, Some(sb.octet));
+            return true;
+        }
         // Volumes made while the network plugins work (a Calico ADD is some 200 ms).
         let mut early: Option<Result<(), String>> = None;
         report(rt, sb);
@@ -5870,6 +5921,9 @@ fn run_pod(rt_arc: &Arc<Runtime>, pod: &Value, sb_arc: &Arc<Sandbox>, from: From
         }
         lock(&rt.sandbox_failures).remove(&sb.uid);
         info!("pod {}: sandbox ready, address {}", sb.key, sb.ip());
+        if !quick_volumes(pod) {
+            sb.others_start();
+        }
         // Volumes: a missing ConfigMap or Secret keeps the pod waiting, as with kubelet.
         loop {
             // A copy: the volumes may wait on the API (tokens, certificates) and the pod's lock
@@ -7570,7 +7624,7 @@ mod tests {
 
     fn test_runtime_in(dir: PathBuf, api: Api) -> Arc<Runtime> {
         Arc::new(Runtime { dir, runtime: "false".into(), net: Net::new("10.90.3.0/24", "10.90.0.0/16").unwrap(), host_ip: "192.0.2.1".into(),
-            up: Arc::new(Updates::new()), api, boxes: Mutex::new(HashMap::new()), pods: Mutex::new(HashMap::new()), adopted: AtomicBool::new(false), finished: Default::default(), sandbox_failures: Mutex::new(HashMap::new()), pull_failures: Mutex::new(HashMap::new()), pull: Mutex::new(HashMap::new()), pull_gate: PullGate::default(), hostports: Mutex::default(), cni: None })
+            up: Arc::new(Updates::new()), api, boxes: Mutex::new(HashMap::new()), pods: Mutex::new(HashMap::new()), adopted: AtomicBool::new(false), finished: Default::default(), sandbox_failures: Mutex::new(HashMap::new()), pull_failures: Mutex::new(HashMap::new()), pull: Mutex::new(HashMap::new()), pull_gate: PullGate::default(), line: Default::default(), hostports: Mutex::default(), cni: None })
     }
 
     #[test]
@@ -8438,6 +8492,27 @@ mod tests {
         assert_eq!(*lock(&rt.pull_gate.n), (0, OTHER_PULLS));
         assert_eq!(registry.asked.load(SeqCst), 0);
         assert!(!lock(&a.main)[0].state.to_string().contains("Pull"));
+        let _ = fs::remove_dir_all(&rt.dir);
+    }
+
+    #[test]
+    fn a_pod_deleted_while_it_waits_its_turn_to_start_goes_at_once() {
+        let registry = SlowRegistry::start(0);
+        let (rt, _) = pulling_runtime(&registry);
+        // Every place taken.
+        let taken = Arc::new(Mutex::new(Vec::new()));
+        while rt.line.free() {
+            let taken = taken.clone();
+            rt.line.enter("other", move |place| lock(&taken).push(place));
+        }
+        let a = pulling_pod(&rt, "a", &registry.image());
+        rt.follow(a.clone(), false);
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(!a.done.load(SeqCst) && !a.dir.exists());
+        terminate(&rt, &a, None);
+        assert!(within(AT_ONCE, || a.done.load(SeqCst)), "the pod waits its turn though it stops");
+        assert!(!a.dir.exists() && registry.asked.load(SeqCst) == 0);
+        lock(&taken).clear();
         let _ = fs::remove_dir_all(&rt.dir);
     }
 
