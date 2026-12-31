@@ -8,12 +8,12 @@ use crate::client::Api;
 use crate::node::follow;
 use crate::obj::s;
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::io::{self, Write};
 use std::net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 struct Proxy {
@@ -69,6 +69,8 @@ struct State {
     /// Keyed by service key and port name or number.
     live: HashMap<(String, String), Arc<Proxy>>,
     rules: String,
+    /// The Services, the Endpoints and the EndpointSlices have each been listed.
+    listed: [bool; 3],
     /// When the KIB-SERVICES chain was last seen hooked into the nat table, or hooked in.
     hooked: Option<Instant>,
 }
@@ -82,6 +84,7 @@ pub trait Also: Send + Sync {
 
 pub fn run(api: Api, gateway: String, also: Option<Arc<dyn Also>>) {
     let st = Arc::new(Mutex::new(State::default()));
+    let _ = PROXY.set(Some(st.clone()));
     let (a, s1) = (api.clone(), st.clone());
     let (gw, also1) = (gateway.clone(), also.clone());
     std::thread::spawn(move || {
@@ -92,6 +95,7 @@ pub fn run(api: Api, gateway: String, also: Option<Arc<dyn Also>>) {
             }
             let mut g = s1.lock().unwrap_or_else(|e| e.into_inner());
             g.endpoints = all;
+            g.listed[1] = true;
             sync(&mut g, &gw);
         }, |ty, _, v| {
             let (k, v) = (key(&v), Arc::new(v));
@@ -114,6 +118,7 @@ pub fn run(api: Api, gateway: String, also: Option<Arc<dyn Also>>) {
         follow(&a, "/apis/discovery.k8s.io/v1/endpointslices", |items| {
             let mut g = s2.lock().unwrap_or_else(|e| e.into_inner());
             g.slices.clear();
+            g.listed[2] = true;
             for (_, v) in items {
                 g.slices.entry(svc_of(&v)).or_default().insert(s(&v["metadata"]["name"]).to_string(), v);
             }
@@ -138,6 +143,7 @@ pub fn run(api: Api, gateway: String, also: Option<Arc<dyn Also>>) {
         }
         let mut g = st.lock().unwrap_or_else(|e| e.into_inner());
         g.services = all;
+        g.listed[0] = true;
         sync(&mut g, &gateway);
     }, |ty, _, v| {
         let (k, v) = (key(&v), Arc::new(v));
@@ -196,43 +202,83 @@ fn slice_backends(slices: &HashMap<String, Value>, port: &Value, single: bool) -
     out
 }
 
-/// What one Service port needs: backends, node port, ClusterIP, port, UDP, affinity.
-type Want = (Vec<SocketAddr>, Option<u16>, String, u16, bool, Option<Duration>);
+/// What one Service port needs.
+struct Want {
+    backends: Vec<SocketAddr>,
+    node_port: Option<u16>,
+    address: std::net::Ipv4Addr,
+    port: u16,
+    /// As its number: 6, 17 or 132 (SCTP: the kernel's alone, no proxy here relays it).
+    proto: u8,
+    affinity: Option<Duration>,
+}
 
-fn sync(g: &mut State, gateway: &str) {
-    let mut want: HashMap<(String, String), Want> = HashMap::new();
+/// Every port of every Service of this proxy, by the Service's key and the port's name.
+fn wants(g: &State) -> HashMap<(String, String), Want> {
+    let mut want = HashMap::new();
     for (k, svc) in &g.services {
         let spec = &svc["spec"];
-        let cip = s(&spec["clusterIP"]).to_string();
-        // The cluster DNS address is sent to this node's DNS server (dns.rs), not proxied.
         // An address only: what goes into iptables-restore's input is parsed, never copied as sent.
-        if cip.parse::<std::net::Ipv4Addr>().is_err() && cip != "None" && !cip.is_empty() {
-            continue;
-        }
-        if spec["type"] == "ExternalName" || cip.is_empty() || cip == "None" || k == "kube-system/kube-dns" {
+        let Ok(address) = s(&spec["clusterIP"]).parse::<std::net::Ipv4Addr>() else { continue };
+        // The cluster DNS address is sent to this node's DNS server (dns.rs), not proxied.
+        if spec["type"] == "ExternalName" || k == "kube-system/kube-dns" {
             continue;
         }
         let affinity = (spec["sessionAffinity"] == "ClientIP")
             .then(|| Duration::from_secs(spec["sessionAffinityConfig"]["clientIP"]["timeoutSeconds"].as_u64().unwrap_or(10800)));
         let all: Vec<&Value> = spec["ports"].as_array().into_iter().flatten().collect();
         for p in &all {
-            let udp = match p["protocol"].as_str().unwrap_or("TCP") {
-                "TCP" => false,
-                "UDP" => true,
-                _ => continue,
-            };
-            let id = format!("{}/{}", p["name"].as_str().map(String::from).unwrap_or_else(|| p["port"].to_string()), if udp { "UDP" } else { "TCP" });
+            let Some(proto) = crate::netpol::protocol(&p["protocol"]) else { continue };
+            let id = format!("{}/{}", p["name"].as_str().map(String::from).unwrap_or_else(|| p["port"].to_string()), p["protocol"].as_str().unwrap_or("TCP"));
             let node_port = p["nodePort"].as_u64().filter(|_| spec["type"] != "ClusterIP").map(|n| n as u16);
             // The service's EndpointSlices, else (none yet) its Endpoints.
-            let be = match g.slices.get(k).filter(|m| !m.is_empty()) {
+            let backends = match g.slices.get(k).filter(|m| !m.is_empty()) {
                 Some(m) => slice_backends(m, p, all.len() == 1),
                 None => backends(g.endpoints.get(k).map(|e| &**e), p, all.len() == 1),
             };
-            want.insert((k.clone(), id), (be, node_port, cip.clone(), p["port"].as_u64().unwrap_or(0) as u16, udp, affinity));
+            want.insert((k.clone(), id), Want { backends, node_port, address, port: p["port"].as_u64().unwrap_or(0) as u16, proto, affinity });
         }
     }
+    want
+}
+
+/// The proxy of this node, for the network policies: `None` inside when it is another's.
+static PROXY: OnceLock<Option<Arc<Mutex<State>>>> = OnceLock::new();
+
+/// The Services are proxied here by another than kib (kube-proxy).
+pub fn another_does_it() {
+    let _ = PROXY.set(None);
+}
+
+/// Every Service's port with its backends, for the kernel to take connections there itself, and the
+/// ports of the proxies it stands in for (protocol, port). None until they are known.
+pub fn wanted() -> Option<(Vec<crate::netpol::Service>, BTreeSet<(u8, u16)>)> {
+    let Some(st) = PROXY.get()? else { return Some(Default::default()) };
+    let g = st.lock().unwrap_or_else(|e| e.into_inner());
+    if g.listed != [true; 3] {
+        return None;
+    }
+    let mut l: Vec<crate::netpol::Service> = wants(&g).into_iter().map(|((k, id), w)| crate::netpol::Service {
+        id: format!("{k}/{id}"), address: Some(w.address.into()), port: w.port, proto: w.proto, node_port: w.node_port, affinity: w.affinity.map(|t| t.as_secs().clamp(1, 86400) as u32),
+        backends: {
+            let mut b: Vec<(u32, u16)> = w.backends.iter().filter_map(|b| match b {
+                SocketAddr::V4(b) => Some((u32::from(*b.ip()), b.port())),
+                SocketAddr::V6(_) => None,
+            }).collect();
+            b.sort();
+            b.dedup();
+            b
+        },
+    }).collect();
+    l.sort_by(|a, b| a.id.cmp(&b.id));
+    Some((l, g.live.values().map(|p| (if p.udp { 17 } else { 6 }, p.port)).collect()))
+}
+
+fn sync(g: &mut State, gateway: &str) {
+    let mut want = wants(g);
+    want.retain(|_, w| w.proto != 132);
     g.live.retain(|id, proxy| {
-        let keep = want.get(id).map_or(false, |(_, np, _, _, udp, _)| *udp == proxy.udp && np.map_or(true, |n| n == proxy.port));
+        let keep = want.get(id).is_some_and(|w| (w.proto == 17) == proxy.udp && w.node_port.is_none_or(|n| n == proxy.port));
         if !keep {
             debug!("service {} port {}: the proxy on :{} stopped", id.0, id.1, proxy.port);
             proxy.stop.store(true, SeqCst);
@@ -249,7 +295,8 @@ fn sync(g: &mut State, gateway: &str) {
     let mut ids: Vec<&(String, String)> = want.keys().collect();
     ids.sort();
     for id in ids {
-        let (be, node_port, cip, port, udp, affinity) = &want[id];
+        let Want { backends: be, node_port, address: cip, port, proto, affinity } = &want[id];
+        let udp = &(*proto == 17);
         let proxy = match g.live.get(id) {
             Some(p) => p.clone(),
             None => {
@@ -288,6 +335,7 @@ fn sync(g: &mut State, gateway: &str) {
         let proto = if *udp { "udp" } else { "tcp" };
         rules.push_str(&format!("-A KIB-SERVICES -d {cip}/32 -p {proto} -m {proto} --dport {port} -j DNAT --to-destination {gateway}:{}\n", proxy.port));
     }
+    crate::netpol::services_changed();
     if rules != g.rules {
         let hook = hook_due(g.hooked, Instant::now());
         match iptables(&rules, hook) {

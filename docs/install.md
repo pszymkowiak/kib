@@ -61,7 +61,7 @@ All are environment variables, all optional. With `curl … | sudo sh`, put them
 | Variable | Default | |
 |---|---|---|
 | `KIB_ROLE` | `serve` | `serve`: control plane and node on this host; `server`: control plane only; `node`: join a control plane |
-| `KIB_VERSION` | latest | a release, `0.5.72` or `v0.5.72` |
+| `KIB_VERSION` | latest | a release, `0.5.73` or `v0.5.73` |
 | `KIB_BIN_DIR` | `/usr/local/bin` | where the binary goes |
 | `KIB_SKIP_DEPS` | | `1`: install no package, only say what lacks |
 | `KIB_ISCSI` | | `1`: also install and start `iscsid` (`open-iscsi`), for CSI drivers such as Longhorn |
@@ -133,8 +133,8 @@ curl -fsSL https://raw.githubusercontent.com/pszymkowiak/kib/main/install.sh | s
 (or `KIB_UNINSTALL=1`) stops and removes the units, the binary and `/etc/kib`. It keeps
 `/var/lib/kib` (the state, images and pod data) and the pods' containers, which outlive the
 node agent: `KIB_PURGE=1` also stops those, unmounts what is mounted under `/var/lib/kib`,
-deletes it, and removes the pods' network namespaces, the `kib0` and `kib0-net` interfaces and the iptables rules
-kib made. Without it the rules stay, as the pods do.
+deletes it, and removes the pods' network namespaces, the `kib0` and `kib0-net` interfaces and the iptables and
+nftables rules kib made. Without it the rules stay, as the pods do.
 
 ## Windows
 

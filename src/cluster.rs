@@ -262,8 +262,9 @@ fn records() -> Vec<Record> {
 }
 
 fn write_file(path: &Path, data: &[u8], mode: u32) -> Result<(), String> {
+    // In its place, for a file that is another's or a link; on the disk before anything relies on it.
     let mut f = fs::OpenOptions::new().write(true).create(true).truncate(true).mode(mode).open(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    f.write_all(data).map_err(|e| format!("{}: {e}", path.display()))?;
+    f.write_all(data).and_then(|_| f.sync_all()).map_err(|e| format!("{}: {e}", path.display()))?;
     let _ = fs::set_permissions(path, fs::Permissions::from_mode(mode));
     Ok(())
 }

@@ -48,7 +48,7 @@ impl Request {
     }
 }
 
-fn put(b: &mut Vec<u8>, attribute: u16, value: impl FnOnce(&mut Vec<u8>)) {
+pub fn put(b: &mut Vec<u8>, attribute: u16, value: impl FnOnce(&mut Vec<u8>)) {
     let at = b.len();
     b.extend_from_slice(&[0; 4]);
     value(b);
@@ -158,8 +158,22 @@ pub fn set_mtu(name: &str, mtu: u32) -> Result<(), String> {
     })
 }
 
+/// A neighbour the node knows for good, by its MAC address, and learns nothing of.
+pub fn neighbour(interface: &str, ip: std::net::Ipv4Addr, mac: [u8; 6]) -> Result<(), String> {
+    // linux/neighbour.h
+    const PERMANENT: u16 = 0x80;
+    const DST: u16 = 1;
+    const LLADDR: u16 = 2;
+    let mut head = [0u8; 12];
+    head[0] = libc::AF_INET as u8;
+    head[4..8].copy_from_slice(&index_of(interface)?.to_ne_bytes());
+    head[8..10].copy_from_slice(&PERMANENT.to_ne_bytes());
+    let r = Request::new(libc::RTM_NEWNEIGH, libc::NLM_F_CREATE | libc::NLM_F_REPLACE, &head).with(DST, &ip.octets()).with(LLADDR, &mac);
+    Kernel::open().map_err(failed("netlink"))?.ask(vec![("a neighbour", r)])
+}
+
 /// In a thread of its own, which ends in a pod's namespace.
-fn aside(work: impl FnOnce() -> Result<(), String> + Send) -> Result<(), String> {
+pub fn aside(work: impl FnOnce() -> Result<(), String> + Send) -> Result<(), String> {
     std::thread::scope(|s| {
         std::thread::Builder::new().stack_size(64 << 10).spawn_scoped(s, work).map_err(|e| format!("network: {e}"))?
             .join().unwrap_or_else(|_| Err("network: failed".into()))
@@ -171,13 +185,18 @@ fn failed(what: &str) -> impl Fn(io::Error) -> String + '_ {
 }
 
 /// The thread, in the namespace of that name.
-fn enter(name: &str) -> Result<File, String> {
+pub fn enter(name: &str) -> Result<File, String> {
     let ns = File::open(Path::new(NETNS).join(name)).map_err(failed(name))?;
     if unsafe { libc::setns(ns.as_raw_fd(), libc::CLONE_NEWNET) } != 0 {
         return Err(failed(name)(io::Error::last_os_error()));
     }
     Ok(ns)
 }
+
+/// What a pod's macvlan is called as it is made. Before Linux 6.15 the kernel looks for the name
+/// asked for in the namespace of who asks, not in the one the interface is made in: `eth0` was
+/// refused on every machine that has an `eth0` of its own.
+const UNNAMED: &str = "kib-new";
 
 /// The dummy bus behind `bridge`, when the node uses macvlan instead of a Linux bridge: looked up
 /// in this network namespace by name, never through /sys (which may be another namespace's).
@@ -199,7 +218,7 @@ fn wire_here(w: &Wire) -> Result<(), String> {
         // second interface on the node, no bridge port.
         let mut link = Request::new(libc::RTM_NEWLINK, libc::NLM_F_CREATE | libc::NLM_F_EXCL, &interface(0, false))
             .with(libc::IFLA_LINK, &parent.to_ne_bytes())
-            .with(libc::IFLA_IFNAME, &name("eth0"))
+            .with(libc::IFLA_IFNAME, &name(UNNAMED))
             // Fixed per address: a later pod on the same IP needs no fresh ARP from the node.
             .with(libc::IFLA_ADDRESS, &w.mac)
             .with(libc::IFLA_MTU, &w.mtu.to_ne_bytes())
@@ -243,6 +262,9 @@ fn wire_here(w: &Wire) -> Result<(), String> {
     }
     // From here on in the pod's namespace.
     let pod = Kernel::open().map_err(failed("netlink"))?;
+    if bus.is_some() {
+        pod.ask(vec![("eth0's name", Request::new(libc::RTM_NEWLINK, 0, &interface(index_of(UNNAMED)?, false)).with(libc::IFLA_IFNAME, &name("eth0")))])?;
+    }
     let eth0 = index_of("eth0")?;
     let mut address = [libc::AF_INET as u8, w.prefix, 0, 0, 0, 0, 0, 0];
     address[4..].copy_from_slice(&eth0.to_ne_bytes());
@@ -378,6 +400,11 @@ mod tests {
             assert_eq!((mtu("kib8"), mtu("kib7")), ([Some(m); 2], [Some(1400); 2]));
         }
         assert!(sh("ip -n kib8 addr; ip -n kib8 route").1.contains("default via 10.90.9.1 dev eth0"));
+        // A neighbour made fast is not asked for, nor learnt anew.
+        neighbour("br9", [10, 90, 9, 7].into(), [6, 0, 10, 90, 0, 7]).unwrap();
+        neighbour("br9", [10, 90, 9, 7].into(), [6, 0, 10, 90, 0, 7]).unwrap();
+        let (_, seen) = sh("ip neigh show dev br9");
+        assert!(seen.contains("10.90.9.7 lladdr 06:00:0a:5a:00:07 PERMANENT"), "{seen}");
         assert!(index_of("br9").is_ok() && set_mtu("kib9", 1300).unwrap_err().contains("kib9"));
         // Taken away: nothing left, and again does no harm.
         for n in ["kib7", "kib8", "kib8"] {
@@ -386,7 +413,8 @@ mod tests {
         let (_, left) = sh("ip netns list; ip link; ls /run/netns");
         assert!(!left.contains("kib7") && !left.contains("kib8"), "{left}");
         // The macvlan bus: one interface per pod, no host-side peer, rapid reuse of the same MAC,
-        // and only one mount per namespace in /proc/self/mountinfo.
+        // and only one mount per namespace in /proc/self/mountinfo. On a machine that has an eth0.
+        assert!(sh("ip link add eth0 type dummy").0);
         assert!(sh("ip link add mv9-net type dummy && ip link set mv9-net mtu 65535 up && ip link add link mv9-net name mv9 address 06:00:0a:5b:00:01 type macvlan mode bridge && ip addr add 10.91.9.1/24 dev mv9 && ip link set mv9 up").0);
         let mw = |ip: [u8; 4], name: &'static str| Wire { name, bridge: "mv9", mac: [6, 0, 10, 91, 0, ip[3]], ip: ip.into(), prefix: 24, gateway: [10, 91, 9, 1].into(), mtu: 1400 };
         for _ in 0..5 {
@@ -401,7 +429,7 @@ mod tests {
         for want in ["link/ether 06:00:0a:5b:00:07", "inet 10.91.9.7/24 scope global eth0", "default via 10.91.9.1 dev eth0", "macvlan mode bridge"] {
             assert!(seen.contains(want), "{want}: {seen}");
         }
-        assert!(!seen.contains("kib7@"), "no host-side veth expected: {seen}");
+        assert!(!seen.contains("kib7@") && !seen.contains(UNNAMED), "no host-side veth expected: {seen}");
         for m in [1300, 9000] {
             set_mtu("kib7", m).unwrap();
             assert_eq!(sh("ip -n kib7 link show eth0").1.split(" mtu ").nth(1).and_then(|x| x.split(' ').next()?.parse::<u32>().ok()), Some(m));

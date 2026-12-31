@@ -75,7 +75,7 @@ most containers). The binary, from the [latest release](https://github.com/pszym
 (here for x86-64; on arm64, `linux-arm64`):
 
 ```sh
-VERSION=0.5.72
+VERSION=0.5.73
 curl -LO https://github.com/pszymkowiak/kib/releases/download/v$VERSION/kib-$VERSION-linux-amd64.tar.gz
 curl -LO https://github.com/pszymkowiak/kib/releases/download/v$VERSION/SHA256SUMS
 sha256sum -c --ignore-missing SHA256SUMS
@@ -320,7 +320,7 @@ on your VM, with no SLA.
 ## Features
 
 - **The Kubernetes API**, served and stored by kib: workloads and their controllers, RBAC,
-  CRDs with CEL validation, admission webhooks and policies, the aggregation layer, service
+  CRDs with CEL validation, admission webhooks and policies, Pod Security, the aggregation layer, service
   account tokens, CertificateSigningRequests, ResourceQuotas. Nodes join with a key that lets them
   in and nothing more, and are held to their own pods: [docs/join-keys.md](docs/join-keys.md).
 - **Pods as crun containers** with kib as their init: images pulled and unpacked once per
@@ -370,8 +370,8 @@ and it has no stable version yet. What to know before relying on it:
 
 - Containers share the host kernel: not fit for tenants who do not trust each other.
 - One control plane by default; three or five with `--raft-peers`.
-- Services go through a proxy in userspace on each node, not kube-proxy's kernel rules; no
-  NetworkPolicy enforcement of kib's own; no block-mode volumes yet.
+- Services go through a proxy in userspace on each node, not kube-proxy's kernel rules (but
+  in a cluster that has a NetworkPolicy); no block-mode volumes yet.
 - Nodes are Linux only (cgroup v2, overlayfs, crun). On macOS the client
   tools and the control plane run, tried on macOS 15 by the CI; `kib cluster` (nodes in
   containers) has not been tried on a Mac yet.

@@ -142,6 +142,14 @@ pub fn pod_spec_with(spec: &Value, path: &str, claims: &[&str]) -> Result<(), St
             if list == "containers" {
                 container_restart(&mut errs, &at, c);
             }
+            if let Some(p) = c["securityContext"]["procMount"].as_str() {
+                let f = format!("{at}.securityContext.procMount");
+                if !["Default", "Unmasked"].contains(&p) {
+                    errs.unsupported(&f, p, &["Default", "Unmasked"]);
+                } else if p == "Unmasked" && spec["hostUsers"] != false {
+                    errs.invalid(&f, p, "`hostUsers` must be false to use `Unmasked`");
+                }
+            }
             // lifecycle.stopSignal (ContainerStopSignals): only with the pod's OS named, one of its signals.
             if let Some(sig) = c["lifecycle"]["stopSignal"].as_str() {
                 let f = format!("{at}.lifecycle.stopSignal");
@@ -163,6 +171,10 @@ pub fn pod_spec_with(spec: &Value, path: &str, claims: &[&str]) -> Result<(), St
                     errs.required(&format!("{at}.env[{j}].name"));
                 } else if !env_name(n) {
                     errs.invalid(&format!("{at}.env[{j}].name"), n, "a valid environment variable name must consist only of printable ASCII characters other than '='");
+                }
+                let file = &e["valueFrom"]["fileKeyRef"];
+                if file.is_object() {
+                    file_key(&mut errs, &format!("{at}.env[{j}].valueFrom.fileKeyRef"), file);
                 }
             }
             for (j, p) in c["ports"].as_array().into_iter().flatten().enumerate() {
@@ -214,6 +226,25 @@ pub fn pod_spec_with(spec: &Value, path: &str, claims: &[&str]) -> Result<(), St
             errs.duplicate(&f, n);
         }
     }
+    // Users and groups are of 31 bits: the node would read another as none, or as root.
+    let ids = |errs: &mut Errs, at: &str, v: &Value| {
+        if !v.is_null() && !v.as_i64().is_some_and(|n| (0..=i64::from(i32::MAX)).contains(&n)) {
+            errs.0.push(format!("{at}: Invalid value: {v}: must be between 0 and 2147483647, inclusive"));
+        }
+    };
+    for f in ["runAsUser", "runAsGroup", "fsGroup"] {
+        ids(&mut errs, &format!("{path}.securityContext.{f}"), &spec["securityContext"][f]);
+    }
+    for (i, g) in spec["securityContext"]["supplementalGroups"].as_array().into_iter().flatten().enumerate() {
+        ids(&mut errs, &format!("{path}.securityContext.supplementalGroups[{i}]"), g);
+    }
+    for list in ["initContainers", "containers", "ephemeralContainers"] {
+        for (i, c) in spec[list].as_array().into_iter().flatten().enumerate() {
+            for f in ["runAsUser", "runAsGroup"] {
+                ids(&mut errs, &format!("{path}.{list}[{i}].securityContext.{f}"), &c["securityContext"][f]);
+            }
+        }
+    }
     // A user namespace with one of the node's: refused, as kube-apiserver does (validateHostUsers).
     if spec["hostUsers"] == false {
         for (f, name) in [("hostNetwork", "hostNetwork"), ("hostPID", "HostPID"), ("hostIPC", "HostIPC")] {
@@ -222,6 +253,21 @@ pub fn pod_spec_with(spec: &Value, path: &str, claims: &[&str]) -> Result<(), St
             }
         }
     }
+    if let Some(h) = spec["hostnameOverride"].as_str() {
+        let f = format!("{path}.hostnameOverride");
+        for (other, name) in [("setHostnameAsFQDN", "setHostnameAsFQDN"), ("hostNetwork", "hostNetwork")] {
+            if spec[other] == true {
+                errs.0.push(format!("{f}: Forbidden: may not be specified when {name} is true"));
+            }
+        }
+        if h.len() > 64 {
+            errs.0.push(format!("{f}: Too long: may not be more than 64 bytes"));
+        }
+        if !crate::obj::valid_name(h, false) {
+            errs.invalid(&f, h, SUBDOMAIN_MSG);
+        }
+    }
+    pod_resources(&mut errs, spec, path);
     if let Some(g) = spec["terminationGracePeriodSeconds"].as_i64() {
         if g < 0 {
             errs.invalid(&format!("{path}.terminationGracePeriodSeconds"), &g.to_string(), "must be greater than or equal to 0");
@@ -242,6 +288,69 @@ pub fn pod_spec_with(spec: &Value, path: &str, claims: &[&str]) -> Result<(), St
         }
     }
     errs.result()
+}
+
+/// A variable read from a file of a volume (`fileKeyRef`, KEP-3721).
+fn file_key(errs: &mut Errs, at: &str, r: &Value) {
+    let key = s(&r["key"]);
+    if key.is_empty() {
+        errs.required(&format!("{at}.key"));
+    } else if !env_name(key) {
+        errs.invalid(&format!("{at}.key"), key, "a valid environment variable name must consist only of printable ASCII characters other than '='");
+    }
+    let volume = s(&r["volumeName"]);
+    if volume.is_empty() {
+        errs.required(&format!("{at}.volumeName"));
+    } else if !dns_label(volume) {
+        errs.invalid(&format!("{at}.volumeName"), volume, LABEL_MSG);
+    }
+    let file = s(&r["path"]);
+    if file.is_empty() {
+        errs.required(&format!("{at}.path"));
+    } else if file.split('/').any(|p| p == "..") {
+        errs.invalid(&format!("{at}.path"), file, "must not contain '..'");
+    }
+}
+
+/// A pod's own resources (`spec.resources`, KEP-2837): cpu, memory and huge pages only, no request
+/// over its limit, and room in them for what each container asks (validatePodResources).
+fn pod_resources(errs: &mut Errs, spec: &Value, path: &str) {
+    use crate::obj::{containers_ask, pod_level, quantity};
+    let own = &spec["resources"];
+    if !own.is_object() {
+        return;
+    }
+    if !own["claims"].is_null() {
+        errs.0.push(format!("{path}.resources.claims: Forbidden: claims may not be set for Resources at pod-level"));
+    }
+    for f in ["limits", "requests"] {
+        for (k, v) in own[f].as_object().into_iter().flatten() {
+            let at = format!("{path}.resources.{f}[{k}]");
+            if !pod_level(k) {
+                errs.unsupported(&at, k, &["cpu", "hugepages-", "memory"]);
+            }
+            match quantity(v) {
+                None => errs.invalid(&at, s(v), "must be a quantity"),
+                Some(q) if q < 0.0 => errs.invalid(&at, s(v), "must be greater than or equal to 0"),
+                Some(q) if f == "requests" => {
+                    if quantity(&own["limits"][k]).is_some_and(|l| q > l) {
+                        errs.invalid(&format!("{path}.resources.requests"), s(v), &format!("must be less than or equal to {k} limit of {}", s(&own["limits"][k])));
+                    }
+                    if let Some(asked) = containers_ask(spec, "requests", k).filter(|a| *a > q) {
+                        errs.invalid(&at, s(v), &format!("must be greater than or equal to aggregate container requests of {}", crate::obj::written(k, asked)));
+                    }
+                }
+                Some(l) => {
+                    for (i, c) in spec["containers"].as_array().into_iter().flatten().enumerate() {
+                        let theirs = &c["resources"]["limits"][k];
+                        if quantity(theirs).is_some_and(|t| t > l) {
+                            errs.invalid(&format!("{path}.resources.containers[{i}][{k}].limits"), s(theirs), &format!("must be less than or equal to pod limits of {}", s(v)));
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// A regular container's own restartPolicy and restartPolicyRules (KEP-5307), as
@@ -310,6 +419,119 @@ fn scheduling_policy(errs: &mut Errs, p: &Value, at: &str) {
             None => errs.required(&format!("{at}.gang.minCount")),
             Some(n) if n < 1 => errs.0.push(format!("{at}.gang.minCount: Invalid value: {n}: must be greater than or equal to 1")),
             Some(_) => {}
+        }
+    }
+}
+
+/// A NetworkPolicy (pkg/apis/networking/validation): its selectors, its ports and its blocks. One
+/// that is wrong would let through less, or more, than whoever wrote it believes.
+pub fn network_policy(o: &Value) -> Result<(), String> {
+    let mut errs = Errs(Vec::new());
+    let spec = &o["spec"];
+    let list = |v: &Value| v.as_array().cloned().unwrap_or_default();
+    let selector = |errs: &mut Errs, sel: &Value, at: &str| {
+        if !sel.is_null() && crate::obj::selector_reqs(sel).is_none() {
+            errs.0.push(format!("{at}: Invalid value: {sel}: not a valid label selector"));
+        }
+    };
+    selector(&mut errs, &spec["podSelector"], "spec.podSelector");
+    for (way, peers) in [("ingress", "from"), ("egress", "to")] {
+        for (i, rule) in list(&spec[way]).iter().enumerate() {
+            for (j, p) in list(&rule["ports"]).iter().enumerate() {
+                policy_port(&mut errs, p, &format!("spec.{way}[{i}].ports[{j}]"));
+            }
+            for (j, p) in list(&rule[peers]).iter().enumerate() {
+                let at = format!("spec.{way}[{i}].{peers}[{j}]");
+                selector(&mut errs, &p["podSelector"], &format!("{at}.podSelector"));
+                selector(&mut errs, &p["namespaceSelector"], &format!("{at}.namespaceSelector"));
+                let others = !p["podSelector"].is_null() || !p["namespaceSelector"].is_null();
+                if p["ipBlock"].is_object() {
+                    ip_block(&mut errs, &p["ipBlock"], &format!("{at}.ipBlock"));
+                    if others {
+                        errs.0.push(format!("{at}: Forbidden: may not specify both ipBlock and another peer"));
+                    }
+                } else if !others {
+                    errs.0.push(format!("{at}: Required value: must specify a peer"));
+                }
+            }
+        }
+    }
+    let types = list(&spec["policyTypes"]);
+    if types.len() > 2 {
+        errs.0.push(format!("spec.policyTypes: Invalid value: {}: may not specify more than two policyTypes", spec["policyTypes"]));
+    }
+    for (i, t) in types.iter().enumerate().filter(|(_, t)| !matches!(s(t), "Ingress" | "Egress")) {
+        errs.unsupported(&format!("spec.policyTypes[{i}]"), s(t), &["Ingress", "Egress"]);
+    }
+    errs.result()
+}
+
+fn policy_port(errs: &mut Errs, p: &Value, at: &str) {
+    if p["protocol"].as_str().is_some_and(|t| !matches!(t, "TCP" | "UDP" | "SCTP")) {
+        errs.unsupported(&format!("{at}.protocol"), s(&p["protocol"]), &["TCP", "UDP", "SCTP"]);
+    }
+    let (port, end) = (&p["port"], &p["endPort"]);
+    let mut wrong = |field: &str, v: &Value, why: &str| errs.0.push(format!("{at}.{field}: Invalid value: {v}: {why}"));
+    let number = |n: &Value| n.as_i64().is_some_and(|n| (1..=65535).contains(&n));
+    const RANGE: &str = "must be between 1 and 65535, inclusive";
+    match port {
+        Value::Null if !end.is_null() => wrong("endPort", end, "may not be specified when `port` is not specified"),
+        Value::Null => {}
+        Value::String(name) => {
+            if !end.is_null() {
+                wrong("endPort", end, "may not be specified when `port` is non-numeric");
+            }
+            let b = name.as_bytes();
+            for (bad, why) in [(b.len() > 15, "must be no more than 15 characters"),
+                (!b.iter().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'-'), "must contain only alphanumeric characters (a-z, 0-9), and hyphens (-)"),
+                (!b.iter().any(u8::is_ascii_lowercase), "must contain at least one letter (a-z)"), (name.contains("--"), "must not contain consecutive hyphens"),
+                (name.starts_with('-') || name.ends_with('-'), "must not begin or end with a hyphen")] {
+                if bad {
+                    wrong("port", port, why);
+                }
+            }
+        }
+        n => {
+            if !number(n) {
+                wrong("port", n, RANGE);
+            }
+            if !end.is_null() {
+                if end.as_i64() < n.as_i64() {
+                    wrong("endPort", end, "must be greater than or equal to `port`");
+                }
+                if !number(end) {
+                    wrong("endPort", end, RANGE);
+                }
+            }
+        }
+    }
+}
+
+fn ip_block(errs: &mut Errs, b: &Value, at: &str) {
+    // As numbers of 128 bits, the version aside: (version, network, length of the prefix).
+    let parse = |c: &str| -> Option<(bool, u128, u32)> {
+        let (ip, len) = c.split_once('/')?;
+        let (ip, len, bits) = match ip.parse::<std::net::IpAddr>().ok()? {
+            std::net::IpAddr::V4(a) => (u128::from(u32::from(a)) << 96, len.parse::<u32>().ok()?, 32),
+            std::net::IpAddr::V6(a) => (u128::from(a), len.parse::<u32>().ok()?, 128),
+        };
+        (len <= bits).then(|| (bits == 32, ip & u128::MAX.checked_shl(128 - len).unwrap_or(0), len))
+    };
+    const CIDR: &str = "must be a valid CIDR value, (e.g. 10.9.8.0/24 or 2001:db8::/64)";
+    let cidr = s(&b["cidr"]);
+    if cidr.is_empty() {
+        return errs.required(&format!("{at}.cidr"));
+    }
+    let whole = parse(cidr);
+    if whole.is_none() {
+        errs.invalid(&format!("{at}.cidr"), cidr, CIDR);
+    }
+    for (i, e) in b["except"].as_array().into_iter().flatten().map(s).enumerate() {
+        match (whole, parse(e)) {
+            (_, None) => errs.invalid(&format!("{at}.except[{i}]"), e, CIDR),
+            (Some((v4, net, len)), Some((also, part, more))) if v4 != also || more <= len || part & u128::MAX.checked_shl(128 - len).unwrap_or(0) != net =>
+                errs.invalid(&format!("{at}.except[{i}]"), e, "must be a strict subset of `cidr`"),
+            _ => {}
         }
     }
 }
@@ -411,6 +633,55 @@ mod tests {
     }
 
     #[test]
+    fn a_pod_s_own_resources() {
+        let of = |own: Value, c: Value| pod_spec(&json!({"resources": own, "containers": [{"name": "a", "image": "i", "resources": c}, {"name": "b", "image": "i", "resources": c}]}), "spec");
+        assert!(of(json!({"requests": {"cpu": "1", "memory": "1Gi"}, "limits": {"cpu": "2", "memory": "1Gi", "hugepages-2Mi": "4Mi"}}), json!({"requests": {"cpu": "500m"}, "limits": {"cpu": "2"}})).is_ok());
+        for (own, c, why) in [
+            (json!({"requests": {"cpu": "2"}, "limits": {"cpu": "1"}}), Value::Null, "spec.resources.requests: Invalid value: \"2\": must be less than or equal to cpu limit of 1"),
+            (json!({"requests": {"cpu": "1"}}), json!({"requests": {"cpu": "600m"}}), "spec.resources.requests[cpu]: Invalid value: \"1\": must be greater than or equal to aggregate container requests of 1200m"),
+            (json!({"limits": {"memory": "1Gi"}}), json!({"limits": {"memory": "2Gi"}}), "\"2Gi\": must be less than or equal to pod limits of 1Gi"),
+            (json!({"limits": {"nvidia.com/gpu": "1"}}), Value::Null, "spec.resources.limits[nvidia.com/gpu]: Unsupported value"),
+            (json!({"limits": {"cpu": "-1"}}), Value::Null, "must be greater than or equal to 0"),
+            (json!({"claims": [{"name": "gpu"}]}), Value::Null, "spec.resources.claims: Forbidden"),
+        ] {
+            let e = of(own, c).unwrap_err();
+            assert!(e.contains(why), "{e}");
+        }
+    }
+
+    #[test]
+    fn users_and_groups_are_of_31_bits() {
+        let of = |pod: Value, c: Value| pod_spec(&json!({"securityContext": pod, "containers": [{"name": "c", "image": "i", "securityContext": c}]}), "spec").err().unwrap_or_default();
+        assert_eq!(of(json!({"runAsUser": 0, "runAsGroup": 2147483647, "fsGroup": 1, "supplementalGroups": [1, 2]}), json!({"runAsUser": 1000, "runAsGroup": null})), "");
+        assert_eq!(of(json!({"runAsUser": -1}), json!({})), "spec.securityContext.runAsUser: Invalid value: -1: must be between 0 and 2147483647, inclusive");
+        assert_eq!(of(json!({"supplementalGroups": [1, 2147483648u64]}), json!({})), "spec.securityContext.supplementalGroups[1]: Invalid value: 2147483648: must be between 0 and 2147483647, inclusive");
+        for v in [json!(4294967296u64), json!("0"), json!(0.5)] {
+            assert_eq!(of(json!({}), json!({"runAsUser": v})), format!("spec.containers[0].securityContext.runAsUser: Invalid value: {v}: must be between 0 and 2147483647, inclusive"));
+        }
+    }
+
+    #[test]
+    fn hostnames_proc_and_file_variables() {
+        let of = |more: Value, sc: Value, env: Value| {
+            let mut spec = json!({"containers": [{"name": "a", "image": "i", "securityContext": sc, "env": env}]});
+            crate::obj::merge_changed(&mut spec, &more);
+            pod_spec(&spec, "spec").err().unwrap_or_default()
+        };
+        let none = || json!({});
+        assert_eq!(of(json!({"hostnameOverride": "db.example.com"}), none(), json!([])), "");
+        assert!(of(json!({"hostnameOverride": "Not_One"}), none(), json!([])).starts_with("spec.hostnameOverride: Invalid value: \"Not_One\""));
+        assert!(of(json!({"hostnameOverride": "a".repeat(65)}), none(), json!([])).contains("may not be more than 64 bytes"));
+        assert!(of(json!({"hostnameOverride": "a", "hostNetwork": true}), none(), json!([])).contains("Forbidden: may not be specified when hostNetwork is true"));
+        assert_eq!(of(json!({"hostUsers": false}), json!({"procMount": "Unmasked"}), json!([])), "");
+        assert!(of(none(), json!({"procMount": "Unmasked"}), json!([])).contains("`hostUsers` must be false to use `Unmasked`"));
+        assert!(of(none(), json!({"procMount": "All"}), json!([])).contains("supported values: \"Default\", \"Unmasked\""));
+        let env = |r: Value| json!([{"name": "T", "valueFrom": {"fileKeyRef": r}}]);
+        assert_eq!(of(none(), none(), env(json!({"volumeName": "v", "path": "a/env", "key": "T"}))), "");
+        let e = of(none(), none(), env(json!({"path": "../env"})));
+        assert!(["fileKeyRef.key: Required", "fileKeyRef.volumeName: Required", "must not contain '..'"].iter().all(|w| e.contains(w)), "{e}");
+    }
+
+    #[test]
     fn pod_specs() {
         let ok = json!({"containers": [{"name": "c", "image": "busybox", "volumeMounts": [{"name": "v", "mountPath": "/v"}]}], "volumes": [{"name": "v"}]});
         assert!(pod_spec(&ok, "spec").is_ok());
@@ -468,5 +739,40 @@ mod tests {
         let spec = serde_json::json!({"containers": [{"name": "pg", "image": "postgres", "volumeMounts": [{"name": "data", "mountPath": "/data"}]}]});
         assert!(super::pod_spec(&spec, "spec.template.spec").is_err());
         assert!(super::pod_spec_with(&spec, "spec.template.spec", &["data"]).is_ok());
+    }
+
+    #[test]
+    fn a_network_policy_says_what_it_means() {
+        let check = |ingress: serde_json::Value| network_policy(&json!({"spec": {"podSelector": {}, "ingress": [ingress]}}));
+        let port = |p: serde_json::Value| check(json!({"ports": [p]})).err().unwrap_or_default();
+        let peer = |p: serde_json::Value| check(json!({"from": [p]})).err().unwrap_or_default();
+        for ok in [json!({"port": 80}), json!({"port": 80, "endPort": 90, "protocol": "SCTP"}), json!({"port": "serve-80"}), json!({"protocol": "UDP"}), json!({})] {
+            assert_eq!(port(ok.clone()), "", "{ok}");
+        }
+        for (bad, why) in [(json!({"port": 0}), "spec.ingress[0].ports[0].port: Invalid value: 0: must be between 1 and 65535, inclusive"),
+            (json!({"port": 80, "endPort": 79}), "spec.ingress[0].ports[0].endPort: Invalid value: 79: must be greater than or equal to `port`"),
+            (json!({"port": "web", "endPort": 79}), "spec.ingress[0].ports[0].endPort: Invalid value: 79: may not be specified when `port` is non-numeric"),
+            (json!({"endPort": 79}), "spec.ingress[0].ports[0].endPort: Invalid value: 79: may not be specified when `port` is not specified"),
+            (json!({"port": "80"}), "spec.ingress[0].ports[0].port: Invalid value: \"80\": must contain at least one letter (a-z)"),
+            (json!({"port": 80, "protocol": "ICMP"}), "spec.ingress[0].ports[0].protocol: Unsupported value: \"ICMP\": supported values: \"TCP\", \"UDP\", \"SCTP\"")] {
+            assert_eq!(port(bad), why);
+        }
+        for ok in [json!({"podSelector": {}}), json!({"namespaceSelector": {}, "podSelector": {"matchLabels": {"a": "b"}}}), json!({"ipBlock": {"cidr": "10.0.0.0/8", "except": ["10.1.0.0/16"]}}), json!({"ipBlock": {"cidr": "2001:db8::/32", "except": ["2001:db8:1::/48"]}}), json!({"ipBlock": {"cidr": "0.0.0.0/0", "except": ["10.0.0.0/8"]}})] {
+            assert_eq!(peer(ok.clone()), "", "{ok}");
+        }
+        for (bad, why) in [(json!({}), "spec.ingress[0].from[0]: Required value: must specify a peer"),
+            (json!({"podSelector": {}, "ipBlock": {"cidr": "10.0.0.0/8"}}), "spec.ingress[0].from[0]: Forbidden: may not specify both ipBlock and another peer"),
+            (json!({"ipBlock": {"cidr": ""}}), "spec.ingress[0].from[0].ipBlock.cidr: Required value"),
+            (json!({"ipBlock": {"cidr": "10.0.0.0"}}), "spec.ingress[0].from[0].ipBlock.cidr: Invalid value: \"10.0.0.0\": must be a valid CIDR value, (e.g. 10.9.8.0/24 or 2001:db8::/64)"),
+            (json!({"ipBlock": {"cidr": "10.0.0.0/8", "except": ["11.0.0.0/16"]}}), "spec.ingress[0].from[0].ipBlock.except[0]: Invalid value: \"11.0.0.0/16\": must be a strict subset of `cidr`"),
+            (json!({"ipBlock": {"cidr": "10.0.0.0/8", "except": ["10.0.0.0/8"]}}), "spec.ingress[0].from[0].ipBlock.except[0]: Invalid value: \"10.0.0.0/8\": must be a strict subset of `cidr`")] {
+            assert_eq!(peer(bad), why);
+        }
+        assert!(peer(json!({"podSelector": {"matchExpressions": [{"key": "a", "operator": "Near"}]}})).contains("podSelector: Invalid value"));
+        assert!(network_policy(&json!({"spec": {"podSelector": {}, "policyTypes": ["Ingress", "Out"]}})).unwrap_err().starts_with("spec.policyTypes[1]: Unsupported value: \"Out\""));
+        // What is not said, as the API server fills it in.
+        let mut o = json!({"metadata": {"name": "p"}, "spec": {"podSelector": {}, "egress": [{"ports": [{"port": 53}, {"port": 53, "protocol": "UDP"}]}]}});
+        crate::obj::admit(crate::obj::res("networkpolicies"), &mut o).unwrap();
+        assert_eq!((&o["spec"]["policyTypes"], &o["spec"]["egress"][0]["ports"]), (&json!(["Ingress", "Egress"]), &json!([{"port": 53, "protocol": "TCP"}, {"port": 53, "protocol": "UDP"}])));
     }
 }

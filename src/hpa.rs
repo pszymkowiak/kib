@@ -323,7 +323,10 @@ fn propose(m: &Value, t: &Target, fetch: Fetch, up: &Rules, down: &Rules) -> Res
             for p in t.pods.iter().filter(|p| p["status"]["phase"] == "Running" && p["metadata"]["deletionTimestamp"].is_null()) {
                 let pname = s(&p["metadata"]["name"]);
                 let Some(u) = usage.get(pname) else { continue };
-                for c in p["spec"]["containers"].as_array().into_iter().flatten().filter(|c| only.map_or(true, |o| c["name"] == o)) {
+                // The pod's own request (`spec.resources`) is of all its containers.
+                let own = if only.is_none() { obj::quantity(&p["spec"]["resources"]["requests"][res]) } else { None };
+                requested += own.unwrap_or(0.0);
+                for c in p["spec"]["containers"].as_array().into_iter().flatten().filter(|c| own.is_none() && only.map_or(true, |o| c["name"] == o)) {
                     match obj::quantity(&c["resources"]["requests"][res]) {
                         Some(q) => requested += q,
                         None if target["type"] == "Utilization" => return Err(fail(format!("missing request for {res} in container {} of Pod {pname}", s(&c["name"])))),

@@ -204,8 +204,9 @@ pub trait Runner: Send + Sync {
     fn adopt(&self, pods: &[Value]);
     /// Sends a pod's status again (a static pod's mirror just made: what was sent before it was lost).
     fn report(&self, _key: &str) {}
-    /// A command run in a pod's running container, its streams piped; `None` when it does not run here.
-    fn exec(&self, _ns: &str, _pod: &str, _container: &str, _cmd: &[String], _stdin: bool) -> Option<std::process::Child> {
+    /// A command run in a pod's running container, its streams piped, and the file that says what it
+    /// is, to be kept while it runs; `None` when it does not run here.
+    fn exec(&self, _ns: &str, _pod: &str, _container: &str, _cmd: &[String], _stdin: bool) -> Option<(std::process::Child, std::fs::File)> {
         None
     }
     /// A command run on a terminal in a pod's running container: the runtime's process, and
@@ -335,7 +336,10 @@ impl Cfg {
         }
         let kernel = read("/proc/sys/kernel/osrelease");
         let os = read("/etc/os-release").lines().find_map(|l| l.strip_prefix("PRETTY_NAME=")).unwrap_or("Linux").trim_matches('"').to_string();
+        // Whole, like the rest of the status: what a kubelet left there before kib goes.
+        let images = if self.simulate { json!([]) } else { crate::oci::listed(&self.dir.join("images")) };
         json!({
+            "images": images,
             "conditions": [memory_pressure(&cond, self.simulate), disk_pressure(&cond, &self.dir, self.simulate),
                 cond("PIDPressure", "False", "KubeletHasSufficientPID", "kib has sufficient PID available"),
                 cond("Ready", "True", "KubeletReady", "kib is posting ready status")],
@@ -528,6 +532,8 @@ fn register(cfg: &Cfg, c: &mut Conn, runtime_version: &str) -> Result<Option<Str
     };
     if !cfg.simulate {
         annotations[crate::volumes::OWN_DIRS] = json!(env!("CARGO_PKG_VERSION"));
+        // What the policies are on this node; nothing, once it has a network plugin.
+        annotations[obj::POLICY_ANNOTATION] = crate::netpol::annotation();
     }
     let before = match c.json("GET", &path, None) {
         Ok(node) => {
@@ -536,6 +542,7 @@ fn register(cfg: &Cfg, c: &mut Conn, runtime_version: &str) -> Result<Option<Str
             node["status"]["conditions"].clone()
         }
         Err(e) if e.code == 404 => {
+            annotations.as_object_mut().map(|a| a.retain(|_, v| !v.is_null()));
             let mut node = json!({"apiVersion": "v1", "kind": "Node", "metadata": {"name": cfg.name, "labels": labels, "annotations": annotations}, "spec": {}});
             if !cfg.taints.is_empty() {
                 node["spec"]["taints"] = json!(cfg.taints);
@@ -695,9 +702,25 @@ pub fn follow(api: &Api, path: &str, mut relisted: impl FnMut(Vec<(String, Value
 /// As `follow`, but hands over the list a page at a time (`last` on the final one), so a
 /// node with many pods never holds all of them at once.
 pub fn follow_pages(api: &Api, path: &str, mut page: impl FnMut(Vec<(String, Value)>, bool), mut on: impl FnMut(&str, &str, Value)) {
+    follow_while(api, path, &mut page, &mut on, &|| false)
+}
+
+/// As `follow`, until `over`: looked at before each request and at each event, a bookmark a
+/// minute if nothing else.
+pub fn follow_until(api: &Api, path: &str, relisted: &mut dyn FnMut(Vec<(String, Value)>), on: &mut dyn FnMut(&str, &str, Value), over: &dyn Fn() -> bool) {
+    let mut all = Vec::new();
+    follow_while(api, path, &mut |page, last| {
+        all.extend(page);
+        if last {
+            relisted(std::mem::take(&mut all));
+        }
+    }, on, over)
+}
+
+fn follow_while(api: &Api, path: &str, page: &mut dyn FnMut(Vec<(String, Value)>, bool), on: &mut dyn FnMut(&str, &str, Value), over: &dyn Fn() -> bool) {
     let sep = if path.contains('?') { '&' } else { '?' };
     let mut backoff = 1;
-    loop {
+    while !over() {
         let mut c = api.conn();
         // The first page's version: watching from there replays whatever changed while
         // the later pages were read, which is harmless; starting later could miss it.
@@ -729,7 +752,7 @@ pub fn follow_pages(api: &Api, path: &str, mut page: impl FnMut(Vec<(String, Val
         let mut rv = rv.unwrap_or_default();
         debug!("list {path}: done at version {rv}, watching");
         drop(c); // the watch has its own
-        loop {
+        while !over() {
             let w = format!("{path}{sep}watch=1&allowWatchBookmarks=true&timeoutSeconds=1800&resourceVersion={rv}");
             let stream = match api.stream(&w) {
                 Ok(s) => s,
@@ -747,6 +770,9 @@ pub fn follow_pages(api: &Api, path: &str, mut page: impl FnMut(Vec<(String, Val
             let mut expired = false;
             for ev in client::lines(stream) {
                 let Ok(mut ev) = ev else { break };
+                if over() {
+                    return;
+                }
                 // The object is taken out of the event, not copied.
                 let o = ev.get_mut("object").map(Value::take).unwrap_or(Value::Null);
                 let ty = s(&ev["type"]);
@@ -900,6 +926,17 @@ fn other_agent_in(proc: &std::path::Path) -> Option<String> {
     (shims > 0).then(|| format!("{shims} containerd shims of kubelet's pods (namespace k8s.io) still run here"))
 }
 
+/// What runs this node's pods, and on kib's own network what the network policies say of them.
+fn runtime(cfg: &Cfg, net: &rt::Net, up: &Arc<Updates>) -> Result<Arc<rt::Runtime>, String> {
+    let r = rt::Runtime::new(cfg.dir.clone(), cfg.runtime.clone(), net.clone(), cfg.address.clone(), up.clone(), cfg.api.clone(), cfg.cni.clone())?;
+    if cfg.cni.is_none() {
+        crate::netpol::start(cfg.api.clone(), &cfg.name, rt::place(net));
+    } else {
+        crate::netpol::forget();
+    }
+    Ok(r)
+}
+
 pub fn run(cfg: Cfg) -> Result<(), String> {
     let cfg = Arc::new(cfg);
     if cfg.simulate && cfg.nodes > 1 {
@@ -940,7 +977,7 @@ pub fn run(cfg: Cfg) -> Result<(), String> {
                 crate::dns::runs_at(net.gateway());
             }
             rt::keep_logs_in(PathBuf::from("/var/log"));
-            let r = rt::Runtime::new(cfg.dir.clone(), cfg.runtime.clone(), net.clone(), cfg.address.clone(), up.clone(), cfg.api.clone(), cfg.cni.clone())?;
+            let r = runtime(&cfg, &net, &up)?;
             let pods = crate::staticpods::read(dir, &cfg.name);
             info!("static pods: {} in {}", pods.len(), dir.display());
             r.adopt_static(&pods);
@@ -994,7 +1031,7 @@ pub fn run(cfg: Cfg) -> Result<(), String> {
                     crate::dns::runs_at(net.gateway());
                 }
                 rt::keep_logs_in(PathBuf::from("/var/log"));
-                (rt::Runtime::new(cfg.dir.clone(), cfg.runtime.clone(), net.clone(), cfg.address.clone(), up.clone(), cfg.api.clone(), cfg.cni.clone())?, net)
+                (runtime(&cfg, &net, &up)?, net)
             }
         };
         // CSI drivers: registered as they come (node-driver-registrar's sockets), as kubelet does.
@@ -1011,8 +1048,11 @@ pub fn run(cfg: Cfg) -> Result<(), String> {
         if cfg.proxy {
             let (api, gateway) = (cfg.api.clone(), net.gateway());
             std::thread::spawn(move || svc::run(api, gateway, names.map(|n| n as Arc<dyn svc::Also>)));
-        } else if let Some(names) = names {
-            names.follow(&cfg.api);
+        } else {
+            svc::another_does_it();
+            if let Some(names) = names {
+                names.follow(&cfg.api);
+            }
         }
         // Routes to the other nodes' pods: kib's network's own; the CNI plugins route theirs.
         if cfg.cni.is_none() {
@@ -1182,16 +1222,14 @@ fn serving(cfg: &Cfg) -> Option<(Arc<rustls::ServerConfig>, String)> {
 fn serving_config(cfg: &Cfg) -> Option<(Arc<rustls::ServerConfig>, String)> {
     {
         use rustls::pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer};
-        use std::os::unix::fs::OpenOptionsExt;
         let (crt, key) = (cfg.dir.join("serving.crt"), cfg.dir.join("serving.key"));
         if !crt.exists() || !key.exists() {
             let ips: Vec<std::net::IpAddr> = cfg.address.parse().into_iter().collect();
             let (c, k) = crate::pki::self_signed(&format!("system:node:{}", cfg.name), &ips, &[cfg.name.clone()], 20 * 365 * 86400).ok()?;
             info!("node {}: serving certificate made in {}", cfg.name, crt.display());
-            let _ = std::fs::create_dir_all(&cfg.dir);
-            let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&key).ok()?;
-            f.write_all(k.as_bytes()).ok()?;
-            std::fs::write(&crt, c).ok()?;
+            // Whole or not at all: one cut short would be read, and refused, at each start.
+            crate::util::write_atomic(&key, k.as_bytes(), 0o600).ok()?;
+            crate::util::write_atomic(&crt, c.as_bytes(), 0o644).ok()?;
         }
         let chain: Vec<CertificateDer<'static>> = CertificateDer::pem_file_iter(&crt).ok()?.collect::<Result<_, _>>().ok()?;
         let pk = PrivateKeyDer::from_pem_file(&key).ok()?;
@@ -1505,7 +1543,7 @@ fn serve_log(mut s: TcpStream, cfg: &Cfg, runner: &dyn Runner, peer: Option<(Str
             }
             return Ok(());
         }
-        let Some(child) = runner.exec(ns, pod, &container, &cmd, stdin) else {
+        let Some((child, _process)) = runner.exec(ns, pod, &container, &cmd, stdin) else {
             debug!("exec {ns}/{pod}/{container}: the container does not run here");
             answer(&mut s, 404, &format!("container {container} is not running in pod {ns}/{pod} on this node"));
             return Ok(());

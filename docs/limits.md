@@ -4,6 +4,11 @@
   seccomp profile unless the pod asks for one or the node runs with
   `--seccomp-default`, no AppArmor, and the node's user IDs unless a pod sets
   `hostUsers: false` ([architecture.md](architecture.md)). Not fit for tenants who do not trust each other.
+- **Pod Security** (kib's own API server) holds by the labels of a namespace, as in Kubernetes 1.37:
+  `pod-security.kubernetes.io/enforce`, `warn` and `audit`, each with its `-version`, at the levels
+  `privileged`, `baseline` and `restricted`. Two differences: what `audit` finds is written in the
+  server's log, as kib has no audit log; and no file sets a level or exemptions for the whole cluster
+  (kube-apiserver's `--admission-control-config-file`), so a namespace without a label takes every pod.
 - **One control plane by default.** With `--raft-peers`, three or five servers
   share the state and elect a leader ([running.md](running.md#several-control-planes-with-election-and-self-repair)); alone, the state is lost with its
   host. A follower answers a consistent read (no resourceVersion) and a client's
@@ -23,7 +28,34 @@
   with its fsGroup, then detached (in a container, as with kind, Longhorn's
   iSCSI attach cannot work). Install Longhorn with `csi.kubeletRootDir=/var/lib/kubelet`
   (or the node's `--root-dir`).
-  Block-mode volumes are not supported yet. No NetworkPolicy enforcement of kib's own.
+  Block-mode volumes are not supported yet.
+- **NetworkPolicy.** On kib's own pod network the nodes apply policies themselves
+  ([architecture.md](architecture.md)); with `--cni-conf-dir` it is the plugin's work.
+  Where it is not done:
+  - A node whose `kib0` is a bridge (made by 0.5.68 or before) applies none until it restarts,
+    nor does one whose kernel lacks what kib needs of nftables, nor one whose API server refuses
+    it the reads (tried again every minute). Such a node has the annotation
+    `kib.io/network-policy: not-enforced`, its log says why, and kib's API server answers with a
+    warning (`kubectl` prints it), with how many nodes that is, when a policy is written. A node
+    still on 0.5.72 or before applies none and does not say so.
+  - In a cluster of another API server, the nodes need the right to list and watch
+    `networkpolicies`, `namespaces` and `pods`: `system:node` does not have it there. kib's own
+    gives its nodes the policies, and of other nodes' pods the names, labels, addresses and named
+    ports only.
+  - As upstream leaves open: a connection already open when a policy comes goes on; a
+    host-network pod is not selected and counts as its node; a pod's own node always reaches it
+    (probes).
+  - By a node port, a pod sees the client's address if it runs on the node that was asked, and
+    that node's address otherwise (`externalTrafficPolicy` is not read): a policy that admits
+    outside clients by `ipBlock` must admit the nodes too.
+  - A pod that a policy selects gets no broadcast, multicast or IPv6 from the other pods,
+    whatever the policy allows. One isolated for egress that has `NET_ADMIN` or `NET_RAW` can
+    still send broadcasts to the pods of its node that no policy selects.
+  - A pod with `NET_RAW`, which Docker's default capabilities include, can send packets under
+    the address of another pod of its node; the answers do not come back to it. Drop the
+    capability in pods you do not trust.
+  - To go back to 0.5.72 or before, delete the policies first: it knows nothing of the rules and
+    would leave them as they were. `kib network-policies-forget` takes them away on a node.
 - **Volumes made by hand** (kib's own API server). A claim is bound to the volume it names
   (`volumeName`), else to one kept for it (`claimRef`), else to the smallest Available one of its
   class that is large enough and has its access modes, volume mode and labels, as Kubernetes does;
@@ -58,6 +90,9 @@
   (zstd:chunked included) or plain tar. An image is pulled again only with
   `imagePullPolicy: Always`, and once on a node a private image serves any pod
   there (kubelet's default too, without KubeletEnsureSecretPulledImages).
+  A Node's `status.images` names its 50 largest images, as kubelet's: by digest, by tag, and as
+  the pods wrote them. Their size is what was downloaded; for one pulled by kib 0.5.72 or older, what
+  it takes on the disk.
 - **PID 1 of a container is kib's init**, its command the init's child, not
   PID 1 as under kubelet, but for the commands known to insist on it: any in an
   image with s6-overlay, and programs named `init`, `systemd`, `runit-init`,
@@ -74,13 +109,13 @@
   [pid1.md](pid1.md).
 - **Devices**: device plugins and CDI only with `--device-plugins` and
   `--runtime-handler` (above). No topology manager (NUMA alignment of devices),
-  no DRA (ResourceClaims), no CDI intelRdt or netDevices; `cdi.k8s.io/`
+  no DRA (a pod naming a ResourceClaim is not started), no CDI intelRdt or netDevices; `cdi.k8s.io/`
   annotations are taken from a device plugin's answer only, never from a pod's
   own annotations (a pod cannot name devices itself). A plugin's socket is not
   removed by kib's start (kubelet removes every socket of the directory): only
   `kubelet.sock` is made anew. Device health changes reach a pod's status at
-  its next status report. Checked end to end with a fake device plugin, not on
-  a GPU yet.
+  its next status report. Checked end to end with a fake device plugin, and in
+  use with NVIDIA's on a node whose GPU several pods share.
 - **Services are a userspace proxy** on each node (an iptables DNAT to a
   listener per port), not kube-proxy's kernel rules.
 
@@ -97,8 +132,6 @@ the pod-resources socket, the CSI items):
 
 **Stable in 1.36 or 1.37**
 
-- A pod's `hostnameOverride` (1.37) is taken and ignored: the pod keeps its usual hostname.
-- `securityContext.procMount: Unmasked` (1.36) is taken and ignored: `/proc` stays masked.
 - StorageVersionMigration (1.37) objects are kept, and nothing is migrated.
 - An init container cannot be resized in place (1.37), but for sidecars: the request changes nothing.
 - A node does not list its `declaredFeatures` (1.37). In a kubeadm cluster of 1.36 or later,
@@ -109,7 +142,8 @@ the pod-resources socket, the CSI items):
   and `nodes/configz` give access to (1.36).
 - Dynamic resource allocation, stable since 1.34, and what 1.36 and 1.37 add to it (admin access,
   prioritized lists, device taints, extended resources): the objects are kept, nothing
-  allocates them. A pod naming a ResourceClaim **runs without its device**.
+  allocates them. A pod naming a ResourceClaim waits without a node and says why; put on a kib node
+  by another scheduler, it is not started (`FailedPrepareDynamicResources`).
 - No SELinux labels (`seLinuxChangePolicy`, 1.36; `SELinuxMount`, 1.37), no pod-resources
   socket (`Get`, 1.36), no service account token for CSI drivers (in secrets, 1.36), no periodic
   update of a CSI driver's volume limit (1.36).
@@ -124,9 +158,9 @@ the pod-resources socket, the CSI items):
 
 **Older, and worth knowing beside a 1.37**
 
-- A pod's own `resources` (pod-level, beta since 1.34) are taken and ignored: **its limits do not hold**.
-  Set them on the containers.
-- An environment variable from `fileKeyRef` (beta since 1.35) is empty.
+- A pod's own `resources` (pod-level, beta since 1.34) are not resized in place: the request is
+  refused. Its containers' are. On a node still on cgroup v1 each container is held to the pod's
+  limits, and the pod as a whole is not.
 - A node short of memory or disk says so (`MemoryPressure`, `DiskPressure`) and evicts no pod for it.
   A pod past its own disk limits is evicted ([architecture.md](architecture.md)).
 

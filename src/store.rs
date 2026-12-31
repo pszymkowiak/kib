@@ -20,6 +20,7 @@ use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
@@ -30,52 +31,54 @@ use std::time::Duration;
 pub struct Obj {
     pub raw: Box<str>,
     pub node: Option<Box<str>>,
-    /// Its labels packed as `key\0value\0...`, read from `raw` the first time a label selector asks.
+    /// Its labels packed, each as the length of its key and of its value (a character each) then the
+    /// two, read from `raw` the first time a label selector asks.
     labels: std::sync::OnceLock<Box<str>>,
     /// `raw` parsed, the first time `tree` asks.
     tree: std::sync::OnceLock<Box<Value>>,
 }
 
-#[derive(Deserialize)]
-struct LabelsOf {
-    #[serde(default)]
-    metadata: Option<MetaOf>,
+/// Reads what an object's text has at `path`, `metadata.labels`, into `found`, and no further: kib
+/// writes fields in the order of their names, so most of the text (spec, status) comes after. The
+/// parser then finds that the rest was not read, an error that means nothing here.
+struct LabelsOf<'f> {
+    path: &'static [&'static str],
+    found: &'f mut Box<str>,
 }
 
-#[derive(Deserialize)]
-struct MetaOf {
-    #[serde(default, deserialize_with = "de_flat_labels")]
-    labels: Option<Box<str>>,
-}
-
-fn de_flat_labels<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Box<str>>, D::Error> {
-    struct Flat;
-    impl<'de> serde::de::Visitor<'de> for Flat {
-        type Value = Option<Box<str>>;
-        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-            f.write_str("a map of string labels or null")
-        }
-        fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
-            Ok(None)
-        }
-        fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
-            Ok(None)
-        }
-        fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-            let mut buf = String::new();
-            while let Some((k, v)) = map.next_entry::<std::borrow::Cow<'de, str>, std::borrow::Cow<'de, str>>()? {
-                if k.contains('\0') || v.contains('\0') {
-                    return Err(serde::de::Error::custom("NUL in label"));
-                }
-                buf.push_str(&k);
-                buf.push('\0');
-                buf.push_str(&v);
-                buf.push('\0');
-            }
-            Ok(Some(buf.into_boxed_str()))
-        }
+impl<'de> serde::de::DeserializeSeed<'de> for LabelsOf<'_> {
+    type Value = ();
+    fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<(), D::Error> {
+        d.deserialize_any(self)
     }
-    d.deserialize_any(Flat)
+}
+
+impl<'de> serde::de::Visitor<'de> for LabelsOf<'_> {
+    type Value = ();
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("an object with string labels")
+    }
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+        if let Some((part, rest)) = self.path.split_first() {
+            while let Some(key) = map.next_key_seed(crate::obj::Text)? {
+                if key == *part {
+                    return map.next_value_seed(LabelsOf { path: rest, found: self.found });
+                }
+                map.next_value::<serde::de::IgnoredAny>()?;
+            }
+            return Ok(());
+        }
+        let mut buf = String::new();
+        let len = |t: &str| char::from_u32(t.len() as u32).ok_or_else(|| serde::de::Error::custom("a label too long"));
+        while let Some((k, v)) = map.next_entry_seed(crate::obj::Text, crate::obj::Text)? {
+            buf.extend([len(&k)?, len(&v)?]);
+            buf.push_str(&k);
+            buf.push_str(&v);
+        }
+        // Copied: it grew by doubling, and the allocator would leave it the whole of its block.
+        *self.found = buf.as_str().into();
+        Ok(())
+    }
 }
 
 impl Obj {
@@ -87,6 +90,29 @@ impl Obj {
         serde_json::from_str(&self.raw).unwrap_or(Value::Null)
     }
 
+    /// Where its version and its status are, for `status_at` and `with_status`; None when it lacks one.
+    pub fn places(&self) -> Option<Places> {
+        let parts: Parts = serde_json::from_str(&self.raw).ok()?;
+        // Both borrowed from the text, so within it.
+        let at = |r: &RawValue| {
+            let from = r.get().as_ptr() as usize - self.raw.as_ptr() as usize;
+            from..from + r.get().len()
+        };
+        let places = Places { version: at(parts.metadata.version), status: at(parts.status) };
+        (places.version.end <= places.status.start).then_some(places)
+    }
+
+    pub fn status_at(&self, at: &Places) -> Value {
+        serde_json::from_str(&self.raw[at.status.clone()]).unwrap_or(Value::Null)
+    }
+
+    /// The object made ready as it is but for its status: the rest of its text, most of it, is
+    /// neither read nor written anew.
+    pub fn with_status(&self, at: &Places, status: &Value) -> Ready {
+        let raw = [&self.raw[..at.status.start], &status.to_string(), &self.raw[at.status.end..]].concat();
+        Ready { raw, at: Some(at.version.clone()), node: self.node.clone() }
+    }
+
     /// `value`, parsed once and kept with the object: for the few kinds read on every request
     /// (RBAC's roles and bindings), not for the many, whose trees are several times their text.
     pub fn tree(&self) -> &Value {
@@ -95,8 +121,19 @@ impl Obj {
 
     fn labels_raw(&self) -> &str {
         self.labels.get_or_init(|| {
-            serde_json::from_str::<LabelsOf>(&self.raw).ok().and_then(|o| o.metadata?.labels).unwrap_or_default()
+            let mut found = Box::default();
+            let _ = serde::de::DeserializeSeed::deserialize(LabelsOf { path: &["metadata", "labels"], found: &mut found }, &mut serde_json::Deserializer::from_str(&self.raw));
+            found
         })
+    }
+
+    pub fn same_labels(&self, other: &Obj) -> bool {
+        self.labels_raw() == other.labels_raw()
+    }
+
+    /// The same object in memory of its own.
+    fn copied(&self) -> Obj {
+        Obj { raw: self.raw.clone(), node: self.node.clone(), labels: self.labels.clone(), tree: self.tree.clone() }
     }
 
     /// Whether the object has any string labels in `metadata.labels`.
@@ -106,11 +143,14 @@ impl Obj {
 
     /// The value of label `key`, read once however many watches filter on `self`.
     pub fn label(&self, key: &str) -> Option<&str> {
-        let mut it = self.labels_raw().split('\0');
-        while let (Some(k), Some(v)) = (it.next(), it.next()) {
-            if k == key {
-                return Some(v);
+        let mut rest = self.labels_raw().chars();
+        while let (Some(k), Some(v)) = (rest.next(), rest.next()) {
+            let (name, after) = rest.as_str().split_at(k as usize);
+            let (value, next) = after.split_at(v as usize);
+            if name == key {
+                return Some(value);
             }
+            rest = next.chars();
         }
         None
     }
@@ -292,6 +332,8 @@ const COOL_AGE: Duration = Duration::from_secs(5);
 const COOL_EVERY: Duration = Duration::from_secs(5);
 const COOL_MIN_BYTES: usize = 128 << 10;
 const COOL_MIN_OBJ: usize = 512;
+/// In how many parts the live objects are put together: how much of the store is held twice meanwhile.
+const GATHER_PARTS: usize = 8;
 
 /// Where writers' time goes, for KIB_STORE_STATS: waiting for the lock, holding it, waiting for the log.
 struct Stats {
@@ -386,9 +428,30 @@ struct SpecOf {
 /// An object's text made outside the store's lock, its resourceVersion still to fill in.
 pub struct Ready {
     raw: String,
-    /// Where the stand-in for the version is in `raw`: found here, not under the lock.
-    at: Option<usize>,
+    /// Where the version goes in `raw`, what is there now being a stand-in or an older one: found
+    /// here, not under the lock.
+    at: Option<Range<usize>>,
     node: Option<Box<str>>,
+}
+
+/// Where an object's text has its version and its status.
+pub struct Places {
+    version: Range<usize>,
+    status: Range<usize>,
+}
+
+#[derive(Deserialize)]
+struct Parts<'a> {
+    #[serde(borrow)]
+    metadata: Version<'a>,
+    #[serde(borrow)]
+    status: &'a RawValue,
+}
+
+#[derive(Deserialize)]
+struct Version<'a> {
+    #[serde(borrow, rename = "resourceVersion")]
+    version: &'a RawValue,
 }
 
 /// The stand-in for the version: random, so no object's own text can hold it; as a value, then as JSON text.
@@ -410,7 +473,8 @@ pub fn ready(key: &str, obj: Value) -> Ready {
 fn ready_of(key: &str, mut obj: Value) -> (Ready, Value) {
     obj["metadata"]["resourceVersion"] = Value::String(mark().0.clone());
     let raw = obj.to_string();
-    (Ready { node: node_of(key, &obj), at: raw.find(mark().1.as_str()), raw }, obj)
+    let at = raw.find(mark().1.as_str()).map(|at| at..at + mark().1.len());
+    (Ready { node: node_of(key, &obj), at, raw }, obj)
 }
 
 fn node_of(key: &str, v: &Value) -> Option<Box<str>> {
@@ -868,7 +932,9 @@ impl Store {
     /// Tells the writers waiting in `sync` that everything up to `rv` is on disk.
     fn on_disk(&self, rv: u64) {
         self.on_disk.fetch_max(rv, std::sync::atomic::Ordering::SeqCst);
-        let _g = self.disk_lock.lock().unwrap_or_else(|e| e.into_inner());
+        // Taken and let go: one that has just looked at the version is waiting by then. Not held
+        // while they are woken, or all would wait for it again.
+        drop(self.disk_lock.lock().unwrap_or_else(|e| e.into_inner()));
         self.disk.notify_all();
     }
 
@@ -932,8 +998,15 @@ impl Store {
             }
         }
         let mut dropped: Vec<O> = Vec::new();
+        let mut sent = Vec::new();
         let scattered = {
             let mut g = self.lock();
+            // What was encoded in protobuf for the watches open then: they have sent it, and one
+            // that comes back to an old event encodes it again.
+            let Inner { events, event_meta, .. } = &mut *g;
+            let now = std::time::Instant::now();
+            let old = event_meta.iter().take_while(|(at, _)| now.duration_since(*at) >= min_age);
+            sent.extend(events.iter_mut().zip(old).filter_map(|(e, _)| e.proto.take()));
             if !packed.is_empty() {
                 for e in &mut g.events {
                     for slot in [Some(&mut e.obj), e.prev.as_mut()].into_iter().flatten() {
@@ -959,6 +1032,7 @@ impl Store {
         };
         let did = !dropped.is_empty();
         drop(dropped);
+        drop(sent);
         drop(work);
         drop(packed);
         // Compact live objects and their BTreeMap onto one thread's pages: after a write burst
@@ -969,42 +1043,49 @@ impl Store {
         }
     }
 
-    /// Re-allocates `objs` (keys, values, and BTreeMap nodes) contiguously on the calling thread,
+    /// Re-allocates `objs` (values, keys, and BTreeMap nodes) contiguously on the calling thread,
     /// updating live references in `events` to match, so abandoned writer-thread pages can return
-    /// to the OS. Copying runs outside the store lock.
+    /// to the OS. Copying runs outside the store lock, a part of the objects at a time: the old
+    /// ones of a part go before the next is copied, or the store would be held twice.
     fn gather_live(&self) -> bool {
+        let keys: Vec<Arc<str>> = self.lock().objs.keys().cloned().collect();
+        if keys.is_empty() {
+            return false;
+        }
+        for part in keys.chunks(keys.len().div_ceil(GATHER_PARTS)) {
+            let old: Vec<O> = {
+                let g = self.lock();
+                part.iter().filter_map(|k| g.objs.get(k).cloned()).collect()
+            };
+            let moved: HashMap<usize, O> = old.iter().map(|o| (Arc::as_ptr(o) as usize, Arc::new(o.copied()))).collect();
+            let put = |o: &mut O| {
+                if let Some(n) = moved.get(&(Arc::as_ptr(o) as usize)) {
+                    *o = n.clone();
+                }
+            };
+            // What was written meanwhile is not in `moved`: it stays as it is. Nothing is freed
+            // here, under the lock: `old` holds them all.
+            let mut g = self.lock();
+            for k in part {
+                g.objs.get_mut(k).map(put);
+            }
+            for e in &mut g.events {
+                for slot in [Some(&mut e.obj), e.prev.as_mut()].into_iter().flatten() {
+                    if let Stored::Live(o) = slot {
+                        put(o);
+                    }
+                }
+            }
+        }
+        drop(keys);
+        // Then the map and its keys, small beside the objects.
         let (snap_rv, restores, snap): (u64, u64, Vec<(Arc<str>, O)>) = {
             let g = self.lock();
-            if g.objs.is_empty() {
-                return false;
-            }
             (g.rv, g.restores, g.objs.iter().map(|(k, o)| (k.clone(), o.clone())).collect())
         };
-        let mut fresh: BTreeMap<Arc<str>, O> = BTreeMap::new();
-        let mut repacked: HashMap<usize, O> = HashMap::with_capacity(snap.len());
-        let mut rekeys: HashMap<usize, Arc<str>> = HashMap::with_capacity(snap.len());
-        for (k, o) in &snap {
-            let nk: Arc<str> = Arc::from(&**k);
-            let labels = std::sync::OnceLock::new();
-            if let Some(l) = o.labels.get() {
-                let _ = labels.set(Box::from(&**l));
-            }
-            let tree = std::sync::OnceLock::new();
-            if let Some(t) = o.tree.get() {
-                let _ = tree.set(Box::new((**t).clone()));
-            }
-            let no: O = Arc::new(Obj {
-                raw: Box::from(&*o.raw),
-                node: o.node.as_deref().map(Box::from),
-                labels,
-                tree,
-            });
-            rekeys.insert(k.as_ptr() as usize, nk.clone());
-            repacked.insert(Arc::as_ptr(o) as usize, no.clone());
-            fresh.insert(nk, no);
-        }
+        let mut fresh: BTreeMap<Arc<str>, O> = snap.iter().map(|(k, o)| (Arc::from(&**k), o.clone())).collect();
+        let rekeys: HashMap<usize, Arc<str>> = snap.iter().zip(fresh.keys()).map(|((k, _), nk)| (k.as_ptr() as usize, nk.clone())).collect();
         let old_objs;
-        let mut old_dropped: Vec<O> = Vec::new();
         let mut old_keys: Vec<Arc<str>> = Vec::new();
         {
             let mut g = self.lock();
@@ -1025,23 +1106,10 @@ impl Store {
                 if let Some(nk) = rekeys.get(&(e.key.as_ptr() as usize)) {
                     old_keys.push(std::mem::replace(&mut e.key, nk.clone()));
                 }
-                for slot in [Some(&mut e.obj), e.prev.as_mut()].into_iter().flatten() {
-                    let Some(o) = slot.live() else { continue };
-                    if let Some(no) = repacked.get(&(Arc::as_ptr(o) as usize)) {
-                        let old = std::mem::replace(slot, Stored::Live(no.clone()));
-                        if let Stored::Live(o) = old {
-                            old_dropped.push(o);
-                        }
-                    }
-                }
             }
         }
         drop(old_objs);
-        drop(old_dropped);
         drop(old_keys);
-        drop(snap);
-        drop(repacked);
-        drop(rekeys);
         true
     }
 }
@@ -1109,12 +1177,13 @@ impl Inner {
     /// Stores an object made ready by `ready`, outside the lock: only its version is filled in here.
     pub fn put_ready(&mut self, key: &str, r: Ready) -> (O, u64) {
         self.rv += 1;
-        // The version takes the stand-in's place in the text itself: no search and no copy
-        // of the object here, where every other writer waits.
-        let mut raw = r.raw;
-        if let Some(at) = r.at {
-            raw.replace_range(at..at + mark().1.len(), &format!("\"{}\"", self.rv));
-        }
+        // The version takes the stand-in's place, in a text allocated at its exact size: what
+        // `ready` left room for would stay with the object. No search here, where every other
+        // writer waits.
+        let raw = match r.at {
+            Some(at) => [&r.raw[..at.start], "\"", &self.rv.to_string(), "\"", &r.raw[at.end..]].concat(),
+            None => r.raw,
+        };
         let o = Arc::new(Obj::new(raw.into(), r.node));
         let k: Arc<str> = Arc::from(key);
         self.live_bytes += o.raw.len() as u64;
@@ -1324,6 +1393,38 @@ mod tests {
     }
 
     #[test]
+    fn a_status_is_put_in_place_as_the_whole_object_would_be() {
+        let d = tmp();
+        let st = Store::open(&d, None).unwrap();
+        // What looks like a status or a version elsewhere, in names and in texts, is not it.
+        let pod = json!({"apiVersion": "v1", "kind": "Pod", "metadata": {"name": "p", "namespace": "ns", "labels": {"status": "no", "resourceVersion": "7"},
+            "annotations": {"last": "{\"metadata\":{\"resourceVersion\":\"3\"},\"status\":{\"phase\":\"é\u{1}\"}}"}, "ownerReferences": [{"resourceVersion": "8"}]},
+            "spec": {"nodeName": "n1", "status": {"phase": "no"}, "containers": [{"name": "c", "resourceVersion": 1.5}]},
+            "status": {"phase": "Pending", "conditions": [{"type": "Ready", "status": "False"}]}});
+        let kinds = [("pods/ns/p", pod.clone()), ("volumes/v", json!({"metadata": {"name": "v"}, "status": null, "type": "after it"}))];
+        for (key, obj) in kinds {
+            st.write(|g| g.put(key, obj.clone())).unwrap();
+            for status in [json!({"phase": "Running", "podIP": "10.0.0.1"}), json!({}), json!({"message": "\"status\":{", "n": 1e30})] {
+                let cur = st.get(key).unwrap();
+                let at = cur.places().unwrap();
+                assert_eq!(cur.status_at(&at), cur.value()["status"]);
+                let mut whole = cur.value();
+                whole["status"] = status.clone();
+                let stored = st.write(|g| g.put_ready(key, cur.with_status(&at, &status)).0).unwrap();
+                whole["metadata"]["resourceVersion"] = json!(st.lock().rv.to_string());
+                assert_eq!(&*stored.raw, whole.to_string());
+                assert_eq!(stored.node, node_of(key, &whole));
+            }
+        }
+        // Lacking one or the other, nothing is said of where it is.
+        for raw in [r#"{"metadata":{"resourceVersion":"1"}}"#, r#"{"metadata":{},"status":{}}"#, r#"{"status":{}}"#, "null"] {
+            assert!(Obj::new(raw.into(), None).places().is_none(), "{raw}");
+        }
+        drop(st);
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
     fn damage_is_refused_and_a_cut_tail_cut_off() {
         let d = tmp();
         let st = Store::open(&d, None).unwrap();
@@ -1524,10 +1625,14 @@ mod tests {
             let (o3, _) = g.put("pods/default/p", json!({"metadata": {"name": "p", "labels": {"app": "api"}}, "spec": {"nodeName": "n2"}, "status": {"phase": "Running"}, "data": pad}));
             (o1.raw.clone(), o2.raw.clone(), o3.raw.clone())
         }).unwrap();
+        let encoded = st.lock().since(0).unwrap().next().unwrap().proto();
+        encoded.get_or_init(|| Some(Box::new([1])));
         st.cool_events(Duration::ZERO);
         let g = st.lock();
         let evs: Vec<&Event> = g.since(0).unwrap().collect();
         assert_eq!(evs.len(), 3);
+        // What a watch was sent in protobuf is no longer kept, but by who still sends it.
+        assert!(evs[0].proto.get().is_none() && Arc::strong_count(&encoded) == 1);
         // Superseded versions are deflated and shared across obj/prev; the current version stays live.
         assert!(matches!(evs[0].obj, Stored::Cold(_)));
         assert!(matches!(evs[1].prev, Some(Stored::Cold(_))));
@@ -1638,6 +1743,11 @@ mod tests {
         let some = Obj::new(r#"{"metadata":{"labels":{"app":"web","tier":"front","escaped":"a\"b"}}}"#.into(), None);
         assert!(some.has_labels());
         assert_eq!((some.label("app"), some.label("tier"), some.label("escaped"), some.label("missing")), (Some("web"), Some("front"), Some("a\"b"), None));
+        // As stored: labels among other fields, their names and values of any length and character.
+        let long = "é".repeat(200);
+        let text = json!({"metadata": {"annotations": {"labels": "x"}, "labels": {"a": "", "app": long, "app\0web": "\0", "é": "z"}, "name": "a"}, "spec": {"metadata": {"labels": {"b": "c"}}}}).to_string();
+        let mixed = Obj::new(text.into(), None);
+        assert_eq!((mixed.label("a"), mixed.label("app"), mixed.label("app\0web"), mixed.label("é"), mixed.label("b")), (Some(""), Some(&*long), Some("\0"), Some("z"), None));
         let bad = Obj::new(r#"{"metadata":{"labels":{"app":123}}}"#.into(), None);
         assert!(!bad.has_labels());
         let e = Event { rv: 1, kind: Kind::Added, key: Arc::from("pods/default/a"), obj: Stored::Live(Arc::new(some)), prev: None, proto: std::sync::OnceLock::new() };

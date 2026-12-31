@@ -645,6 +645,8 @@ units() {
     return
   fi
   say "Starting"
+  # The keys and settings just written are on the disk before anything relies on them.
+  run sync
   run systemctl daemon-reload
   for u in "$@"; do
     # A running service is restarted so that it runs the binary just installed.
@@ -821,7 +823,6 @@ uninstall() {
     [ ! -e "$UNIT_DIR/$u.service" ] || run rm -f "$UNIT_DIR/$u.service"
   done
   [ "$SYSTEMD" != 1 ] || run systemctl daemon-reload
-  [ ! -e "$BIN_DIR/kib" ] || run rm -f "$BIN_DIR/kib"
   [ ! -e "$ETC" ] || run rm -rf "$ETC"
   # The pods outlive kib-node (KillMode=process): their containers, under crun.
   pods=
@@ -831,6 +832,9 @@ uninstall() {
       run crun kill "$c" KILL || true
       run crun delete -f "$c" || true
     done
+    # The network policies' rules, in nftables: kib itself takes them away (0.5.72 and before, which
+    # made none, do not know the command), `nft` may not be there.
+    [ ! -x "$BIN_DIR/kib" ] || run "$BIN_DIR/kib" network-policies-forget 2> /dev/null || true
     if [ -e "$STATE" ]; then
       # Overlay roots and volumes still mounted under it, deepest first.
       awk -v d="$STATE/" 'index($2, d) == 1 { print $2 }' /proc/mounts | sort -r | while read -r m; do
@@ -860,6 +864,7 @@ uninstall() {
     fi
     [ ! -e "$STATE" ] || note "$STATE kept (state, images, pod data): KIB_PURGE=1 deletes it"
   fi
+  [ ! -e "$BIN_DIR/kib" ] || run rm -f "$BIN_DIR/kib"
   say "Done"
 }
 
