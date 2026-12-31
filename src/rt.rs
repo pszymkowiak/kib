@@ -20,7 +20,7 @@ use std::net::{SocketAddr, TcpStream};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering::SeqCst};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, AtomicUsize, Ordering::SeqCst};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -1424,13 +1424,14 @@ impl Runtime {
 
     /// Everything a pod leaves on the node, its directory aside: containers, volumes on tmpfs, its network.
     fn teardown(&self, dir: &Path, uid: &str, octet: Option<u8>) {
-        self.teardown_with(dir, uid, octet, false)
+        self.teardown_with(dir, uid, octet, false);
     }
 
     /// A teardown; `later`, its CNI DEL is retried by a thread of its own: at kib's start, the
     /// plugins may need the API through a Service (Calico's kubeconfig names 10.96.0.1) that
     /// only answers once kube-proxy, a pod of this node, runs again; nothing waits on it then.
-    fn teardown_with(&self, dir: &Path, uid: &str, octet: Option<u8>, later: bool) {
+    /// How many mounts it found left under the pod's directory.
+    fn teardown_with(&self, dir: &Path, uid: &str, octet: Option<u8>, later: bool) -> usize {
         debug!("pod {uid}: tearing down its sandbox{}", octet.map(|o| format!(" (kib{o})")).unwrap_or_default());
         for entry in fs::read_dir(dir.join("c")).into_iter().flatten().flatten() {
             let name = entry.file_name().to_string_lossy().into_owned();
@@ -1529,6 +1530,7 @@ impl Runtime {
         if n > 0 {
             warn!("pod {uid}: {n} mounts left under its directory after its teardown, detached lazily");
         }
+        n
     }
 
     /// What the API has at `path`; none too when it could not be read, for what does without.
@@ -3558,8 +3560,11 @@ fn drop_logs_in(root: Option<&Path>, uid: &str) {
         // Its own; or any whose log directory is gone, as kubelet's of a node kib took over
         // (named by containerd's IDs) become once their pod's directory goes. A link to a log
         // not written yet (its directory there) is kept.
-        let gone = fs::read_link(e.path()).ok().and_then(|t| t.parent().map(|d| !d.exists())).unwrap_or(false);
-        if n.contains(&id) || gone {
+        // One named by kib goes with its own pod: not looked into, as there is one for each
+        // container of the node.
+        let kibs = || n.rfind("-kib-").is_some_and(|i| uid_in(&n[i + 1..]).is_some());
+        let gone = || fs::read_link(e.path()).ok().and_then(|t| t.parent().map(|d| !d.exists())).unwrap_or(false);
+        if n.contains(&id) || !kibs() && gone() {
             let _ = fs::remove_file(e.path());
         }
     }
@@ -3567,7 +3572,31 @@ fn drop_logs_in(root: Option<&Path>, uid: &str) {
 
 /// Whether anything is mounted at or under `dir`.
 fn mounts_under(dir: &Path) -> bool {
-    !mounts_at_or_under(dir, &fs::read_to_string("/proc/self/mountinfo").unwrap_or_default()).is_empty()
+    !mounts_at_or_under(dir, &mounts_now()).is_empty()
+}
+
+/// The node's mounts, as they are at some moment after the call. The list is as long as the node
+/// has pods, and pods end together: those that wait for it here share the next read of it.
+fn mounts_now() -> Arc<String> {
+    static WAITING: AtomicUsize = AtomicUsize::new(0);
+    static LAST: Mutex<Option<(Instant, Arc<String>)>> = Mutex::new(None);
+    let asked = Instant::now();
+    WAITING.fetch_add(1, SeqCst);
+    let mut last = lock(&LAST);
+    let alone = WAITING.fetch_sub(1, SeqCst) == 1;
+    let m = match &*last {
+        Some((begun, m)) if *begun >= asked => m.clone(),
+        _ => {
+            let begun = Instant::now();
+            let m = Arc::new(fs::read_to_string("/proc/self/mountinfo").unwrap_or_default());
+            *last = Some((begun, m.clone()));
+            m
+        }
+    };
+    if alone {
+        *last = None; // nobody to share it with: not kept
+    }
+    m
 }
 
 /// How long the runtime's delete of a container may take.
@@ -3728,7 +3757,7 @@ fn idmapped_at(paths: &[&str], mountinfo: &str) -> Vec<String> {
 
 /// Every mount left at or under `dir`, detached lazily; how many there were.
 fn detach_under(dir: &Path) -> usize {
-    let left = mounts_at_or_under(dir, &fs::read_to_string("/proc/self/mountinfo").unwrap_or_default());
+    let left = mounts_at_or_under(dir, &mounts_now());
     for m in &left {
         umount(Path::new(m));
     }
@@ -6261,12 +6290,12 @@ fn run_pod(rt_arc: &Arc<Runtime>, pod: &Value, sb_arc: &Arc<Sandbox>, from: From
         report(rt, sb);
     }
     // Nothing of it ran since kib started: cleared away as the other pods of before are.
-    rt.teardown_with(dir, &sb.uid, Some(sb.octet), adopted && !ran.load(SeqCst));
+    let left = rt.teardown_with(dir, &sb.uid, Some(sb.octet), adopted && !ran.load(SeqCst));
     if sb.stop.load(SeqCst) && !failed {
         drop_logs(&sb.uid);
         // Never through a mount (one the teardown could not even detach): left to the
         // node's sweep, which removes the directory once nothing is mounted under it.
-        if !mounts_under(dir) {
+        if left == 0 || !mounts_under(dir) {
             let _ = fs::remove_dir_all(dir);
         }
     } else {
@@ -6845,7 +6874,13 @@ mod tests {
         std::os::unix::fs::symlink(real.join("0.log"), &kubelets).unwrap();
         let unwritten = root.join("containers/q_default_db-kib-u2-db-early.log");
         std::os::unix::fs::symlink(root.join("pods/default_q_u2/db/console.log.next"), &unwritten).unwrap();
+        // Another pod's of kib is left to that pod's own end, even with its directory gone.
+        let others = root.join("containers/r_default_c-kib-0b5e6a52-3c1f-4a43-9b8e-1d2f3a4b5c6d-c.log");
+        std::os::unix::fs::symlink(root.join("pods/none/c/console.log"), &others).unwrap();
         drop_logs_in(Some(&root), "u1");
+        assert!(fs::symlink_metadata(&others).is_ok());
+        drop_logs_in(Some(&root), "0b5e6a52-3c1f-4a43-9b8e-1d2f3a4b5c6d");
+        assert!(fs::symlink_metadata(&others).is_err());
         assert!(!root.join("pods/default_p_u1").exists() && fs::symlink_metadata(&link).is_err());
         assert!(fs::symlink_metadata(&kubelets).is_err() && fs::symlink_metadata(&unwritten).is_ok());
         assert!(root.join("pods/default_q_u2/db").is_dir() && root.join("containers/q_default_db-kib-u2-db.log").symlink_metadata().is_ok());
@@ -6855,6 +6890,15 @@ mod tests {
         make_logdir_in(None, &own, &pod, "x");
         assert!(own.join("log").is_dir() && fs::symlink_metadata(own.join("log")).unwrap().is_dir());
         let _ = fs::remove_dir_all(&t);
+    }
+
+    #[test]
+    fn the_mounts_are_read_after_each_asks() {
+        std::thread::scope(|s| {
+            for _ in 0..8 {
+                s.spawn(|| (0..50).for_each(|_| assert!(super::mounts_now().lines().any(|l| l.split(' ').nth(4) == Some("/")))));
+            }
+        });
     }
 
     #[test]
