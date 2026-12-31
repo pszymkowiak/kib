@@ -669,14 +669,19 @@ pub fn releasing(uid: &str) -> bool {
     lock(&RELEASING).contains(uid)
 }
 
+/// Whether pod `uid` has, or had, volumes to give back here.
+pub fn has(uid: &str) -> bool {
+    kubelet::path(format!("pods/{uid}/volumes")).exists()
+}
+
 /// Gives back what pod `uid` has mounted here: its CSI volumes unpublished (and unstaged when
 /// no other pod of the node has them), its NFS volumes unmounted, detached lazily when busy
 /// or unanswered (what was, in the list returned). What fails stays, for later.
 pub fn release(uid: &str) -> Result<Vec<String>, String> {
-    let base = kubelet::path(format!("pods/{uid}/volumes"));
-    if !base.exists() {
+    if !has(uid) {
         return Ok(Vec::new());
     }
+    let base = kubelet::path(format!("pods/{uid}/volumes"));
     if !lock(&RELEASING).insert(uid.to_string()) {
         return Err("being given back already".into());
     }

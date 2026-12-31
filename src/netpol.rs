@@ -253,6 +253,20 @@ pub fn gone(uid: &str) {
     }
 }
 
+/// What is kept of a pod copied, by the thread that does so of all that is kept of the pods at
+/// rest (`Runtime::gather`): the one that started the pod put it together.
+pub fn gather(uid: &str) {
+    let Some(e) = enforcer() else { return };
+    let mut g = e.lock();
+    let State { here, shared, .. } = &mut *g;
+    if let Some(l) = here.values_mut().find(|l| l.uid == uid) {
+        l.uid = l.uid.clone();
+        l.netns = l.netns.clone();
+        l.pod = l.pod.clone();
+        shared.gather(&mut l.pod.labels);
+    }
+}
+
 /// The Services or what is behind them changed.
 pub fn services_changed() {
     if let Some(e) = enforcer() {

@@ -429,17 +429,16 @@ pub fn bounded<T: Send + 'static>(limit: std::time::Duration, f: impl FnOnce() -
 /// killed and reaped, and the error says so. Its status may be lost to a reaper of orphans:
 /// then it counts as a failure.
 pub fn output_within(mut child: std::process::Child, limit: std::time::Duration) -> Result<std::process::Output, String> {
-    let read = |r: Option<Box<dyn Read + Send>>| {
+    // No thread for what is not a pipe: nothing is to be read then.
+    let read = |r: Option<Box<dyn Read + Send>>| r.map(|mut r| {
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let mut buf = Vec::new();
-            if let Some(mut r) = r {
-                let _ = r.read_to_end(&mut buf);
-            }
+            let _ = r.read_to_end(&mut buf);
             let _ = tx.send(buf);
         });
         rx
-    };
+    });
     let out = read(child.stdout.take().map(|r| Box::new(r) as Box<dyn Read + Send>));
     let err = read(child.stderr.take().map(|r| Box::new(r) as Box<dyn Read + Send>));
     let deadline = std::time::Instant::now() + limit;
@@ -461,8 +460,8 @@ pub fn output_within(mut child: std::process::Child, limit: std::time::Duration)
         }
     };
     // What it wrote, unless something it started still holds its pipes.
-    let wait = std::time::Duration::from_secs(2);
-    Ok(std::process::Output { status, stdout: out.recv_timeout(wait).unwrap_or_default(), stderr: err.recv_timeout(wait).unwrap_or_default() })
+    let wrote = |r: Option<std::sync::mpsc::Receiver<Vec<u8>>>| r.and_then(|r| r.recv_timeout(std::time::Duration::from_secs(2)).ok()).unwrap_or_default();
+    Ok(std::process::Output { status, stdout: wrote(out), stderr: wrote(err) })
 }
 
 /// A directory of kib's state that only root may enter, made or, from a kib before, closed: a
@@ -514,6 +513,9 @@ mod bounded_tests {
         let o = output_within(ok, Duration::from_secs(10)).unwrap();
         assert!(o.status.success());
         assert_eq!((o.stdout.as_slice(), o.stderr.as_slice()), (&b"out\n"[..], &b"err\n"[..]));
+        // Nothing is read of one that has no pipes.
+        let o = output_within(Command::new("false").spawn().unwrap(), Duration::from_secs(10)).unwrap();
+        assert!(o.status.code() == Some(1) && o.stdout.is_empty() && o.stderr.is_empty());
         let t = Instant::now();
         let slow = Command::new("sleep").arg("30").stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
         let e = output_within(slow, Duration::from_millis(200)).unwrap_err();

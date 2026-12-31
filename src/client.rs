@@ -481,20 +481,25 @@ const RECORD: usize = 16 << 10;
 
 /// One GET, following redirects (registries send blobs to a CDN): status, headers and a body reader.
 pub fn get(url: &str, headers: &[(&str, &str)]) -> io::Result<(Response, Reader)> {
+    fetch("GET", url, headers)
+}
+
+/// As `get`, or a HEAD: what a GET would answer, without its body.
+pub fn fetch(method: &str, url: &str, headers: &[(&str, &str)]) -> io::Result<(Response, Reader)> {
     let mut u = Url::parse(url)?;
     let mut auth = true;
     for _ in 0..8 {
         let mut s = connect(&u, None, Duration::from_secs(15))?;
         // A redirect to another host must not carry our registry token.
         let hs: Vec<(&str, &str)> = headers.iter().copied().filter(|(k, _)| auth || !k.eq_ignore_ascii_case("authorization")).collect();
-        write_request(&mut *s, "GET", &u, &[hs.as_slice(), &[("Connection", "close")]].concat(), b"")?;
+        write_request(&mut *s, method, &u, &[hs.as_slice(), &[("Connection", "close")]].concat(), b"")?;
         let mut rd = BufReader::with_capacity(64 << 10, s);
-        let resp = head(&mut rd, "GET")?;
+        let resp = head(&mut rd, method)?;
         if matches!(resp.status, 301 | 302 | 303 | 307 | 308) {
             let loc = resp.header("location").unwrap_or("").to_string();
             let next = if loc.starts_with("http") { Url::parse(&loc)? } else { Url { path: loc, ..u.clone() } };
             // The path without its query: a CDN's carries a signature.
-            debug!("client: GET {}{} redirected ({}) to {}{}", u.host, u.path.split('?').next().unwrap_or(""), resp.status, next.host, next.path.split('?').next().unwrap_or(""));
+            debug!("client: {method} {}{} redirected ({}) to {}{}", u.host, u.path.split('?').next().unwrap_or(""), resp.status, next.host, next.path.split('?').next().unwrap_or(""));
             auth = auth && next.host == u.host;
             u = next;
             continue;

@@ -1,3 +1,26 @@
 <!-- What the next release says. Each pull request to dev adds its lines here, for someone who
      runs kib: what changes for them, and first what they must know before updating. The release
      takes them as its notes, and the file starts over (.github/workflows/cd.yml). -->
+
+**Lighter**
+
+- **A node's agent holds less than half the memory once its pods were replaced**, as after a rollout: 17 MiB instead of 34 on a node of 40 pods, 60 containers and 60 Services. On one just started, 13 MiB instead of 18. It has 26 threads instead of 148.
+  - A pod nothing happens to is kept as text, no longer as a tree of objects, and what its start leaves behind is put together.
+  - The volumes made from ConfigMaps and Secrets are still followed every ten seconds, but only those whose source changed are looked at. Their files are checked once a minute.
+- **Services cost far less** on kib's own network, whose proxy has one thread instead of two for each connection. A short connection takes a third to a fifth of the CPU, and 500 connections at rest take next to no memory instead of some 48 MiB. Large transfers take half the CPU for each GB. Nodes that use kube-proxy are not concerned.
+- A node's DNS keeps of the Services what it answers from: with 500 of them, its agent takes a third less memory at rest.
+
+**Faster**
+
+- **The API server writes some 70 % more a second** with a single server, and twice as much with three: 1,684 creations a second became 3,794, and half of them are done in 3.8 ms instead of 9.3. Its logs are now written over room made ahead, which spares the disk a second write each time. What is acknowledged is on disk as before: hundreds of power cuts were replayed on it, with one server and with three.
+  - On a disk that wears, know that many writes at once now put more bytes on it (409 MiB instead of 262 for the same load of 10,000 pods). Few writes at a time put fewer: 6 kB each instead of 20.
+  - 0.5.73 reads these logs: you can go back to it.
+- **A container whose image has no tag, or `latest`, no longer uses up Docker Hub's limit.** At each of its starts kib read the image's manifest, and Docker Hub counts what is read: 100 an hour for all the machines behind one address. It now looks at what the tag is, which is not counted, and reads only an image that changed.
+
+**Right**
+
+- **UDP Services answer from the address that was asked.** From a node itself to a Service, or from a pod to a node's address, the answer came from another address and was lost: a DNS query to a Service timed out there.
+- A Service that goes from `NodePort` to `ClusterIP` gives its node port up. It stayed open, and no other Service could have it.
+- **An event that comes again is counted, not written again.** A pod that waited for a Secret left two new events every five seconds, for as long as it waited, on the API server's disk: `kubectl describe` now shows one, `(x12 over 1m)`. A pod that never stops is heard 25 times, then once every five minutes, as with kubelet.
+- A pod whose container never started (its image or a Secret is missing) is still `Pending` after its node's kib starts again. It was said to be `Running`.
+- **`stringData` written to a Secret by an update reaches the pods**, with kib's own API server. `kubectl patch secret s -p '{"stringData": {"token": "t"}}'` answered "patched", but the text stayed beside `data`, readable as it was, and no pod saw it. It now lands in `data`, as at a creation. What was left so is put right at the Secret's next update.

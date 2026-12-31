@@ -132,7 +132,8 @@ kib server            the control plane: API, store, scheduler, controllers
                       kube-root-ca.crt ConfigMap (default: --ca-file)
   --advertise-address IP  where pods reach the API (the `kubernetes` service);
                       by default this host's address when listening beyond loopback
-  --log-sync MODE     fsync: a write is done once on disk (default);
+  --log-sync MODE     fsync: a write is done once on disk (default; on the disks
+                      of a majority of the servers, with --raft-peers);
                       buffered: once in the kernel's cache, synced every 100 ms
                       (a machine crash loses at most the last 100 ms);
                       none: never synced, for tests

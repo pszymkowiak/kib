@@ -40,7 +40,9 @@ The store already is a log of numbered changes, with snapshots (`log.N`,
 - **The leader** appends a batch (the committer's group commit), sends it to the
   followers (AppendEntries over the servers' TLS port), and commits it when a
   majority has synced it; only then are the writes acknowledged and the watchers
-  told, as today.
+  told, as today. Its own log then follows, as a follower's does, synced every
+  100 ms: a power cut takes from it at most what the shared log gives back at the
+  next start.
 - **Followers** apply committed entries to their in-memory store and their own
   log, and serve reads and watches from it. A consistent read (a list with no
   resourceVersion, a get) asks the leader for its commit index first (Raft's

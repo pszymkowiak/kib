@@ -3209,8 +3209,11 @@ fn prepared(res: &Res, cur: &Value, mut new: Value, sub: &str, n: &str) -> Resul
             crate::schema::rules(&c.schema, &new, Some(cur)).map_err(|e| fail(422, "Invalid", &format!("{} \"{n}\" is invalid: {e}", res.kind)))?;
         }
     }
+    if res.store() == "secrets" {
+        obj::string_data(&mut new, cur);
+    }
     if matches!(res.store(), "configmaps" | "secrets") && cur["immutable"] == true {
-        let fields: &[&str] = if res.store() == "configmaps" { &["data", "binaryData", "immutable"] } else { &["data", "stringData", "immutable", "type"] };
+        let fields: &[&str] = if res.store() == "configmaps" { &["data", "binaryData", "immutable"] } else { &["data", "immutable", "type"] };
         if let Some(f) = fields.iter().find(|f| new[**f] != cur[**f]) {
             return Err(fail(422, "Invalid", &format!("{} \"{n}\" is invalid: {f}: Forbidden: field is immutable when `immutable` is set", res.kind)));
         }
@@ -5488,6 +5491,31 @@ mod tests {
                 assert!(text.contains("10.90.1.3") && !text.contains("s3cret"), "{text}");
             }
         });
+    }
+
+    /// The text of a Secret's stringData goes into its data on an update too, whatever its form:
+    /// a pod reads data alone. What a kib before stored of it does not come back over newer data.
+    #[test]
+    fn string_data_lands_in_data_on_every_write() {
+        let req = |method: &str, ctype: &str| Req { method: method.into(), path: String::new(), q: HashMap::new(), ctype: ctype.into(), table: false, proto: false, aggregated: None,
+            header_if_none_match: None, raw_query: String::new(), body: Vec::new(), parsed: std::cell::RefCell::new(None) };
+        let secret = |data: Value| json!({"apiVersion": "v1", "kind": "Secret", "metadata": {"name": "s", "namespace": "default"}, "type": "Opaque", "data": data});
+        let cur = secret(json!({"a": "MQ==", "b": "MQ=="}));
+        let sent = json!({"stringData": {"b": "2", "token": "t"}});
+        let whole = json!({"apiVersion": "v1", "kind": "Secret", "metadata": {"name": "s"}, "type": "Opaque", "data": cur["data"], "stringData": sent["stringData"]});
+        for (method, ctype, body) in [("PATCH", MERGE, &sent), ("PATCH", "application/strategic-merge-patch+json", &sent), ("PUT", "application/json", &whole)] {
+            let new = change(obj::res("secrets"), &cur, body, &req(method, ctype), "", "s").unwrap();
+            assert_eq!((&new["data"], new.get("stringData")), (&json!({"a": "MQ==", "b": "Mg==", "token": "dA=="}), None), "{method} {ctype}");
+        }
+        // One with a rest of 0.5.73: the key only it has is kept, the one that data has too is data's.
+        let mut old = secret(json!({"a": "MQ=="}));
+        old["stringData"] = json!({"a": "0", "token": "t"});
+        let new = change(obj::res("secrets"), &old, &json!({"data": {"a": "Mw=="}}), &req("PATCH", MERGE), "", "s").unwrap();
+        assert_eq!((&new["data"], new.get("stringData")), (&json!({"a": "Mw==", "token": "dA=="}), None));
+        // One that may not change does not change so either.
+        let mut fixed = cur.clone();
+        fixed["immutable"] = json!(true);
+        assert_eq!(change(obj::res("secrets"), &fixed, &sent, &req("PATCH", MERGE), "", "s").unwrap_err().0, 422);
     }
 
     #[test]

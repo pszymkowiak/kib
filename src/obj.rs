@@ -1287,17 +1287,24 @@ pub fn admit(res: &Res, o: &mut Value) -> Result<(), String> {
         }
         "secrets" => {
             set_default(o, "type", json!("Opaque"));
-            // stringData is write-only: it lands in data, base64-encoded.
-            if let Some(sd) = o.get("stringData").and_then(Value::as_object).cloned() {
-                for (k, v) in sd {
-                    o["data"][k.as_str()] = json!(util::b64(s(&v).as_bytes()));
-                }
-                o.as_object_mut().map(|m| m.remove("stringData"));
-            }
+            string_data(o, &Value::Null);
         }
         _ => {}
     }
     Ok(())
+}
+
+/// A Secret's `stringData` is only written: it lands in `data`, in base64, over what is there.
+/// `cur` is the Secret before an update. Up to 0.5.73 an update stored `stringData` as it came: what
+/// is left of one says nothing of the keys that `data` has since.
+pub fn string_data(o: &mut Value, cur: &Value) {
+    let Some(Value::Object(sd)) = o.as_object_mut().and_then(|m| m.remove("stringData")) else { return };
+    for (k, v) in sd {
+        if cur["stringData"][&k] == v && !o["data"][&k].is_null() {
+            continue;
+        }
+        o["data"][k] = json!(util::b64(s(&v).as_bytes()));
+    }
 }
 
 /// An amount of a resource as it is written: `2` or `1500m` of cpu, `128Mi` of memory.
