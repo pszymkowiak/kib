@@ -17,7 +17,7 @@
 use serde::Deserialize;
 use serde_json::value::RawValue;
 use serde_json::Value;
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
 use std::ops::Range;
@@ -322,9 +322,44 @@ fn count_all(counts: &Counts, objs: &BTreeMap<Arc<str>, O>) {
     counts.iter().zip(n).for_each(|(c, n)| c.store(n, Ordering::SeqCst));
 }
 
+fn index_pod(by_node: &mut HashMap<Box<str>, BTreeSet<Arc<str>>>, key: &Arc<str>, old_node: Option<&str>, new_node: Option<&str>) {
+    if old_node == new_node {
+        return;
+    }
+    if let Some(old) = old_node {
+        if let Some(set) = by_node.get_mut(old) {
+            set.remove(key);
+            if set.is_empty() {
+                by_node.remove(old);
+            }
+        }
+    }
+    if let Some(new) = new_node {
+        if let Some(set) = by_node.get_mut(new) {
+            set.insert(key.clone());
+        } else {
+            let mut set = BTreeSet::new();
+            set.insert(key.clone());
+            by_node.insert(new.into(), set);
+        }
+    }
+}
+
+fn build_pods_by_node(objs: &BTreeMap<Arc<str>, O>) -> HashMap<Box<str>, BTreeSet<Arc<str>>> {
+    let mut by_node: HashMap<Box<str>, BTreeSet<Arc<str>>> = HashMap::new();
+    for (k, o) in objs {
+        if let Some(n) = o.node.as_deref() {
+            index_pod(&mut by_node, k, None, Some(n));
+        }
+    }
+    by_node
+}
+
 pub struct Inner {
     /// Keyed `resource/namespace/name`; the namespace is empty for cluster-scoped kinds.
     objs: BTreeMap<Arc<str>, O>,
+    /// Secondary index of bound pods by `spec.nodeName`, keeping keys in `BTreeMap` order.
+    pods_by_node: HashMap<Box<str>, BTreeSet<Arc<str>>>,
     events: VecDeque<Event>,
     /// When each event of the ring was made and the bytes of its objects; their sum.
     event_meta: VecDeque<(std::time::Instant, usize)>,
@@ -1061,8 +1096,9 @@ impl Store {
         info!("store: {} objects ({} kB) at version {rv} in {}{}", objs.len(), live_bytes / 1024, dir.display(), if raft > 0 { format!(", raft applied up to {raft}") } else { String::new() });
         let counts = Arc::new(Counts::default());
         count_all(&counts, &objs);
+        let pods_by_node = build_pods_by_node(&objs);
         let on_disk = Arc::new(AtomicU64::new(rv));
-        let inner = Inner { objs, events: VecDeque::new(), event_meta: VecDeque::new(), event_bytes: 0, uncooled_bytes: 0, cooled_bytes: 0, restores: 0, rv, on_disk: on_disk.clone(), pending: Vec::new(), gone: Vec::new(), counts: counts.clone(), live_bytes, orphans: HashSet::new(), failed: None, raft_applied: raft, rotate: None };
+        let inner = Inner { objs, pods_by_node, events: VecDeque::new(), event_meta: VecDeque::new(), event_bytes: 0, uncooled_bytes: 0, cooled_bytes: 0, restores: 0, rv, on_disk: on_disk.clone(), pending: Vec::new(), gone: Vec::new(), counts: counts.clone(), live_bytes, orphans: HashSet::new(), failed: None, raft_applied: raft, rotate: None };
         let st = Arc::new(Store { replicate: std::sync::OnceLock::new(), inner: RwLock::new(inner), watchers: Watchers::new(rv), work_seq: AtomicU64::new(0), work_asleep: AtomicBool::new(false), work_lock: Mutex::new(()), work: Condvar::new(), dir: dir.to_path_buf(),
             on_disk, disk_lock: Mutex::new(()), disk: Condvar::new(), counts });
         let s = st.clone();
@@ -1510,8 +1546,10 @@ impl Store {
             (g.rv, g.restores, g.objs.iter().map(|(k, o)| (k.clone(), o.clone())).collect())
         };
         let mut fresh: BTreeMap<Arc<str>, O> = snap.iter().map(|(k, o)| (Arc::from(&**k), o.clone())).collect();
+        let mut fresh_by_node = build_pods_by_node(&fresh);
         let rekeys: HashMap<usize, Arc<str>> = snap.iter().zip(fresh.keys()).map(|((k, _), nk)| (k.as_ptr() as usize, nk.clone())).collect();
         let old_objs;
+        let old_by_node;
         let mut old_keys: Vec<Arc<str>> = Vec::new();
         {
             let mut g = self.write_lock();
@@ -1523,11 +1561,19 @@ impl Store {
             }
             for e in g.events.iter().rev().take_while(|e| e.rv > snap_rv) {
                 match g.objs.get_key_value(&e.key) {
-                    Some((k, o)) => drop(fresh.insert(k.clone(), o.clone())),
-                    None => drop(fresh.remove(&e.key)),
+                    Some((k, o)) => {
+                        let prev = fresh.insert(k.clone(), o.clone());
+                        index_pod(&mut fresh_by_node, k, prev.as_ref().and_then(|p| p.node.as_deref()), o.node.as_deref());
+                    }
+                    None => {
+                        if let Some((k, old)) = fresh.remove_entry(&e.key) {
+                            index_pod(&mut fresh_by_node, &k, old.node.as_deref(), None);
+                        }
+                    }
                 }
             }
             old_objs = std::mem::replace(&mut g.objs, fresh);
+            old_by_node = std::mem::replace(&mut g.pods_by_node, fresh_by_node);
             for e in &mut g.events {
                 if let Some(nk) = rekeys.get(&(e.key.as_ptr() as usize)) {
                     old_keys.push(std::mem::replace(&mut e.key, nk.clone()));
@@ -1535,6 +1581,7 @@ impl Store {
             }
         }
         drop(old_objs);
+        drop(old_by_node);
         drop(old_keys);
         true
     }
@@ -1567,6 +1614,17 @@ impl Inner {
         use std::ops::Bound::{Excluded, Included, Unbounded};
         let start = if after.is_empty() { Included(prefix) } else { Excluded(after) };
         self.objs.range::<str, _>((start, Unbounded)).take_while(move |(k, _)| k.starts_with(prefix))
+    }
+
+    /// Bound pods on `node` under `prefix` (`"pods/"` or `"pods/<ns>/"`) with keys after `after`, in key order.
+    pub fn pods_on_node<'a>(&'a self, node: &str, prefix: &'a str, after: &'a str) -> impl Iterator<Item = (&'a Arc<str>, &'a O)> + 'a {
+        use std::ops::Bound::{Excluded, Included, Unbounded};
+        let start = if after.is_empty() { Included(prefix) } else { Excluded(after) };
+        self.pods_by_node
+            .get(node)
+            .into_iter()
+            .flat_map(move |set| set.range::<str, _>((start, Unbounded)).take_while(move |k| k.starts_with(prefix)))
+            .filter_map(|k| self.objs.get_key_value(k))
     }
 
     fn record(&mut self, kind: Kind, key: Arc<str>, obj: O, prev: Option<O>) {
@@ -1619,6 +1677,7 @@ impl Inner {
         if let Some(p) = &prev {
             self.live_bytes -= p.raw.len() as u64;
         }
+        index_pod(&mut self.pods_by_node, &k, prev.as_ref().and_then(|p| p.node.as_deref()), o.node.as_deref());
         let kind = if prev.is_some() { Kind::Modified } else { Kind::Added };
         self.record(kind, k, o.clone(), prev);
         (o, self.rv)
@@ -1643,6 +1702,7 @@ impl Inner {
     pub fn del_parsed(&mut self, key: &str, mut v: Value) -> Result<(Value, u64), Value> {
         let Some((k, old)) = self.objs.remove_entry(key) else { return Err(v) };
         self.live_bytes -= old.raw.len() as u64;
+        index_pod(&mut self.pods_by_node, &k, old.node.as_deref(), None);
         self.rv += 1;
         v["metadata"]["resourceVersion"] = Value::String(self.rv.to_string());
         let o = Arc::new(Obj::new(v.to_string().into(), old.node.clone()));
@@ -1676,6 +1736,7 @@ impl Inner {
                     if let Some(p) = &prev {
                         self.live_bytes -= p.raw.len() as u64;
                     }
+                    index_pod(&mut self.pods_by_node, &key, prev.as_ref().and_then(|p| p.node.as_deref()), o.node.as_deref());
                     let kind = if prev.is_some() { Kind::Modified } else { Kind::Added };
                     self.record(kind, key, o, prev);
                 }
@@ -1683,6 +1744,7 @@ impl Inner {
                     // A deletion: the event carries the object as it was, at this version.
                     let Some((key, old)) = self.objs.remove_entry(&*k) else { continue };
                     self.live_bytes -= old.raw.len() as u64;
+                    index_pod(&mut self.pods_by_node, &key, old.node.as_deref(), None);
                     let mut v = old.value();
                     v["metadata"]["resourceVersion"] = Value::String(self.rv.to_string());
                     let o = Arc::new(Obj::new(v.to_string().into(), old.node.clone()));
@@ -1769,6 +1831,7 @@ impl Store {
         let mut g = self.write_lock();
         g.live_bytes = objs.values().map(|o| o.raw.len() as u64).sum();
         count_all(&g.counts, &objs);
+        g.pods_by_node = build_pods_by_node(&objs);
         g.objs = objs;
         g.events.clear();
         g.event_meta.clear();
@@ -2325,6 +2388,45 @@ mod tests {
         st.restore(&snap).unwrap();
         assert!(cms.wait_timeout(s_cms2, Duration::from_secs(2)));
         assert!(pods_other.wait_timeout(s_other2, Duration::from_secs(2)));
+        fs::remove_dir_all(&d).unwrap();
+        fs::remove_dir_all(&e).unwrap();
+    }
+
+    #[test]
+    fn pods_by_node_tracks_puts_moves_deletes_and_restores() {
+        let (d, e) = (tmp(), tmp());
+        let st = Store::open(&d, None).unwrap();
+        let pod = |node: Option<&str>| match node {
+            Some(n) => json!({"spec": {"nodeName": n}}),
+            None => json!({"spec": {}}),
+        };
+        st.write(|g| {
+            g.put("pods/a/p1", pod(Some("n1")));
+            g.put("pods/a/p2", pod(Some("n2")));
+            g.put("pods/b/p3", pod(Some("n1")));
+            g.put("pods/a/p0", pod(None));
+        }).unwrap();
+        let on = |st: &Store, node: &str, prefix: &str, after: &str| -> Vec<String> {
+            st.lock().pods_on_node(node, prefix, after).map(|(k, _)| k.to_string()).collect()
+        };
+        assert_eq!(on(&st, "n1", "pods/", ""), ["pods/a/p1", "pods/b/p3"]);
+        assert_eq!(on(&st, "n1", "pods/a/", ""), ["pods/a/p1"]);
+        assert_eq!(on(&st, "n1", "pods/", "pods/a/p1"), ["pods/b/p3"]);
+        assert_eq!(on(&st, "n2", "pods/", ""), ["pods/a/p2"]);
+        // Move p1 from n1 to n2, bind p0 to n1, delete p3.
+        st.write(|g| {
+            g.put("pods/a/p1", pod(Some("n2")));
+            g.put("pods/a/p0", pod(Some("n1")));
+            g.del("pods/b/p3");
+        }).unwrap();
+        assert_eq!(on(&st, "n1", "pods/", ""), ["pods/a/p0"]);
+        assert_eq!(on(&st, "n2", "pods/", ""), ["pods/a/p1", "pods/a/p2"]);
+        // Restore into another store rebuilds the index.
+        let snap = st.lock().snapshot_bytes();
+        let other = Store::open(&e, None).unwrap();
+        other.restore(&snap).unwrap();
+        assert_eq!(on(&other, "n1", "pods/", ""), ["pods/a/p0"]);
+        assert_eq!(on(&other, "n2", "pods/", ""), ["pods/a/p1", "pods/a/p2"]);
         fs::remove_dir_all(&d).unwrap();
         fs::remove_dir_all(&e).unwrap();
     }
