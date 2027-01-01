@@ -346,7 +346,9 @@ fn stage(t: &Target, work: &Path, checkpointed: &str) -> io::Result<()> {
         "rootfsImageRef": t.image_id, "rootfsImageName": t.image, "runtime": t.runtime, "createdTime": created(t.cdir),
         "checkpointedTime": checkpointed});
     fs::write(work.join("config.dump"), serde_json::to_vec(&config)?)?;
-    let deleted = rootfs_diff(&t.cdir.join("upper"), &work.join("rootfs-diff.tar"))?;
+    // The mount points too: CRIU makes none, and whoever restores it may not have ours.
+    let points = crate::rt::points::of(&t.cdir.join("rootfs"), &fs::read_to_string("/proc/self/mountinfo")?);
+    let deleted = rootfs_diff(&t.cdir.join("upper"), points.as_deref(), &work.join("rootfs-diff.tar"))?;
     if !deleted.is_empty() {
         fs::write(work.join("deleted.files"), serde_json::to_vec(&deleted)?)?;
     }
@@ -361,20 +363,25 @@ fn created(cdir: &Path) -> Value {
 
 /// The container's changes, its overlay's upper directory, as a tar: what it added or
 /// changed, while its whiteouts (the files it removed from the image) are returned instead,
-/// as paths from the root (`/etc/motd`), deleted.files' list.
-pub fn rootfs_diff(upper: &Path, out: &Path) -> io::Result<Vec<String>> {
+/// as paths from the root (`/etc/motd`), deleted.files' list. With `points`, the mount points it
+/// was given in a layer of their own, where it put nothing else.
+pub fn rootfs_diff(upper: &Path, points: Option<&Path>, out: &Path) -> io::Result<Vec<String>> {
     let mut b = tar::Builder::new(io::BufWriter::new(fs::File::create(out)?));
     b.follow_symlinks(false);
     let mut deleted = Vec::new();
     if upper.is_dir() {
-        walk(&mut b, upper, Path::new(""), &mut deleted)?;
+        walk(&mut b, upper, Path::new(""), None, &mut deleted)?;
+    }
+    if let Some(points) = points {
+        walk(&mut b, points, Path::new(""), Some(upper), &mut deleted)?;
     }
     b.into_inner()?.into_inner().map_err(|e| e.into_error())?.sync_all()?;
     deleted.sort();
     Ok(deleted)
 }
 
-fn walk<W: io::Write>(b: &mut tar::Builder<W>, dir: &Path, rel: &Path, deleted: &mut Vec<String>) -> io::Result<()> {
+/// `over`: what is there already, and stays as it is.
+fn walk<W: io::Write>(b: &mut tar::Builder<W>, dir: &Path, rel: &Path, over: Option<&Path>, deleted: &mut Vec<String>) -> io::Result<()> {
     use std::os::unix::fs::{FileTypeExt, MetadataExt};
     let mut entries: Vec<_> = fs::read_dir(dir)?.flatten().collect();
     entries.sort_by_key(|e| e.file_name());
@@ -387,9 +394,12 @@ fn walk<W: io::Write>(b: &mut tar::Builder<W>, dir: &Path, rel: &Path, deleted: 
             deleted.push(format!("/{}", name.display()));
             continue;
         }
-        b.append_path_with_name(&path, &name)?;
-        if md.is_dir() {
-            walk(b, &path, &name, deleted)?;
+        let there = over.and_then(|o| fs::symlink_metadata(o.join(&name)).ok());
+        if there.is_none() {
+            b.append_path_with_name(&path, &name)?;
+        }
+        if md.is_dir() && there.is_none_or(|t| t.is_dir()) {
+            walk(b, &path, &name, over, deleted)?;
         }
     }
     Ok(())
@@ -456,7 +466,7 @@ mod tests {
         // A whiteout needs CAP_MKNOD: only where the test may make one.
         let whiteout = std::ffi::CString::new(upper.join("etc/motd").to_string_lossy().as_bytes()).unwrap();
         let made = unsafe { libc::mknod(whiteout.as_ptr(), libc::S_IFCHR | 0o000, 0) } == 0;
-        let deleted = rootfs_diff(&upper, &d.join("rootfs-diff.tar")).unwrap();
+        let deleted = rootfs_diff(&upper, None, &d.join("rootfs-diff.tar")).unwrap();
         assert_eq!(names(&d.join("rootfs-diff.tar")), ["etc", "etc/app", "etc/app/link", "etc/app/state"]);
         assert_eq!(deleted, if made { vec!["/etc/motd".to_string()] } else { vec![] });
         // The link stays a link, not the file it points to.
@@ -464,8 +474,14 @@ mod tests {
         let link = a.entries().unwrap().map(Result::unwrap).find(|e| e.path().unwrap().ends_with("link")).unwrap();
         assert_eq!(link.header().entry_type(), tar::EntryType::Symlink);
         // No upper directory (nothing written yet): an empty diff.
-        assert!(rootfs_diff(&d.join("none"), &d.join("empty.tar")).unwrap().is_empty());
+        assert!(rootfs_diff(&d.join("none"), None, &d.join("empty.tar")).unwrap().is_empty());
         assert!(names(&d.join("empty.tar")).is_empty());
+        // Its mount points, but where it has something of its own.
+        fs::create_dir_all(d.join("points/etc/app/state")).unwrap();
+        fs::create_dir_all(d.join("points/run/secrets")).unwrap();
+        fs::write(d.join("points/etc/hosts"), "").unwrap();
+        rootfs_diff(&upper, Some(&d.join("points")), &d.join("both.tar")).unwrap();
+        assert_eq!(names(&d.join("both.tar")), ["etc", "etc/app", "etc/app/link", "etc/app/state", "etc/hosts", "run", "run/secrets"]);
         fs::remove_dir_all(&d).unwrap();
     }
 

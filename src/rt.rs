@@ -20,7 +20,7 @@ use std::net::{SocketAddr, TcpStream};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering::SeqCst};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, AtomicUsize, Ordering::SeqCst};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -30,6 +30,7 @@ mod image;
 mod kept;
 mod line;
 mod podlevel;
+pub mod points;
 mod said;
 
 use kept::Kept;
@@ -771,6 +772,7 @@ impl Runtime {
 
     /// The rest of the start, once the runtime is made.
     fn started(rt: Arc<Runtime>) -> Result<Arc<Runtime>, String> {
+        points::sweep(&rt.dir, &fs::read_to_string("/proc/self/mountinfo").unwrap_or_default(), Duration::ZERO);
         let (tx, rx) = std::sync::mpsc::channel::<Value>();
         if EVENTS.set(Mutex::new(tx)).is_ok() {
             let api = rt.api.clone();
@@ -909,6 +911,9 @@ impl Runtime {
                         m.retain(&live);
                     }
                     lock(&r.pull_failures).retain(|k, _| k.split('/').next().is_some_and(|uid| known.contains(uid)));
+                    // The mounts, read once for the pods that go together: they are over, and
+                    // nothing is mounted for them any more.
+                    let mut mounts: Option<(Instant, String)> = None;
                     for e in fs::read_dir(r.dir.join("pods")).into_iter().flatten().flatten().filter(|_| r.adopted.load(SeqCst)) {
                         let uid = e.file_name().to_string_lossy().into_owned();
                         // A pod made since `known` was read, or only just: not a leftover.
@@ -917,11 +922,15 @@ impl Runtime {
                         }
                         // What a teardown left mounted there, detached first (lazily: a busy
                         // mount goes from the tree at once); the directory goes after.
-                        let n = detach_under(&e.path());
+                        if mounts.as_ref().is_none_or(|(at, _)| at.elapsed() > Duration::from_secs(1)) {
+                            mounts = fs::read_to_string("/proc/self/mountinfo").ok().map(|m| (Instant::now(), m));
+                        }
+                        let none = mounts.as_ref().is_some_and(|(_, m)| mounts_at_or_under(&e.path(), m).is_empty());
+                        let n = if none { 0 } else { detach_under(&e.path()) };
                         if n > 0 {
                             warn!("pod {uid}: {n} mounts left in its directory, detached lazily");
                         }
-                        if !mounts_under(&e.path()) {
+                        if none || !mounts_under(&e.path()) {
                             drop_logs(&uid);
                             let _ = fs::remove_dir_all(e.path());
                         }
@@ -1021,9 +1030,11 @@ impl Runtime {
             return;
         }
         let keep: std::collections::HashSet<String> = self.images_named().iter().map(|i| oci::safe_name(i)).collect();
-        let (cache, pods) = (self.dir.join("images"), self.dir.join("pods"));
+        let (dir, cache, pods) = (self.dir.clone(), self.dir.join("images"), self.dir.join("pods"));
         std::thread::spawn(move || {
-            let held = held_images(&pods, &fs::read_to_string("/proc/self/mountinfo").unwrap_or_default());
+            let mounts = fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
+            points::sweep(&dir, &mounts, points::UNUSED);
+            let held = held_images(&pods, &mounts);
             let removed = oci::gc(&cache, &keep, &held, 85, 80);
             if !removed.is_empty() {
                 info!("node: image GC removed {}", removed.join(", "));
@@ -1402,6 +1413,9 @@ impl Runtime {
     /// `crun delete -f`, waited for at most RUNTIME_DELETE: a runtime stuck on a container (a
     /// process in uninterruptible sleep) must not hold its pod's teardown, and its deletion.
     fn runtime_delete(&self, id: &str) {
+        if RECORDS_SEEN.load(SeqCst) && record_of(&self.runtime, id).is_some_and(|r| !r.exists()) {
+            return; // deleted already: a pod's teardown goes over its containers again
+        }
         let child = Command::new(&self.runtime).args(["delete", "-f", id]).stdin(Stdio::null()).stderr(Stdio::null()).stdout(Stdio::null()).spawn();
         if let Ok(c) = child {
             if let Err(e) = util::output_within(c, RUNTIME_DELETE) {
@@ -1412,13 +1426,14 @@ impl Runtime {
 
     /// Everything a pod leaves on the node, its directory aside: containers, volumes on tmpfs, its network.
     fn teardown(&self, dir: &Path, uid: &str, octet: Option<u8>) {
-        self.teardown_with(dir, uid, octet, false)
+        self.teardown_with(dir, uid, octet, false);
     }
 
     /// A teardown; `later`, its CNI DEL is retried by a thread of its own: at kib's start, the
     /// plugins may need the API through a Service (Calico's kubeconfig names 10.96.0.1) that
     /// only answers once kube-proxy, a pod of this node, runs again; nothing waits on it then.
-    fn teardown_with(&self, dir: &Path, uid: &str, octet: Option<u8>, later: bool) {
+    /// How many mounts it found left under the pod's directory.
+    fn teardown_with(&self, dir: &Path, uid: &str, octet: Option<u8>, later: bool) -> usize {
         debug!("pod {uid}: tearing down its sandbox{}", octet.map(|o| format!(" (kib{o})")).unwrap_or_default());
         for entry in fs::read_dir(dir.join("c")).into_iter().flatten().flatten() {
             let name = entry.file_name().to_string_lossy().into_owned();
@@ -1517,6 +1532,7 @@ impl Runtime {
         if n > 0 {
             warn!("pod {uid}: {n} mounts left under its directory after its teardown, detached lazily");
         }
+        n
     }
 
     /// What the API has at `path`; none too when it could not be read, for what does without.
@@ -1975,6 +1991,18 @@ fn pem(label: &str, der: &[u8]) -> String {
     let lines: Vec<&str> = b.as_bytes().chunks(64).map(|c| std::str::from_utf8(c).unwrap_or("")).collect();
     format!("-----BEGIN {label}-----\n{}\n-----END {label}-----\n", lines.join("\n"))
 }
+
+/// Where crun keeps what it knows of a container for as long as it is not deleted.
+fn record_of(runtime: &str, id: &str) -> Option<PathBuf> {
+    if Path::new(runtime).file_name()? != "crun" {
+        return None;
+    }
+    let run = std::env::var_os("XDG_RUNTIME_DIR").filter(|d| !d.is_empty()).map_or_else(|| PathBuf::from("/run"), PathBuf::from);
+    Some(run.join("crun").join(id))
+}
+
+/// A container just started had its record there: where there is none, there is nothing to delete.
+static RECORDS_SEEN: AtomicBool = AtomicBool::new(false);
 
 /// Children that kib waits for by polling: the reaper leaves them alone.
 static WAITED: Mutex<Vec<i32>> = Mutex::new(Vec::new());
@@ -3534,8 +3562,11 @@ fn drop_logs_in(root: Option<&Path>, uid: &str) {
         // Its own; or any whose log directory is gone, as kubelet's of a node kib took over
         // (named by containerd's IDs) become once their pod's directory goes. A link to a log
         // not written yet (its directory there) is kept.
-        let gone = fs::read_link(e.path()).ok().and_then(|t| t.parent().map(|d| !d.exists())).unwrap_or(false);
-        if n.contains(&id) || gone {
+        // One named by kib goes with its own pod: not looked into, as there is one for each
+        // container of the node.
+        let kibs = || n.rfind("-kib-").is_some_and(|i| uid_in(&n[i + 1..]).is_some());
+        let gone = || fs::read_link(e.path()).ok().and_then(|t| t.parent().map(|d| !d.exists())).unwrap_or(false);
+        if n.contains(&id) || !kibs() && gone() {
             let _ = fs::remove_file(e.path());
         }
     }
@@ -3543,10 +3574,31 @@ fn drop_logs_in(root: Option<&Path>, uid: &str) {
 
 /// Whether anything is mounted at or under `dir`.
 fn mounts_under(dir: &Path) -> bool {
-    let d = dir.to_string_lossy();
-    let under = format!("{d}/");
-    fs::read_to_string("/proc/self/mountinfo").unwrap_or_default().lines()
-        .filter_map(|l| l.split(' ').nth(4)).map(|m| m.replace("\\040", " ")).any(|m| m == d || m.starts_with(&under))
+    !mounts_at_or_under(dir, &mounts_now()).is_empty()
+}
+
+/// The node's mounts, as they are at some moment after the call. The list is as long as the node
+/// has pods, and pods end together: those that wait for it here share the next read of it.
+fn mounts_now() -> Arc<String> {
+    static WAITING: AtomicUsize = AtomicUsize::new(0);
+    static LAST: Mutex<Option<(Instant, Arc<String>)>> = Mutex::new(None);
+    let asked = Instant::now();
+    WAITING.fetch_add(1, SeqCst);
+    let mut last = lock(&LAST);
+    let alone = WAITING.fetch_sub(1, SeqCst) == 1;
+    let m = match &*last {
+        Some((begun, m)) if *begun >= asked => m.clone(),
+        _ => {
+            let begun = Instant::now();
+            let m = Arc::new(fs::read_to_string("/proc/self/mountinfo").unwrap_or_default());
+            *last = Some((begun, m.clone()));
+            m
+        }
+    };
+    if alone {
+        *last = None; // nobody to share it with: not kept
+    }
+    m
 }
 
 /// How long the runtime's delete of a container may take.
@@ -3564,6 +3616,16 @@ fn cgroups_named(root: &Path, id: &str) -> Vec<PathBuf> {
     out
 }
 
+/// Where the runtime makes a container's cgroup under v2: at the root, or in its pod's own (podlevel).
+fn cgroup_places(root: &Path, id: &str) -> Vec<PathBuf> {
+    let pod = uid_in(id).map(|uid| root.join(format!("kib-{uid}")).join(id));
+    std::iter::once(root.join(id)).chain(pod).collect()
+}
+
+/// A container just started had its cgroup in one of those places: no need to look for another's in
+/// every cgroup of the node, one or more for each container.
+static CGROUPS_SEEN: AtomicBool = AtomicBool::new(false);
+
 /// A cgroup and those under it, the deepest first.
 fn cgroup_tree(cg: &Path) -> Vec<PathBuf> {
     let mut out = Vec::new();
@@ -3579,12 +3641,16 @@ fn cgroup_tree(cg: &Path) -> Vec<PathBuf> {
 /// What is left of a container in its cgroups once the runtime deleted it (a runtime that
 /// failed, or gave up): killed, and the cgroups removed. How many processes were killed.
 fn kill_leftovers(id: &str) -> usize {
-    kill_cgroups(Path::new(CGROUP_ROOT), id)
+    let root = Path::new(CGROUP_ROOT);
+    kill_cgroups(match CGROUPS_SEEN.load(SeqCst) {
+        true => cgroup_places(root, id).into_iter().filter(|p| p.exists()).collect(),
+        false => cgroups_named(root, id),
+    })
 }
 
-fn kill_cgroups(root: &Path, id: &str) -> usize {
+fn kill_cgroups(all: Vec<PathBuf>) -> usize {
     let mut killed = 0;
-    for cg in cgroups_named(root, id) {
+    for cg in all {
         let tree = cgroup_tree(&cg);
         let pids: Vec<i32> = tree.iter().flat_map(|c| fs::read_to_string(c.join("cgroup.procs")).unwrap_or_default()
             .split_whitespace().filter_map(|p| p.parse().ok()).collect::<Vec<i32>>()).filter(|p| *p > 0).collect();
@@ -3614,17 +3680,20 @@ fn kill_cgroups(root: &Path, id: &str) -> usize {
     killed
 }
 
+/// The pod's uid in a container's id.
+fn uid_in(name: &str) -> Option<&str> {
+    let rest = name.strip_prefix("kib-")?;
+    // A uid from the API (36 characters with dashes), or a static pod's (32 hex digits).
+    let len = if rest.as_bytes().get(8) == Some(&b'-') { 36 } else { 32 };
+    let uid = rest.get(..len)?;
+    let shaped = uid.bytes().enumerate().all(|(i, b)| if len == 36 && matches!(i, 8 | 13 | 18 | 23) { b == b'-' } else { b.is_ascii_hexdigit() });
+    (shaped && (rest.len() == len || rest.as_bytes()[len] == b'-')).then_some(uid)
+}
+
 /// The pod uids of the containers' cgroups on the node (`kib-<uid>-<name>`, and `kib-<uid>`
 /// of pods from before sandboxes), with each cgroup's name.
 fn pod_cgroups(root: &Path) -> Vec<(String, String)> {
-    let uid_of = |name: &str| {
-        let rest = name.strip_prefix("kib-")?;
-        // A uid from the API (36 characters with dashes), or a static pod's (32 hex digits).
-        let len = if rest.as_bytes().get(8) == Some(&b'-') { 36 } else { 32 };
-        let uid = rest.get(..len)?;
-        let shaped = uid.bytes().enumerate().all(|(i, b)| if len == 36 && matches!(i, 8 | 13 | 18 | 23) { b == b'-' } else { b.is_ascii_hexdigit() });
-        (shaped && (rest.len() == len || rest.as_bytes()[len] == b'-')).then(|| uid.to_string())
-    };
+    let uid_of = |name: &str| uid_in(name).map(String::from);
     let mut out: Vec<(String, String)> = Vec::new();
     let mut others = Vec::new();
     for e in fs::read_dir(root).into_iter().flatten().flatten().filter(|e| e.file_type().is_ok_and(|t| t.is_dir())) {
@@ -3648,6 +3717,10 @@ fn pod_cgroups(root: &Path) -> Vec<(String, String)> {
 /// The mounts at or under `dir`, the deepest first.
 fn mounts_at_or_under(dir: &Path, mountinfo: &str) -> Vec<String> {
     let d = dir.to_string_lossy();
+    // Nearly always none, which the list as it is tells, unless it writes that name otherwise.
+    if !d.contains([' ', '\t', '\n', '\\', '#']) && !mountinfo.contains(&*d) {
+        return Vec::new();
+    }
     let under = format!("{d}/");
     let mut m: Vec<String> = mountinfo.lines().filter_map(|l| l.split(' ').nth(4)).map(|m| m.replace("\\040", " "))
         .filter(|m| *m == d || m.starts_with(&under)).collect();
@@ -3668,7 +3741,7 @@ fn held_images(pods: &Path, mountinfo: &str) -> oci::Held {
         let Some(cdir) = at.parent().filter(|_| at.starts_with(pods) && at.ends_with("rootfs")) else { continue };
         match fs::read_to_string(cdir.join(IMAGE_ROOTS)) {
             Ok(ids) => held.roots.extend(ids.lines().filter_map(|i| i.parse::<u64>().ok())),
-            Err(_) => held.names.extend(l.split("lowerdir=").nth(1).and_then(|r| r.split(',').next())
+            Err(_) => held.names.extend(l.split("lowerdir=").nth(1).and_then(|r| r.split([',', ':']).next())
                 .and_then(|r| Path::new(r).file_name()?.to_str()?.strip_suffix(".root")).map(String::from)),
         }
     }
@@ -3686,7 +3759,7 @@ fn idmapped_at(paths: &[&str], mountinfo: &str) -> Vec<String> {
 
 /// Every mount left at or under `dir`, detached lazily; how many there were.
 fn detach_under(dir: &Path) -> usize {
-    let left = mounts_at_or_under(dir, &fs::read_to_string("/proc/self/mountinfo").unwrap_or_default());
+    let left = mounts_at_or_under(dir, &mounts_now());
     for m in &left {
         umount(Path::new(m));
     }
@@ -5237,7 +5310,10 @@ fn start_container(rt: &Runtime, pod: &Value, sb: &Sandbox, c: &Value, kind: Kin
                     own_as(&cdir.join("upper"), Some(base as u32), Some(base as u32));
                     layer = at;
                 }
-                let opts = format!("lowerdir={},upperdir={},workdir={}", layer.display(), cdir.join("upper").display(), cdir.join("work").display());
+                // Where the runtime mounts what the image has no place for: a layer under it.
+                let below = if layer == lower { points::layer(&rt.dir, &lower, &b["mounts"]) } else { None };
+                let below = below.map_or_else(String::new, |p| format!(":{}", p.display()));
+                let opts = format!("lowerdir={}{below},upperdir={},workdir={}", layer.display(), cdir.join("upper").display(), cdir.join("work").display());
                 // The roots it is on, for the image GC: a tag may move meanwhile, before the mount
                 // or after, and both are then kept.
                 let roots = || std::iter::once(lower.clone()).chain(image_volumes(dir, pod, c)).filter_map(|r| oci::root_id(&r)).map(|i| format!("{i}\n")).collect::<String>();
@@ -5302,6 +5378,13 @@ fn start_container(rt: &Runtime, pod: &Value, sb: &Sandbox, c: &Value, kind: Kin
             let pid = fs::read_to_string(cdir.join("pid")).ok().and_then(|p| p.trim().parse::<u32>().ok());
             match (started, pid) {
                 (Ok(st), Some(pid)) if st.success() => {
+                    if !RECORDS_SEEN.load(SeqCst) && record_of(&rt.runtime, &id).is_some_and(|r| r.is_dir()) {
+                        RECORDS_SEEN.store(true, SeqCst);
+                    }
+                    let root = Path::new(CGROUP_ROOT);
+                    if !CGROUPS_SEEN.load(SeqCst) && root.join("cgroup.controllers").exists() && cgroup_places(root, &id).iter().any(|p| p.is_dir()) {
+                        CGROUPS_SEEN.store(true, SeqCst);
+                    }
                     info!("pod {}: {name}: {} (pid {pid}{})", sb.key, if restore.is_some() { "restored from its checkpoint" } else { "started" },
                         if pid1 { ", its command as PID 1" } else { "" });
                     // Its init was checkpointed holding no log: given this one.
@@ -6209,12 +6292,12 @@ fn run_pod(rt_arc: &Arc<Runtime>, pod: &Value, sb_arc: &Arc<Sandbox>, from: From
         report(rt, sb);
     }
     // Nothing of it ran since kib started: cleared away as the other pods of before are.
-    rt.teardown_with(dir, &sb.uid, Some(sb.octet), adopted && !ran.load(SeqCst));
+    let left = rt.teardown_with(dir, &sb.uid, Some(sb.octet), adopted && !ran.load(SeqCst));
     if sb.stop.load(SeqCst) && !failed {
         drop_logs(&sb.uid);
         // Never through a mount (one the teardown could not even detach): left to the
         // node's sweep, which removes the directory once nothing is mounted under it.
-        if !mounts_under(dir) {
+        if left == 0 || !mounts_under(dir) {
             let _ = fs::remove_dir_all(dir);
         }
     } else {
@@ -6686,11 +6769,14 @@ mod tests {
         found.sort();
         assert_eq!(found, vec![(uid.to_string(), format!("kib-{uid}")), (uid.to_string(), id.clone()),
             ("e34190c22c1e6c9eca795ed865ec9519".to_string(), "kib-e34190c22c1e6c9eca795ed865ec9519-web".to_string())]);
-        assert_eq!(super::kill_cgroups(&root, &id), 1);
+        assert_eq!(super::kill_cgroups(super::cgroups_named(&root, &id)), 1);
         let st = child.wait().unwrap();
         use std::os::unix::process::ExitStatusExt;
         assert_eq!(st.signal(), Some(libc::SIGKILL));
-        assert_eq!(super::kill_cgroups(&root, "kib-none"), 0);
+        assert_eq!(super::kill_cgroups(super::cgroups_named(&root, "kib-none")), 0);
+        // Under v2, two places to look in.
+        assert_eq!(super::cgroup_places(&root, &id), [root.join(&id), root.join(format!("kib-{uid}")).join(&id)]);
+        assert_eq!(super::cgroup_places(&root, "kib-none"), [root.join("kib-none")]);
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -6790,7 +6876,13 @@ mod tests {
         std::os::unix::fs::symlink(real.join("0.log"), &kubelets).unwrap();
         let unwritten = root.join("containers/q_default_db-kib-u2-db-early.log");
         std::os::unix::fs::symlink(root.join("pods/default_q_u2/db/console.log.next"), &unwritten).unwrap();
+        // Another pod's of kib is left to that pod's own end, even with its directory gone.
+        let others = root.join("containers/r_default_c-kib-0b5e6a52-3c1f-4a43-9b8e-1d2f3a4b5c6d-c.log");
+        std::os::unix::fs::symlink(root.join("pods/none/c/console.log"), &others).unwrap();
         drop_logs_in(Some(&root), "u1");
+        assert!(fs::symlink_metadata(&others).is_ok());
+        drop_logs_in(Some(&root), "0b5e6a52-3c1f-4a43-9b8e-1d2f3a4b5c6d");
+        assert!(fs::symlink_metadata(&others).is_err());
         assert!(!root.join("pods/default_p_u1").exists() && fs::symlink_metadata(&link).is_err());
         assert!(fs::symlink_metadata(&kubelets).is_err() && fs::symlink_metadata(&unwritten).is_ok());
         assert!(root.join("pods/default_q_u2/db").is_dir() && root.join("containers/q_default_db-kib-u2-db.log").symlink_metadata().is_ok());
@@ -6800,6 +6892,15 @@ mod tests {
         make_logdir_in(None, &own, &pod, "x");
         assert!(own.join("log").is_dir() && fs::symlink_metadata(own.join("log")).unwrap().is_dir());
         let _ = fs::remove_dir_all(&t);
+    }
+
+    #[test]
+    fn the_mounts_are_read_after_each_asks() {
+        std::thread::scope(|s| {
+            for _ in 0..8 {
+                s.spawn(|| (0..50).for_each(|_| assert!(super::mounts_now().lines().any(|l| l.split(' ').nth(4) == Some("/")))));
+            }
+        });
     }
 
     #[test]
