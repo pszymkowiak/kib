@@ -28,6 +28,20 @@ pub fn stamp(s: i64) -> String {
     let mp = (5 * doy + 2) / 153;
     let (day, m) = (doy - (153 * mp + 2) / 5 + 1, if mp < 10 { mp + 3 } else { mp - 9 });
     let y = yoe + era * 400 + if m <= 2 { 1 } else { 0 };
+    if (0..=9999).contains(&y) {
+        let (h, min, sec) = (r / 3600, r % 3600 / 60, r % 60);
+        let d2 = |n: i64| (b'0' + (n / 10) as u8, b'0' + (n % 10) as u8);
+        let (y0, y1) = d2(y / 100);
+        let (y2, y3) = d2(y % 100);
+        let (m0, m1) = d2(m);
+        let (d0, d1) = d2(day);
+        let (h0, h1) = d2(h);
+        let (n0, n1) = d2(min);
+        let (s0, s1) = d2(sec);
+        let buf = [y0, y1, y2, y3, b'-', m0, m1, b'-', d0, d1, b'T', h0, h1, b':', n0, n1, b':', s0, s1, b'Z'];
+        // SAFETY: all bytes are ASCII digits/separators.
+        return unsafe { String::from_utf8_unchecked(buf.to_vec()) };
+    }
     format!("{y:04}-{m:02}-{day:02}T{:02}:{:02}:{:02}Z", r / 3600, r % 3600 / 60, r % 60)
 }
 
@@ -173,10 +187,10 @@ pub fn sha1(data: &[u8]) -> [u8; 20] {
     out
 }
 
-/// Random bytes from the kernel: getrandom(2), which needs no file descriptor (a server
-/// out of them must still make uids), falling back to /dev/urandom on old kernels.
-pub fn random(n: usize) -> Vec<u8> {
-    let mut b = vec![0u8; n];
+/// Fills `b` with random bytes from the kernel: getrandom(2), which needs no file descriptor
+/// (a server out of them must still make uids), falling back to /dev/urandom on old kernels.
+pub fn random_into(b: &mut [u8]) {
+    let n = b.len();
     let mut got = 0;
     #[cfg(target_os = "linux")]
     while got < n {
@@ -197,8 +211,13 @@ pub fn random(n: usize) -> Vec<u8> {
         got += k;
     }
     if got < n {
-        let _ = std::fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut b));
+        let _ = std::fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(b));
     }
+}
+
+pub fn random(n: usize) -> Vec<u8> {
+    let mut b = vec![0u8; n];
+    random_into(&mut b);
     b
 }
 
@@ -264,14 +283,35 @@ pub fn hex(b: &[u8]) -> String {
 }
 
 pub fn uid() -> String {
-    let h = hex(&random(16));
-    format!("{}-{}-{}-{}-{}", &h[..8], &h[8..12], &h[12..16], &h[16..20], &h[20..])
+    const D: &[u8; 16] = b"0123456789abcdef";
+    let mut r = [0u8; 16];
+    random_into(&mut r);
+    let mut out = [0u8; 36];
+    let mut j = 0;
+    for (i, &b) in r.iter().enumerate() {
+        if matches!(i, 4 | 6 | 8 | 10) {
+            out[j] = b'-';
+            j += 1;
+        }
+        out[j] = D[(b >> 4) as usize];
+        out[j + 1] = D[(b & 15) as usize];
+        j += 2;
+    }
+    // SAFETY: hex digits and '-' are valid ASCII/UTF-8.
+    unsafe { String::from_utf8_unchecked(out.to_vec()) }
 }
 
 /// Five characters for generated pod names, from the alphabet Kubernetes uses.
 pub fn suffix() -> String {
     const A: &[u8] = b"bcdfghjklmnpqrstvwxz2456789";
-    random(5).iter().map(|b| A[*b as usize % A.len()] as char).collect()
+    let mut r = [0u8; 5];
+    random_into(&mut r);
+    let mut out = [0u8; 5];
+    for i in 0..5 {
+        out[i] = A[r[i] as usize % A.len()];
+    }
+    // SAFETY: alphabet bytes are valid ASCII/UTF-8.
+    unsafe { String::from_utf8_unchecked(out.to_vec()) }
 }
 
 /// Writes a file whole or not at all: beside it, on the disk, then under its name.

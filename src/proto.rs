@@ -77,7 +77,21 @@ struct Schema {
     /// Each message's fields by JSON name, and its inline messages (field number, message).
     by_name: Vec<Table<String, u64>>,
     inline: Vec<Vec<(u64, usize)>>,
-    kinds: HashMap<String, usize>,
+    kinds: Table<String, usize>,
+}
+
+fn kind_msg(s: &Schema, api_version: &str, kind: &str) -> Option<usize> {
+    let mut buf = [0u8; 128];
+    let need = api_version.len() + 1 + kind.len();
+    if need <= buf.len() {
+        buf[..api_version.len()].copy_from_slice(api_version.as_bytes());
+        buf[api_version.len()] = b'/';
+        buf[api_version.len() + 1..need].copy_from_slice(kind.as_bytes());
+        if let Ok(key) = std::str::from_utf8(&buf[..need]) {
+            return s.kinds.get(key).copied();
+        }
+    }
+    s.kinds.get(&format!("{api_version}/{kind}")).copied()
 }
 
 fn parse_kind(parts: &mut dyn Iterator<Item = &str>) -> Option<K> {
@@ -106,7 +120,7 @@ fn schema() -> &'static Schema {
     static S: OnceLock<Schema> = OnceLock::new();
     S.get_or_init(|| {
         let mut msgs: Vec<Table<u64, Field>> = Vec::new();
-        let mut kinds = HashMap::new();
+        let mut kinds = Table::default();
         for line in include_str!("proto.schema").lines() {
             if let Some(rest) = line.strip_prefix('@') {
                 let mut p = rest.split(' ');
@@ -421,7 +435,7 @@ pub fn decode(body: &[u8]) -> Result<Value, String> {
     let tm = small(unknown[1].1)?;
     let (api_version, kind) = (String::from_utf8_lossy(tm[1].1).into_owned(), String::from_utf8_lossy(tm[2].1).into_owned());
     let s = schema();
-    let m = *s.kinds.get(&format!("{api_version}/{kind}")).or_else(|| s.kinds.get(&kind)).ok_or_else(|| {
+    let m = kind_msg(s, &api_version, &kind).or_else(|| s.kinds.get(&kind).copied()).ok_or_else(|| {
         crate::telemetry::unsupported("protobuf_kind");
         format!("protobuf: kib cannot read a {kind} in protobuf; send JSON")
     })?;
@@ -939,7 +953,7 @@ impl<'de, 's> serde::de::Visitor<'de> for Val<'s> {
 /// `encode`, from the stored text: the same bytes, a few times faster.
 pub fn encode_raw(raw: &str, kind: &str, api_version: &str) -> Option<Vec<u8>> {
     let s = schema();
-    let m = *s.kinds.get(&format!("{api_version}/{kind}")).or_else(|| s.kinds.get(kind))?;
+    let m = kind_msg(s, api_version, kind).or_else(|| s.kinds.get(kind).copied())?;
     let mut out = Vec::with_capacity(raw.len() + 64);
     out.extend_from_slice(b"k8s\x00");
     put_nested(1, &mut out, |o| {
@@ -961,7 +975,7 @@ pub fn encode_raw(raw: &str, kind: &str, api_version: &str) -> Option<Vec<u8>> {
 pub fn encode(v: &Value) -> Option<Vec<u8>> {
     let s = schema();
     let kind = v["kind"].as_str()?;
-    let m = *s.kinds.get(&format!("{}/{kind}", v["apiVersion"].as_str().unwrap_or("v1"))).or_else(|| s.kinds.get(kind))?;
+    let m = kind_msg(s, v["apiVersion"].as_str().unwrap_or("v1"), kind).or_else(|| s.kinds.get(kind).copied())?;
     let mut out = Vec::with_capacity(1024);
     out.extend_from_slice(b"k8s\x00");
     put_nested(1, &mut out, |o| {
@@ -979,7 +993,7 @@ pub fn encode(v: &Value) -> Option<Vec<u8>> {
 /// schema of. A strategic merge patch's directives (`$patch`, `$setElementOrder/...`) are not fields.
 pub fn unknown_paths(v: &Value, api_version: &str, kind: &str) -> Option<Vec<String>> {
     let s = schema();
-    let m = *s.kinds.get(&format!("{api_version}/{kind}"))?;
+    let m = kind_msg(s, api_version, kind)?;
     let mut out = Vec::new();
     if let Some(o) = v.as_object() {
         walk_unknown(o, m, s, &mut String::new(), true, &mut out);
@@ -1048,7 +1062,7 @@ fn walk_unknown(o: &Map<String, Value>, m: usize, s: &Schema, path: &mut String,
 pub fn field_type(api_version: &str, kind: &str, path: &[String]) -> Option<Result<crate::cel::Ty, String>> {
     use crate::cel::Ty;
     let s = schema();
-    let mut m = *s.kinds.get(&format!("{api_version}/{kind}"))?;
+    let mut m = kind_msg(s, api_version, kind)?;
     let mut ty = Ty::Map;
     for (i, name) in path.iter().enumerate() {
         if i > 0 && ty != Ty::Map {
@@ -1087,7 +1101,7 @@ pub fn field_type(api_version: &str, kind: &str, path: &[String]) -> Option<Resu
 /// without omitempty always there (structs `{}`, times `null`). False when the path is unknown.
 pub fn go_normalize(v: &mut Value, api_version: &str, kind: &str, path: &[&str]) -> bool {
     let s = schema();
-    let Some(mut m) = s.kinds.get(&format!("{api_version}/{kind}")).copied() else { return false };
+    let Some(mut m) = kind_msg(s, api_version, kind) else { return false };
     for name in path {
         let Some(f) = field_named(s, m, name) else { return false };
         match f.kind {

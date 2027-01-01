@@ -282,18 +282,70 @@ enum Entry {
     Applied(u64),
 }
 
+fn write_u64_dec(buf: &mut [u8; 20], mut n: u64) -> &str {
+    let mut i = buf.len();
+    loop {
+        i -= 1;
+        buf[i] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    // SAFETY: digits '0'..'9' are valid ASCII/UTF-8.
+    unsafe { std::str::from_utf8_unchecked(&buf[i..]) }
+}
+
+fn write_u64_hex(buf: &mut [u8; 16], mut h: u64) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    for i in (0..16).rev() {
+        buf[i] = HEX[(h & 0xf) as usize];
+        h >>= 4;
+    }
+}
+
+/// Appends one log/snapshot line directly to `out` with its FNV-1a checksum, avoiding `Write`
+/// wrapper dispatch, `serde_json::to_writer` for plain keys, and `fmt::Arguments`.
+fn line_to_vec(out: &mut Vec<u8>, rv: u64, key: &str, raw: Option<&str>) {
+    let raw_bytes = raw.unwrap_or("null").as_bytes();
+    out.reserve(key.len() + raw_bytes.len() + 64);
+    let start = out.len();
+    let mut dec = [0u8; 20];
+    let rv_s = write_u64_dec(&mut dec, rv);
+    out.extend_from_slice(b"{\"rv\":");
+    out.extend_from_slice(rv_s.as_bytes());
+    out.extend_from_slice(b",\"k\":");
+    if !key.bytes().any(|b| b == b'"' || b == b'\\' || b < 0x20) {
+        out.push(b'"');
+        out.extend_from_slice(key.as_bytes());
+        out.push(b'"');
+    } else {
+        let _ = serde_json::to_writer(&mut *out, key);
+    }
+    out.extend_from_slice(b",\"o\":");
+    out.extend_from_slice(raw_bytes);
+    let h = crate::util::fnv(&out[start..]);
+    let mut hex = [0u8; 16];
+    write_u64_hex(&mut hex, h);
+    out.extend_from_slice(b",\"c\":\"");
+    out.extend_from_slice(&hex);
+    out.extend_from_slice(b"\"}\n");
+}
+
+#[cfg(test)]
+fn line(out: &mut Vec<u8>, rv: u64, key: &str, raw: Option<&str>) -> io::Result<()> {
+    line_to_vec(out, rv, key, raw);
+    Ok(())
+}
+
 fn write_lines(out: &mut Vec<u8>, entries: &[Entry]) {
     for e in entries {
-        // Into memory: it cannot fail.
-        let _ = match e {
-            Entry::Object(rv, k, o) => {
-                let raw = o.as_ref().map(|o| &*o.raw);
-                // Room for the whole line first, not found by doubling.
-                out.reserve(k.len() + raw.map_or(4, str::len) + 48);
-                line(out, *rv, k, raw)
+        match e {
+            Entry::Object(rv, k, o) => line_to_vec(out, *rv, k, o.as_ref().map(|o| &*o.raw)),
+            Entry::Applied(index) => {
+                let _ = raft_line(out, *index);
             }
-            Entry::Applied(index) => raft_line(out, *index),
-        };
+        }
     }
 }
 
@@ -307,19 +359,33 @@ struct Batch {
 
 /// Resources of which there are few objects, mostly none, and that a request looks for: how many
 /// there are is known without the lock, which a request would else queue for to find nothing.
-const LOOKED_FOR: [&str; 6] = ["mutatingwebhookconfigurations", "validatingwebhookconfigurations", "mutatingadmissionpolicybindings",
-    "validatingadmissionpolicybindings", "resourcequotas", "limitranges"];
+const LOOKED_FOR: [&str; 7] = ["mutatingwebhookconfigurations", "validatingwebhookconfigurations", "mutatingadmissionpolicybindings",
+    "validatingadmissionpolicybindings", "resourcequotas", "limitranges", "priorityclasses"];
 type Counts = [AtomicUsize; LOOKED_FOR.len()];
+
+const PODSEC_PREFIX: &str = "pod-security.kubernetes.io/";
 
 fn looked_for(resource: &str) -> Option<usize> {
     LOOKED_FOR.iter().position(|r| *r == resource)
 }
 
-fn count_all(counts: &Counts, objs: &BTreeMap<Arc<str>, O>) {
-    let resources = objs.keys().filter_map(|k| looked_for(k.split('/').next()?));
+fn is_podsec_ns(key: &str, raw: &str) -> bool {
+    key.starts_with("namespaces/") && raw.contains(PODSEC_PREFIX)
+}
+
+fn count_all(counts: &Counts, podsec_ns: &AtomicUsize, objs: &BTreeMap<Arc<str>, O>) {
     let mut n = [0; LOOKED_FOR.len()];
-    resources.for_each(|i| n[i] += 1);
+    let mut ps = 0usize;
+    for (k, o) in objs {
+        if let Some(i) = k.split('/').next().and_then(looked_for) {
+            n[i] += 1;
+        }
+        if is_podsec_ns(k, &o.raw) {
+            ps += 1;
+        }
+    }
     counts.iter().zip(n).for_each(|(c, n)| c.store(n, Ordering::SeqCst));
+    podsec_ns.store(ps, Ordering::SeqCst);
 }
 
 fn index_pod(by_node: &mut HashMap<Box<str>, BTreeSet<Arc<str>>>, key: &Arc<str>, old_node: Option<&str>, new_node: Option<&str>) {
@@ -377,6 +443,7 @@ pub struct Inner {
     /// Events the ring let go of, for the committer to free.
     gone: Vec<Event>,
     counts: Arc<Counts>,
+    podsec_ns: Arc<AtomicUsize>,
     live_bytes: u64,
     /// Uids whose dependents are to be orphaned rather than deleted with them.
     pub orphans: HashSet<String>,
@@ -571,6 +638,7 @@ pub struct Store {
     disk_lock: Mutex<()>,
     disk: Condvar,
     counts: Arc<Counts>,
+    podsec_ns: Arc<AtomicUsize>,
 }
 
 /// The ring of recent events, for watches that resume from a resource version: at most
@@ -750,34 +818,6 @@ fn node_of_raw(key: &str, raw: &str) -> Option<Box<str>> {
         return None;
     }
     serde_json::from_str::<NodeOf>(raw).ok()?.spec?.node_name.filter(|n| !n.is_empty()).map(Into::into)
-}
-
-/// Writes through to `w`, hashing what passes (FNV-1a).
-struct Hashing<'w, W: Write> {
-    w: &'w mut W,
-    h: u64,
-}
-
-impl<W: Write> Write for Hashing<'_, W> {
-    fn write(&mut self, b: &[u8]) -> io::Result<usize> {
-        let n = self.w.write(b)?;
-        self.h = b[..n].iter().fold(self.h, |h, x| (h ^ *x as u64).wrapping_mul(0x100000001b3));
-        Ok(n)
-    }
-    fn flush(&mut self) -> io::Result<()> {
-        self.w.flush()
-    }
-}
-
-/// One line of the log or of a snapshot, written straight to where it goes, with its hash.
-fn line(out: &mut impl Write, rv: u64, key: &str, raw: Option<&str>) -> io::Result<()> {
-    let mut hw = Hashing { w: out, h: 0xcbf29ce484222325 };
-    write!(hw, "{{\"rv\":{rv},\"k\":")?;
-    serde_json::to_writer(&mut hw, key)?;
-    hw.write_all(b",\"o\":")?;
-    hw.write_all(raw.unwrap_or("null").as_bytes())?;
-    let h = hw.h;
-    write!(out, ",\"c\":\"{h:016x}\"}}\n")
 }
 
 /// The marker of how far the replicated log is applied, with its hash.
@@ -1017,8 +1057,11 @@ fn sync_dir(dir: &Path) {
 fn write_snap(dir: &Path, rv: u64, objs: &[(Arc<str>, O)], raft: u64) -> io::Result<()> {
     let tmp = dir.join(format!("snap.{rv}.tmp"));
     let mut f = BufWriter::with_capacity(1 << 20, File::create(&tmp)?);
+    let mut line_buf = Vec::with_capacity(4096);
     for (k, o) in objs {
-        line(&mut f, rv, k, Some(&o.raw))?;
+        line_buf.clear();
+        line_to_vec(&mut line_buf, rv, k, Some(&o.raw));
+        f.write_all(&line_buf)?;
     }
     if raft > 0 {
         raft_line(&mut f, raft)?;
@@ -1095,12 +1138,13 @@ impl Store {
         let live_bytes = objs.values().map(|o| o.raw.len() as u64).sum();
         info!("store: {} objects ({} kB) at version {rv} in {}{}", objs.len(), live_bytes / 1024, dir.display(), if raft > 0 { format!(", raft applied up to {raft}") } else { String::new() });
         let counts = Arc::new(Counts::default());
-        count_all(&counts, &objs);
+        let podsec_ns = Arc::new(AtomicUsize::new(0));
+        count_all(&counts, &podsec_ns, &objs);
         let pods_by_node = build_pods_by_node(&objs);
         let on_disk = Arc::new(AtomicU64::new(rv));
-        let inner = Inner { objs, pods_by_node, events: VecDeque::new(), event_meta: VecDeque::new(), event_bytes: 0, uncooled_bytes: 0, cooled_bytes: 0, restores: 0, rv, on_disk: on_disk.clone(), pending: Vec::new(), gone: Vec::new(), counts: counts.clone(), live_bytes, orphans: HashSet::new(), failed: None, raft_applied: raft, rotate: None };
+        let inner = Inner { objs, pods_by_node, events: VecDeque::new(), event_meta: VecDeque::new(), event_bytes: 0, uncooled_bytes: 0, cooled_bytes: 0, restores: 0, rv, on_disk: on_disk.clone(), pending: Vec::new(), gone: Vec::new(), counts: counts.clone(), podsec_ns: podsec_ns.clone(), live_bytes, orphans: HashSet::new(), failed: None, raft_applied: raft, rotate: None };
         let st = Arc::new(Store { replicate: std::sync::OnceLock::new(), inner: RwLock::new(inner), watchers: Watchers::new(rv), work_seq: AtomicU64::new(0), work_asleep: AtomicBool::new(false), work_lock: Mutex::new(()), work: Condvar::new(), dir: dir.to_path_buf(),
-            on_disk, disk_lock: Mutex::new(()), disk: Condvar::new(), counts });
+            on_disk, disk_lock: Mutex::new(()), disk: Condvar::new(), counts, podsec_ns });
         let s = st.clone();
         std::thread::Builder::new().name("commit".into()).spawn(move || s.commit(log))?;
         Ok(st)
@@ -1400,6 +1444,11 @@ impl Store {
         looked_for(resource).is_none_or(|i| self.counts[i].load(Ordering::SeqCst) > 0)
     }
 
+    /// Whether any namespace carries `pod-security.kubernetes.io/` labels, without the lock.
+    pub fn has_podsec(&self) -> bool {
+        self.podsec_ns.load(Ordering::SeqCst) > 0
+    }
+
     pub fn get(&self, key: &str) -> Option<O> {
         self.lock().objs.get(key).cloned()
     }
@@ -1627,10 +1676,27 @@ impl Inner {
             .filter_map(|k| self.objs.get_key_value(k))
     }
 
+    pub fn any(&self, resource: &str) -> bool {
+        looked_for(resource).is_none_or(|i| self.counts[i].load(Ordering::SeqCst) > 0)
+    }
+
+    pub fn has_podsec(&self) -> bool {
+        self.podsec_ns.load(Ordering::SeqCst) > 0
+    }
+
     fn record(&mut self, kind: Kind, key: Arc<str>, obj: O, prev: Option<O>) {
         if kind != Kind::Modified {
             if let Some(i) = key.split('/').next().and_then(looked_for) {
                 if kind == Kind::Added { self.counts[i].fetch_add(1, Ordering::SeqCst) } else { self.counts[i].fetch_sub(1, Ordering::SeqCst) };
+            }
+        }
+        if key.starts_with("namespaces/") {
+            let was = prev.as_ref().is_some_and(|p| p.raw.contains(PODSEC_PREFIX));
+            let now = kind != Kind::Deleted && obj.raw.contains(PODSEC_PREFIX);
+            match (was, now) {
+                (false, true) => { self.podsec_ns.fetch_add(1, Ordering::SeqCst); }
+                (true, false) => { self.podsec_ns.fetch_sub(1, Ordering::SeqCst); }
+                _ => {}
             }
         }
         self.pending.push(Entry::Object(self.rv, key.clone(), (kind != Kind::Deleted).then(|| obj.clone())));
@@ -1666,11 +1732,21 @@ impl Inner {
         // The version takes the stand-in's place, in a text allocated at its exact size: what
         // `ready` left room for would stay with the object. No search here, where every other
         // writer waits.
-        let raw = match r.at {
-            Some(at) => [&r.raw[..at.start], "\"", &self.rv.to_string(), "\"", &r.raw[at.end..]].concat(),
-            None => r.raw,
+        let raw: Box<str> = match r.at {
+            Some(at) => {
+                let mut dec = [0u8; 20];
+                let rv_s = write_u64_dec(&mut dec, self.rv);
+                let mut s = String::with_capacity(at.start + 1 + rv_s.len() + 1 + (r.raw.len() - at.end));
+                s.push_str(&r.raw[..at.start]);
+                s.push('"');
+                s.push_str(rv_s);
+                s.push('"');
+                s.push_str(&r.raw[at.end..]);
+                s.into_boxed_str()
+            }
+            None => r.raw.into_boxed_str(),
         };
-        let o = Arc::new(Obj::new(raw.into(), r.node));
+        let o = Arc::new(Obj::new(raw, r.node));
         let k: Arc<str> = Arc::from(key);
         self.live_bytes += o.raw.len() as u64;
         let prev = self.objs.insert(k.clone(), o.clone());
@@ -1768,7 +1844,7 @@ impl Inner {
     pub fn snapshot_bytes(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(self.live_bytes as usize + self.objs.len() * 64);
         for (k, o) in &self.objs {
-            let _ = line(&mut out, self.rv, k, Some(&o.raw));
+            line_to_vec(&mut out, self.rv, k, Some(&o.raw));
         }
         let _ = raft_line(&mut out, self.raft_applied);
         let _ = writeln!(out, "{{\"end\":{}}}", self.rv);
@@ -1830,7 +1906,7 @@ impl Store {
         sync_dir(&self.dir);
         let mut g = self.write_lock();
         g.live_bytes = objs.values().map(|o| o.raw.len() as u64).sum();
-        count_all(&g.counts, &objs);
+        count_all(&g.counts, &g.podsec_ns, &objs);
         g.pods_by_node = build_pods_by_node(&objs);
         g.objs = objs;
         g.events.clear();

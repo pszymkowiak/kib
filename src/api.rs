@@ -3729,12 +3729,14 @@ impl Around {
             let spec = &o["spec"];
             a.account = g.get(&key("serviceaccounts", ns, account_of(spec))).cloned();
             a.runtime_class = spec["runtimeClassName"].as_str().filter(|c| !c.is_empty()).and_then(|c| g.get(&key("runtimeclasses", "", c))).cloned();
-            a.priority = match s(&spec["priorityClassName"]) {
-                "" => all("priorityclasses/"),
-                named => g.get(&key("priorityclasses", "", named)).cloned().into_iter().collect(),
-            };
+            if g.any("priorityclasses") {
+                a.priority = match s(&spec["priorityClassName"]) {
+                    "" => all("priorityclasses/"),
+                    named => g.get(&key("priorityclasses", "", named)).cloned().into_iter().collect(),
+                };
+            }
         }
-        if res.store() == "pods" || res.store() == "persistentvolumeclaims" {
+        if (res.store() == "pods" || res.store() == "persistentvolumeclaims") && g.any("limitranges") {
             a.limits = all(&format!("limitranges/{ns}/"));
         }
         if res.store() == "persistentvolumeclaims" && obj::class_of(o).is_none() {
@@ -3805,12 +3807,15 @@ fn create_shared(st: &Store, res: &Res, ns: &str, o: Value, dry: bool) -> Result
         Err(e) => return Ok(Err(e)),
     };
     let name = s_owned(&o["metadata"]["name"]);
-    let around = {
+    let needs_lock = matches!(res.store(), "pods" | "persistentvolumeclaims") || WHO.with(|w| !w.borrow().is_null());
+    let around = if needs_lock {
         let g = st.lock();
         if let Err(e) = requester_admission(&g, res, &ns, &mut o) {
             return Ok(Err(e));
         }
         Around::of(&g, res, &ns, &o)
+    } else {
+        Around::default()
     };
     if let Err(e) = builtin_admission(&around, res, &ns, &mut o) {
         return Ok(Err(e));
@@ -5086,12 +5091,12 @@ mod tests {
             let o = json!({"apiVersion": res.gv(), "kind": res.kind, "metadata": {"name": "o"}, "spec": {"maxReplicas": 3, "scaleTargetRef": {"kind": "Deployment", "name": "d", "apiVersion": "apps/v1"}}});
             let to = |n: u32| json!({"spec": {"maxReplicas": n}});
             let max = || st.get(k).map(|o| o.value()["spec"]["maxReplicas"].clone());
-            assert_eq!(ask(res, "POST", None, true, o.clone()).unwrap()["apiVersion"], res.gv(), "{k}");
+            assert_eq!(ask(res, "POST", None, true, o.clone()).unwrap()["apiVersion"], &*res.gv(), "{k}");
             assert_eq!(max(), None, "{k}");
             ask(res, "POST", None, false, o).unwrap();
             assert_eq!(ask(res, "PATCH", Some("o"), true, to(5)).unwrap()["spec"]["maxReplicas"], 5, "{k}");
             assert_eq!(max(), Some(json!(3)), "{k}");
-            assert_eq!(ask(res, "PATCH", Some("o"), false, to(5)).unwrap()["apiVersion"], res.gv(), "{k}");
+            assert_eq!(ask(res, "PATCH", Some("o"), false, to(5)).unwrap()["apiVersion"], &*res.gv(), "{k}");
             assert_eq!(ask(res, "PATCH", Some("o"), false, to(50)).unwrap_err(), 422, "{k}");
             // Tried, it is refused as it would be.
             assert_eq!(ask(res, "PATCH", Some("o"), true, to(50)).unwrap_err(), 422, "{k}");

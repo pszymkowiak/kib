@@ -1770,14 +1770,14 @@ impl Ctl {
             let versions: Vec<String> = r["apiVersions"].as_array().into_iter().flatten().filter_map(|x| x.as_str().map(String::from)).collect();
             let names: Vec<String> = r["resources"].as_array().into_iter().flatten().filter_map(|x| x.as_str().map(String::from)).collect();
             obj::custom().iter().filter(move |res| groups.iter().any(|g| g == res.group) && versions.iter().any(|x| x == res.version) && names.iter().any(|n| n == res.name))
-                .map(|res| (res.kind, res.gv(), res.custom.map(|c| c.schema.clone()).unwrap_or(Value::Null))).collect::<Vec<_>>()
+                .map(|res| (res.kind, res.gv().into_owned(), res.custom.map(|c| c.schema.clone()).unwrap_or(Value::Null))).collect::<Vec<_>>()
         }).collect();
         let kinds: Vec<(&'static str, String)> = rules.iter().flat_map(|r| {
             let groups: Vec<String> = r["apiGroups"].as_array().into_iter().flatten().filter_map(|x| x.as_str().map(String::from)).collect();
             let versions: Vec<String> = r["apiVersions"].as_array().into_iter().flatten().filter_map(|x| x.as_str().map(String::from)).collect();
             let names: Vec<String> = r["resources"].as_array().into_iter().flatten().filter_map(|x| x.as_str().map(String::from)).collect();
             obj::all().filter(move |res| groups.iter().any(|g| g == res.group) && versions.iter().any(|x| x == res.version) && names.iter().any(|n| n == res.name))
-                .map(|res| (res.kind, res.gv())).collect::<Vec<_>>()
+                .map(|res| (res.kind, res.gv().into_owned())).collect::<Vec<_>>()
         }).collect();
         let one = (kinds.len() == 1).then(|| kinds[0].clone()).or_else(|| (customs.len() == 1).then(|| (customs[0].0, customs[0].1.clone())));
         let custom_schema = (kinds.is_empty() && customs.len() == 1).then(|| customs[0].2.clone());

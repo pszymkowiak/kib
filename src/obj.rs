@@ -133,8 +133,12 @@ impl Res {
         }
     }
 
-    pub fn gv(&self) -> String {
-        if self.group.is_empty() { self.version.to_string() } else { format!("{}/{}", self.group, self.version) }
+    pub fn gv(&self) -> std::borrow::Cow<'static, str> {
+        if self.group.is_empty() {
+            std::borrow::Cow::Borrowed(self.version)
+        } else {
+            std::borrow::Cow::Owned(format!("{}/{}", self.group, self.version))
+        }
     }
 }
 
@@ -1356,8 +1360,10 @@ pub fn qos(spec: &Value) -> &'static str {
 
 /// A Kubernetes quantity (`500m`, `256Mi`, `1e3`) in base units.
 pub fn quantity(v: &Value) -> Option<f64> {
-    let s = v.as_str().map(String::from).or(v.as_f64().map(|f| f.to_string()))?;
-    let s = s.trim();
+    if let Some(f) = v.as_f64() {
+        return Some(f);
+    }
+    let s = v.as_str()?.trim();
     let split = s.find(|c: char| !(c.is_ascii_digit() || c == '.' || c == '-' || c == '+')).unwrap_or(s.len());
     let unit = match &s[split..] {
         "" => 1.0,
