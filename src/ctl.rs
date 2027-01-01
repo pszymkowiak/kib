@@ -2578,6 +2578,7 @@ impl Ctl {
         // changes): kept from one pod to the next of the same constraints, so a round of pods
         // alike has each node's labels and taints looked at once, not once per pod.
         let mut suiting: Option<([Value; 3], Vec<Result<(), &'static str>>)> = None;
+        let now_str = util::now();
         for (Cand { k, o, pod, p }, plan) in items {
             let (cpu, mem) = (p.cpu, p.mem);
             // Every node, in one pass, for the best choice and, failing that, the reasons.
@@ -2628,7 +2629,7 @@ impl Ctl {
                         format!(" (not fit: {})", w.join(", "))
                     });
                     let mut v = pod;
-                    api::bound(&mut v, &node);
+                    api::bound_at(&mut v, &node, &now_str);
                     crate::telemetry::scheduled(util::epoch(s(&v["metadata"]["creationTimestamp"])));
                     // Counted on its node at once, so the next pods of this round see it there;
                     // as the index would read it bound: only its node is new. What else changed
@@ -2660,7 +2661,7 @@ impl Ctl {
                     let before = conds.iter().find(|c| c["type"] == "PodScheduled").cloned();
                     if before.as_ref().map_or(true, |c| c["message"] != msg.as_str()) {
                         conds.retain(|c| c["type"] != "PodScheduled");
-                        conds.push(json!({"type": "PodScheduled", "status": "False", "reason": "Unschedulable", "message": msg, "lastProbeTime": null, "lastTransitionTime": util::now()}));
+                        conds.push(json!({"type": "PodScheduled", "status": "False", "reason": "Unschedulable", "message": msg, "lastProbeTime": null, "lastTransitionTime": now_str}));
                         v["status"]["conditions"] = json!(conds);
                         writes.push((k.clone(), o, v));
                     }
@@ -2826,9 +2827,12 @@ impl Ctl {
                 debug!("scheduler: {k}: no event: {}", e["message"]);
             }
         };
+        let now_str = util::now();
+        let now_micro = util::now_micro();
         let readies = par_map_into(writes, |(k, o, v)| {
             // The scheduler's event: Scheduled to its node, or FailedScheduling and why.
             let (ns, name) = (s(&v["metadata"]["namespace"]).to_string(), s(&v["metadata"]["name"]).to_string());
+            let pod_uid = s(&v["metadata"]["uid"]).to_string();
             let node = s(&v["spec"]["nodeName"]).to_string();
             let (warning, reason, message) = if node.is_empty() {
                 let why = v["status"]["conditions"].as_array().into_iter().flatten().find(|c| c["type"] == "PodScheduled").map(|c| s(&c["message"]).to_string()).unwrap_or_default();
@@ -2836,14 +2840,17 @@ impl Ctl {
             } else {
                 (false, "Scheduled", format!("Successfully assigned {ns}/{name} to {node}"))
             };
-            let now = util::now_micro();
-            let ev = json!({"metadata": {"name": format!("{name}.{}", util::hex(&util::random(8)))},
-                "involvedObject": {"kind": "Pod", "namespace": ns, "name": name, "uid": v["metadata"]["uid"], "apiVersion": "v1"},
-                "reason": reason, "message": message, "type": if warning { "Warning" } else { "Normal" }, "eventTime": now,
-                "action": if warning { "Scheduling" } else { "Binding" }, "reportingComponent": "default-scheduler", "reportingInstance": "default-scheduler-kib",
-                "source": {"component": "default-scheduler"}, "count": 1, "firstTimestamp": util::now(), "lastTimestamp": util::now()});
+            let ev = if counted.contains(&ns) {
+                let e = json!({"metadata": {"name": format!("{name}.{}", util::hex(&util::random(8)))},
+                    "involvedObject": {"kind": "Pod", "namespace": ns, "name": name, "uid": pod_uid, "apiVersion": "v1"},
+                    "reason": reason, "message": message, "type": if warning { "Warning" } else { "Normal" }, "eventTime": now_micro,
+                    "action": if warning { "Scheduling" } else { "Binding" }, "reportingComponent": "default-scheduler", "reportingInstance": "default-scheduler-kib",
+                    "source": {"component": "default-scheduler"}, "count": 1, "firstTimestamp": now_str, "lastTimestamp": now_str});
+                Err((ns, e))
+            } else {
+                Ok(Ok(api::new_scheduler_event(&ns, &name, &pod_uid, warning, reason, &message, &now_str, &now_micro)))
+            };
             let r = crate::store::ready(&k, v);
-            let ev = if counted.contains(&ns) { Err((ns, ev)) } else { Ok(api::new_event(&ns, ev)) };
             (k, o, r, ev)
         });
         if whole {

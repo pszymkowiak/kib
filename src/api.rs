@@ -3340,7 +3340,7 @@ fn patched(doc: &mut Value, b: &Value, r: &Req) -> Result<(), Fail> {
 }
 
 fn change_of(res: &Res, cur: &Value, b: &Value, r: &Req, sub: &str, n: &str) -> Result<Value, Fail> {
-    if res.custom.is_none() {
+    if res.custom.is_none() && FIELD_VALIDATION.with(|f| f.get()) != FieldValidation::Ignore {
         let unknown = if sub.is_empty() && b.is_object() { crate::proto::unknown_paths(b, &res.gv(), res.kind).unwrap_or_default() } else { Vec::new() };
         unknown_fields(unknown).map_err(|e| fail(400, "BadRequest", &e))?;
     }
@@ -3630,10 +3630,15 @@ fn bindable(g: &Inner, k: &str) -> Result<Value, Fail> {
 
 /// A pod as it is once on `node`: its nodeName, and PodScheduled true.
 pub fn bound(p: &mut Value, node: &str) {
+    bound_at(p, node, &util::now());
+}
+
+/// Like `bound`, reusing a caller-formatted timestamp across a scheduling batch.
+pub fn bound_at(p: &mut Value, node: &str, now: &str) {
     p["spec"]["nodeName"] = json!(node);
     let mut conds: Vec<Value> = p["status"]["conditions"].as_array().cloned().unwrap_or_default();
     conds.retain(|c| c["type"] != "PodScheduled");
-    conds.push(json!({"type": "PodScheduled", "status": "True", "lastProbeTime": null, "lastTransitionTime": util::now()}));
+    conds.push(json!({"type": "PodScheduled", "status": "True", "lastProbeTime": null, "lastTransitionTime": now}));
     p["status"]["conditions"] = json!(conds);
 }
 
@@ -3787,10 +3792,101 @@ pub struct NewEvent {
     ready: crate::store::Ready,
 }
 
+#[cfg(test)]
 pub fn new_event(ns: &str, event: Value) -> Result<NewEvent, Fail> {
     let (key, ns, o) = prepare(obj::res("events"), ns, event)?;
     let ready = crate::store::ready(&key, o);
     Ok(NewEvent { key, ns, ready })
+}
+
+/// Builds a scheduler Event directly as canonical JSON without intermediate `Value` trees,
+/// schema walks, or per-event clock syscalls (same fields and key order as `new_event`).
+#[allow(clippy::too_many_arguments)]
+pub fn new_scheduler_event(
+    ns: &str,
+    pod_name: &str,
+    pod_uid: &str,
+    warning: bool,
+    reason: &str,
+    message: &str,
+    now: &str,
+    now_micro: &str,
+) -> NewEvent {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let push_str = |out: &mut String, s: &str| {
+        if s.bytes().all(|b| b >= 0x20 && b != b'"' && b != b'\\') {
+            out.push('"');
+            out.push_str(s);
+            out.push('"');
+        } else {
+            out.push_str(&serde_json::to_string(s).unwrap_or_else(|_| "\"\"".into()));
+        }
+    };
+    let mut rand = [0u8; 24];
+    util::random_into(&mut rand);
+    // 16 hex chars from rand[0..8] for event name suffix.
+    let mut sfx = [0u8; 16];
+    for (i, &b) in rand[..8].iter().enumerate() {
+        sfx[i * 2] = HEX[(b >> 4) as usize];
+        sfx[i * 2 + 1] = HEX[(b & 0xf) as usize];
+    }
+    let sfx = unsafe { std::str::from_utf8_unchecked(&sfx) };
+    // UUID v4-style from rand[8..24] (matches util::uid).
+    let mut uid = [0u8; 36];
+    let mut p = 0;
+    for (i, &b) in rand[8..24].iter().enumerate() {
+        if matches!(i, 4 | 6 | 8 | 10) {
+            uid[p] = b'-';
+            p += 1;
+        }
+        uid[p] = HEX[(b >> 4) as usize];
+        uid[p + 1] = HEX[(b & 0xf) as usize];
+        p += 2;
+    }
+    let uid = unsafe { std::str::from_utf8_unchecked(&uid) };
+    let ns_eff = if ns.is_empty() { "default" } else { ns };
+    let mut ev_name = String::with_capacity(pod_name.len() + 17);
+    ev_name.push_str(pod_name);
+    ev_name.push('.');
+    ev_name.push_str(sfx);
+    let key = key("events", ns_eff, &ev_name);
+    let mark = crate::store::rv_placeholder();
+    let mut raw = String::with_capacity(512 + message.len());
+    raw.push_str("{\"action\":\"");
+    raw.push_str(if warning { "Scheduling" } else { "Binding" });
+    raw.push_str("\",\"apiVersion\":\"v1\",\"count\":1,\"eventTime\":");
+    push_str(&mut raw, now_micro);
+    raw.push_str(",\"firstTimestamp\":");
+    push_str(&mut raw, now);
+    raw.push_str(",\"involvedObject\":{\"apiVersion\":\"v1\",\"kind\":\"Pod\",\"name\":");
+    push_str(&mut raw, pod_name);
+    raw.push_str(",\"namespace\":");
+    push_str(&mut raw, ns_eff);
+    raw.push_str(",\"uid\":");
+    push_str(&mut raw, pod_uid);
+    raw.push_str("},\"kind\":\"Event\",\"lastTimestamp\":");
+    push_str(&mut raw, now);
+    raw.push_str(",\"message\":");
+    push_str(&mut raw, message);
+    raw.push_str(",\"metadata\":{\"creationTimestamp\":");
+    push_str(&mut raw, now);
+    raw.push_str(",\"name\":");
+    push_str(&mut raw, &ev_name);
+    raw.push_str(",\"namespace\":");
+    push_str(&mut raw, ns_eff);
+    raw.push_str(",\"resourceVersion\":");
+    let rv_start = raw.len();
+    raw.push_str(mark);
+    let rv_end = raw.len();
+    raw.push_str(",\"uid\":\"");
+    raw.push_str(uid);
+    raw.push_str("\"},\"reason\":");
+    push_str(&mut raw, reason);
+    raw.push_str(",\"reportingComponent\":\"default-scheduler\",\"reportingInstance\":\"default-scheduler-kib\",\"source\":{\"component\":\"default-scheduler\"},\"type\":\"");
+    raw.push_str(if warning { "Warning" } else { "Normal" });
+    raw.push_str("\"}");
+    let ready = crate::store::ready_raw(raw, Some(rv_start..rv_end), None);
+    NewEvent { key, ns: ns_eff.to_string(), ready }
 }
 
 /// Stores it, unless its namespace is gone. Not for a namespace with quotas, which may count its
@@ -4000,7 +4096,7 @@ fn prepare(res: &Res, ns: &str, mut o: Value) -> Result<(String, String, Value),
     if !o["metadata"].is_object() {
         o["metadata"] = json!({});
     }
-    if res.custom.is_none() {
+    if res.custom.is_none() && FIELD_VALIDATION.with(|f| f.get()) != FieldValidation::Ignore {
         let unknown = crate::proto::unknown_paths(&o, &res.gv(), res.kind).unwrap_or_default();
         unknown_fields(unknown).map_err(|e| fail(400, "BadRequest", &e))?;
     }
@@ -6319,5 +6415,55 @@ mod tests {
         assert_eq!(seen(&ev(Kind::Modified, Some(o(Some("n1"))), o(Some("n1"))), &f), Some("MODIFIED"));
         assert_eq!(seen(&ev(Kind::Modified, Some(o(Some("n1"))), o(Some("n2"))), &f), Some("DELETED"));
         assert_eq!(seen(&ev(Kind::Added, None, o(Some("n2"))), &f), None);
+    }
+
+    #[test]
+    fn new_scheduler_event_matches_new_event() {
+        let (st, dir) = store();
+        let now = "2027-01-01T00:00:00Z";
+        let now_micro = "2027-01-01T00:00:00.123456Z";
+        for (ns, pod, uid, warning, reason, msg) in [
+            ("default", "web-0", "u-1", false, "Scheduled", "Successfully assigned default/web-0 to n1"),
+            ("", "pod-1", "u-2", true, "FailedScheduling", "0/1 nodes are available: \"quoted\" \\ line\n2."),
+        ] {
+            let ns_eff = if ns.is_empty() { "default" } else { ns };
+            let ev_val = json!({
+                "apiVersion": "v1", "kind": "Event",
+                "metadata": {"name": format!("{pod}.0123456789abcdef"), "namespace": ns_eff, "creationTimestamp": now},
+                "involvedObject": {"apiVersion": "v1", "kind": "Pod", "name": pod, "namespace": ns_eff, "uid": uid},
+                "reason": reason, "message": msg, "type": if warning { "Warning" } else { "Normal" },
+                "action": if warning { "Scheduling" } else { "Binding" }, "eventTime": now_micro,
+                "reportingComponent": "default-scheduler", "reportingInstance": "default-scheduler-kib",
+                "source": {"component": "default-scheduler"}, "firstTimestamp": now, "lastTimestamp": now, "count": 1,
+            });
+            let slow = new_event(ns, ev_val).unwrap();
+            let fast = new_scheduler_event(ns, pod, uid, warning, reason, msg, now, now_micro);
+            let (raw_slow, raw_fast) = st.write(|g| {
+                let s = g.put_ready(&slow.key, slow.ready).0.raw.clone();
+                let f = g.put_ready(&fast.key, fast.ready).0.raw.clone();
+                (s, f)
+            }).unwrap();
+            let mut vs: Value = serde_json::from_str(&raw_slow).unwrap();
+            let mut vf: Value = serde_json::from_str(&raw_fast).unwrap();
+            // Compare key order directly on serialized JSON after normalizing random name/uid/rv.
+            assert_eq!(vf["metadata"]["namespace"], vs["metadata"]["namespace"]);
+            assert!(vf["metadata"]["name"].as_str().unwrap().starts_with(&format!("{pod}.")));
+            assert_eq!(vf["metadata"]["uid"].as_str().unwrap().len(), 36);
+            assert!(vf["metadata"]["resourceVersion"].as_str().unwrap().parse::<u64>().is_ok());
+            assert_eq!(vf["metadata"]["creationTimestamp"], now);
+            for v in [&mut vs, &mut vf] {
+                v["metadata"]["creationTimestamp"] = json!("NORM");
+                v["metadata"]["name"] = json!("NORM");
+                v["metadata"]["uid"] = json!("NORM");
+                v["metadata"]["resourceVersion"] = json!("NORM");
+            }
+            assert_eq!(vf, vs);
+            // Canonical JSON key ordering matches serde_json::Value serialization.
+            assert_eq!(
+                serde_json::from_str::<Value>(&raw_fast).unwrap().to_string(),
+                &*raw_fast,
+            );
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

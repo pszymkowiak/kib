@@ -92,14 +92,7 @@ impl Obj {
 
     /// Where its version and its status are, for `status_at` and `with_status`; None when it lacks one.
     pub fn places(&self) -> Option<Places> {
-        let parts: Parts = serde_json::from_str(&self.raw).ok()?;
-        // Both borrowed from the text, so within it.
-        let at = |r: &RawValue| {
-            let from = r.get().as_ptr() as usize - self.raw.as_ptr() as usize;
-            from..from + r.get().len()
-        };
-        let places = Places { version: at(parts.metadata.version), status: at(parts.status) };
-        (places.version.end <= places.status.start).then_some(places)
+        scan_places(&self.raw)
     }
 
     pub fn status_at(&self, at: &Places) -> Value {
@@ -807,18 +800,118 @@ pub struct Places {
     status: Range<usize>,
 }
 
-#[derive(Deserialize)]
-struct Parts<'a> {
-    #[serde(borrow)]
-    metadata: Version<'a>,
-    #[serde(borrow)]
-    status: &'a RawValue,
-}
-
-#[derive(Deserialize)]
-struct Version<'a> {
-    #[serde(borrow, rename = "resourceVersion")]
-    version: &'a RawValue,
+/// Fast zero-allocation JSON scanner finding the byte ranges of `metadata.resourceVersion` and
+/// top-level `status` in an object's JSON text; returns `None` when either is absent or out of order.
+fn scan_places(raw: &str) -> Option<Places> {
+    let b = raw.as_bytes();
+    let skip_ws = |mut i: usize| {
+        while i < b.len() && matches!(b[i], b' ' | b'\t' | b'\n' | b'\r') {
+            i += 1;
+        }
+        i
+    };
+    let skip_str = |mut i: usize| -> Option<usize> {
+        if *b.get(i)? != b'"' {
+            return None;
+        }
+        i += 1;
+        while i < b.len() {
+            match b[i] {
+                b'\\' => i += 2,
+                b'"' => return Some(i + 1),
+                _ => i += 1,
+            }
+        }
+        None
+    };
+    let skip_val = |mut i: usize| -> Option<usize> {
+        i = skip_ws(i);
+        match *b.get(i)? {
+            b'"' => skip_str(i),
+            b'{' | b'[' => {
+                let mut depth = 0u32;
+                while i < b.len() {
+                    match b[i] {
+                        b'"' => i = skip_str(i)?,
+                        b'{' | b'[' => {
+                            depth += 1;
+                            i += 1;
+                        }
+                        b'}' | b']' => {
+                            depth -= 1;
+                            i += 1;
+                            if depth == 0 {
+                                return Some(i);
+                            }
+                        }
+                        _ => i += 1,
+                    }
+                }
+                None
+            }
+            _ => {
+                let start = i;
+                while i < b.len() && !matches!(b[i], b',' | b'}' | b']' | b' ' | b'\t' | b'\n' | b'\r') {
+                    i += 1;
+                }
+                (i > start).then_some(i)
+            }
+        }
+    };
+    let mut i = skip_ws(0);
+    if *b.get(i)? != b'{' {
+        return None;
+    }
+    i = skip_ws(i + 1);
+    let (mut version, mut status): (Option<Range<usize>>, Option<Range<usize>>) = (None, None);
+    while i < b.len() && b[i] != b'}' {
+        let k_end = skip_str(i)?;
+        let key = &raw[i + 1..k_end - 1];
+        i = skip_ws(k_end);
+        if *b.get(i)? != b':' {
+            return None;
+        }
+        let v_start = skip_ws(i + 1);
+        if key == "metadata" && *b.get(v_start)? == b'{' {
+            let mut j = skip_ws(v_start + 1);
+            while j < b.len() && b[j] != b'}' {
+                let mk_end = skip_str(j)?;
+                let mkey = &raw[j + 1..mk_end - 1];
+                j = skip_ws(mk_end);
+                if *b.get(j)? != b':' {
+                    return None;
+                }
+                let mv_start = skip_ws(j + 1);
+                let mv_end = skip_val(mv_start)?;
+                if mkey == "resourceVersion" {
+                    version = Some(mv_start..mv_end);
+                }
+                j = skip_ws(mv_end);
+                if b.get(j) == Some(&b',') {
+                    j = skip_ws(j + 1);
+                }
+            }
+            if *b.get(j)? != b'}' {
+                return None;
+            }
+            i = j + 1;
+        } else {
+            let v_end = skip_val(v_start)?;
+            if key == "status" {
+                status = Some(v_start..v_end);
+            }
+            i = v_end;
+        }
+        if version.is_some() && status.is_some() {
+            break;
+        }
+        i = skip_ws(i);
+        if b.get(i) == Some(&b',') {
+            i = skip_ws(i + 1);
+        }
+    }
+    let (version, status) = (version?, status?);
+    (version.end <= status.start).then_some(Places { version, status })
 }
 
 /// The stand-in for the version: random, so no object's own text can hold it; as a value, then as JSON text.
@@ -829,6 +922,16 @@ fn mark() -> &'static (String, String) {
         let text = Value::String(v.clone()).to_string();
         (v, text)
     })
+}
+
+/// The JSON-quoted resourceVersion placeholder used by `ready_raw`.
+pub fn rv_placeholder() -> &'static str {
+    mark().1.as_str()
+}
+
+/// Builds a `Ready` directly from pre-serialized JSON text whose `resourceVersion` stand-in sits at `at`.
+pub fn ready_raw(raw: String, at: Option<Range<usize>>, node: Option<Box<str>>) -> Ready {
+    Ready { raw, at, node }
 }
 
 /// Serializes `obj` for `put_ready`: the costly part of a write, done without the lock.
@@ -3019,5 +3122,63 @@ mod tests {
         let p1 = e.proto();
         let p2 = e.proto();
         assert!(Arc::ptr_eq(&p1, &p2));
+    }
+
+    #[test]
+    fn scan_places_handles_ordering_and_malformed_json() {
+        // Status before metadata cannot be spliced safely with version before status -> None.
+        assert!(scan_places(r#"{"status":{"phase":"Running"},"metadata":{"resourceVersion":"7"}}"#).is_none());
+        // Escaped quotes inside nested strings do not fool the scanner.
+        let raw = r#"{"metadata":{"annotations":{"a":"\"status\":{} \"resourceVersion\":\"0\""},"resourceVersion":"42"},"spec":{"status":{"x":1}},"status":{"phase":"Running"}}"#;
+        let p = scan_places(raw).unwrap();
+        assert_eq!(&raw[p.version], "\"42\"");
+        assert_eq!(&raw[p.status], r#"{"phase":"Running"}"#);
+        // Malformed empty values or trailing backslash return None without panicking.
+        for bad in [
+            r#"{"metadata":{"resourceVersion":"1"},"status":}"#,
+            r#"{"metadata":{"resourceVersion":"1"},"status":"unterminated\"#,
+            r#"{"metadata":{"resourceVersion":},"status":{}}"#,
+        ] {
+            assert!(scan_places(bad).is_none(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn prefix_counts_stay_exact_across_mutations_and_restore() {
+        let d = tmp();
+        let st = Store::open(&d, None).unwrap();
+        st.write(|g| {
+            g.put("pods/ns1/a", json!({"metadata": {"name": "a"}}));
+            g.put("pods/ns1/b", json!({"metadata": {"name": "b"}}));
+            g.put("pods/ns2/c", json!({"metadata": {"name": "c"}}));
+            g.put("nodes//n1", json!({"metadata": {"name": "n1"}}));
+            // Overwriting an existing key does not double-count.
+            g.put("pods/ns1/a", json!({"metadata": {"name": "a", "labels": {"x": "1"}}}));
+            assert_eq!(g.prefix_count(""), Some(4));
+            assert_eq!(g.prefix_count("pods/"), Some(3));
+            assert_eq!(g.prefix_count("pods/ns1/"), Some(2));
+            assert_eq!(g.prefix_count("pods/ns2/"), Some(1));
+            assert_eq!(g.prefix_count("nodes/"), Some(1));
+            assert_eq!(g.prefix_count("nodes//"), Some(1));
+            assert_eq!(g.prefix_count("services/"), Some(0));
+            assert_eq!(g.prefix_count("pods/ns1/a"), None);
+            g.del("pods/ns1/a");
+            g.del("pods/ns1/missing");
+            assert_eq!(g.prefix_count("pods/"), Some(2));
+            assert_eq!(g.prefix_count("pods/ns1/"), Some(1));
+        }).unwrap();
+        let snap = st.lock().snapshot_bytes();
+        st.write(|g| {
+            g.put("pods/ns3/d", json!({"metadata": {"name": "d"}}));
+            assert_eq!(g.prefix_count("pods/"), Some(3));
+            assert_eq!(g.prefix_count("pods/ns3/"), Some(1));
+        }).unwrap();
+        st.restore(&snap).unwrap();
+        let g = st.lock();
+        assert_eq!(g.prefix_count("pods/"), Some(2));
+        assert_eq!(g.prefix_count("pods/ns1/"), Some(1));
+        assert_eq!(g.prefix_count("pods/ns3/"), Some(0));
+        drop(g);
+        fs::remove_dir_all(&d).unwrap();
     }
 }

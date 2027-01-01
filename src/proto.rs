@@ -996,7 +996,7 @@ pub fn unknown_paths(v: &Value, api_version: &str, kind: &str) -> Option<Vec<Str
     let m = kind_msg(s, api_version, kind)?;
     let mut out = Vec::new();
     if let Some(o) = v.as_object() {
-        walk_unknown(o, m, s, &mut String::new(), true, &mut out);
+        walk_unknown(o, m, s, None, true, &mut out);
     }
     Some(out)
 }
@@ -1009,16 +1009,55 @@ fn field_named<'s>(s: &'s Schema, m: usize, name: &str) -> Option<&'s Field> {
     s.inline[m].iter().find_map(|(_, sub)| field_named(s, *sub, name))
 }
 
-/// `path` is where `o` is, and is given back as it was: one text grown and cut back along the
-/// way, written out only for a field that is unknown (most objects have none).
-fn walk_unknown(o: &Map<String, Value>, m: usize, s: &Schema, path: &mut String, top: bool, out: &mut Vec<String>) {
+enum PathSeg<'a> {
+    Field(&'a str),
+    Idx(usize),
+    Key(&'a str),
+}
+
+struct PathFrame<'a> {
+    parent: Option<&'a PathFrame<'a>>,
+    seg: PathSeg<'a>,
+}
+
+fn format_path(frame: Option<&PathFrame<'_>>, leaf: &str) -> String {
     use std::fmt::Write;
+    let mut chain = Vec::new();
+    let mut cur = frame;
+    while let Some(f) = cur {
+        chain.push(&f.seg);
+        cur = f.parent;
+    }
+    let mut out = String::with_capacity(leaf.len() + chain.len() * 12 + 1);
+    for seg in chain.into_iter().rev() {
+        match seg {
+            PathSeg::Field(k) => {
+                out.push('.');
+                out.push_str(k);
+            }
+            PathSeg::Idx(i) => {
+                let _ = write!(out, "[{i}]");
+            }
+            PathSeg::Key(k) => {
+                out.push('[');
+                out.push_str(k);
+                out.push(']');
+            }
+        }
+    }
+    out.push('.');
+    out.push_str(leaf);
+    out
+}
+
+/// Walks nested objects with stack-only path frames: zero String allocations on valid objects.
+fn walk_unknown(o: &Map<String, Value>, m: usize, s: &Schema, parent: Option<&PathFrame<'_>>, top: bool, out: &mut Vec<String>) {
     for (k, v) in o {
         if k.starts_with('$') || (top && (k == "apiVersion" || k == "kind")) {
             continue;
         }
         let Some(f) = field_named(s, m, k) else {
-            out.push(format!("{path}.{k}"));
+            out.push(format_path(parent, k));
             continue;
         };
         // Only messages have fields of their own to look at: those of a map's values, of a
@@ -1027,33 +1066,27 @@ fn walk_unknown(o: &Map<String, Value>, m: usize, s: &Schema, path: &mut String,
             (Some(K::Msg(sub)), _) | (None, K::Msg(sub)) => sub,
             _ => continue,
         };
-        let here = path.len();
-        path.push('.');
-        path.push_str(k);
-        let item = path.len();
+        let field_frame = PathFrame { parent, seg: PathSeg::Field(k) };
         match v {
             Value::Object(entries) if f.map.is_some() => {
                 for (ek, ev) in entries {
                     if let Some(obj) = ev.as_object() {
-                        let _ = write!(path, "[{ek}]");
-                        walk_unknown(obj, sub, s, path, false, out);
-                        path.truncate(item);
+                        let key_frame = PathFrame { parent: Some(&field_frame), seg: PathSeg::Key(ek) };
+                        walk_unknown(obj, sub, s, Some(&key_frame), false, out);
                     }
                 }
             }
             Value::Array(items) if f.map.is_none() && f.repeated => {
                 for (i, it) in items.iter().enumerate() {
                     if let Some(obj) = it.as_object() {
-                        let _ = write!(path, "[{i}]");
-                        walk_unknown(obj, sub, s, path, false, out);
-                        path.truncate(item);
+                        let idx_frame = PathFrame { parent: Some(&field_frame), seg: PathSeg::Idx(i) };
+                        walk_unknown(obj, sub, s, Some(&idx_frame), false, out);
                     }
                 }
             }
-            Value::Object(obj) if f.map.is_none() => walk_unknown(obj, sub, s, path, false, out),
+            Value::Object(obj) if f.map.is_none() => walk_unknown(obj, sub, s, Some(&field_frame), false, out),
             _ => {}
         }
-        path.truncate(here);
     }
 }
 
