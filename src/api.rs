@@ -138,6 +138,12 @@ struct Sniff<'a> {
 impl Sniff<'_> {
     /// The code of `HTTP/1.1 NNN`, once written.
     fn code(&self) -> u16 {
+        if self.len >= 12 {
+            let (a, b, c) = (self.head[9], self.head[10], self.head[11]);
+            if a.is_ascii_digit() && b.is_ascii_digit() && c.is_ascii_digit() {
+                return (a - b'0') as u16 * 100 + (b - b'0') as u16 * 10 + (c - b'0') as u16;
+            }
+        }
         std::str::from_utf8(&self.head[9..self.len.max(9)]).ok().and_then(|c| c.parse().ok()).unwrap_or(0)
     }
 }
@@ -185,8 +191,8 @@ fn conn(raw: TcpStream, sv: &Server) -> std::io::Result<()> {
     // Not less: with 4 or 8 KiB, one full list of 10,000 pods in ten takes a quarter longer.
     let mut rd = BufReader::with_capacity(16 << 10, stream);
     let mut h = String::new();
-    let (mut method_buf, mut target_buf, mut path_buf, mut ctype_buf, mut auth_buf, mut body_buf) =
-        (String::new(), String::new(), String::new(), String::new(), String::new(), Vec::<u8>::new());
+    let (mut method_buf, mut target_buf, mut path_buf, mut ctype_buf, mut auth_buf, mut body_buf, mut q_buf) =
+        (String::new(), String::new(), String::new(), String::new(), String::new(), Vec::<u8>::new(), HashMap::<String, String>::new());
     loop {
         line(&mut rd, &mut h)?;
         if h.is_empty() {
@@ -246,16 +252,19 @@ fn conn(raw: TcpStream, sv: &Server) -> std::io::Result<()> {
                     ctype_buf.push_str(v.trim());
                 }
                 "accept" => {
-                    table = v.contains("as=Table");
-                    meta = v.contains("as=PartialObjectMetadata");
-                    openapi_pb = v.contains("com.github.proto-openapi.spec.v2");
-                    // Aggregated discovery, in JSON (kib has no protobuf schema for it).
-                    aggregated = v.split(',').map(str::trim).filter(|m| m.starts_with("application/json") && m.contains("g=apidiscovery.k8s.io") && m.contains("as=APIGroupDiscoveryList"))
-                        .find_map(|m| if m.contains("v=v2beta1") { Some("v2beta1") } else if m.contains("v=v2") { Some("v2") } else { None });
-                    proto = !table && !meta && aggregated.is_none() && v.contains("application/vnd.kubernetes.protobuf");
-                    // YAML, TOML or TOON asked for before JSON: objects are answered so.
-                    if !table && !meta && aggregated.is_none() {
-                        format = crate::formats::Format::of_accept(v);
+                    let vt = v.trim();
+                    if vt != "application/json" && vt != "*/*" {
+                        table = vt.contains("as=Table");
+                        meta = vt.contains("as=PartialObjectMetadata");
+                        openapi_pb = vt.contains("com.github.proto-openapi.spec.v2");
+                        // Aggregated discovery, in JSON (kib has no protobuf schema for it).
+                        aggregated = vt.split(',').map(str::trim).filter(|m| m.starts_with("application/json") && m.contains("g=apidiscovery.k8s.io") && m.contains("as=APIGroupDiscoveryList"))
+                            .find_map(|m| if m.contains("v=v2beta1") { Some("v2beta1") } else if m.contains("v=v2") { Some("v2") } else { None });
+                        proto = !table && !meta && aggregated.is_none() && vt.contains("application/vnd.kubernetes.protobuf");
+                        // YAML, TOML or TOON asked for before JSON: objects are answered so.
+                        if !table && !meta && aggregated.is_none() {
+                            format = crate::formats::Format::of_accept(vt);
+                        }
                     }
                 }
                 "connection" => close = v.trim().eq_ignore_ascii_case("close"),
@@ -316,11 +325,16 @@ fn conn(raw: TcpStream, sv: &Server) -> std::io::Result<()> {
         }
         let (raw_path, query) = target_buf.split_once('?').unwrap_or((&target_buf, ""));
         pct_into(raw_path, &mut path_buf);
-        let q = if query.is_empty() {
-            HashMap::new()
-        } else {
-            query.split('&').filter_map(|p| p.split_once('=').or(Some((p, "")))).filter(|(k, _)| !k.is_empty()).map(|(k, v)| (pct(k), pct(v))).collect()
-        };
+        q_buf.clear();
+        if !query.is_empty() {
+            for p in query.split('&') {
+                let (k, v) = p.split_once('=').unwrap_or((p, ""));
+                if !k.is_empty() {
+                    q_buf.insert(pct(k), pct(v));
+                }
+            }
+        }
+        let q = std::mem::take(&mut q_buf);
         let raw_query = if query.is_empty() { String::new() } else { query.to_string() };
         let req = Req {
             method: std::mem::take(&mut method_buf),
@@ -372,13 +386,17 @@ fn conn(raw: TcpStream, sv: &Server) -> std::io::Result<()> {
         }
         let open = matches!(req.path.as_str(), "/healthz" | "/readyz" | "/livez" | "/version" | "/.well-known/openid-configuration" | "/openid/v1/jwks");
         let bearer = bearer_of(&auth_buf);
+        // Check the server's static token first so admin traffic skips JWT and join-key parsing.
+        let static_admin = sv.token.as_deref().is_some_and(|t| same(bearer, t));
         // A service account's token this server signed: its signature is checked once.
-        let claims = (bearer.matches('.').count() == 2).then(|| crate::sa::verify(bearer)).flatten()
+        let claims = (!open && !static_admin && !bearer.is_empty() && bearer.as_bytes().iter().filter(|&&b| b == b'.').count() == 2)
+            .then(|| crate::sa::verify(bearer)).flatten()
             .filter(|c| crate::sa::audiences(c).iter().any(|a| crate::sa::is_api(a)) && token_live(&sv.st, c));
         // A join key: it may ask for a node's certificate, no more (join.rs).
-        let joining = (sv.token.is_some() && crate::join::parse(bearer).is_some()).then(|| crate::join::user(&sv.st.lock(), bearer)).flatten();
+        let joining = (!open && !static_admin && claims.is_none() && sv.token.is_some() && !bearer.is_empty() && crate::join::parse(bearer).is_some())
+            .then(|| crate::join::user(&sv.st.lock(), bearer)).flatten();
         // The server's token, a service account's, a join key, or a client certificate.
-        let allowed = open || sv.token.as_ref().map_or(true, |t| same(bearer, t)) || claims.is_some() || joining.is_some() || (bearer.is_empty() && cert_user.is_some());
+        let allowed = open || sv.token.is_none() || static_admin || claims.is_some() || joining.is_some() || (bearer.is_empty() && cert_user.is_some());
         // None: the admin, whose userInfo is made only where it is asked for (`who`).
         let mut user = if let Some(claims) = claims {
             Some(crate::sa::user(&claims))
@@ -491,6 +509,10 @@ fn conn(raw: TcpStream, sv: &Server) -> std::io::Result<()> {
         path_buf = req.path;
         ctype_buf = req.ctype;
         body_buf = req.body;
+        q_buf = req.q;
+        if q_buf.capacity() > 16 {
+            q_buf = HashMap::new();
+        }
         if body_buf.capacity() > 16 << 10 {
             body_buf = Vec::new();
         }
@@ -2486,7 +2508,15 @@ fn list_answer(st: &Store, r: &Req, res: &Res, prefix: &str) -> Result<Answer, F
     // The list's resourceVersion: the first page's, for every page of a consistent list.
     let rv = given.as_ref().map(|t| t.rv).filter(|rv| *rv != 0).unwrap_or(g.rv);
     // The objects, and the key of the last one, where a next page goes on from.
-    let mut items: Vec<O> = Vec::new();
+    let prefix_total = if after.is_empty() { g.prefix_count(prefix) } else { None };
+    let cap = if f.all() {
+        prefix_total.map_or(0, |n| n.min(limit))
+    } else if res.store() == "pods" && f.node_eq().is_some() {
+        0
+    } else {
+        limit.min(64)
+    };
+    let mut items: Vec<O> = Vec::with_capacity(cap);
     let mut last: Option<&Arc<str>> = None;
     let mut more = false;
     let view = network_view(r, res);
@@ -2519,8 +2549,11 @@ fn list_answer(st: &Store, r: &Req, res: &Res, prefix: &str) -> Result<Answer, F
             last = Some(k);
         }
         // How many follow, when nothing filters them (as the API server, which counts only then):
-        // the one the page stopped at, and the rest.
-        remaining = (more && f.all()).then(|| 1 + rest.count());
+        // O(1) from the prefix count index when starting from the beginning, else by counting rest.
+        remaining = (more && f.all()).then(|| match prefix_total {
+            Some(total) => total.saturating_sub(items.len()),
+            None => 1 + rest.count(),
+        });
     }
     let last = last.filter(|_| more).cloned();
     drop(g);
@@ -2596,7 +2629,7 @@ impl DelOpts {
 /// kubelet's is; a pod deleted on it stays terminating till then, or till its node is deleted or
 /// declared out of service (the pod garbage collector), never run twice for a moment.
 fn node_known(g: &Inner, node: &str) -> bool {
-    g.get(&key("nodes", "", node)).is_some()
+    obj::with_key("nodes", "", node, |k| g.contains(k))
 }
 
 /// The eviction API: a pod's deletion the PodDisruptionBudgets that cover it allow (else 429),
@@ -3065,23 +3098,25 @@ fn act_core_answer(st: &Store, r: &Req, res: &Res, ns: &str, name: Option<&str>,
         (m, None) => return Err(fail(405, "MethodNotAllowed", &format!("{m} is not allowed on a collection"))),
         (_, Some(n)) => n,
     };
-    let k = key(res.store(), ns, n);
-    match (r.method.as_str(), sub) {
-        ("GET", "scale") if res.scale => {
-            let cur = st.get(&k).ok_or_else(|| not_found(res, n))?;
-            Ok(Answer::Text(200, scale(&cur.value()).to_string()))
+    if r.method == "GET" {
+        if sub == "scale" && res.scale {
+            let cur = obj::with_key(res.store(), ns, n, |k| st.get(k)).ok_or_else(|| not_found(res, n))?;
+            return Ok(Answer::Text(200, scale(&cur.value()).to_string()));
         }
-        ("GET", "" | "status" | "approval" | "ephemeralcontainers" | "resize" | "finalize") => {
-            let (cur, rv) = {
+        if matches!(sub, "" | "status" | "approval" | "ephemeralcontainers" | "resize" | "finalize") {
+            let (cur, rv) = obj::with_key(res.store(), ns, n, |k| {
                 let g = st.lock();
-                (g.get(&k).cloned().ok_or_else(|| not_found(res, n))?, g.rv)
-            };
+                Ok((g.get(k).cloned().ok_or_else(|| not_found(res, n))?, g.rv))
+            })?;
             st.sync(rv).map_err(|e| fail(500, "InternalError", &e))?;
             if r.table {
                 return Ok(Answer::Text(200, table(res, &[cur.value()], rv, r.q("includeObject")).to_string()));
             }
-            Ok(Answer::Obj(200, cur))
+            return Ok(Answer::Obj(200, cur));
         }
+    }
+    let k = key(res.store(), ns, n);
+    match (r.method.as_str(), sub) {
         ("DELETE", "") => {
             let opts = DelOpts::of(r);
             if let Some(cur) = st.get(&k).map(|o| o.value()) {
@@ -3728,12 +3763,12 @@ impl Around {
         let all = |prefix: &str| -> Vec<O> { g.list(prefix).map(|(_, x)| x.clone()).collect() };
         if res.store() == "pods" {
             let spec = &o["spec"];
-            a.account = g.get(&key("serviceaccounts", ns, account_of(spec))).cloned();
-            a.runtime_class = spec["runtimeClassName"].as_str().filter(|c| !c.is_empty()).and_then(|c| g.get(&key("runtimeclasses", "", c))).cloned();
+            a.account = obj::with_key("serviceaccounts", ns, account_of(spec), |k| g.get(k).cloned());
+            a.runtime_class = spec["runtimeClassName"].as_str().filter(|c| !c.is_empty()).and_then(|c| obj::with_key("runtimeclasses", "", c, |k| g.get(k).cloned()));
             if g.any("priorityclasses") {
                 a.priority = match s(&spec["priorityClassName"]) {
                     "" => all("priorityclasses/"),
-                    named => g.get(&key("priorityclasses", "", named)).cloned().into_iter().collect(),
+                    named => obj::with_key("priorityclasses", "", named, |k| g.get(k).cloned()).into_iter().collect(),
                 };
             }
         }
@@ -3857,13 +3892,13 @@ fn create_shared(st: &Store, res: &Res, ns: &str, o: Value, dry: bool) -> Result
 /// The checks of a new object against what is stored: its namespace, and its name being free.
 fn check_new(g: &Inner, res: &Res, k: &str, ns: &str) -> Result<(), Fail> {
     if res.namespaced {
-        match g.get(&key("namespaces", "", ns)) {
-            None => return Err(fail(404, "NotFound", &format!("namespaces \"{ns}\" not found"))),
+        obj::with_key("namespaces", "", ns, |nk| match g.get(nk) {
+            None => Err(fail(404, "NotFound", &format!("namespaces \"{ns}\" not found"))),
             Some(n) if n.raw.contains("\"deletionTimestamp\"") && !n.value()["metadata"]["deletionTimestamp"].is_null() => {
-                return Err(fail(403, "Forbidden", &format!("unable to create new content in namespace {ns} because it is being terminated")))
+                Err(fail(403, "Forbidden", &format!("unable to create new content in namespace {ns} because it is being terminated")))
             }
-            _ => {}
-        }
+            _ => Ok(()),
+        })?;
     }
     if g.contains(k) {
         let (_, name) = obj::split_key(k);

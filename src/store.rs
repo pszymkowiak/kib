@@ -373,21 +373,6 @@ fn is_podsec_ns(key: &str, raw: &str) -> bool {
     key.starts_with("namespaces/") && raw.contains(PODSEC_PREFIX)
 }
 
-fn count_all(counts: &Counts, podsec_ns: &AtomicUsize, objs: &BTreeMap<Arc<str>, O>) {
-    let mut n = [0; LOOKED_FOR.len()];
-    let mut ps = 0usize;
-    for (k, o) in objs {
-        if let Some(i) = k.split('/').next().and_then(looked_for) {
-            n[i] += 1;
-        }
-        if is_podsec_ns(k, &o.raw) {
-            ps += 1;
-        }
-    }
-    counts.iter().zip(n).for_each(|(c, n)| c.store(n, Ordering::SeqCst));
-    podsec_ns.store(ps, Ordering::SeqCst);
-}
-
 fn index_pod(by_node: &mut HashMap<Box<str>, BTreeSet<Arc<str>>>, key: &Arc<str>, old_node: Option<&str>, new_node: Option<&str>) {
     if old_node == new_node {
         return;
@@ -421,11 +406,64 @@ fn build_pods_by_node(objs: &BTreeMap<Arc<str>, O>) -> HashMap<Box<str>, BTreeSe
     by_node
 }
 
+fn update_prefix_counts(counts: &mut HashMap<Box<str>, usize>, key: &str, add: bool) {
+    let b = key.as_bytes();
+    let Some(s1) = b.iter().position(|&c| c == b'/') else { return };
+    let mut bump = |p: &str| {
+        if add {
+            if let Some(n) = counts.get_mut(p) {
+                *n += 1;
+            } else {
+                counts.insert(Box::from(p), 1);
+            }
+        } else if let Some(n) = counts.get_mut(p) {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                counts.remove(p);
+            }
+        }
+    };
+    bump(&key[..=s1]);
+    if let Some(rel) = b[s1 + 1..].iter().position(|&c| c == b'/') {
+        bump(&key[..=s1 + 1 + rel]);
+    }
+}
+
+fn build_indices(counts: &Counts, podsec_ns: &AtomicUsize, objs: &BTreeMap<Arc<str>, O>) -> (HashMap<Box<str>, BTreeSet<Arc<str>>>, HashMap<Box<str>, usize>, u64) {
+    let mut seen = [0usize; LOOKED_FOR.len()];
+    let mut podsec = 0usize;
+    let mut by_node: HashMap<Box<str>, BTreeSet<Arc<str>>> = HashMap::new();
+    let mut prefix_counts: HashMap<Box<str>, usize> = HashMap::new();
+    let mut live_bytes = 0u64;
+    for (k, o) in objs {
+        live_bytes += o.raw.len() as u64;
+        if let Some(i) = k.split('/').next().and_then(looked_for) {
+            seen[i] += 1;
+        }
+        if k.starts_with("namespaces/") && is_podsec_ns(k, &o.raw) {
+            podsec += 1;
+        }
+        if k.starts_with("pods/") {
+            if let Some(node) = o.node.as_deref() {
+                by_node.entry(Box::from(node)).or_default().insert(k.clone());
+            }
+        }
+        update_prefix_counts(&mut prefix_counts, k, true);
+    }
+    for (slot, n) in counts.iter().zip(seen) {
+        slot.store(n, Ordering::SeqCst);
+    }
+    podsec_ns.store(podsec, Ordering::SeqCst);
+    (by_node, prefix_counts, live_bytes)
+}
+
 pub struct Inner {
     /// Keyed `resource/namespace/name`; the namespace is empty for cluster-scoped kinds.
     objs: BTreeMap<Arc<str>, O>,
     /// Secondary index of bound pods by `spec.nodeName`, keeping keys in `BTreeMap` order.
     pods_by_node: HashMap<Box<str>, BTreeSet<Arc<str>>>,
+    /// Exact object counts per `"<res>/"` and `"<res>/<ns>/"` prefix for O(1) list sizing and pagination.
+    prefix_counts: HashMap<Box<str>, usize>,
     events: VecDeque<Event>,
     /// When each event of the ring was made and the bytes of its objects; their sum.
     event_meta: VecDeque<(std::time::Instant, usize)>,
@@ -1370,15 +1408,13 @@ impl Store {
         }
         let log = Log::open(&dir.join(format!("log.{rv}")), log_sync())?;
         sync_dir(dir);
-        let live_bytes = objs.values().map(|o| o.raw.len() as u64).sum();
-        info!("store: {} objects ({} kB) at version {rv} in {}{}", objs.len(), live_bytes / 1024, dir.display(), if raft > 0 { format!(", raft applied up to {raft}") } else { String::new() });
         let counts = Arc::new(Counts::default());
         let podsec_ns = Arc::new(AtomicUsize::new(0));
-        count_all(&counts, &podsec_ns, &objs);
-        let pods_by_node = build_pods_by_node(&objs);
+        let (pods_by_node, prefix_counts, live_bytes) = build_indices(&counts, &podsec_ns, &objs);
+        info!("store: {} objects ({} kB) at version {rv} in {}{}", objs.len(), live_bytes / 1024, dir.display(), if raft > 0 { format!(", raft applied up to {raft}") } else { String::new() });
         let big = objs.len() >= 1000;
         let on_disk = Arc::new(AtomicU64::new(rv));
-        let inner = Inner { objs, pods_by_node, events: VecDeque::new(), event_meta: VecDeque::new(), event_bytes: 0, uncooled_bytes: 0, cooled_bytes: 0, restores: 0, rv, on_disk: on_disk.clone(), pending: Vec::new(), gone: Vec::new(), counts: counts.clone(), podsec_ns: podsec_ns.clone(), live_bytes, orphans: HashSet::new(), failed: None, raft_applied: raft, rotate: None };
+        let inner = Inner { objs, pods_by_node, prefix_counts, events: VecDeque::new(), event_meta: VecDeque::new(), event_bytes: 0, uncooled_bytes: 0, cooled_bytes: 0, restores: 0, rv, on_disk: on_disk.clone(), pending: Vec::new(), gone: Vec::new(), counts: counts.clone(), podsec_ns: podsec_ns.clone(), live_bytes, orphans: HashSet::new(), failed: None, raft_applied: raft, rotate: None };
         let st = Arc::new(Store { replicate: std::sync::OnceLock::new(), inner: RwLock::new(inner), watchers: Watchers::new(rv), work_seq: AtomicU64::new(0), work_asleep: AtomicBool::new(false), work_lock: Mutex::new(()), work: Condvar::new(), dir: dir.to_path_buf(),
             on_disk, disk_lock: Mutex::new(()), disk: Condvar::new(), counts, podsec_ns });
         if big {
@@ -1915,6 +1951,18 @@ impl Inner {
             .filter_map(|k| self.objs.get_key_value(k))
     }
 
+    /// Exact count of objects matching `prefix` when it is empty, `"<res>/"`, or `"<res>/<ns>/"`.
+    pub fn prefix_count(&self, prefix: &str) -> Option<usize> {
+        if prefix.is_empty() {
+            return Some(self.objs.len());
+        }
+        if !prefix.ends_with('/') {
+            return None;
+        }
+        let slashes = prefix.as_bytes().iter().filter(|&&b| b == b'/').count();
+        (slashes == 1 || slashes == 2).then(|| self.prefix_counts.get(prefix).copied().unwrap_or(0))
+    }
+
     pub fn any(&self, resource: &str) -> bool {
         looked_for(resource).is_none_or(|i| self.counts[i].load(Ordering::SeqCst) > 0)
     }
@@ -1925,6 +1973,7 @@ impl Inner {
 
     fn record(&mut self, kind: Kind, key: Arc<str>, obj: O, prev: Option<O>) {
         if kind != Kind::Modified {
+            update_prefix_counts(&mut self.prefix_counts, &key, kind == Kind::Added);
             if let Some(i) = key.split('/').next().and_then(looked_for) {
                 if kind == Kind::Added { self.counts[i].fetch_add(1, Ordering::SeqCst) } else { self.counts[i].fetch_sub(1, Ordering::SeqCst) };
             }
@@ -2144,9 +2193,10 @@ impl Store {
         fs::rename(&tmp, &snap).map_err(|e| e.to_string())?;
         sync_dir(&self.dir);
         let mut g = self.write_lock();
-        g.live_bytes = objs.values().map(|o| o.raw.len() as u64).sum();
-        count_all(&g.counts, &g.podsec_ns, &objs);
-        g.pods_by_node = build_pods_by_node(&objs);
+        let (pods_by_node, prefix_counts, live_bytes) = build_indices(&g.counts, &g.podsec_ns, &objs);
+        g.live_bytes = live_bytes;
+        g.pods_by_node = pods_by_node;
+        g.prefix_counts = prefix_counts;
         g.objs = objs;
         g.events.clear();
         g.event_meta.clear();

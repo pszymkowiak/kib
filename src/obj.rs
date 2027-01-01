@@ -204,6 +204,30 @@ pub fn key(res: &str, ns: &str, name: &str) -> String {
     format!("{res}/{ns}/{name}")
 }
 
+/// Calls `f` with `"{res}/{ns}/{name}"` formatted on the stack when it fits, avoiding a heap allocation.
+pub fn with_key<R>(res: &str, ns: &str, name: &str, f: impl FnOnce(&str) -> R) -> R {
+    let need = res.len() + ns.len() + name.len() + 2;
+    if need <= 256 {
+        let mut buf = [0u8; 256];
+        let mut at = 0;
+        buf[at..at + res.len()].copy_from_slice(res.as_bytes());
+        at += res.len();
+        buf[at] = b'/';
+        at += 1;
+        buf[at..at + ns.len()].copy_from_slice(ns.as_bytes());
+        at += ns.len();
+        buf[at] = b'/';
+        at += 1;
+        buf[at..at + name.len()].copy_from_slice(name.as_bytes());
+        at += name.len();
+        let s = unsafe { std::str::from_utf8_unchecked(&buf[..at]) };
+        f(s)
+    } else {
+        let k = key(res, ns, name);
+        f(&k)
+    }
+}
+
 /// Namespace and name back out of a key.
 pub fn split_key(key: &str) -> (&str, &str) {
     let mut it = key.splitn(3, '/').skip(1);
