@@ -2224,6 +2224,7 @@ impl Ctl {
             info!("garbage collection: owner {uid} gone, its {} dependents {}", dependents.len(), if orphan { "orphaned" } else { "deleted (unless another owner holds them)" });
             debug!("garbage collection: dependents of {uid}: {dependents:?}");
         }
+        let mut doomed: Vec<Arc<str>> = Vec::new();
         for k in dependents {
             if orphan {
                 let st = self.st.clone();
@@ -2236,21 +2237,30 @@ impl Ctl {
                         g.put(&k, o);
                     }
                 });
-            } else if self.other_owner_alive(&k, &uid) {
-                // Another owner still holds it: only the reference to this one goes.
-                let st = self.st.clone();
-                let u = uid.clone();
-                st.write_async(|g| {
-                    if let Some(mut o) = g.value(&k) {
-                        if let Some(refs) = o["metadata"].get_mut("ownerReferences").and_then(Value::as_array_mut) {
-                            refs.retain(|r| r["uid"] != u.as_str());
-                        }
-                        g.put(&k, o);
-                    }
-                });
             } else {
-                self.remove(&k, &DelOpts::default());
+                let single_owner = match self.pods.get(&k) {
+                    Some(p) => p.owners().len() <= 1,
+                    None => self.owners_of.get(&k).is_some_and(|o| o.len() <= 1),
+                };
+                if !single_owner && self.other_owner_alive(&k, &uid) {
+                    // Another owner still holds it: only the reference to this one goes.
+                    let st = self.st.clone();
+                    let u = uid.clone();
+                    st.write_async(|g| {
+                        if let Some(mut o) = g.value(&k) {
+                            if let Some(refs) = o["metadata"].get_mut("ownerReferences").and_then(Value::as_array_mut) {
+                                refs.retain(|r| r["uid"] != u.as_str());
+                            }
+                            g.put(&k, o);
+                        }
+                    });
+                } else {
+                    doomed.push(k);
+                }
             }
+        }
+        if !doomed.is_empty() {
+            self.remove_batch(&doomed, &DelOpts::default());
         }
     }
 
@@ -2298,9 +2308,104 @@ impl Ctl {
     }
 
     /// Deletes one object through the same path as the API, and takes the result in at once.
-    /// Deletes one object through the same path as the API, and takes the result in at once.
     fn remove(&mut self, k: &str, opts: &DelOpts) {
         let _ = self.try_remove(k, opts);
+    }
+
+    /// Deletes many objects in bounded write-lock slices, preparing graceful pod deletions in
+    /// parallel outside the lock and taking their updated index entries in directly.
+    fn remove_batch(&mut self, keys: &[Arc<str>], opts: &DelOpts) {
+        if keys.len() <= 1 {
+            if let Some(k) = keys.first() {
+                self.remove(k, opts);
+            }
+            return;
+        }
+        let st = self.st.clone();
+        // Fast path for batches of pods: prepare graceful deletions outside the write lock.
+        if keys.iter().all(|k| k.starts_with("pods/")) && !opts.dry && !opts.orphan && opts.uid.is_none() && opts.rv.is_none() {
+            let now_unix = util::unix();
+            let snap: Vec<(Arc<str>, Option<(crate::store::O, bool)>)> = {
+                let g = st.lock();
+                keys.iter().map(|k| {
+                    let info = g.get(k).map(|o| {
+                        let known = o.node.as_deref().is_some_and(|n| api::has_node(&g, n));
+                        (o.clone(), known)
+                    });
+                    (k.clone(), info)
+                }).collect()
+            };
+            let prepped = par_map_into(snap, |(k, info)| {
+                let Some((o, known)) = info else { return (k, None) };
+                let p = api::prepare_graceful_pod_delete(&o, &k, known, opts, now_unix).map(|(ready, node, cur)| {
+                    let pod = Pod::of(&cur);
+                    (o, ready, node, pod)
+                });
+                (k, p)
+            });
+            let mut it = prepped.into_iter().peekable();
+            while it.peek().is_some() {
+                let slice: Vec<_> = it.by_ref().take(256).collect();
+                let mut applied: Vec<(Arc<str>, u64, Option<Pod>)> = Vec::with_capacity(slice.len());
+                let mut fallback: Vec<(Arc<str>, Value, bool)> = Vec::new();
+                st.write_async(|g| {
+                    let res = obj::res("pods");
+                    for (k, p) in slice {
+                        if let Some((old, ready, node, pod)) = p {
+                            let same = g.get(&k).is_some_and(|now| crate::store::same(now, &old));
+                            let node_ok = node.as_deref().is_none_or(|n| api::has_node(g, n));
+                            if same && node_ok {
+                                let (_, rv) = g.put_ready(&k, ready);
+                                applied.push((k, rv, Some(pod)));
+                                continue;
+                            }
+                        }
+                        if let Ok(v) = api::delete(g, res, &k, opts) {
+                            let still = g.contains(&k);
+                            if still {
+                                fallback.push((k, v, true));
+                            } else {
+                                applied.push((k, g.rv, None));
+                            }
+                        }
+                    }
+                });
+                for (k, rv, pod) in applied {
+                    self.mark_ahead(&k, rv);
+                    self.observe_pod(&k, pod);
+                }
+                for (k, v, still) in fallback {
+                    self.observe_own(&k, &v, still);
+                }
+            }
+            return;
+        }
+        for chunk in keys.chunks(256) {
+            let mut updated: Vec<(Arc<str>, Value, bool)> = Vec::new();
+            let mut gone_pods: Vec<(Arc<str>, u64)> = Vec::new();
+            st.write_async(|g| {
+                for k in chunk {
+                    let res = obj::res(resource_of(k));
+                    if let Ok(v) = api::delete(g, res, k, opts) {
+                        if res.store() == "pods" {
+                            let still = g.contains(k);
+                            if still {
+                                updated.push((k.clone(), v, true));
+                            } else {
+                                gone_pods.push((k.clone(), g.rv));
+                            }
+                        }
+                    }
+                }
+            });
+            for (k, rv) in gone_pods {
+                self.mark_ahead(&k, rv);
+                self.observe_pod(&k, None);
+            }
+            for (k, v, still) in updated {
+                self.observe_own(&k, &v, still);
+            }
+        }
     }
 
     /// `remove`, saying why the deletion was refused, if it was (gone already is not a refusal).
@@ -2931,30 +3036,65 @@ impl Ctl {
             let t = &rs["spec"]["template"];
             let st = self.st.clone();
             let mut made = 0;
-            // In slices, each read again once the lock is let go: held for thousands of pods, it
-            // would stall every request meanwhile. Up to the first refused: the others are the
-            // same pod, refused too.
-            for from in (0..n).step_by(256) {
-                let slice: Vec<crate::store::O> = st.write_async(|g| {
-                    (from..n.min(from + 256)).map_while(|_| {
-                        let pod = json!({"metadata": {"generateName": format!("{name}-"), "labels": t["metadata"]["labels"], "annotations": t["metadata"]["annotations"],
-                            "ownerReferences": [{"apiVersion": api_version, "kind": kind, "name": name, "uid": uid, "controller": true, "blockOwnerDeletion": true}]},
-                            "spec": t["spec"]});
-                        match api::create(g, obj::res("pods"), &ns, pod) {
-                            Ok(o) => Some(o),
-                            Err((_, e)) => {
-                                create_error = Some(s(&e["message"]).to_string());
-                                None
+            // Prepare pods outside the write lock when no quotas or pod security policies apply,
+            // then commit in slices of 256 so the lock never stalls concurrent API requests.
+            let gen_prefix = format!("{name}-");
+            let owner_ref = json!([{"apiVersion": api_version, "kind": kind, "name": name, "uid": uid, "controller": true, "blockOwnerDeletion": true}]);
+            let template_pod = || json!({"metadata": {"generateName": gen_prefix, "labels": t["metadata"]["labels"], "annotations": t["metadata"]["annotations"],
+                "ownerReferences": owner_ref}, "spec": t["spec"]});
+            let batch: Vec<Value> = (0..n).map(|_| template_pod()).collect();
+            match api::prepare_controller_pods(&st, &ns, batch, Pod::of) {
+                Some(Ok(prepared)) => {
+                    let mut it = prepared.into_iter().peekable();
+                    while it.peek().is_some() {
+                        let slice: Vec<_> = it.by_ref().take(256).collect();
+                        let mut stored: Vec<(Arc<str>, u64, Pod)> = Vec::with_capacity(slice.len());
+                        st.write_async(|g| {
+                            for (pk, ready, pod) in slice {
+                                match api::put_prepared_pod(g, &ns, &pk, ready) {
+                                    Ok((_, rv)) => stored.push((Arc::from(pk.as_str()), rv, pod)),
+                                    Err((409, _)) => {} // random suffix collision: next pass creates the rest
+                                    Err((_, e)) => {
+                                        create_error = Some(s(&e["message"]).to_string());
+                                        break;
+                                    }
+                                }
                             }
+                        });
+                        made += stored.len();
+                        for (ka, rv, pod) in stored {
+                            self.mark_ahead(&ka, rv);
+                            self.observe_pod(&ka, Some(pod));
                         }
-                    }).collect()
-                });
-                made += slice.len();
-                for v in par_map(&slice, |o| o.value()) {
-                    self.observe_own(&Arc::from(obj::key_of(obj::res("pods"), &v)), &v, true);
+                        if create_error.is_some() {
+                            break;
+                        }
+                    }
                 }
-                if create_error.is_some() {
-                    break;
+                Some(Err((_, e))) => {
+                    create_error = Some(s(&e["message"]).to_string());
+                }
+                None => {
+                    for from in (0..n).step_by(256) {
+                        let slice: Vec<crate::store::O> = st.write_async(|g| {
+                            (from..n.min(from + 256)).map_while(|_| {
+                                match api::create(g, obj::res("pods"), &ns, template_pod()) {
+                                    Ok(o) => Some(o),
+                                    Err((_, e)) => {
+                                        create_error = Some(s(&e["message"]).to_string());
+                                        None
+                                    }
+                                }
+                            }).collect()
+                        });
+                        made += slice.len();
+                        for v in par_map(&slice, |o| o.value()) {
+                            self.observe_own(&Arc::from(obj::key_of(obj::res("pods"), &v)), &v, true);
+                        }
+                        if create_error.is_some() {
+                            break;
+                        }
+                    }
                 }
             }
             debug!("{kind} {ns}/{name}: {made} pods created, {want} wanted");
@@ -2972,9 +3112,7 @@ impl Ctl {
             active.sort_by_key(|(_, bound, ready, created)| (*bound, *ready, -created));
             let extra: Vec<Arc<str>> = active.iter().take(active.len() - want).map(|(k, ..)| k.clone()).collect();
             debug!("{kind} {ns}/{name}: {} pods deleted, {} wanted", extra.len(), want);
-            for pk in extra {
-                self.remove(&pk, &DelOpts::default());
-            }
+            self.remove_batch(&extra, &DelOpts::default());
             owned = self.count_owned(&uid, &selector, min_ready);
         }
         let Owned { active: replicas, ready, available, .. } = owned;

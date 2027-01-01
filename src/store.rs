@@ -836,6 +836,11 @@ pub fn ready(key: &str, obj: Value) -> Ready {
     ready_of(key, obj).0
 }
 
+/// Serializes `obj` for `put_ready`, returning the value alongside it (the stand-in version still in it).
+pub fn ready_with_value(key: &str, obj: Value) -> (Ready, Value) {
+    ready_of(key, obj)
+}
+
 /// `ready`, and the object it was made of (the stand-in for its version still in it).
 fn ready_of(key: &str, mut obj: Value) -> (Ready, Value) {
     obj["metadata"]["resourceVersion"] = Value::String(mark().0.clone());

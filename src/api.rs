@@ -3684,6 +3684,92 @@ fn pod_cidr(g: &Inner) -> Option<String> {
     taken.iter().position(|t| !t).map(|i| format!("{base}.{i}.0/24"))
 }
 
+/// Prepares controller-created pods outside the store write lock using one shared `Around` snapshot.
+/// Returns `None` when the cluster has ResourceQuotas or PodSecurity labels so the caller falls back
+/// to `create` under the write lock.
+pub fn prepare_controller_pods<T: Send>(
+    st: &Store,
+    ns: &str,
+    pods: Vec<Value>,
+    extract: impl Fn(&Value) -> T + Sync,
+) -> Option<Result<Vec<(String, crate::store::Ready, T)>, Fail>> {
+    if pods.is_empty() {
+        return Some(Ok(Vec::new()));
+    }
+    if st.any("resourcequotas") || st.has_podsec() {
+        return None;
+    }
+    let res = obj::res("pods");
+    let around = {
+        let g = st.lock();
+        Around::of(&g, res, ns, &pods[0])
+    };
+    let one = |pod: Value| -> Result<(String, crate::store::Ready, T), Fail> {
+        let (key, ns, mut o) = prepare(res, ns, pod)?;
+        builtin_admission(&around, res, &ns, &mut o)?;
+        let extra = extract(&o);
+        let ready = crate::store::ready(&key, o);
+        Ok((key, ready, extra))
+    };
+    let mut it = pods.into_iter();
+    let first = match one(it.next().expect("non-empty")) {
+        Ok(x) => x,
+        Err(e) => return Some(Err(e)),
+    };
+    let rest: Vec<Value> = it.collect();
+    if rest.is_empty() {
+        return Some(Ok(vec![first]));
+    }
+    let prepared = crate::util::par_map_into(rest, one);
+    let mut out = Vec::with_capacity(1 + prepared.len());
+    out.push(first);
+    for r in prepared {
+        match r {
+            Ok(x) => out.push(x),
+            Err(e) => return Some(Err(e)),
+        }
+    }
+    Some(Ok(out))
+}
+
+/// Stores one pod already prepared by `prepare_controller_pods`.
+pub fn put_prepared_pod(g: &mut Inner, ns: &str, key: &str, ready: crate::store::Ready) -> Result<(O, u64), Fail> {
+    check_new(g, obj::res("pods"), key, ns)?;
+    Ok(g.put_ready(key, ready))
+}
+
+/// Checks whether a pod deletion can be prepared outside the store write lock (graceful or with
+/// finalizers, no preconditions/orphan/dry-run): returns `(ready, node_to_verify, updated_value)`.
+pub fn prepare_graceful_pod_delete(old: &Obj, key: &str, known_node: bool, opts: &DelOpts, now_unix: i64) -> Option<(crate::store::Ready, Option<String>, Value)> {
+    if opts.dry || opts.orphan || opts.uid.is_some() || opts.rv.is_some() {
+        return None;
+    }
+    let mut cur = old.value();
+    let meta = &cur["metadata"];
+    if !meta["deletionTimestamp"].is_null() {
+        return None;
+    }
+    let finalizers = meta["finalizers"].as_array().map_or(false, |f| !f.is_empty());
+    let node = s(&cur["spec"]["nodeName"]).to_string();
+    let phase = s(&cur["status"]["phase"]);
+    let grace = opts.grace.unwrap_or_else(|| cur["spec"]["terminationGracePeriodSeconds"].as_i64().unwrap_or(30));
+    let graceful = !node.is_empty() && !matches!(phase, "Succeeded" | "Failed") && grace > 0 && known_node;
+    if !(finalizers || graceful) {
+        return None;
+    }
+    let grace = if graceful { grace } else { 0 };
+    cur["metadata"]["deletionTimestamp"] = json!(util::stamp(now_unix + grace));
+    cur["metadata"]["deletionGracePeriodSeconds"] = json!(grace);
+    cur["metadata"]["generation"] = json!(cur["metadata"]["generation"].as_i64().unwrap_or(1) + 1);
+    let (ready, cur) = crate::store::ready_with_value(key, cur);
+    Some((ready, graceful.then_some(node), cur))
+}
+
+/// Whether `node` exists in `g` (exposed for batched controller pod deletion checks).
+pub fn has_node(g: &Inner, node: &str) -> bool {
+    node_known(g, node)
+}
+
 /// Store a new object, with the checks and defaults of the API server. Controllers use it too.
 pub fn create(g: &mut Inner, res: &Res, ns: &str, o: Value) -> Result<O, Fail> {
     let (k, ns, mut o) = prepare(res, ns, o)?;
