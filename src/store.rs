@@ -23,7 +23,7 @@ use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::Duration;
 
 /// One stored object: its JSON text and, for pods, the node it is bound to.
@@ -335,10 +335,9 @@ pub struct Inner {
     cooled_bytes: u64,
     /// How many times the whole state was replaced (`restore`).
     restores: u64,
-    /// The last version given out, and the last one on disk.
+    /// The last version given out, and the store's `on_disk` atomic.
     pub rv: u64,
-    /// (The store's `on_disk` as it was when the lock was taken: it does not move meanwhile.)
-    pub durable: u64,
+    on_disk: Arc<AtomicU64>,
     pending: Vec<Entry>,
     /// Events the ring let go of, for the committer to free.
     gone: Vec<Event>,
@@ -357,16 +356,183 @@ pub struct Inner {
 /// through Raft); an error stops this server, whose memory then holds what was not committed.
 pub type Replicate = Box<dyn Fn(&[u8]) -> Result<(), String> + Send + Sync>;
 
+/// Prefix-scoped wakeup channel shared by watchers on the same prefix (`""`, `"<res>/"`, or `"<res>/<ns>/"`).
+struct Channel {
+    seq: AtomicU64,
+    subs: AtomicUsize,
+    lock: Mutex<()>,
+    cv: Condvar,
+}
+
+impl Channel {
+    fn notify(&self) {
+        self.seq.fetch_add(1, Ordering::SeqCst);
+        drop(self.lock.lock().unwrap_or_else(|e| e.into_inner()));
+        self.cv.notify_all();
+    }
+
+    fn notify_idle(&self) {
+        drop(self.lock.lock().unwrap_or_else(|e| e.into_inner()));
+        self.cv.notify_all();
+    }
+}
+
+struct Watchers {
+    by_prefix: RwLock<HashMap<Box<str>, Arc<Channel>>>,
+    /// Highest version for which every affected channel has already been notified.
+    notified_rv: AtomicU64,
+    /// Incremented whenever `restore` replaces the store wholesale.
+    restore_gen: AtomicU64,
+}
+
+impl Watchers {
+    fn new(rv: u64) -> Arc<Watchers> {
+        Arc::new(Watchers {
+            by_prefix: RwLock::new(HashMap::new()),
+            notified_rv: AtomicU64::new(rv),
+            restore_gen: AtomicU64::new(0),
+        })
+    }
+
+    fn notify(&self, prefixes: &[String], rv: u64) {
+        let map = self.by_prefix.read().unwrap_or_else(|e| e.into_inner());
+        if !map.is_empty() {
+            if let Some(ch) = map.get("") {
+                ch.notify();
+            }
+            for p in prefixes {
+                if let Some(ch) = map.get(p.as_str()) {
+                    ch.notify();
+                }
+            }
+        }
+        drop(map);
+        self.notified_rv.fetch_max(rv, Ordering::SeqCst);
+    }
+
+    fn notify_all(&self, rv: u64) {
+        self.restore_gen.fetch_add(1, Ordering::SeqCst);
+        let map = self.by_prefix.read().unwrap_or_else(|e| e.into_inner());
+        for ch in map.values() {
+            ch.notify();
+        }
+        drop(map);
+        self.notified_rv.store(rv, Ordering::SeqCst);
+    }
+
+    fn notify_idle(&self) {
+        let map = self.by_prefix.read().unwrap_or_else(|e| e.into_inner());
+        for ch in map.values() {
+            ch.notify_idle();
+        }
+    }
+}
+
+/// Subscription to changes under a prefix (`""`, `"<res>/"`, or `"<res>/<ns>/"`).
+pub struct WatchSub {
+    prefix: Box<str>,
+    ch: Arc<Channel>,
+    watchers: Arc<Watchers>,
+    /// Commits with `rv > covered_after` are guaranteed to see this subscription in `Watchers`.
+    covered_after: u64,
+}
+
+impl WatchSub {
+    pub fn seq(&self) -> u64 {
+        self.ch.seq.load(Ordering::SeqCst)
+    }
+
+    pub fn covered_after(&self) -> u64 {
+        self.covered_after
+    }
+
+    /// Waits up to `dur` for this channel's sequence number to advance past `seen`.
+    pub fn wait_timeout(&self, seen: u64, dur: Duration) -> bool {
+        if self.ch.seq.load(Ordering::SeqCst) != seen {
+            return true;
+        }
+        if dur.is_zero() {
+            return false;
+        }
+        let g = self.ch.lock.lock().unwrap_or_else(|e| e.into_inner());
+        if self.ch.seq.load(Ordering::SeqCst) != seen {
+            return true;
+        }
+        let _ = self.ch.cv.wait_timeout(g, dur).unwrap_or_else(|e| e.into_inner());
+        self.ch.seq.load(Ordering::SeqCst) != seen
+    }
+}
+
+impl Drop for WatchSub {
+    fn drop(&mut self) {
+        if self.ch.subs.fetch_sub(1, Ordering::AcqRel) == 1 {
+            let mut map = self.watchers.by_prefix.write().unwrap_or_else(|e| e.into_inner());
+            if map.get(&self.prefix).is_some_and(|c| Arc::ptr_eq(c, &self.ch) && c.subs.load(Ordering::Acquire) == 0) {
+                map.remove(&self.prefix);
+            }
+        }
+    }
+}
+
+fn canonical_prefix(prefix: &str) -> &str {
+    if prefix.is_empty() {
+        return "";
+    }
+    let bytes = prefix.as_bytes();
+    let Some(s1) = bytes.iter().position(|&b| b == b'/') else {
+        return "";
+    };
+    if s1 + 1 == bytes.len() {
+        return prefix;
+    }
+    match bytes[s1 + 1..].iter().position(|&b| b == b'/') {
+        Some(d2) if d2 > 0 => &prefix[..=s1 + 1 + d2],
+        _ => &prefix[..=s1],
+    }
+}
+
+fn collect_prefixes(entries: &[Entry], touched: &mut Vec<String>) {
+    let mut last_res = "";
+    let mut last_ns = "";
+    for e in entries {
+        let Entry::Object(_, k, _) = e else { continue };
+        let bytes = k.as_bytes();
+        let Some(s1) = bytes.iter().position(|&b| b == b'/') else { continue };
+        let res = &k[..=s1];
+        if res != last_res {
+            last_res = res;
+            if !touched.iter().any(|x| x == res) {
+                touched.push(res.to_string());
+            }
+        }
+        if let Some(d2) = bytes[s1 + 1..].iter().position(|&b| b == b'/') {
+            if d2 > 0 {
+                let ns = &k[..=s1 + 1 + d2];
+                if ns != last_ns {
+                    last_ns = ns;
+                    if !touched.iter().any(|x| x == ns) {
+                        touched.push(ns.to_string());
+                    }
+                }
+            }
+        }
+    }
+}
+
 pub struct Store {
     replicate: std::sync::OnceLock<Replicate>,
-    inner: Mutex<Inner>,
-    /// Signalled when `durable` moves; watchers and controllers wait on it.
-    pub changed: Condvar,
+    inner: RwLock<Inner>,
+    /// Prefix-scoped wakeup channels; watchers and controllers wait on their own channel instead
+    /// of waking globally on every commit.
+    watchers: Arc<Watchers>,
+    work_seq: AtomicU64,
+    work_asleep: AtomicBool,
+    work_lock: Mutex<()>,
     work: Condvar,
     dir: PathBuf,
     /// The durable version, for writers waiting on their own write: they wait
     /// on a lock of their own, so a commit does not set them all upon `inner`.
-    on_disk: AtomicU64,
+    on_disk: Arc<AtomicU64>,
     disk_lock: Mutex<()>,
     disk: Condvar,
     counts: Arc<Counts>,
@@ -895,18 +1061,72 @@ impl Store {
         info!("store: {} objects ({} kB) at version {rv} in {}{}", objs.len(), live_bytes / 1024, dir.display(), if raft > 0 { format!(", raft applied up to {raft}") } else { String::new() });
         let counts = Arc::new(Counts::default());
         count_all(&counts, &objs);
-        let inner = Inner { objs, events: VecDeque::new(), event_meta: VecDeque::new(), event_bytes: 0, uncooled_bytes: 0, cooled_bytes: 0, restores: 0, rv, durable: rv, pending: Vec::new(), gone: Vec::new(), counts: counts.clone(), live_bytes, orphans: HashSet::new(), failed: None, raft_applied: raft, rotate: None };
-        let st = Arc::new(Store { replicate: std::sync::OnceLock::new(), inner: Mutex::new(inner), changed: Condvar::new(), work: Condvar::new(), dir: dir.to_path_buf(),
-            on_disk: AtomicU64::new(rv), disk_lock: Mutex::new(()), disk: Condvar::new(), counts });
+        let on_disk = Arc::new(AtomicU64::new(rv));
+        let inner = Inner { objs, events: VecDeque::new(), event_meta: VecDeque::new(), event_bytes: 0, uncooled_bytes: 0, cooled_bytes: 0, restores: 0, rv, on_disk: on_disk.clone(), pending: Vec::new(), gone: Vec::new(), counts: counts.clone(), live_bytes, orphans: HashSet::new(), failed: None, raft_applied: raft, rotate: None };
+        let st = Arc::new(Store { replicate: std::sync::OnceLock::new(), inner: RwLock::new(inner), watchers: Watchers::new(rv), work_seq: AtomicU64::new(0), work_asleep: AtomicBool::new(false), work_lock: Mutex::new(()), work: Condvar::new(), dir: dir.to_path_buf(),
+            on_disk, disk_lock: Mutex::new(()), disk: Condvar::new(), counts });
         let s = st.clone();
         std::thread::Builder::new().name("commit".into()).spawn(move || s.commit(log))?;
         Ok(st)
     }
 
-    pub fn lock(&self) -> MutexGuard<'_, Inner> {
-        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        g.durable = self.on_disk.load(Ordering::SeqCst);
-        g
+    /// Shared read lock on the store: concurrent GETs, LISTs, and watch reads proceed in parallel.
+    pub fn lock(&self) -> RwLockReadGuard<'_, Inner> {
+        self.inner.read().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Exclusive write lock on the store.
+    pub fn write_lock(&self) -> RwLockWriteGuard<'_, Inner> {
+        self.inner.write().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Subscribes to durable changes matching `prefix` (`""`, `"<res>/"`, or `"<res>/<ns>/"`).
+    pub fn subscribe(&self, prefix: &str) -> WatchSub {
+        let key = canonical_prefix(prefix);
+        let ch = {
+            let map = self.watchers.by_prefix.read().unwrap_or_else(|e| e.into_inner());
+            map.get(key).map(|c| {
+                c.subs.fetch_add(1, Ordering::AcqRel);
+                c.clone()
+            })
+        };
+        let ch = match ch {
+            Some(c) => c,
+            None => {
+                let mut map = self.watchers.by_prefix.write().unwrap_or_else(|e| e.into_inner());
+                if let Some(c) = map.get(key) {
+                    c.subs.fetch_add(1, Ordering::AcqRel);
+                    c.clone()
+                } else {
+                    let c = Arc::new(Channel {
+                        seq: AtomicU64::new(0),
+                        subs: AtomicUsize::new(1),
+                        lock: Mutex::new(()),
+                        cv: Condvar::new(),
+                    });
+                    map.insert(key.into(), c.clone());
+                    c
+                }
+            }
+        };
+        let covered_after = self.on_disk.load(Ordering::SeqCst);
+        WatchSub { prefix: key.into(), ch, watchers: self.watchers.clone(), covered_after }
+    }
+
+    pub fn notified_rv(&self) -> u64 {
+        self.watchers.notified_rv.load(Ordering::SeqCst)
+    }
+
+    pub fn restore_gen(&self) -> u64 {
+        self.watchers.restore_gen.load(Ordering::SeqCst)
+    }
+
+    fn wake_committer(&self) {
+        self.work_seq.fetch_add(1, Ordering::SeqCst);
+        if self.work_asleep.load(Ordering::SeqCst) {
+            let _g = self.work_lock.lock().unwrap_or_else(|e| e.into_inner());
+            self.work.notify_one();
+        }
     }
 
     /// The committer: writes what is pending, syncs it, tells everyone waiting.
@@ -927,57 +1147,73 @@ impl Store {
         let mut spare: Vec<Entry> = Vec::new();
         // The batch's lines; after an error, those that did not get written, to be tried again.
         let mut buf: Vec<u8> = Vec::new();
+        // Prefixes touched by what is in `buf`, kept across disk retries so no watcher is missed.
+        let mut touched: Vec<String> = Vec::new();
+        let mut last_evict_wake = self.on_disk.load(Ordering::Relaxed);
         // What was already waiting when the batch before was done.
         let mut next: Option<Batch> = None;
         loop {
             let Batch { mut entries, gone, rv } = if let Some(b) = next.take() { b } else {
-                let mut g = self.lock();
-                while g.pending.is_empty() && buf.is_empty() {
-                    let cool_wait = (g.uncooled_bytes >= COOL_MIN_BYTES && !cooling.load(Ordering::Relaxed)).then(|| {
-                        COOL_AGE.saturating_sub(last_big.elapsed()).max(COOL_EVERY.saturating_sub(last_cool.elapsed()))
-                    });
-                    if cool_wait == Some(Duration::ZERO) {
-                        last_cool = std::time::Instant::now();
-                        drop(g);
-                        self.spawn_cool(&cooling);
-                        g = self.lock();
-                        continue;
-                    }
-                    if dirty {
-                        // Nothing new: what is written gets its sync within 100 ms all the same.
-                        let (ng, t) = self.work.wait_timeout(g, Duration::from_millis(100)).unwrap_or_else(|e| e.into_inner());
-                        g = ng;
-                        if t.timed_out() && g.pending.is_empty() {
-                            drop(g);
-                            match log.sync() {
-                                Ok(()) => {
-                                    dirty = false;
-                                    last_sync = std::time::Instant::now();
+                loop {
+                    let (seq, cool_wait) = {
+                        let mut g = self.write_lock();
+                        if !g.pending.is_empty() || !buf.is_empty() {
+                            // A snapshot restored: what follows goes into a log of its own, after it.
+                            if let Some(at) = g.rotate.take() {
+                                buf.clear();
+                                touched.clear();
+                                match log.finish().and_then(|_| Log::open(&self.dir.join(format!("log.{at}")), log_sync())) {
+                                    Ok(l) => {
+                                        log = l;
+                                        sync_dir(&self.dir);
+                                    }
+                                    Err(e) => error!("new state log: {e}"),
                                 }
-                                Err(e) => warn!("state log: sync: {e}; tried again"),
                             }
-                            g = self.lock();
+                            break g.hand_over(&mut spare);
                         }
-                    } else if let Some(wait_for) = cool_wait {
-                        g = self.work.wait_timeout(g, wait_for).unwrap_or_else(|e| e.into_inner()).0;
-                    } else {
-                        g = self.work.wait(g).unwrap_or_else(|e| e.into_inner());
+                        let cool_wait = (g.uncooled_bytes >= COOL_MIN_BYTES && !cooling.load(Ordering::Relaxed)).then(|| {
+                            COOL_AGE.saturating_sub(last_big.elapsed()).max(COOL_EVERY.saturating_sub(last_cool.elapsed()))
+                        });
+                        if cool_wait == Some(Duration::ZERO) {
+                            last_cool = std::time::Instant::now();
+                            drop(g);
+                            self.spawn_cool(&cooling);
+                            continue;
+                        }
+                        (self.work_seq.load(Ordering::SeqCst), cool_wait)
+                    };
+                    let mut wg = self.work_lock.lock().unwrap_or_else(|e| e.into_inner());
+                    self.work_asleep.store(true, Ordering::SeqCst);
+                    let mut timed_out = false;
+                    if self.work_seq.load(Ordering::SeqCst) == seq {
+                        if dirty {
+                            // Nothing new: what is written gets its sync within 100 ms all the same.
+                            let (ng, t) = self.work.wait_timeout(wg, Duration::from_millis(100)).unwrap_or_else(|e| e.into_inner());
+                            wg = ng;
+                            timed_out = t.timed_out();
+                        } else if let Some(wait_for) = cool_wait {
+                            wg = self.work.wait_timeout(wg, wait_for).unwrap_or_else(|e| e.into_inner()).0;
+                        } else {
+                            wg = self.work.wait(wg).unwrap_or_else(|e| e.into_inner());
+                        }
+                    }
+                    self.work_asleep.store(false, Ordering::SeqCst);
+                    drop(wg);
+                    if dirty && timed_out && self.work_seq.load(Ordering::SeqCst) == seq {
+                        match log.sync() {
+                            Ok(()) => {
+                                dirty = false;
+                                last_sync = std::time::Instant::now();
+                            }
+                            Err(e) => warn!("state log: sync: {e}; tried again"),
+                        }
                     }
                 }
-                // A snapshot restored: what follows goes into a log of its own, after it.
-                if let Some(at) = g.rotate.take() {
-                    buf.clear();
-                    match log.finish().and_then(|_| Log::open(&self.dir.join(format!("log.{at}")), log_sync())) {
-                        Ok(l) => {
-                            log = l;
-                            sync_dir(&self.dir);
-                        }
-                        Err(e) => error!("new state log: {e}"),
-                    }
-                }
-                g.hand_over(&mut spare)
             };
+            let evicted = !gone.is_empty();
             drop(gone);
+            collect_prefixes(&entries, &mut touched);
             write_lines(&mut buf, &entries);
             entries.clear();
             if entries.capacity() <= 4096 {
@@ -1016,7 +1252,7 @@ impl Store {
                 // of the batch got written is cut off, so the batch is written again whole.
                 let _ = log.cut();
                 error!("state log: {e}");
-                self.lock().failed = Some(e.to_string());
+                self.write_lock().failed = Some(e.to_string());
                 std::thread::sleep(Duration::from_millis(500));
                 continue;
             }
@@ -1028,8 +1264,9 @@ impl Store {
             }
             // Its writers first: they do not wait for the lock too, which others queue for.
             self.on_disk(rv);
-            let mut g = self.lock();
+            let mut g = self.write_lock();
             g.failed = None;
+            let oldest_rv = g.events.front().map_or(rv, |e| e.rv);
             let big = log.len > (64 << 20).max(g.live_bytes);
             let free = compacting.try_lock().is_ok();
             // The snapshot and what is still pending are taken together: the old log then ends exactly at `at`.
@@ -1039,15 +1276,20 @@ impl Store {
             if snapshot.is_none() && g.rotate.is_none() && !g.pending.is_empty() {
                 next = Some(g.hand_over(&mut spare));
             }
-            // (The lock was taken since `on_disk`: who looked before waits by now.)
             drop(g);
-            self.changed.notify_all();
+            self.watchers.notify(&touched, rv);
+            touched.clear();
+            if evicted && oldest_rv >= last_evict_wake + 4096 {
+                last_evict_wake = oldest_rv;
+                self.watchers.notify_idle();
+            }
             if cool_now {
                 last_cool = std::time::Instant::now();
                 self.spawn_cool(&cooling);
             }
             if let Some((at, objs, tail, raft)) = snapshot {
                 info!("store: compacting at version {at}: the log is {} MB, {} objects ({} MB) live", log.len >> 20, objs.len(), live >> 20);
+                collect_prefixes(&tail, &mut touched);
                 write_lines(&mut buf, &tail);
                 if let (false, Some(r)) = (buf.is_empty(), self.replicate.get()) {
                     if let Err(e) = r(&buf) {
@@ -1064,8 +1306,10 @@ impl Store {
                     }
                     buf.clear();
                     self.on_disk(at);
-                    drop(self.lock());
-                    self.changed.notify_all();
+                    self.watchers.notify(&touched, at);
+                    touched.clear();
+                } else {
+                    touched.clear();
                 }
                 match log.finish().and_then(|_| Log::open(&self.dir.join(format!("log.{at}")), log_sync())) {
                     Ok(l) => {
@@ -1182,7 +1426,7 @@ impl Store {
         let mut dropped: Vec<O> = Vec::new();
         let mut sent = Vec::new();
         let scattered = {
-            let mut g = self.lock();
+            let mut g = self.write_lock();
             // What was encoded in protobuf for the watches open then: they have sent it, and one
             // that comes back to an old event encodes it again.
             let Inner { events, event_meta, .. } = &mut *g;
@@ -1247,7 +1491,7 @@ impl Store {
             };
             // What was written meanwhile is not in `moved`: it stays as it is. Nothing is freed
             // here, under the lock: `old` holds them all.
-            let mut g = self.lock();
+            let mut g = self.write_lock();
             for k in part {
                 g.objs.get_mut(k).map(put);
             }
@@ -1270,7 +1514,7 @@ impl Store {
         let old_objs;
         let mut old_keys: Vec<Arc<str>> = Vec::new();
         {
-            let mut g = self.lock();
+            let mut g = self.write_lock();
             // What was written meanwhile, by its events: their keys alone are looked at again, so
             // that the lock is not held for the whole map. Without them all, the map stays as it is.
             let known = g.rv == snap_rv || g.events.front().is_some_and(|e| e.rv <= snap_rv + 1);
@@ -1469,14 +1713,24 @@ impl Inner {
         out
     }
 
+    /// The last version on disk.
+    pub fn durable(&self) -> u64 {
+        self.on_disk.load(Ordering::Acquire)
+    }
+
     /// The events after `rv` that are on disk; `None` if the oldest kept is already past it.
+    #[cfg(test)]
     pub fn since(&self, rv: u64) -> Option<impl Iterator<Item = &Event>> {
+        self.since_until(rv, self.durable())
+    }
+
+    /// The events in `(rv, durable]`; `None` if the oldest kept is already past `rv`.
+    pub fn since_until(&self, rv: u64, durable: u64) -> Option<impl Iterator<Item = &Event>> {
         let first = self.events.front().map_or(self.rv + 1, |e| e.rv);
-        if rv + 1 < first && rv < self.durable {
+        if rv + 1 < first && rv < durable {
             return None;
         }
         let skip = (rv + 1).saturating_sub(first) as usize;
-        let durable = self.durable;
         Some(self.events.iter().skip(skip).take_while(move |e| e.rv <= durable))
     }
 
@@ -1488,7 +1742,7 @@ impl Inner {
     /// Tells the committer there is something to write.
     pub fn kick(&self, st: &Store) {
         if !self.pending.is_empty() {
-            st.work.notify_one();
+            st.wake_committer();
         }
     }
 }
@@ -1512,7 +1766,7 @@ impl Store {
         File::open(&tmp).and_then(|f| f.sync_all()).map_err(|e| e.to_string())?;
         fs::rename(&tmp, &snap).map_err(|e| e.to_string())?;
         sync_dir(&self.dir);
-        let mut g = self.lock();
+        let mut g = self.write_lock();
         g.live_bytes = objs.values().map(|o| o.raw.len() as u64).sum();
         count_all(&g.counts, &objs);
         g.objs = objs;
@@ -1523,7 +1777,6 @@ impl Store {
         g.restores += 1;
         g.pending.clear();
         g.rv = rv;
-        g.durable = rv;
         self.on_disk.store(rv, Ordering::SeqCst);
         g.raft_applied = raft;
         g.rotate = Some(rv);
@@ -1534,8 +1787,8 @@ impl Store {
             }
         }
         self.on_disk(rv);
-        self.changed.notify_all();
-        self.work.notify_one();
+        self.watchers.notify_all(rv);
+        self.wake_committer();
         info!("store: restored from a snapshot at version {rv} ({} kB), raft applied up to {raft}; watchers start over", bytes.len() / 1024);
         Ok(rv)
     }
@@ -1543,13 +1796,16 @@ impl Store {
     /// Takes the lock, runs `f`, wakes the committer and waits until what `f` wrote is on disk.
     pub fn write<T>(&self, f: impl FnOnce(&mut Inner) -> T) -> Result<T, String> {
         let t0 = std::time::Instant::now();
-        let mut g = self.lock();
+        let mut g = self.write_lock();
         let t1 = std::time::Instant::now();
         let before = g.rv;
         let out = f(&mut g);
         let rv = g.rv;
-        g.kick(self);
+        let pending = !g.pending.is_empty();
         drop(g);
+        if pending {
+            self.wake_committer();
+        }
         let t2 = std::time::Instant::now();
         if rv != before {
             if let Err(e) = self.sync(rv) {
@@ -1565,9 +1821,13 @@ impl Store {
 
     /// Like `write`, without waiting for the disk: for controllers, whose writes watchers see once durable.
     pub fn write_async<T>(&self, f: impl FnOnce(&mut Inner) -> T) -> T {
-        let mut g = self.lock();
+        let mut g = self.write_lock();
         let out = f(&mut g);
-        g.kick(self);
+        let pending = !g.pending.is_empty();
+        drop(g);
+        if pending {
+            self.wake_committer();
+        }
         out
     }
 }
@@ -1875,7 +2135,7 @@ mod tests {
             g.put("pods/default/b", json!({"metadata": {"name": "b"}}));
             g.del("pods/default/b");
         }).unwrap();
-        assert_eq!(st.lock().durable, 3);
+        assert_eq!(st.lock().durable(), 3);
         assert_eq!(st.get("pods/default/a").unwrap().node.as_deref(), Some("n1"));
         drop(st);
         let st = Store::open(&d, None).unwrap();
@@ -1956,13 +2216,13 @@ mod tests {
             g.del("pods/default/a");
             g.put("pods/default/c", json!({"metadata": {"name": "c"}})).1
         });
-        assert!(st.lock().durable < b && st.lock().since(0).unwrap().count() == 1);
+        assert!(st.lock().durable() < b && st.lock().since(0).unwrap().count() == 1);
         assert_eq!(unsafe { (libc::dup2(open, fd), libc::close(open)) }, (fd, 0));
         st.sync(c).unwrap();
         while st.lock().failed.is_some() {
             std::thread::sleep(Duration::from_millis(5));
         }
-        assert_eq!(st.lock().durable, c);
+        assert_eq!(st.lock().durable(), c);
         let mut objs = BTreeMap::new();
         assert_eq!(replay(&log, 0, &mut objs, true, &mut 0).unwrap().0, c);
         assert_eq!(objs.keys().map(|k| &**k).collect::<Vec<_>>(), ["pods/default/b", "pods/default/c"]);
@@ -2008,23 +2268,65 @@ mod tests {
             std::thread::spawn(move || (0..250).for_each(|i| drop(st.write(|g| g.put(&format!("pods/default/p{w}-{i}"), json!({}))).unwrap())))
         }).collect();
         // As a watch does: what is on disk, then on from there.
+        let sub = st.subscribe("");
         let (mut cur, mut seen) = (0, 0);
         while cur < 1000 {
-            let mut g = st.lock();
-            while g.durable <= cur {
-                let (now, late) = st.changed.wait_timeout(g, Duration::from_secs(5)).unwrap();
-                assert!(!late.timed_out(), "{cur} seen, not told of more");
-                g = now;
+            let seq = sub.seq();
+            let g = st.lock();
+            let durable = g.durable();
+            if durable <= cur {
+                drop(g);
+                assert!(sub.wait_timeout(seq, Duration::from_secs(5)), "{cur} seen, not told of more");
+                continue;
             }
-            for e in g.since(cur).unwrap() {
+            for e in g.since_until(cur, durable).unwrap() {
                 std::thread::yield_now();
                 (cur, seen) = (e.rv, seen + 1);
             }
-            cur = cur.max(g.durable);
+            cur = cur.max(durable);
         }
         writers.into_iter().for_each(|w| w.join().unwrap());
         assert_eq!((cur, seen), (1000, 1000));
         fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn prefix_watches_only_wake_for_matching_changes_and_restores() {
+        let (d, e) = (tmp(), tmp());
+        let st = Store::open(&d, None).unwrap();
+        let all = st.subscribe("");
+        let pods = st.subscribe("pods/");
+        let pods_def = st.subscribe("pods/default/");
+        let pods_other = st.subscribe("pods/other/");
+        let cms = st.subscribe("configmaps/f/");
+        let (s_all, s_pods, s_def, s_other, s_cms) = (all.seq(), pods.seq(), pods_def.seq(), pods_other.seq(), cms.seq());
+        st.write(|g| g.put("pods/default/p1", json!({}))).unwrap();
+        assert!(all.wait_timeout(s_all, Duration::from_secs(2)));
+        assert!(pods.wait_timeout(s_pods, Duration::from_secs(2)));
+        assert!(pods_def.wait_timeout(s_def, Duration::from_secs(2)));
+        // Unrelated namespace and unrelated resource are not woken.
+        assert!(!pods_other.wait_timeout(s_other, Duration::from_millis(50)));
+        assert!(!cms.wait_timeout(s_cms, Duration::from_millis(50)));
+        // A cluster-scoped resource wakes its resource channel and the global one, not others.
+        let nodes = st.subscribe("nodes/");
+        let s_nodes = nodes.seq();
+        let s_all2 = all.seq();
+        let s_def2 = pods_def.seq();
+        st.write(|g| g.put("nodes//n1", json!({}))).unwrap();
+        assert!(nodes.wait_timeout(s_nodes, Duration::from_secs(2)));
+        assert!(all.wait_timeout(s_all2, Duration::from_secs(2)));
+        assert!(!pods_def.wait_timeout(s_def2, Duration::from_millis(50)));
+        // A restore wakes every channel, regardless of prefix.
+        let other = Store::open(&e, None).unwrap();
+        other.write(|g| g.put("secrets/default/s", json!({}))).unwrap();
+        let snap = other.lock().snapshot_bytes();
+        let s_cms2 = cms.seq();
+        let s_other2 = pods_other.seq();
+        st.restore(&snap).unwrap();
+        assert!(cms.wait_timeout(s_cms2, Duration::from_secs(2)));
+        assert!(pods_other.wait_timeout(s_other2, Duration::from_secs(2)));
+        fs::remove_dir_all(&d).unwrap();
+        fs::remove_dir_all(&e).unwrap();
     }
 
     #[test]

@@ -3785,19 +3785,57 @@ fn seen(e: &Event, f: &Filter) -> Option<&'static str> {
     seen_objs(e.kind, &e.key, &e.obj(), e.prev().as_deref(), f)
 }
 
+/// Headroom reserved at the front of a watch buffer for in-place HTTP chunk framing (`<hex>\r\n`).
+const CHUNK_HEAD: usize = 18;
+
+fn chunk_header(len: usize, buf: &mut [u8; CHUNK_HEAD]) -> usize {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    buf[CHUNK_HEAD - 1] = b'\n';
+    buf[CHUNK_HEAD - 2] = b'\r';
+    let mut i = CHUNK_HEAD - 2;
+    let mut n = len;
+    loop {
+        i -= 1;
+        buf[i] = HEX[n & 0xf];
+        n >>= 4;
+        if n == 0 {
+            break;
+        }
+    }
+    i
+}
+
+/// Writes `out[CHUNK_HEAD..]` as one HTTP chunk without copying or allocating, then resets `out`
+/// to `CHUNK_HEAD` bytes.
+fn flush_chunk(s: &mut dyn Write, out: &mut Vec<u8>) -> std::io::Result<()> {
+    let len = out.len().saturating_sub(CHUNK_HEAD);
+    if len == 0 {
+        return Ok(());
+    }
+    let mut hdr = [0u8; CHUNK_HEAD];
+    let start = chunk_header(len, &mut hdr);
+    out[start..CHUNK_HEAD].copy_from_slice(&hdr[start..CHUNK_HEAD]);
+    out.extend_from_slice(b"\r\n");
+    let res = s.write_all(&out[start..]);
+    out.truncate(CHUNK_HEAD);
+    res
+}
+
 fn chunk(s: &mut dyn Write, data: &[u8]) -> std::io::Result<()> {
     if data.is_empty() {
         return Ok(());
     }
+    let mut hdr = [0u8; CHUNK_HEAD];
+    let start = chunk_header(data.len(), &mut hdr);
     if data.len() >= 64 << 10 {
-        // Megabytes (a watch's first events): as they are, not copied between their two ends first.
-        write!(s, "{:x}\r\n", data.len())?;
+        // Megabytes: as they are, not copied between their two ends first.
+        s.write_all(&hdr[start..])?;
         s.write_all(data)?;
         return s.write_all(b"\r\n");
     }
     // One write: on a plain connection each write is a system call.
-    let mut b = Vec::with_capacity(data.len() + 12);
-    b.extend_from_slice(format!("{:x}\r\n", data.len()).as_bytes());
+    let mut b = Vec::with_capacity(data.len() + (CHUNK_HEAD - start) + 2);
+    b.extend_from_slice(&hdr[start..]);
     b.extend_from_slice(data);
     b.extend_from_slice(b"\r\n");
     s.write_all(&b)
@@ -3950,6 +3988,9 @@ fn watch(s: &mut dyn Write, raw: &TcpStream, st: &Store, r: &Req, res: &Res, pre
     let bookmarks = r.q("allowWatchBookmarks") == Some("true");
     let deadline = r.q("timeoutSeconds").and_then(|t| t.parse::<u64>().ok()).map(|t| Instant::now() + Duration::from_secs(t));
     let initial = r.q("sendInitialEvents") == Some("true");
+    let sub = st.subscribe(prefix);
+    let mut seen_seq = sub.seq();
+    let mut seen_restore = st.restore_gen();
     let mut out = Vec::new();
     let g = st.lock();
     // From a version, or from now with the current objects first, as ADDED events: taken under
@@ -3960,7 +4001,8 @@ fn watch(s: &mut dyn Write, raw: &TcpStream, st: &Store, r: &Req, res: &Res, pre
     };
     drop(g);
     if let Some(now) = now {
-        out.reserve(now.iter().map(|o| o.raw.len() + 32).sum());
+        out.reserve(CHUNK_HEAD + now.iter().map(|o| o.raw.len() + 32).sum::<usize>() + 2);
+        out.resize(CHUNK_HEAD, 0);
         for o in &now {
             match view {
                 Some(pods) => crate::podview::of(&o.raw, pods).iter().for_each(|t| viewed(&mut out, "ADDED", t)),
@@ -3975,10 +4017,12 @@ fn watch(s: &mut dyn Write, raw: &TcpStream, st: &Store, r: &Req, res: &Res, pre
     st.sync(cur).ok();
     let ctype = if proto { "application/vnd.kubernetes.protobuf;stream=watch" } else { "application/json" };
     write!(s, "HTTP/1.1 200 OK\r\nContent-Type: {ctype}\r\nCache-Control: no-cache, private\r\nTransfer-Encoding: chunked\r\n\r\n")?;
-    chunk(s, &out)?;
+    flush_chunk(s, &mut out)?;
     s.flush()?;
     // The first events may be megabytes: their buffer is not kept for the life of the watch.
     out = Vec::new();
+    let mut todo: Vec<(&'static str, crate::store::Stored, u64, Option<Arc<std::sync::OnceLock<Option<Box<[u8]>>>>>)> = Vec::new();
+    let mut mine: Vec<Event> = Vec::new();
     let mut last_bookmark = Instant::now();
     // Events are sent at most every KIB_WATCH_BATCH_MS (default 10 ms): under load a watch then
     // writes a few large chunks instead of one per commit, each write being a system call.
@@ -3986,6 +4030,7 @@ fn watch(s: &mut dyn Write, raw: &TcpStream, st: &Store, r: &Req, res: &Res, pre
     let mut last_send: Option<Instant> = None;
     let mut looked = Instant::now();
     let mut rested = false;
+    let mut first_pass = true;
     loop {
         // By this watch's own clock, not once nothing was written for a while: something always
         // is (the leader's Leases, every two seconds). All up to `cur` is sent here.
@@ -3997,6 +4042,12 @@ fn watch(s: &mut dyn Write, raw: &TcpStream, st: &Store, r: &Req, res: &Res, pre
                 return Ok(true);
             }
             if bookmarks && last_bookmark.elapsed() > BOOKMARK {
+                if !first_pass && cur >= sub.covered_after() {
+                    let safe = st.notified_rv();
+                    if sub.seq() == seen_seq && st.restore_gen() == seen_restore {
+                        cur = cur.max(safe);
+                    }
+                }
                 let mut b = Vec::new();
                 bookmark(&mut b, cur, false);
                 chunk(s, &b)?;
@@ -4011,6 +4062,8 @@ fn watch(s: &mut dyn Write, raw: &TcpStream, st: &Store, r: &Req, res: &Res, pre
         if !rested && last_send.map_or(true, |t| t.elapsed() >= WATCH_REST) {
             rested = true;
             out = Vec::new();
+            todo = Vec::new();
+            mine = Vec::new();
             crate::client::rest();
         }
         if let Some(t) = last_send {
@@ -4019,22 +4072,45 @@ fn watch(s: &mut dyn Write, raw: &TcpStream, st: &Store, r: &Req, res: &Res, pre
                 std::thread::sleep(batch - since);
             }
         }
-        let mut g = st.lock();
-        while g.durable <= cur {
+        let mut need_read = first_pass || cur < sub.covered_after() || sub.seq() != seen_seq || st.restore_gen() != seen_restore;
+        if !need_read {
+            // Every commit up to `safe` has already notified matching channels; if ours did not
+            // move, nothing under `prefix` changed in `(cur, safe]`.
+            let safe = st.notified_rv();
+            if sub.seq() == seen_seq && st.restore_gen() == seen_restore {
+                cur = cur.max(safe);
+            } else {
+                need_read = true;
+            }
+        }
+        if !need_read {
             let mut rest = LOOK.saturating_sub(looked.elapsed());
             if !rested {
                 let until = last_send.map_or(Duration::ZERO, |t| WATCH_REST.saturating_sub(t.elapsed()));
                 rest = rest.min(until);
             }
             if rest.is_zero() {
-                break;
+                continue;
             }
-            g = st.changed.wait_timeout(g, rest).unwrap_or_else(|e| e.into_inner()).0;
+            sub.wait_timeout(seen_seq, rest);
+            if sub.seq() == seen_seq && st.restore_gen() == seen_restore {
+                let safe = st.notified_rv();
+                if sub.seq() == seen_seq && st.restore_gen() == seen_restore {
+                    cur = cur.max(safe);
+                }
+                continue;
+            }
         }
-        if g.durable <= cur {
+        first_pass = false;
+        seen_seq = sub.seq();
+        seen_restore = st.restore_gen();
+        let g = st.lock();
+        let durable = g.durable();
+        if durable <= cur {
+            drop(g);
             continue;
         }
-        let Some(events) = g.since(cur) else {
+        let Some(events) = g.since_until(cur, durable) else {
             drop(g);
             debug!("watch {prefix}: resource version {cur} too old, the client must list again");
             let mut e = fail(410, "Expired", &format!("too old resource version: {cur}")).1;
@@ -4055,8 +4131,8 @@ fn watch(s: &mut dyn Write, raw: &TcpStream, st: &Store, r: &Req, res: &Res, pre
         // are matched after it is let go: a dozen watches filtering every event under it
         // would hold it a good part of the time. A watch that selects nothing takes only what
         // it sends: every reference taken here is a count the other watches' threads take too.
-        let mut todo: Vec<(&'static str, crate::store::Stored, u64, Option<Arc<std::sync::OnceLock<Option<Box<[u8]>>>>>)> = Vec::new();
-        let mut mine: Vec<Event> = Vec::new();
+        todo.clear();
+        mine.clear();
         let all = f.all() && view.is_none();
         for e in events {
             cur = e.rv;
@@ -4073,52 +4149,63 @@ fn watch(s: &mut dyn Write, raw: &TcpStream, st: &Store, r: &Req, res: &Res, pre
                 mine.push(Event { rv: e.rv, kind: e.kind, key: e.key.clone(), obj: e.obj.clone(), prev: e.prev.clone(), proto: pc });
             }
         }
-        cur = cur.max(g.durable);
+        cur = cur.max(durable);
         drop(g);
+        if out.len() < CHUNK_HEAD {
+            out.resize(CHUNK_HEAD, 0);
+        }
         let mut sent = false;
-        let mut send = |kind: &str, o: &Obj, rv: u64, cache: Option<&std::sync::OnceLock<Option<Box<[u8]>>>>| -> std::io::Result<()> {
-            trace!("watch {prefix}: {kind} at {rv}");
-            event(&mut out, kind, o, rv, cache);
-            sent = true;
-            if out.len() >= 64 << 10 {
-                chunk(s, &out)?;
-                out.clear();
-            }
-            Ok(())
-        };
-        let mut seen = Vec::new();
-        for (kind, o, rv, cache) in todo {
-            let o = o.to_obj();
-            send(kind, &o, rv, cache.as_deref())?;
-        }
-        for e in mine {
-            let o = e.obj();
-            let prev = e.prev();
-            if let Some(pods) = view {
+        if let Some(pods) = view {
+            for e in mine.drain(..) {
+                let o = e.obj();
+                let prev = e.prev();
                 if let Some((kind, text)) = crate::podview::event(e.kind, &o, prev.as_deref(), e.rv, pods).filter(|_| f.matches(&e.key, &o)) {
-                    viewed(&mut seen, kind, &text);
+                    viewed(&mut out, kind, &text);
+                    sent = true;
+                    if out.len() >= (64 << 10) + CHUNK_HEAD {
+                        flush_chunk(s, &mut out)?;
+                    }
                 }
-                continue;
             }
-            if let Some(kind) = seen_objs(e.kind, &e.key, &o, prev.as_deref(), f) {
-                let cache = proto.then(|| e.proto());
-                send(kind, &o, e.rv, cache.as_deref())?;
+        } else {
+            let mut send = |kind: &str, o: &Obj, rv: u64, cache: Option<&std::sync::OnceLock<Option<Box<[u8]>>>>| -> std::io::Result<()> {
+                trace!("watch {prefix}: {kind} at {rv}");
+                event(&mut out, kind, o, rv, cache);
+                sent = true;
+                if out.len() >= (64 << 10) + CHUNK_HEAD {
+                    flush_chunk(s, &mut out)?;
+                }
+                Ok(())
+            };
+            for (kind, o, rv, cache) in todo.drain(..) {
+                let o = o.to_obj();
+                send(kind, &o, rv, cache.as_deref())?;
             }
-        }
-        if !seen.is_empty() {
-            chunk(s, &seen)?;
-            sent = true;
+            for e in mine.drain(..) {
+                let o = e.obj();
+                let prev = e.prev();
+                if let Some(kind) = seen_objs(e.kind, &e.key, &o, prev.as_deref(), f) {
+                    let cache = proto.then(|| e.proto());
+                    send(kind, &o, e.rv, cache.as_deref())?;
+                }
+            }
         }
         if sent {
             last_send = Some(Instant::now());
             rested = false;
+            flush_chunk(s, &mut out)?;
+            s.flush()?;
         }
-        chunk(s, &out)?;
-        s.flush()?;
         if out.capacity() > 16 << 10 {
             out = Vec::new();
         } else {
-            out.clear();
+            out.truncate(CHUNK_HEAD);
+        }
+        if todo.capacity() > 64 {
+            todo = Vec::new();
+        }
+        if mine.capacity() > 64 {
+            mine = Vec::new();
         }
         if deadline.map_or(false, |d| Instant::now() >= d) {
             s.write_all(b"0\r\n\r\n")?;
