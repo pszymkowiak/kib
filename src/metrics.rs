@@ -4,10 +4,12 @@
 //! kubelet's, so the dashboards and alerts made for them read kib's.
 
 use crate::k8s;
+use std::borrow::{Borrow, Cow};
 use std::collections::HashMap;
 use std::fmt::Write as _;
-use std::sync::atomic::{AtomicI64, Ordering::Relaxed};
-use std::sync::Mutex;
+use std::hash::{Hash, Hasher};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering::Relaxed};
+use std::sync::{Mutex, OnceLock, RwLock};
 use std::time::Duration;
 
 /// The content type of the text format.
@@ -73,74 +75,301 @@ fn number(v: f64) -> String {
 /// kube-apiserver's request duration buckets, in seconds.
 const BUCKETS: [f64; 23] = [0.005, 0.025, 0.05, 0.1, 0.2, 0.4, 0.6, 0.8, 1.0, 1.25, 1.5, 2.0, 3.0, 4.0, 5.0, 6.0, 8.0, 10.0, 15.0, 20.0, 30.0, 45.0, 60.0];
 
-/// A request's labels: verb, group, version, resource, subresource, scope.
-type Labels = [String; 6];
-
-#[derive(Default)]
-struct Requests {
-    /// By labels and code.
-    total: HashMap<(Labels, u16), u64>,
-    /// By labels: the count in each bucket (not cumulative), the sum and the count.
-    duration: HashMap<Labels, ([u64; 23], f64, u64)>,
+/// Borrowed lookup view over a request's 6 labels: verb, group, version, resource, subresource, scope.
+trait LabelKey {
+    fn parts(&self) -> [&str; 6];
 }
 
-static REQUESTS: Mutex<Option<Requests>> = Mutex::new(None);
-static INFLIGHT_READ: AtomicI64 = AtomicI64::new(0);
-static INFLIGHT_WRITE: AtomicI64 = AtomicI64::new(0);
+impl<'a> PartialEq for dyn LabelKey + 'a {
+    fn eq(&self, other: &Self) -> bool {
+        self.parts() == other.parts()
+    }
+}
+
+impl<'a> Eq for dyn LabelKey + 'a {}
+
+impl<'a> Hash for dyn LabelKey + 'a {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.parts().hash(state);
+    }
+}
+
+impl LabelKey for [&str; 6] {
+    fn parts(&self) -> [&str; 6] {
+        *self
+    }
+}
+
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct OwnedLabels([Box<str>; 6]);
+
+impl OwnedLabels {
+    fn from_parts(parts: [&str; 6]) -> OwnedLabels {
+        OwnedLabels(parts.map(Box::from))
+    }
+}
+
+impl LabelKey for OwnedLabels {
+    fn parts(&self) -> [&str; 6] {
+        [&self.0[0], &self.0[1], &self.0[2], &self.0[3], &self.0[4], &self.0[5]]
+    }
+}
+
+impl Hash for OwnedLabels {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.parts().hash(state);
+    }
+}
+
+impl<'a> Borrow<dyn LabelKey + 'a> for OwnedLabels {
+    fn borrow(&self) -> &(dyn LabelKey + 'a) {
+        self
+    }
+}
+
+const COMMON_CODES: [u16; 8] = [200, 201, 400, 401, 403, 404, 409, 422];
+
+fn common_code_idx(code: u16) -> Option<usize> {
+    match code {
+        200 => Some(0),
+        201 => Some(1),
+        400 => Some(2),
+        401 => Some(3),
+        403 => Some(4),
+        404 => Some(5),
+        409 => Some(6),
+        422 => Some(7),
+        _ => None,
+    }
+}
+
+const SHARDS: usize = 8;
+
+#[repr(align(64))]
+struct PaddedI64(AtomicI64);
+
+impl PaddedI64 {
+    const fn new() -> PaddedI64 {
+        PaddedI64(AtomicI64::new(0))
+    }
+}
+
+static NEXT_SHARD: AtomicU64 = AtomicU64::new(0);
+
+thread_local! {
+    static SHARD: usize = (NEXT_SHARD.fetch_add(1, Relaxed) as usize) & (SHARDS - 1);
+    /// Last 2 label sets recorded on this thread: keep-alive connections usually repeat the same
+    /// verb/resource, skipping both `REQUESTS.read()` and hashing altogether.
+    static LAST_SLOTS: std::cell::RefCell<[Option<(OwnedLabels, &'static Slot)>; 2]> = const { std::cell::RefCell::new([None, None]) };
+}
+
+fn shard() -> usize {
+    SHARD.with(|s| *s)
+}
+
+#[repr(align(64))]
+struct Stripe {
+    codes: [AtomicU64; COMMON_CODES.len()],
+    buckets: [AtomicU64; BUCKETS.len()],
+    sum_nanos: AtomicU64,
+    count: AtomicU64,
+}
+
+impl Default for Stripe {
+    fn default() -> Stripe {
+        Stripe {
+            codes: std::array::from_fn(|_| AtomicU64::new(0)),
+            buckets: std::array::from_fn(|_| AtomicU64::new(0)),
+            sum_nanos: AtomicU64::new(0),
+            count: AtomicU64::new(0),
+        }
+    }
+}
+
+/// Per-label-set sharded atomic counters: threads update their own cache-line-aligned stripe with
+/// zero allocations and minimal cross-core cache-line contention.
+struct Slot {
+    stripes: [Stripe; SHARDS],
+    other_codes: Mutex<Vec<(u16, u64)>>,
+}
+
+impl Default for Slot {
+    fn default() -> Slot {
+        Slot {
+            stripes: std::array::from_fn(|_| Stripe::default()),
+            other_codes: Mutex::new(Vec::new()),
+        }
+    }
+}
+
+impl Slot {
+    fn add(&self, long: bool, code: u16, took: Duration) {
+        let st = &self.stripes[shard()];
+        if !long {
+            let secs = took.as_secs_f64();
+            if let Some(i) = BUCKETS.iter().position(|b| secs <= *b) {
+                st.buckets[i].fetch_add(1, Relaxed);
+            }
+            st.sum_nanos.fetch_add(took.as_nanos().min(u64::MAX as u128) as u64, Relaxed);
+            st.count.fetch_add(1, Relaxed);
+        }
+        if let Some(i) = common_code_idx(code) {
+            st.codes[i].fetch_add(1, Relaxed);
+        } else {
+            let mut other = self.other_codes.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((_, n)) = other.iter_mut().find(|(c, _)| *c == code) {
+                *n += 1;
+            } else {
+                other.push((code, 1));
+            }
+        }
+    }
+}
+
+static REQUESTS: OnceLock<RwLock<HashMap<OwnedLabels, &'static Slot>>> = OnceLock::new();
+static INFLIGHT_READ: [PaddedI64; SHARDS] = [PaddedI64::new(), PaddedI64::new(), PaddedI64::new(), PaddedI64::new(), PaddedI64::new(), PaddedI64::new(), PaddedI64::new(), PaddedI64::new()];
+static INFLIGHT_WRITE: [PaddedI64; SHARDS] = [PaddedI64::new(), PaddedI64::new(), PaddedI64::new(), PaddedI64::new(), PaddedI64::new(), PaddedI64::new(), PaddedI64::new(), PaddedI64::new()];
 
 /// A request in progress, counted in apiserver_current_inflight_requests until dropped.
-pub struct Inflight(bool);
+pub struct Inflight {
+    write: bool,
+    shard: usize,
+}
 
 pub fn begin(method: &str) -> Inflight {
     let write = !matches!(method, "GET" | "HEAD" | "OPTIONS");
-    if write { &INFLIGHT_WRITE } else { &INFLIGHT_READ }.fetch_add(1, Relaxed);
-    Inflight(write)
+    let s = shard();
+    if write { &INFLIGHT_WRITE[s].0 } else { &INFLIGHT_READ[s].0 }.fetch_add(1, Relaxed);
+    Inflight { write, shard: s }
 }
 
 impl Drop for Inflight {
     fn drop(&mut self) {
-        if self.0 { &INFLIGHT_WRITE } else { &INFLIGHT_READ }.fetch_sub(1, Relaxed);
+        if self.write { &INFLIGHT_WRITE[self.shard].0 } else { &INFLIGHT_READ[self.shard].0 }.fetch_sub(1, Relaxed);
     }
 }
 
-/// The labels kube-apiserver gives a request.
-fn labels(method: &str, path: &str, q: &dyn Fn(&str) -> Option<String>, apply: bool) -> Labels {
-    let a = crate::rbac::attrs(method, path, q);
-    let seg: Vec<&str> = path.split('/').filter(|x| !x.is_empty()).collect();
-    let version = match seg.as_slice() {
-        ["api", v, ..] => *v,
-        ["apis", _, v, ..] => *v,
-        _ => "",
-    };
-    if a.path.is_some() {
-        return [a.verb.to_ascii_uppercase(), String::new(), String::new(), String::new(), String::new(), String::new()];
+fn upper_non_resource_verb(method: &str) -> Cow<'static, str> {
+    match method {
+        "GET" | "HEAD" | "get" | "head" => Cow::Borrowed("GET"),
+        "POST" | "post" => Cow::Borrowed("POST"),
+        "PUT" | "put" => Cow::Borrowed("PUT"),
+        "PATCH" | "patch" => Cow::Borrowed("PATCH"),
+        "DELETE" | "delete" => Cow::Borrowed("DELETE"),
+        "OPTIONS" | "options" => Cow::Borrowed("OPTIONS"),
+        m if m.eq_ignore_ascii_case("head") => Cow::Borrowed("GET"),
+        m => Cow::Owned(m.to_ascii_uppercase()),
     }
-    let scope = if !a.name.is_empty() { "resource" } else if !a.ns.is_empty() { "namespace" } else { "cluster" };
-    let verb = match a.verb.as_str() {
-        "get" => "GET", "list" => "LIST", "watch" => "WATCH", "create" => "POST", "update" => "PUT",
-        "patch" if apply => "APPLY", "patch" => "PATCH", "delete" | "deletecollection" => "DELETE", v => v,
+}
+
+/// Extracts the 6 kube-apiserver metric labels directly from the request without allocating.
+fn extract_labels<'a>(method: &'a str, path: &'a str, q: &dyn Fn(&str) -> Option<&'a str>, apply: bool) -> (Cow<'static, str>, [&'a str; 5]) {
+    let mut seg = [""; 10];
+    let mut n = 0;
+    for part in path.split('/').filter(|x| !x.is_empty()) {
+        if n < seg.len() {
+            seg[n] = part;
+            n += 1;
+        } else {
+            break;
+        }
+    }
+    let (group, version, mut rest) = match &seg[..n] {
+        ["api", v, rest @ ..] if !rest.is_empty() => ("", *v, rest),
+        ["apis", g, v, rest @ ..] if !rest.is_empty() => (*g, *v, rest),
+        _ => return (upper_non_resource_verb(method), ["", "", "", "", ""]),
     };
-    let verb = if matches!(a.sub.as_str(), "exec" | "attach" | "portforward" | "proxy") { "CONNECT" } else { verb };
-    [verb.to_string(), a.group, version.to_string(), a.resource, a.sub, scope.to_string()]
+    let mut watch = false;
+    if rest.first() == Some(&"watch") {
+        watch = true;
+        rest = &rest[1..];
+    }
+    let mut ns = "";
+    if rest.first() == Some(&"namespaces") && rest.len() > 1 {
+        ns = rest[1];
+        if rest.len() > 2 && !matches!(rest[2], "status" | "finalize") {
+            rest = &rest[2..];
+        }
+    }
+    let resource = rest.first().copied().unwrap_or("");
+    let name = rest.get(1).copied().unwrap_or("");
+    let sub = rest.get(2).copied().unwrap_or("");
+    if resource.is_empty() {
+        return (upper_non_resource_verb(method), ["", "", "", "", ""]);
+    }
+    watch = watch || q("watch").is_some_and(|w| w == "true" || w == "1");
+    let mut has_name = !name.is_empty();
+    if !has_name && matches!(method, "GET" | "HEAD") {
+        if let Some(fs) = q("fieldSelector") {
+            for t in fs.split(',').map(str::trim).filter(|t| !t.is_empty()) {
+                if t.contains("!=") {
+                    continue;
+                }
+                let (k, v) = t.split_once("==").or_else(|| t.split_once('=')).unwrap_or((t, ""));
+                if k.trim() == "metadata.name" && !v.trim().is_empty() {
+                    has_name = true;
+                    break;
+                }
+            }
+        }
+    }
+    let scope = if has_name { "resource" } else if !ns.is_empty() { "namespace" } else { "cluster" };
+    let verb = if matches!(sub, "exec" | "attach" | "portforward" | "proxy") {
+        Cow::Borrowed("CONNECT")
+    } else {
+        match method {
+            "GET" | "HEAD" if watch => Cow::Borrowed("WATCH"),
+            "GET" | "HEAD" if name.is_empty() => Cow::Borrowed("LIST"),
+            "GET" | "HEAD" => Cow::Borrowed("GET"),
+            "POST" => Cow::Borrowed("POST"),
+            "PUT" => Cow::Borrowed("PUT"),
+            "PATCH" if apply => Cow::Borrowed("APPLY"),
+            "PATCH" => Cow::Borrowed("PATCH"),
+            "DELETE" => Cow::Borrowed("DELETE"),
+            "OPTIONS" => Cow::Borrowed("options"),
+            m => Cow::Owned(m.to_ascii_lowercase()),
+        }
+    };
+    (verb, [group, version, resource, sub, scope])
+}
+
+fn slot_for(l: [&str; 6]) -> &'static Slot {
+    let hit = LAST_SLOTS.with(|c| {
+        let c = c.borrow();
+        for entry in c.iter().flatten() {
+            if entry.0.parts() == l {
+                return Some(entry.1);
+            }
+        }
+        None
+    });
+    if let Some(slot) = hit {
+        return slot;
+    }
+    let map = REQUESTS.get_or_init(|| RwLock::new(HashMap::new()));
+    let slot = {
+        let g = map.read().unwrap_or_else(|e| e.into_inner());
+        g.get(&l as &dyn LabelKey).copied()
+    };
+    let slot = slot.unwrap_or_else(|| {
+        let mut g = map.write().unwrap_or_else(|e| e.into_inner());
+        *g.entry(OwnedLabels::from_parts(l)).or_insert_with(|| Box::leak(Box::new(Slot::default())))
+    });
+    LAST_SLOTS.with(|c| {
+        let mut c = c.borrow_mut();
+        c[1] = c[0].take();
+        c[0] = Some((OwnedLabels::from_parts(l), slot));
+    });
+    slot
 }
 
 /// A request answered: its code and how long it took (`apply`: a server-side apply).
-pub fn record(method: &str, path: &str, q: &dyn Fn(&str) -> Option<String>, apply: bool, code: u16, took: Duration, agent: crate::telemetry::Agent) {
-    let l = labels(method, path, q, apply);
+pub fn record<'a>(method: &'a str, path: &'a str, q: &dyn Fn(&str) -> Option<&'a str>, apply: bool, code: u16, took: Duration, agent: crate::telemetry::Agent) {
+    let (verb, [group, version, resource, sub, scope]) = extract_labels(method, path, q, apply);
+    let l = [verb.as_ref(), group, version, resource, sub, scope];
     crate::telemetry::api(&l, code, took, agent);
-    let long = matches!(l[0].as_str(), "WATCH" | "CONNECT");
-    let mut g = REQUESTS.lock().unwrap_or_else(|e| e.into_inner());
-    let r = g.get_or_insert_with(Requests::default);
-    if !long {
-        let secs = took.as_secs_f64();
-        let d = r.duration.entry(l.clone()).or_insert(([0; 23], 0.0, 0));
-        if let Some(i) = BUCKETS.iter().position(|b| secs <= *b) {
-            d.0[i] += 1;
-        }
-        d.1 += secs;
-        d.2 += 1;
-    }
-    *r.total.entry((l, code)).or_insert(0) += 1;
+    let long = matches!(l[0], "WATCH" | "CONNECT");
+    slot_for(l).add(long, code, took);
 }
 
 /// The API server's page: its requests, what it stores, and the process.
@@ -149,43 +378,63 @@ pub fn apiserver(objects: &[(String, usize)]) -> String {
     p.family("kubernetes_build_info", "gauge", "A metric with a constant '1' value labeled by major, minor, git version, git commit, git tree state, build date, Go version, and compiler from which Kubernetes was built, and platform on which it is running.");
     p.sample("kubernetes_build_info", &[("major", "1"), ("minor", &k8s::MINOR.to_string()), ("git_version", &k8s::server_version()), ("compiler", "rustc"), ("platform", &format!("linux/{}", std::env::consts::ARCH))], 1.0, None);
     let names = ["verb", "group", "version", "resource", "subresource", "scope"];
-    {
-        let g = REQUESTS.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(r) = g.as_ref() {
-            p.family("apiserver_request_total", "counter", "Counter of apiserver requests broken out for each verb, dry run value, group, version, resource, scope, component, and HTTP response code.");
-            let mut total: Vec<_> = r.total.iter().collect();
-            total.sort();
-            for ((l, code), n) in total {
-                let code = code.to_string();
-                let mut labels: Vec<(&str, &str)> = names.iter().zip(l.iter()).map(|(k, v)| (*k, v.as_str())).collect();
-                labels.extend([("code", code.as_str()), ("component", "apiserver"), ("dry_run", "")]);
-                p.sample("apiserver_request_total", &labels, *n as f64, None);
-            }
-            p.family("apiserver_request_duration_seconds", "histogram", "Response latency distribution in seconds for each verb, dry run value, group, version, resource, subresource, scope and component.");
-            let mut durations: Vec<_> = r.duration.iter().collect();
-            durations.sort_by(|a, b| a.0.cmp(b.0));
-            for (l, (buckets, sum, count)) in durations {
-                let mut labels: Vec<(&str, &str)> = names.iter().zip(l.iter()).map(|(k, v)| (*k, v.as_str())).collect();
-                labels.extend([("component", "apiserver"), ("dry_run", "")]);
-                let mut acc = 0;
-                for (b, n) in BUCKETS.iter().zip(buckets.iter()) {
-                    acc += n;
-                    let le = number(*b);
-                    let mut with = labels.clone();
-                    with.push(("le", &le));
-                    p.sample("apiserver_request_duration_seconds_bucket", &with, acc as f64, None);
+    if let Some(map) = REQUESTS.get() {
+        let g = map.read().unwrap_or_else(|e| e.into_inner());
+        let mut total: Vec<([&str; 6], u16, u64)> = Vec::new();
+        let mut durations: Vec<([&str; 6], [u64; BUCKETS.len()], f64, u64)> = Vec::new();
+        for (l, slot) in g.iter() {
+            let parts = l.parts();
+            for (ci, &code) in COMMON_CODES.iter().enumerate() {
+                let n: u64 = slot.stripes.iter().map(|st| st.codes[ci].load(Relaxed)).sum();
+                if n > 0 {
+                    total.push((parts, code, n));
                 }
-                let mut with = labels.clone();
-                with.push(("le", "+Inf"));
-                p.sample("apiserver_request_duration_seconds_bucket", &with, *count as f64, None);
-                p.sample("apiserver_request_duration_seconds_sum", &labels, *sum, None);
-                p.sample("apiserver_request_duration_seconds_count", &labels, *count as f64, None);
             }
+            for &(code, n) in slot.other_codes.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+                if n > 0 {
+                    total.push((parts, code, n));
+                }
+            }
+            let count: u64 = slot.stripes.iter().map(|st| st.count.load(Relaxed)).sum();
+            if count > 0 {
+                let buckets = std::array::from_fn(|i| slot.stripes.iter().map(|st| st.buckets[i].load(Relaxed)).sum());
+                let sum_nanos: u64 = slot.stripes.iter().map(|st| st.sum_nanos.load(Relaxed)).sum();
+                durations.push((parts, buckets, sum_nanos as f64 * 1e-9, count));
+            }
+        }
+        p.family("apiserver_request_total", "counter", "Counter of apiserver requests broken out for each verb, dry run value, group, version, resource, scope, component, and HTTP response code.");
+        total.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
+        for (l, code, n) in total {
+            let code = code.to_string();
+            let mut labels: Vec<(&str, &str)> = names.iter().zip(l.iter()).map(|(k, v)| (*k, *v)).collect();
+            labels.extend([("code", code.as_str()), ("component", "apiserver"), ("dry_run", "")]);
+            p.sample("apiserver_request_total", &labels, n as f64, None);
+        }
+        p.family("apiserver_request_duration_seconds", "histogram", "Response latency distribution in seconds for each verb, dry run value, group, version, resource, subresource, scope and component.");
+        durations.sort_by(|a, b| a.0.cmp(&b.0));
+        for (l, buckets, sum, count) in durations {
+            let mut labels: Vec<(&str, &str)> = names.iter().zip(l.iter()).map(|(k, v)| (*k, *v)).collect();
+            labels.extend([("component", "apiserver"), ("dry_run", "")]);
+            let mut acc = 0;
+            for (b, n) in BUCKETS.iter().zip(buckets.iter()) {
+                acc += n;
+                let le = number(*b);
+                let mut with = labels.clone();
+                with.push(("le", &le));
+                p.sample("apiserver_request_duration_seconds_bucket", &with, acc as f64, None);
+            }
+            let mut with = labels.clone();
+            with.push(("le", "+Inf"));
+            p.sample("apiserver_request_duration_seconds_bucket", &with, count as f64, None);
+            p.sample("apiserver_request_duration_seconds_sum", &labels, sum, None);
+            p.sample("apiserver_request_duration_seconds_count", &labels, count as f64, None);
         }
     }
     p.family("apiserver_current_inflight_requests", "gauge", "Maximal number of currently used inflight request limit of this apiserver per request kind in last second.");
-    p.sample("apiserver_current_inflight_requests", &[("request_kind", "mutating")], INFLIGHT_WRITE.load(Relaxed) as f64, None);
-    p.sample("apiserver_current_inflight_requests", &[("request_kind", "readOnly")], INFLIGHT_READ.load(Relaxed) as f64, None);
+    let inflight_write: i64 = INFLIGHT_WRITE.iter().map(|s| s.0.load(Relaxed)).sum();
+    let inflight_read: i64 = INFLIGHT_READ.iter().map(|s| s.0.load(Relaxed)).sum();
+    p.sample("apiserver_current_inflight_requests", &[("request_kind", "mutating")], inflight_write as f64, None);
+    p.sample("apiserver_current_inflight_requests", &[("request_kind", "readOnly")], inflight_read as f64, None);
     p.family("apiserver_storage_objects", "gauge", "Number of stored objects at the time of last check split by kind.");
     for (res, n) in objects {
         p.sample("apiserver_storage_objects", &[("resource", res)], *n as f64, None);
@@ -697,7 +946,7 @@ mod tests {
         assert_eq!(p.text(), "# HELP a_total A.\n# TYPE a_total counter\na_total{x=\"q\\\"\\\\\\n\"} 2\na_total 0.5 7\n");
         let none = |_: &str| None;
         record("GET", "/apis/kib.test/v1/namespaces/default/widgets", &none, false, 200, Duration::from_millis(30), Default::default());
-        record("GET", "/apis/kib.test/v1/namespaces/default/widgets", &|k: &str| (k == "watch").then(|| "true".to_string()), false, 200, Duration::from_secs(300), Default::default());
+        record("GET", "/apis/kib.test/v1/namespaces/default/widgets", &|k: &str| (k == "watch").then_some("true"), false, 200, Duration::from_secs(300), Default::default());
         let text = apiserver(&[("pods".into(), 3)]);
         assert!(text.contains("apiserver_request_total{verb=\"LIST\",group=\"kib.test\",version=\"v1\",resource=\"widgets\",subresource=\"\",scope=\"namespace\",code=\"200\",component=\"apiserver\",dry_run=\"\"} 1"), "{text}");
         assert!(text.contains("verb=\"WATCH\",group=\"kib.test\""));
@@ -706,5 +955,63 @@ mod tests {
         assert!(!text.contains("apiserver_request_duration_seconds_count{verb=\"WATCH\",group=\"kib.test\""));
         assert!(text.contains("apiserver_storage_objects{resource=\"pods\"} 3"));
         assert!(text.contains("process_resident_memory_bytes "));
+    }
+
+    #[test]
+    fn label_extraction_matches_rbac_attrs() {
+        let cases: &[(&str, &str, &[(&str, &str)], bool)] = &[
+            ("GET", "/healthz", &[], false),
+            ("HEAD", "/version", &[], false),
+            ("POST", "/api/v1", &[], false),
+            ("PROPFIND", "/apis", &[], false),
+            ("GET", "/api/v1/pods", &[], false),
+            ("GET", "/api/v1/pods", &[("watch", "true")], false),
+            ("GET", "/api/v1/pods", &[("watch", "1")], false),
+            ("GET", "/api/v1/pods", &[("fieldSelector", "metadata.name=p1")], false),
+            ("GET", "/api/v1/pods", &[("fieldSelector", "metadata.name!=p1")], false),
+            ("GET", "/api/v1/pods", &[("fieldSelector", "spec.nodeName=n1,metadata.name==p1")], false),
+            ("GET", "/api/v1/watch/namespaces/default/pods", &[], false),
+            ("GET", "/api/v1/namespaces/default/pods/p1", &[], false),
+            ("HEAD", "/api/v1/namespaces/default/pods/p1", &[], false),
+            ("POST", "/api/v1/namespaces/default/pods", &[], false),
+            ("PUT", "/api/v1/namespaces/default/pods/p1", &[], false),
+            ("PATCH", "/api/v1/namespaces/default/pods/p1", &[], false),
+            ("PATCH", "/api/v1/namespaces/default/pods/p1", &[], true),
+            ("DELETE", "/api/v1/namespaces/default/pods", &[], false),
+            ("DELETE", "/api/v1/namespaces/default/pods/p1", &[], false),
+            ("GET", "/api/v1/namespaces/default/pods/p1/status", &[], false),
+            ("POST", "/api/v1/namespaces/default/pods/p1/exec", &[], false),
+            ("GET", "/api/v1/namespaces/default/pods/p1/proxy/a/b/c/d", &[], false),
+            ("PUT", "/api/v1/namespaces/default/finalize", &[], false),
+            ("PUT", "/api/v1/namespaces/default/status", &[], false),
+            ("GET", "/api/v1/namespaces/default", &[], false),
+            ("PATCH", "/apis/apps/v1/namespaces/prod/deployments/web/scale", &[], false),
+            ("OPTIONS", "/api/v1/namespaces/default/pods/p1", &[], false),
+        ];
+        for &(method, path, qs, apply) in cases {
+            let q_owned = |k: &str| qs.iter().find(|(qk, _)| *qk == k).map(|(_, v)| (*v).to_string());
+            let q_ref = |k: &str| qs.iter().find(|(qk, _)| *qk == k).map(|(_, v)| *v);
+            let a = crate::rbac::attrs(method, path, &q_owned);
+            let seg: Vec<&str> = path.split('/').filter(|x| !x.is_empty()).collect();
+            let version = match seg.as_slice() {
+                ["api", v, ..] => *v,
+                ["apis", _, v, ..] => *v,
+                _ => "",
+            };
+            let expected = if a.path.is_some() {
+                [a.verb.to_ascii_uppercase(), String::new(), String::new(), String::new(), String::new(), String::new()]
+            } else {
+                let scope = if !a.name.is_empty() { "resource" } else if !a.ns.is_empty() { "namespace" } else { "cluster" };
+                let verb = match a.verb.as_str() {
+                    "get" => "GET", "list" => "LIST", "watch" => "WATCH", "create" => "POST", "update" => "PUT",
+                    "patch" if apply => "APPLY", "patch" => "PATCH", "delete" | "deletecollection" => "DELETE", v => v,
+                };
+                let verb = if matches!(a.sub.as_str(), "exec" | "attach" | "portforward" | "proxy") { "CONNECT" } else { verb };
+                [verb.to_string(), a.group, version.to_string(), a.resource, a.sub, scope.to_string()]
+            };
+            let (v, [g, ver, res, sub, scope]) = extract_labels(method, path, &q_ref, apply);
+            let got = [v.into_owned(), g.into(), ver.into(), res.into(), sub.into(), scope.into()];
+            assert_eq!(got, expected, "{method} {path} qs={qs:?} apply={apply}");
+        }
     }
 }

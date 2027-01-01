@@ -640,11 +640,11 @@ pub fn count(name: &'static str) {
 /// An API request answered: its labels as kube-apiserver's metrics give them (verb, group,
 /// version, resource, ...), its code, how long it took and who sent it. A 404 for what kib does
 /// not serve, a 405 or a 501 is a gap in its API, counted by what was asked.
-pub fn api(l: &[String; 6], code: u16, took: Duration, agent: Agent) {
+pub fn api(l: &[&str; 6], code: u16, took: Duration, agent: Agent) {
     if MODE.load(Relaxed) == OFF {
         return;
     }
-    let verb = if VERBS.contains(&l[0].as_str()) { l[0].as_str() } else { "OTHER" };
+    let verb = if VERBS.contains(&l[0]) { l[0] } else { "OTHER" };
     if !matches!(verb, "WATCH" | "CONNECT") {
         observe(VERBS.iter().position(|v| *v == verb).unwrap_or(VERBS.len() - 1), took);
     }
@@ -655,8 +655,8 @@ pub fn api(l: &[String; 6], code: u16, took: Duration, agent: Agent) {
 }
 
 /// The counters a request adds to (but its latency and client family's, counted apart).
-fn request_keys(l: &[String; 6], code: u16, agent: Agent) -> Vec<String> {
-    let (verb, group, version, resource) = (l[0].as_str(), l[1].as_str(), l[2].as_str(), l[3].as_str());
+fn request_keys(l: &[&str; 6], code: u16, agent: Agent) -> Vec<String> {
+    let (verb, group, version, resource) = (l[0], l[1], l[2], l[3]);
     let verb = if VERBS.contains(&verb) { verb } else { "OTHER" };
     let mut out = vec![api_key(verb, group, resource)];
     if agent.1 > 0 || agent.2 > 0 {
@@ -2137,7 +2137,8 @@ mod tests {
     /// The counters a request adds, as the API server counts them (family and latency too).
     fn count_request(counts: &mut BTreeMap<String, u64>, l: [String; 6], code: u16, ua: &str, ms: u64) {
         let a = agent_of(ua);
-        let mut keys = request_keys(&l, code, a);
+        let lr = [l[0].as_str(), l[1].as_str(), l[2].as_str(), l[3].as_str(), l[4].as_str(), l[5].as_str()];
+        let mut keys = request_keys(&lr, code, a);
         keys.push(format!("client.{}", a.name()));
         let b = HIST.iter().position(|t| ms <= *t).unwrap_or(HIST.len());
         keys.push(format!("lat.{}.{b}", if VERBS.contains(&l[0].as_str()) { l[0].as_str() } else { "OTHER" }));

@@ -438,7 +438,7 @@ fn conn(raw: TcpStream, sv: &Server) -> std::io::Result<()> {
             (true, Some(e)) => reply(&mut sn, Err(fail(415, "UnsupportedMediaType", &e)))?,
             (true, None) => route(&mut sn, sv, &raw, &req)?,
         };
-        crate::metrics::record(&req.method, &req.path, &|k| req.q(k).map(String::from), req.ctype.contains("apply-patch"), sn.code(), began.elapsed(), agent);
+        crate::metrics::record(&req.method, &req.path, &|k| req.q(k), req.ctype.contains("apply-patch"), sn.code(), began.elapsed(), agent);
         // The path only: the query may carry a token (a watch's or a proxied request's). A
         // server error is worth seeing at debug.
         match sn.code() {
