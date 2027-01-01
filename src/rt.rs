@@ -32,6 +32,7 @@ mod line;
 mod podlevel;
 pub mod points;
 mod said;
+mod view;
 
 use kept::Kept;
 
@@ -773,6 +774,7 @@ impl Runtime {
     /// The rest of the start, once the runtime is made.
     fn started(rt: Arc<Runtime>) -> Result<Arc<Runtime>, String> {
         points::sweep(&rt.dir, &fs::read_to_string("/proc/self/mountinfo").unwrap_or_default(), Duration::ZERO);
+        view::prepare(&rt.dir, &rt.runtime);
         let (tx, rx) = std::sync::mpsc::channel::<Value>();
         if EVENTS.set(Mutex::new(tx)).is_ok() {
             let api = rt.api.clone();
@@ -5151,6 +5153,7 @@ fn start_container(rt: &Runtime, pod: &Value, sb: &Sandbox, c: &Value, kind: Kin
             }
             let pid1 = restore.as_ref().map_or(wanted, |from| crate::pid1::marked(&from.join("spec.dump")));
             spec["pid1"] = json!(pid1);
+            let mut alone = None;
             let files = (|| -> std::io::Result<()> {
                 // A fresh writable layer for every run.
                 let _ = fs::remove_dir_all(cdir.join("upper"));
@@ -5328,6 +5331,9 @@ fn start_container(rt: &Runtime, pod: &Value, sb: &Sandbox, c: &Value, kind: Kin
                     umount(&layer);
                 }
                 made.map_err(|e| std::io::Error::other(format!("{e}; the state directory must not sit on an overlayfs itself")))?;
+                if restore.is_none() && !pid1 && layer == lower {
+                    alone = view::mounts(dir, &rt.dir.join("bin"), &b);
+                }
                 Ok(())
             })();
             if let Err(e) = files {
@@ -5372,7 +5378,19 @@ fn start_container(rt: &Runtime, pod: &Value, sb: &Sandbox, c: &Value, kind: Kin
             if let Some(socket) = &console {
                 run.arg("--console-socket").arg(socket);
             }
-            let started = run.arg("--pid-file").arg(cdir.join("pid")).arg("--bundle").arg(&cdir).arg(&id).stdin(stdin).stdout(out).stderr(err).status();
+            run.arg("--pid-file").arg(cdir.join("pid")).arg("--bundle").arg(&cdir).arg(&id).stdin(stdin).stdout(out).stderr(err);
+            let started = match alone.and_then(|mounts| view::run(mounts, &mut run)) {
+                Some(Ok(st)) if st.success() => Ok(st),
+                Some(_) => {
+                    rt.runtime_delete(&id);
+                    let again = run.status();
+                    if again.as_ref().is_ok_and(|st| st.success()) {
+                        view::give_up();
+                    }
+                    again
+                }
+                None => run.status(),
+            };
             sb.others_start();
             reap_the_runtimes();
             let pid = fs::read_to_string(cdir.join("pid")).ok().and_then(|p| p.trim().parse::<u32>().ok());
