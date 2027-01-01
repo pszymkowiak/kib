@@ -12,7 +12,7 @@
 **Kubernetes for your homelab and small clusters, in one static binary.** The same API
 (kubectl, Helm, operators all work), without the stack of components and the memory they eat.
 
-One static binary for Linux, x86-64 and arm64 (9 MB at 0.5.70, against 133 MB for kubelet,
+One static binary for Linux, x86-64 and arm64 (10 MB at 0.5.73, against 133 MB for kubelet,
 containerd and its shim) · Kubernetes v1.37.3 conformance: **462 of 462** tests
 passed · runs a whole cluster, or joins your kubeadm cluster in place of kubelet and containerd · Apache-2.0.
 
@@ -47,9 +47,9 @@ Kubernetes is too heavy and too complex for a homelab. A kubeadm cluster is etcd
 kube-apiserver, kube-controller-manager, kube-scheduler and CoreDNS, plus on every node
 kubelet, kube-proxy and containerd, which keeps a shim and a pause process per pod. On a real
 homelab node of a kubeadm cluster, kubelet, containerd and their shims took **1,616 MiB for 38
-pods**. That cluster has since moved to kib, and its five nodes take **144 to 204 MiB for 34 to 46
-pods** each: **90 % less per pod**, kib's own process in every container included (kib 0.5.70,
-2026-12-25; [figures below](#numbers)).
+pods**. That cluster has since moved to kib, and its five nodes take **22 to 25 MiB for 29 to 47
+pods** each: **98 % less per pod**, kib's own process in every container included (kib 0.5.73,
+2027-01-01; [figures below](#numbers)).
 
 kib is all of it in one binary (one process with `kib serve`): API server, store (no etcd), scheduler, controllers, node
 agent, service proxy and cluster DNS. Pods are containers run by
@@ -213,20 +213,19 @@ the next table, on real nodes, and all of them on cloud machines [further down](
 
 The five nodes of a homelab, each running `kib node`, against a kubelet node of the same cluster
 before it moved (38 pods, 81 shims); Debian 13, kubeadm 1.35. Kubelet's figures are of
-2026-12-16; kib's of 2026-12-25, at 0.5.70, 2 hours after the update, which left the containers
-running with the init of the release that started them
+2026-12-16; kib's of 2027-01-01, at 0.5.73, 3 to 23 hours after each node updated itself
 ([docs/benchmarks.md](docs/benchmarks.md#in-place-of-kubelet-on-a-real-cluster)):
 
-| | kib, 46 pods | kib, 39 pods | kib, 36 pods | kib, 34 pods | kib, control plane, 39 pods | kubelet + containerd, 38 pods |
+| | kib, 47 pods | kib, 41 pods | kib, 40 pods | kib, 37 pods | kib, control plane, 29 pods | kubelet + containerd, 38 pods |
 |---|---|---|---|---|---|---|
-| Node agent | 24 MiB | 22 MiB | 27 MiB | 22 MiB | 29 MiB | 427 MiB (kubelet 188, containerd 239) |
-| In the containers: kib's init, containerd's shims | 135 MiB | 126 MiB | 156 MiB | 182 MiB | 115 MiB | 1,147 MiB (81 shims) |
-| Together, as measured | 159 MiB | 148 MiB | 183 MiB | 204 MiB | 144 MiB | 1,616 MiB |
-| Per pod | 3.5 MiB | 3.8 MiB | 5.1 MiB | 6.0 MiB | 3.7 MiB | 42 MiB |
-| **Memory saved per pod** | **−92 %** | **−91 %** | **−88 %** | **−86 %** | **−91 %** |  |
-| Agent CPU (average; kib's over its first 2 hours) | 1.4 % of a core | 2.5 % | 2.8 % | 3.6 % | 1.9 % | 69 % (kubelet 10 %, containerd 59 %, over 20 days) |
-| **CPU saved** | **−98 %** | **−96 %** | **−96 %** | **−95 %** | **−97 %** |  |
-| Binaries | 9 MB |  |  |  |  | 133 MB (kubelet, containerd, shim): **−93 %** |
+| Node agent | 22 MiB | 21 MiB | 20 MiB | 19 MiB | 22 MiB | 427 MiB (kubelet 188, containerd 239) |
+| In the containers: kib's init, containerd's shims | 3.6 MiB | 3.4 MiB | 3.2 MiB | 3.1 MiB | 2.3 MiB | 1,147 MiB (81 shims) |
+| Together, as measured | 25 MiB | 24 MiB | 24 MiB | 22 MiB | 24 MiB | 1,616 MiB |
+| Per pod | 0.5 MiB | 0.6 MiB | 0.6 MiB | 0.6 MiB | 0.8 MiB | 42 MiB |
+| **Memory saved per pod** | **−99 %** | **−99 %** | **−99 %** | **−99 %** | **−98 %** |  |
+| Agent CPU (average since it started) | 1.4 % of a core | 2.0 % | 1.1 % | 1.4 % | 1.7 % | 69 % (kubelet 10 %, containerd 59 %, over 20 days) |
+| **CPU saved** | **−98 %** | **−97 %** | **−98 %** | **−98 %** | **−98 %** |  |
+| Binaries | 9.9 MB |  |  |  |  | 133 MB (kubelet, containerd, shim): **−93 %** |
 
 A busybox pod (image already on the node), from `kubectl apply` to Running as kubectl sees
 it, polled every 50 ms from another node; measured on 2026-12-16, recorded at kib 0.5.21:
