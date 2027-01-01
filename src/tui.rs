@@ -6,7 +6,9 @@
 use crate::client::{self, Api};
 use crate::util;
 use serde_json::{json, Value};
-use std::io::{Read, Write};
+#[cfg(unix)]
+use std::io::Read;
+use std::io::Write;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -141,10 +143,12 @@ fn colour(cell: &str) -> &'static str {
     }
 }
 
+#[cfg(unix)]
 struct Term {
     saved: libc::termios,
 }
 
+#[cfg(unix)]
 impl Term {
     fn raw() -> Result<Term, String> {
         let mut t: libc::termios = unsafe { std::mem::zeroed() };
@@ -166,11 +170,126 @@ impl Term {
     }
 }
 
+#[cfg(unix)]
 impl Drop for Term {
     fn drop(&mut self) {
         unsafe { libc::tcsetattr(0, libc::TCSANOW, &self.saved) };
         print!("\x1b[?25h\x1b[?1049l");
         let _ = std::io::stdout().flush();
+    }
+}
+
+#[cfg(windows)]
+mod wincon {
+    pub const STD_INPUT_HANDLE: u32 = (-10i32) as u32;
+    pub const STD_OUTPUT_HANDLE: u32 = (-11i32) as u32;
+    pub const ENABLE_VIRTUAL_TERMINAL_PROCESSING: u32 = 0x0004;
+    pub const ENABLE_PROCESSED_OUTPUT: u32 = 0x0001;
+    pub const ENABLE_LINE_INPUT: u32 = 0x0002;
+    pub const ENABLE_ECHO_INPUT: u32 = 0x0004;
+    pub const ENABLE_PROCESSED_INPUT: u32 = 0x0001;
+    pub const KEY_EVENT: u16 = 0x0001;
+    pub const WAIT_OBJECT_0: u32 = 0;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub struct Coord {
+        pub x: i16,
+        pub y: i16,
+    }
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub struct SmallRect {
+        pub left: i16,
+        pub top: i16,
+        pub right: i16,
+        pub bottom: i16,
+    }
+    #[repr(C)]
+    pub struct ConsoleScreenBufferInfo {
+        pub size: Coord,
+        pub cursor: Coord,
+        pub attrs: u16,
+        pub window: SmallRect,
+        pub max_size: Coord,
+    }
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub struct KeyEventRecord {
+        pub key_down: i32,
+        pub repeat_count: u16,
+        pub vk: u16,
+        pub scan: u16,
+        pub unicode: u16,
+        pub state: u32,
+    }
+    #[repr(C)]
+    pub struct InputRecord {
+        pub event_type: u16,
+        pub _pad: u16,
+        pub event: [u32; 4],
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        pub fn GetStdHandle(id: u32) -> isize;
+        pub fn GetConsoleMode(h: isize, mode: *mut u32) -> i32;
+        pub fn SetConsoleMode(h: isize, mode: u32) -> i32;
+        pub fn GetConsoleScreenBufferInfo(h: isize, info: *mut ConsoleScreenBufferInfo) -> i32;
+        pub fn WaitForSingleObject(h: isize, ms: u32) -> u32;
+        pub fn ReadConsoleInputW(h: isize, buf: *mut InputRecord, len: u32, read: *mut u32) -> i32;
+    }
+}
+
+#[cfg(windows)]
+struct Term {
+    stdin: isize,
+    stdout: isize,
+    in_mode: u32,
+    out_mode: u32,
+}
+
+#[cfg(windows)]
+impl Term {
+    fn raw() -> Result<Term, String> {
+        let stdin = unsafe { wincon::GetStdHandle(wincon::STD_INPUT_HANDLE) };
+        let stdout = unsafe { wincon::GetStdHandle(wincon::STD_OUTPUT_HANDLE) };
+        let (mut in_mode, mut out_mode) = (0u32, 0u32);
+        if unsafe { wincon::GetConsoleMode(stdin, &mut in_mode) == 0 || wincon::GetConsoleMode(stdout, &mut out_mode) == 0 } {
+            return Err("kib tui needs a terminal".into());
+        }
+        let raw_in = in_mode & !(wincon::ENABLE_LINE_INPUT | wincon::ENABLE_ECHO_INPUT | wincon::ENABLE_PROCESSED_INPUT);
+        let vt_out = out_mode | wincon::ENABLE_PROCESSED_OUTPUT | wincon::ENABLE_VIRTUAL_TERMINAL_PROCESSING;
+        unsafe {
+            wincon::SetConsoleMode(stdin, raw_in);
+            wincon::SetConsoleMode(stdout, vt_out);
+        }
+        print!("\x1b[?1049h\x1b[?25l");
+        let _ = std::io::stdout().flush();
+        Ok(Term { stdin, stdout, in_mode, out_mode })
+    }
+
+    fn size() -> (usize, usize) {
+        let stdout = unsafe { wincon::GetStdHandle(wincon::STD_OUTPUT_HANDLE) };
+        let mut info: wincon::ConsoleScreenBufferInfo = unsafe { std::mem::zeroed() };
+        if unsafe { wincon::GetConsoleScreenBufferInfo(stdout, &mut info) } != 0 {
+            let cols = (info.window.right - info.window.left + 1).max(40) as usize;
+            let rows = (info.window.bottom - info.window.top + 1).max(10) as usize;
+            return (cols, rows);
+        }
+        (80, 24)
+    }
+}
+
+#[cfg(windows)]
+impl Drop for Term {
+    fn drop(&mut self) {
+        print!("\x1b[?25h\x1b[?1049l");
+        let _ = std::io::stdout().flush();
+        unsafe {
+            wincon::SetConsoleMode(self.stdin, self.in_mode);
+            wincon::SetConsoleMode(self.stdout, self.out_mode);
+        }
     }
 }
 
@@ -186,6 +305,7 @@ enum Key {
 }
 
 /// A key within `wait`, if one was pressed.
+#[cfg(unix)]
 fn key(wait: Duration) -> Option<Key> {
     let mut p = libc::pollfd { fd: 0, events: libc::POLLIN, revents: 0 };
     if unsafe { libc::poll(&mut p, 1, wait.as_millis() as i32) } <= 0 {
@@ -206,6 +326,49 @@ fn key(wait: Duration) -> Option<Key> {
         [c, ..] => Key::Char(*c as char),
         [] => return None,
     })
+}
+
+/// A key within `wait`, if one was pressed.
+#[cfg(windows)]
+fn key(wait: Duration) -> Option<Key> {
+    let stdin = unsafe { wincon::GetStdHandle(wincon::STD_INPUT_HANDLE) };
+    let deadline = Instant::now() + wait;
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if unsafe { wincon::WaitForSingleObject(stdin, left.as_millis().min(u32::MAX as u128) as u32) } != wincon::WAIT_OBJECT_0 {
+            return None;
+        }
+        let mut rec: wincon::InputRecord = unsafe { std::mem::zeroed() };
+        let mut read = 0u32;
+        if unsafe { wincon::ReadConsoleInputW(stdin, &mut rec, 1, &mut read) } == 0 || read == 0 {
+            return None;
+        }
+        if rec.event_type != wincon::KEY_EVENT {
+            if Instant::now() >= deadline {
+                return None;
+            }
+            continue;
+        }
+        let ke: wincon::KeyEventRecord = unsafe { std::ptr::read(rec.event.as_ptr().cast()) };
+        if ke.key_down == 0 {
+            continue;
+        }
+        return Some(match ke.vk {
+            0x26 => Key::Up,
+            0x28 => Key::Down,
+            0x25 => Key::Left,
+            0x27 => Key::Right,
+            0x0D => Key::Enter,
+            0x1B => Key::Esc,
+            0x08 => Key::Backspace,
+            0x09 => Key::Right,
+            _ => match ke.unicode {
+                3 => Key::Char('q'), // Ctrl-C
+                0 => continue,
+                u => Key::Char(char::from_u32(u as u32).unwrap_or('\0')),
+            },
+        });
+    }
 }
 
 #[derive(Default)]

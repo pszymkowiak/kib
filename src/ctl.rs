@@ -296,6 +296,7 @@ pub struct Ctl {
     recheck: HashSet<String>,
     rs_by_ns: HashMap<String, HashSet<String>>,
     st: Arc<Store>,
+    sub: crate::store::WatchSub,
     cursor: u64,
     pods: HashMap<Arc<str>, Pod>,
     /// The pods the index has as the controllers wrote them, their events still to come: the
@@ -1138,7 +1139,8 @@ fn namespace_conditions(discovery: &[String], failures: &[String], remaining: &s
 
 impl Ctl {
     fn new(st: Arc<Store>) -> Ctl {
-        Ctl { st, next_node: 0, retry_unschedulable: false, crds: crd::Seen::default(), pods_by_ns: HashMap::new(), loose: HashMap::new(), nominated: HashSet::new(), quotas_by_ns: HashMap::new(), pdbs_by_ns: HashMap::new(), recheck: HashSet::new(), rs_by_ns: HashMap::new(), cursor: 0, pods: HashMap::new(), ahead: HashMap::new(), deps: HashMap::new(), owners_of: HashMap::new(), rs_by_uid: HashMap::new(), nodes: HashMap::new(),
+        let sub = st.subscribe("");
+        Ctl { st, sub, next_node: 0, retry_unschedulable: false, crds: crd::Seen::default(), pods_by_ns: HashMap::new(), loose: HashMap::new(), nominated: HashSet::new(), quotas_by_ns: HashMap::new(), pdbs_by_ns: HashMap::new(), recheck: HashSet::new(), rs_by_ns: HashMap::new(), cursor: 0, pods: HashMap::new(), ahead: HashMap::new(), deps: HashMap::new(), owners_of: HashMap::new(), rs_by_uid: HashMap::new(), nodes: HashMap::new(),
             services: HashMap::new(), slice_names: HashMap::new(), own_slices: HashMap::new(), pending: VecDeque::new(), queued: HashSet::new(), unschedulable: HashSet::new(), dirty_rs: HashSet::new(),
             dirty_deploy: HashSet::new(), dirty_svc: HashSet::new(), dirty_ns: HashSet::new(), dirty_ns_later: HashSet::new(), retry_ss: HashSet::new(), refused: HashMap::new(),
             cfg_users: HashMap::new(), cfg_index: HashMap::new(), dirty_cfg: HashSet::new(), gc: heal::Gc::default(), vols: heal::Storage::default(), unbound: claims::Unbound::default(), groups: HashMap::new(), job_backoff: HashMap::new() }
@@ -1147,11 +1149,16 @@ impl Ctl {
     /// The next events of the store, at most 20,000, after waiting for some when there is
     /// nothing else to do; `None` when the events moved on without us.
     fn take(&mut self, wait: bool) -> Option<Vec<Event>> {
+        let seen = self.sub.seq();
         let mut g = self.st.lock();
-        if wait && g.durable <= self.cursor && self.pending.is_empty() && self.dirty() == 0 {
-            g = self.st.changed.wait_timeout(g, Duration::from_millis(500)).unwrap_or_else(|e| e.into_inner()).0;
+        let mut durable = g.durable();
+        if wait && durable <= self.cursor && self.pending.is_empty() && self.dirty() == 0 {
+            drop(g);
+            self.sub.wait_timeout(seen, Duration::from_millis(500));
+            g = self.st.lock();
+            durable = g.durable();
         }
-        let evs = g.since(self.cursor)?;
+        let evs = g.since_until(self.cursor, durable)?;
         let mut raw = Vec::new();
         for e in evs.take(20_000) {
             raw.push((e.rv, e.kind, e.key.clone(), e.obj.clone()));
@@ -1763,14 +1770,14 @@ impl Ctl {
             let versions: Vec<String> = r["apiVersions"].as_array().into_iter().flatten().filter_map(|x| x.as_str().map(String::from)).collect();
             let names: Vec<String> = r["resources"].as_array().into_iter().flatten().filter_map(|x| x.as_str().map(String::from)).collect();
             obj::custom().iter().filter(move |res| groups.iter().any(|g| g == res.group) && versions.iter().any(|x| x == res.version) && names.iter().any(|n| n == res.name))
-                .map(|res| (res.kind, res.gv(), res.custom.map(|c| c.schema.clone()).unwrap_or(Value::Null))).collect::<Vec<_>>()
+                .map(|res| (res.kind, res.gv().into_owned(), res.custom.map(|c| c.schema.clone()).unwrap_or(Value::Null))).collect::<Vec<_>>()
         }).collect();
         let kinds: Vec<(&'static str, String)> = rules.iter().flat_map(|r| {
             let groups: Vec<String> = r["apiGroups"].as_array().into_iter().flatten().filter_map(|x| x.as_str().map(String::from)).collect();
             let versions: Vec<String> = r["apiVersions"].as_array().into_iter().flatten().filter_map(|x| x.as_str().map(String::from)).collect();
             let names: Vec<String> = r["resources"].as_array().into_iter().flatten().filter_map(|x| x.as_str().map(String::from)).collect();
             obj::all().filter(move |res| groups.iter().any(|g| g == res.group) && versions.iter().any(|x| x == res.version) && names.iter().any(|n| n == res.name))
-                .map(|res| (res.kind, res.gv())).collect::<Vec<_>>()
+                .map(|res| (res.kind, res.gv().into_owned())).collect::<Vec<_>>()
         }).collect();
         let one = (kinds.len() == 1).then(|| kinds[0].clone()).or_else(|| (customs.len() == 1).then(|| (customs[0].0, customs[0].1.clone())));
         let custom_schema = (kinds.is_empty() && customs.len() == 1).then(|| customs[0].2.clone());
@@ -2199,7 +2206,7 @@ impl Ctl {
         if uid.is_empty() {
             return;
         }
-        let orphan = self.st.lock().orphans.remove(&uid);
+        let orphan = !self.st.lock().orphans.is_empty() && self.st.write_lock().orphans.remove(&uid);
         let dependents: Vec<Arc<str>> = self.deps.remove(uid.as_str()).map(|s| s.into_iter().collect()).unwrap_or_default();
         if !dependents.is_empty() {
             info!("garbage collection: owner {uid} gone, its {} dependents {}", dependents.len(), if orphan { "orphaned" } else { "deleted (unless another owner holds them)" });
@@ -2725,7 +2732,7 @@ impl Ctl {
         if whole {
             // A group's pods: all bound, or none (one changed meanwhile). Those not written
             // are taken back into the index as the store has them, waiting again.
-            let mut g = st.lock();
+            let mut g = st.write_lock();
             let all = readies.iter().all(|(k, o, _, _)| g.get(k).is_some_and(|now| crate::store::same(now, o)));
             let mut back = Vec::new();
             for (k, o, r, ev) in readies {
@@ -2756,7 +2763,7 @@ impl Ctl {
         // every request meanwhile.
         let mut readies = readies.into_iter().peekable();
         while readies.peek().is_some() {
-            let mut g = st.lock();
+            let mut g = st.write_lock();
             for (k, o, r, ev) in readies.by_ref().take(256) {
                 // A pod that changed meanwhile is left alone: its change comes back as an
                 // event, which queues it again if it still needs a node. (Later than what
@@ -3748,9 +3755,14 @@ mod tests {
     }
 
     fn thread_cpu() -> Duration {
-        let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
-        unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut ts) };
-        Duration::new(ts.tv_sec as u64, ts.tv_nsec as u32)
+        #[cfg(unix)]
+        {
+            let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+            unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut ts) };
+            Duration::new(ts.tv_sec as u64, ts.tv_nsec as u32)
+        }
+        #[cfg(not(unix))]
+        Duration::ZERO
     }
 
     #[test]
@@ -3786,7 +3798,7 @@ mod tests {
     fn settle(st: &Store) {
         loop {
             let g = st.lock();
-            if g.durable == g.rv {
+            if g.durable() == g.rv {
                 return;
             }
             g.kick(st);

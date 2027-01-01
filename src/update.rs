@@ -379,6 +379,7 @@ pub fn arch() -> &'static str {
     match std::env::consts::ARCH {
         "x86_64" => "amd64",
         "aarch64" => "arm64",
+        "arm" => "armv7",
         a => a,
     }
 }

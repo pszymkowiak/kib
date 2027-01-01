@@ -239,7 +239,6 @@ fn finish(sp: &Spdy, out: &mut Vec<u8>, c: Conn, why: Option<&str>, end_data: bo
 /// `tunnel`) in one thread, as exec does: the client's TLS session cannot be shared by two.
 /// `open` connects a node link to a port of the pod, or says why it cannot.
 pub fn relay(client: &mut dyn ReadWrite, raw: &TcpStream, tunnel: bool, open: &mut dyn FnMut(u16) -> Result<TcpStream, String>) -> io::Result<()> {
-    use std::os::fd::AsRawFd;
     let mut sp = Spdy::new();
     let mut conns: HashMap<String, Conn> = HashMap::new();
     let (mut from_client, mut spdy_in) = (Vec::new(), Vec::new());
@@ -269,11 +268,12 @@ pub fn relay(client: &mut dyn ReadWrite, raw: &TcpStream, tunnel: bool, open: &m
         let keys: Vec<String> = conns.iter().filter(|(_, c)| c.link.is_some()).map(|(k, _)| k.clone()).collect();
         let (mut ask_client, mut ready) = (true, Vec::new());
         if !first && !more {
-            let mut fds: Vec<libc::pollfd> = keys.iter().map(|k| libc::pollfd { fd: conns[k].link.as_ref().map_or(-1, |l| l.as_raw_fd()), events: libc::POLLIN, revents: 0 }).collect();
-            fds.push(libc::pollfd { fd: raw.as_raw_fd(), events: libc::POLLIN, revents: 0 });
-            if unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, 1000) } > 0 {
-                ask_client = fds[keys.len()].revents != 0;
-                ready = keys.iter().zip(&fds).filter(|(_, f)| f.revents != 0).map(|(k, _)| k.clone()).collect();
+            let mut socks: Vec<Option<&TcpStream>> = keys.iter().map(|k| conns[k].link.as_ref()).collect();
+            socks.push(Some(raw));
+            let mut flags = vec![false; socks.len()];
+            if crate::util::poll_sockets(&socks, &mut flags, 1000).unwrap_or(0) > 0 {
+                ask_client = flags[keys.len()];
+                ready = keys.iter().zip(&flags).filter(|(_, f)| **f).map(|(k, _)| k.clone()).collect();
             }
         }
         (first, more) = (false, false);
@@ -458,7 +458,6 @@ pub const EXEC_PROTOCOLS: [&str; 4] = ["v4.channel.k8s.io", "v3.channel.k8s.io",
 /// output comes back on its stream, and the end on the error stream: v4 a Status, older ones
 /// the text of a failure.
 pub fn streams(mut client: TcpStream, link: TcpStream, proto: &str, want: Want, command: &[String]) -> io::Result<()> {
-    use std::os::fd::AsRawFd;
     use crate::exec::{ERROR, RESIZE, STDERR, STDIN, STDOUT};
     let mut sp = Spdy::new();
     let sizes = !matches!(proto, "channel.k8s.io" | "v2.channel.k8s.io");
@@ -481,10 +480,10 @@ pub fn streams(mut client: TcpStream, link: TcpStream, proto: &str, want: Want, 
                 debug!("exec {}: only streams {:?} came in 30 s, going on with them", command.first().map_or("", String::as_str), ids.keys().collect::<Vec<_>>());
             }
         }
-        let mut fds = [libc::pollfd { fd: client.as_raw_fd(), events: libc::POLLIN, revents: 0 }, libc::pollfd { fd: if ready { link_r.as_raw_fd() } else { -1 }, events: libc::POLLIN, revents: 0 }];
-        unsafe { libc::poll(fds.as_mut_ptr(), 2, 1000) };
+        let mut flags = [false; 2];
+        let _ = crate::util::poll_sockets(&[Some(&client), ready.then_some(&link_r)], &mut flags, 1000);
         let mut out = Vec::new();
-        if fds[0].revents != 0 {
+        if flags[0] {
             match client.read(&mut buf) {
                 Ok(0) => {
                     debug!("exec {}: the client left", command.first().map_or("", String::as_str));
@@ -541,7 +540,7 @@ pub fn streams(mut client: TcpStream, link: TcpStream, proto: &str, want: Want, 
             }
         }
         let mut end = None;
-        if ready && fds[1].revents != 0 {
+        if ready && flags[1] {
             match link_r.read(&mut buf) {
                 Ok(0) => end = Some(1),
                 Ok(n) => from_link.extend_from_slice(&buf[..n]),

@@ -281,7 +281,9 @@ detect() {
   case $(uname -m) in
     x86_64 | amd64) ARCH=amd64 ;;
     aarch64 | arm64) ARCH=arm64 ;;
-    *) die "no kib build for $(uname -m): x86_64 and aarch64 only (or build from source: cargo build --release)" ;;
+    riscv64) ARCH=riscv64 ;;
+    armv7l | armv7) ARCH=armv7 ;;
+    *) die "no kib build for $(uname -m): x86_64, aarch64, riscv64 and armv7 only (or build from source: cargo build --release)" ;;
   esac
   PM=
   for p in apt-get dnf yum zypper apk pacman; do

@@ -24,6 +24,8 @@
 - **The API server writes some 70 % more a second** with a single server, and twice as much with three: 1,684 creations a second became 3,794, and half of them are done in 3.8 ms instead of 9.3. Its logs are now written over room made ahead, which spares the disk a second write each time. What is acknowledged is on disk as before: hundreds of power cuts were replayed on it, with one server and with three.
   - On a disk that wears, know that many writes at once now put more bytes on it (409 MiB instead of 262 for the same load of 10,000 pods). Few writes at a time put fewer: 6 kB each instead of 20.
   - 0.5.73 reads these logs: you can go back to it.
+- **The API server uses 25 % less CPU under load, restarts 42 % faster, and lists pods by node 61 % faster.** Store reads run in parallel under an `RwLock`, watchers wake only on their own resource/namespace prefix, request metrics are lock-free and allocation-free, list responses stream directly without intermediate copies, pods are indexed by node name, and snapshot reads/writes run in parallel.
+  - Across 5 interleaved A/B runs (`hack/perf.py`): `api_cpu_s` 9.98 -> 7.50 s (-24.8 %), `restart_ms` 287 -> 167 ms (-41.8 %), `start_ms` 19.7 -> 17.1 ms (-13.1 %), `list_node_p50_ms` 0.58 -> 0.23 ms (-61.0 %), `list_all_p99_ms` 24.4 -> 16.0 ms (-34.5 %), `pods_running_s` 2.08 -> 1.53 s (-26.7 %), `pod_create_p50_ms` 5.09 -> 3.48 ms (-31.6 %), `fanout_events_per_s` 1.32M -> 1.49M (+13.3 %), `gets_per_s` 175k -> 193k (+10.2 %).
 - **A container whose image has no tag, or `latest`, no longer uses up Docker Hub's limit.** At each of its starts kib read the image's manifest, and Docker Hub counts what is read: 100 an hour for all the machines behind one address. It now looks at what the tag is, which is not counted, and reads only an image that changed.
 
 **Right**
@@ -33,3 +35,9 @@
 - **An event that comes again is counted, not written again.** A pod that waited for a Secret left two new events every five seconds, for as long as it waited, on the API server's disk: `kubectl describe` now shows one, `(x12 over 1m)`. A pod that never stops is heard 25 times, then once every five minutes, as with kubelet.
 - A pod whose container never started (its image or a Secret is missing) is still `Pending` after its node's kib starts again. It was said to be `Running`.
 - **`stringData` written to a Secret by an update reaches the pods**, with kib's own API server. `kubectl patch secret s -p '{"stringData": {"token": "t"}}'` answered "patched", but the text stayed beside `data`, readable as it was, and no pod saw it. It now lands in `data`, as at a creation. What was left so is put right at the Secret's next update.
+
+**More platforms**
+
+- **Linux `riscv64` and `armv7` static binaries and packages (`deb`, `rpm`, `apk`, `archlinux`)** are now built alongside `amd64` and `arm64`, and supported by `install.sh` and self-updates.
+- **Windows `amd64` and `arm64` binaries** (`kib server`, `apply`, `convert`, `tui`, `token`, `version`) are now built and published as `.zip` archives on every release and pre-release.
+- **macOS `arm64` and `amd64` binaries** are now published on `dev` pre-releases as well as stable releases.

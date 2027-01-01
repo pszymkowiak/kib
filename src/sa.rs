@@ -209,8 +209,12 @@ mod tests {
         // What a power cut left of a key that was being made is no key: another is made.
         std::fs::write(dir.join("sa.key"), "").unwrap();
         init(&dir).unwrap();
-        let mode = std::os::unix::fs::PermissionsExt::mode(&std::fs::metadata(dir.join("sa.key")).unwrap().permissions());
-        assert_eq!((mode & 0o777, std::fs::read_dir(&dir).unwrap().count()), (0o600, 1));
+        #[cfg(unix)]
+        {
+            let mode = std::os::unix::fs::PermissionsExt::mode(&std::fs::metadata(dir.join("sa.key")).unwrap().permissions());
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
         // One that is damaged is refused.
         std::fs::write(dir.join("other.key"), "x").unwrap();
         assert!(init_at(&dir.join("other.key")).unwrap_err().contains("not an ES256 key"));

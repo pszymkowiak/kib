@@ -1026,7 +1026,6 @@ pub fn pipe(conn: impl Into<rustls::Connection>, tcp: TcpStream) -> io::Result<T
 }
 
 fn pump(conn: &mut rustls::Connection, tcp: &mut TcpStream, local: &mut TcpStream) -> io::Result<()> {
-    use std::os::fd::AsRawFd;
     let mut buf = vec![0u8; 64 << 10];
     // Read from the local side but not yet taken by rustls (its buffer is bounded, and full
     // until the handshake is done): the local side is not read again before it is.
@@ -1057,23 +1056,21 @@ fn pump(conn: &mut rustls::Connection, tcp: &mut TcpStream, local: &mut TcpStrea
             }
         }
         let read_local = local_open && pending.is_empty();
-        let mut fds = [libc::pollfd { fd: tcp.as_raw_fd(), events: libc::POLLIN, revents: 0 },
-            // A side not to be read is left out (a negative fd), not polled into a busy loop.
-            libc::pollfd { fd: if read_local { local.as_raw_fd() } else { -1 }, events: libc::POLLIN, revents: 0 }];
-        if unsafe { libc::poll(fds.as_mut_ptr(), 2, -1) } < 0 {
-            let e = io::Error::last_os_error();
+        // A side not to be read is left out, not polled into a busy loop.
+        let mut ready = [false; 2];
+        if let Err(e) = crate::util::poll_sockets(&[Some(&*tcp), read_local.then_some(&*local)], &mut ready, -1) {
             if e.kind() == io::ErrorKind::Interrupted {
                 continue;
             }
             return Err(e);
         }
-        if fds[0].revents != 0 {
+        if ready[0] {
             if conn.read_tls(tcp)? == 0 {
                 return Ok(());
             }
             conn.process_new_packets().map_err(io::Error::other)?;
         }
-        if read_local && fds[1].revents != 0 {
+        if read_local && ready[1] {
             let n = local.read(&mut buf)?;
             if n == 0 {
                 // Nothing more to send: close_notify once all is out, keep taking what comes.

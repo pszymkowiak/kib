@@ -1,13 +1,13 @@
-# The files of a release: static binaries (x86_64, arm64), macOS binaries of the client
-# commands and the control plane (arm64, x86_64), Linux packages (deb, rpm, apk,
-# Arch) made by nfpm, signed APT and YUM repositories on GitHub Pages (as Terraform's
-# apt.releases.hashicorp.com, or kubectl's pkgs.k8s.io), the node image on ghcr.io,
-# and the GitHub release with checksums. The Homebrew tap (pszymkowiak/homebrew-tap) reads
-# that release and updates its formula by itself.
+# The files of a release: static Linux binaries (amd64, arm64, riscv64, armv7), macOS binaries
+# (arm64, amd64) and Windows binaries (amd64, arm64) of the client commands and the control plane,
+# Linux packages (deb, rpm, apk, Arch) made by nfpm, signed APT and YUM repositories on GitHub
+# Pages (as Terraform's apt.releases.hashicorp.com, or kubectl's pkgs.k8s.io), the node image on
+# ghcr.io, and the GitHub release with checksums. The Homebrew tap (pszymkowiak/homebrew-tap)
+# reads that release and updates its formula by itself.
 #
 # Called by cd.yml, which decides of the version, and by release-check.yml, which publishes
-# nothing. A pre-release is the Linux files and the GitHub release only: macOS is built by
-# ci.yml on every pull request, and GitHub is often short of these machines.
+# nothing. Pre-releases publish binaries and packages for every platform to GitHub Releases only;
+# APT/YUM repositories and the ghcr.io node image update on stable releases only.
 #
 # Secrets, each step skipped while its secret is unset:
 #   GPG_PRIVATE_KEY, GPG_PASSPHRASE  sign the APT and YUM repositories
@@ -32,22 +32,27 @@ env:
 jobs:
   binaries:
     strategy:
+      fail-fast: false
       matrix:
         include:
-          - {arch: amd64, target: x86_64-unknown-linux-musl, build: build}
-          - {arch: arm64, target: aarch64-unknown-linux-musl, build: zigbuild}
+          - {arch: amd64, target: x86_64-unknown-linux-musl, build: build, atomic: ""}
+          - {arch: arm64, target: aarch64-unknown-linux-musl, build: zigbuild, atomic: ""}
+          - {arch: riscv64, target: riscv64gc-unknown-linux-musl, build: zigbuild, atomic: ""}
+          - {arch: armv7, target: armv7-unknown-linux-musleabihf, build: zigbuild, atomic: c}
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
-      - name: Zig for the arm64 build
+      - name: Zig for cross-compilation
         if: matrix.build == 'zigbuild'
         run: pip install ziglang && cargo install --locked cargo-zigbuild
       - if: inputs.prerelease
         run: hack/version.sh "$VERSION"
-      - run: cargo ${{ matrix.build }} --release --locked --target ${{ matrix.target }}
+      - run: |
+          if [ -n "${{ matrix.atomic }}" ]; then export DEP_ATOMIC="${{ matrix.atomic }}"; fi
+          cargo ${{ matrix.build }} --release --locked --target ${{ matrix.target }}
         env:
           # PostHog project key, compiled in (src/telemetry.rs); without it the build sends nothing.
           KIB_TELEMETRY_KEY: ${{ secrets.KIB_TELEMETRY_KEY }}
@@ -64,10 +69,10 @@ jobs:
           path: dist/
 
   # macOS: the client commands (tui, apply, convert) and the control plane; the node needs
-  # Linux. Both architectures from one Apple Silicon runner, whose Xcode has both SDKs.
+  # Linux. Both architectures from Apple Silicon runners, whose Xcode has both SDKs.
   darwin:
-    if: ${{ !inputs.prerelease }}
     strategy:
+      fail-fast: false
       matrix:
         include:
           - {arch: arm64, target: aarch64-apple-darwin}
@@ -78,6 +83,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
+      - if: inputs.prerelease
+        run: hack/version.sh "$VERSION"
       - run: cargo build --release --locked --target ${{ matrix.target }}
         env:
           KIB_TELEMETRY_KEY: ${{ secrets.KIB_TELEMETRY_KEY }}
@@ -99,6 +106,45 @@ jobs:
           name: darwin-${{ matrix.arch }}
           path: dist/
 
+  # Windows: the client commands (tui, apply, convert) and the control plane; the node needs
+  # Linux. Built natively for amd64 and arm64.
+  windows:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {arch: amd64, target: x86_64-pc-windows-msvc, runner: windows-latest}
+          - {arch: arm64, target: aarch64-pc-windows-msvc, runner: windows-11-arm}
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - if: inputs.prerelease
+        shell: bash
+        run: hack/version.sh "$VERSION"
+      - run: cargo build --release --locked --target ${{ matrix.target }}
+        env:
+          KIB_TELEMETRY_KEY: ${{ secrets.KIB_TELEMETRY_KEY }}
+      - name: Verify and archive
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $v = $env:VERSION
+          $bin = "target\${{ matrix.target }}\release\kib.exe"
+          $ver = (& $bin version).Trim()
+          if ($ver -ne "kib $v") { throw "expected 'kib $v', got '$ver'" }
+          cmd /c "$bin node 2>err.txt"
+          if ($LASTEXITCODE -eq 0) { throw "kib node should fail on Windows" }
+          if (-not ((Get-Content err.txt -Raw) -match 'needs Linux')) { throw "expected 'needs Linux'" }
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Compress-Archive -Path $bin -DestinationPath "dist\kib-$v-windows-${{ matrix.arch }}.zip" -Force
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-${{ matrix.arch }}
+          path: dist/
+
   packages:
     needs: binaries
     runs-on: ubuntu-24.04
@@ -112,10 +158,12 @@ jobs:
           sudo apt-get update -q && sudo apt-get install -yq nfpm
       - name: deb, rpm, apk, archlinux for each architecture
         run: |
-          for ARCH in amd64 arm64; do
+          for pair in amd64:amd64 arm64:arm64 riscv64:riscv64 armv7:arm7; do
+            bin=${pair%%:*}
+            ARCH=${pair##*:}
             export ARCH
-            cp dist/kib-linux-$ARCH kib && chmod +x kib
-            for fmt in deb rpm apk archlinux; do nfpm package -f packaging/nfpm.yaml -p $fmt -t dist/; done
+            cp "dist/kib-linux-$bin" kib && chmod +x kib
+            for fmt in deb rpm apk archlinux; do nfpm package -f packaging/nfpm.yaml -p "$fmt" -t dist/; done
           done
           ls -l dist
       - uses: actions/upload-artifact@v4
@@ -132,7 +180,7 @@ jobs:
     #   echo "deb [signed-by=/usr/share/keyrings/kib.gpg] https://<owner>.github.io/kib/apt stable main"
     #   dnf config-manager --add-repo https://<owner>.github.io/kib/rpm/kib.repo
     # After the release: an unsound one is offered nowhere.
-    needs: [darwin, packages, release]
+    needs: [darwin, windows, packages, release]
     if: inputs.publish && !inputs.prerelease
     runs-on: ubuntu-24.04
     permissions:
@@ -160,13 +208,13 @@ jobs:
           mkdir -p site/apt/pool site/rpm
           cp dist/*.deb site/apt/pool/ && cp dist/*.rpm site/rpm/
           cd site/apt
-          for arch in amd64 arm64; do
+          for arch in amd64 arm64 riscv64 armhf; do
             mkdir -p dists/stable/main/binary-$arch
             dpkg-scanpackages --arch $arch pool > dists/stable/main/binary-$arch/Packages
             gzip -kf dists/stable/main/binary-$arch/Packages
           done
           apt-ftparchive -o APT::FTPArchive::Release::Suite=stable -o APT::FTPArchive::Release::Codename=stable \
-            -o "APT::FTPArchive::Release::Components=main" -o "APT::FTPArchive::Release::Architectures=amd64 arm64" release dists/stable > dists/stable/Release
+            -o "APT::FTPArchive::Release::Components=main" -o "APT::FTPArchive::Release::Architectures=amd64 arm64 riscv64 armhf" release dists/stable > dists/stable/Release
           gpg --batch --yes --pinentry-mode loopback --passphrase "$PASS" -abs -o dists/stable/Release.gpg dists/stable/Release
           gpg --batch --yes --pinentry-mode loopback --passphrase "$PASS" --clearsign -o dists/stable/InRelease dists/stable/Release
           gpg --export > ../kib.gpg
@@ -183,7 +231,7 @@ jobs:
           keep_files: true
 
   image:
-    needs: [binaries, darwin, packages, release]
+    needs: [binaries, darwin, windows, packages, release]
     if: inputs.publish && !inputs.prerelease
     runs-on: ubuntu-24.04
     permissions:
@@ -208,10 +256,10 @@ jobs:
           docker buildx imagetools create -t $img $img-amd64 $img-arm64
 
   release:
-    needs: [binaries, darwin, packages]
-    # A Mac build that waited too long for a machine is cancelled, which is no failure: the release
-    # then waits for it to be run again.
-    if: ${{ !failure() && !cancelled() && (inputs.prerelease || needs.darwin.result == 'success') }}
+    needs: [binaries, darwin, windows, packages]
+    # A Mac or Windows build that waited too long for a machine is cancelled, which is no failure:
+    # a stable release waits for every platform; a pre-release still publishes if macOS was queued out.
+    if: ${{ !cancelled() && needs.binaries.result == 'success' && needs.packages.result == 'success' && needs.windows.result == 'success' && (needs.darwin.result == 'success' || (inputs.prerelease && needs.darwin.result == 'cancelled')) }}
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -219,14 +267,14 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         # Named: a release's run holds the test binaries of ci.yml too, and conformance's reports.
-        with: {pattern: '{bin-*,darwin-*,packages}', path: dist, merge-multiple: true}
+        with: {pattern: '{bin-*,darwin-*,windows-*,packages}', path: dist, merge-multiple: true}
       - name: Every file is there, checksums
         run: |
           cd dist && rm -f kib-linux-*
           # The packages of a pre-release have a ~, which GitHub would replace in the name.
           for f in *~*; do if [ -e "$f" ]; then mv -- "$f" "${f//\~/-}"; fi; done
-          want="linux-amd64.tar.gz linux-arm64.tar.gz amd64.deb arm64.deb x86_64.rpm aarch64.rpm x86_64.apk aarch64.apk x86_64.pkg.tar.zst aarch64.pkg.tar.zst"
-          if [ "${{ inputs.prerelease }}" = false ]; then want="$want darwin-amd64.tar.gz darwin-arm64.tar.gz"; fi
+          want="linux-amd64.tar.gz linux-arm64.tar.gz linux-riscv64.tar.gz linux-armv7.tar.gz amd64.deb arm64.deb riscv64.deb armhf.deb x86_64.rpm aarch64.rpm riscv64.rpm armv7hl.rpm x86_64.apk aarch64.apk riscv64.apk armv7.apk x86_64.pkg.tar.zst aarch64.pkg.tar.zst riscv64.pkg.tar.zst armv7h.pkg.tar.zst windows-amd64.zip windows-arm64.zip"
+          if [ "${{ needs.darwin.result }}" = success ]; then want="$want darwin-amd64.tar.gz darwin-arm64.tar.gz"; fi
           for end in $want; do ls -- *"$end"; done
           if [ "$(ls | wc -l)" != "$(wc -w <<< "$want")" ]; then echo "::error::files that no release has:"; ls -l; exit 1; fi
           sha256sum -- * > SHA256SUMS && cat SHA256SUMS

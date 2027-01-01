@@ -1,7 +1,7 @@
 //! kib: kube in a box. One static binary that is a Kubernetes control plane
 //! (API server, store, scheduler, controllers), a node agent that runs pods
 //! with crun, both at once, and, inside each pod's container, its init.
-//! The node needs Linux (namespaces, cgroups, mounts, crun); elsewhere (macOS) kib is
+//! The node needs Linux (namespaces, cgroups, mounts, crun); elsewhere (macOS, Windows) kib is
 //! the client commands and the control plane, and what only the node uses is left unused.
 #![cfg_attr(not(target_os = "linux"), allow(dead_code))]
 #[global_allocator]
@@ -38,6 +38,7 @@ mod dns;
 mod exec;
 mod formats;
 mod forward;
+#[cfg(target_os = "linux")]
 mod grpc;
 mod ha;
 #[cfg(target_os = "linux")]
@@ -834,8 +835,10 @@ fn main() {
         "update" => std::process::exit(update::cli(&a.0)),
         #[cfg(target_os = "linux")]
         "update-guard" => update::guard(&a.0.get(1).cloned().unwrap_or_default()),
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(target_os = "macos")]
         "update" | "update-guard" => die("kib updates itself on Linux, where its servers and nodes run; here: brew upgrade kib".into()),
+        #[cfg(all(not(target_os = "linux"), not(target_os = "macos")))]
+        "update" | "update-guard" => die("kib updates itself on Linux, where its servers and nodes run".into()),
         #[cfg(target_os = "linux")]
         "promote" => {
             if let Err(e) = promote::main(&a.0[1..]) {

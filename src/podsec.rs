@@ -523,6 +523,9 @@ pub fn admit(st: &Store, res: &Res, sub: &str, op: &str, ns: &str, name: &str, n
         return Ok(());
     }
     let Some((meta, spec)) = pod_of(res, new) else { return Ok(()) };
+    if !st.has_podsec() {
+        return Ok(());
+    }
     let Some(labels) = labelled(&st.lock(), ns) else { return Ok(()) };
     if res.store() == "pods" && old.is_some_and(|old| !significant(new, old)) {
         return Ok(());
@@ -538,7 +541,7 @@ pub fn admit_made(g: &Inner, res: &Res, ns: &str, o: &Value) -> Result<(), (u16,
     let name = s(&o["metadata"]["name"]);
     match res.store() {
         "namespaces" => labels_hold(name, o, None).map(drop),
-        "pods" => match labelled(g, ns) {
+        "pods" if g.has_podsec() => match labelled(g, ns) {
             Some(labels) => judge(&policy(&labels).0, res, ns, name, &o["metadata"], &o["spec"]).map(drop),
             None => Ok(()),
         },

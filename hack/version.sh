@@ -9,7 +9,7 @@
 #                               fails when there are none
 set -euo pipefail
 cd "$(dirname "$0")/.."
-now=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)
+now=$(sed -n 's/^version = "\([^"]*\)".*/\1/p' Cargo.toml | head -1)
 case "${1:-}" in
   "") echo "$now" ;;
   next)
@@ -24,11 +24,16 @@ case "${1:-}" in
   *)
     new=$1
     [[ $new =~ ^[0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+)?$ ]] || { echo "not a version: $new" >&2; exit 2; }
-    sed -i "0,/^version = \".*\"\$/s//version = \"$new\"/" Cargo.toml
-    sed -i "/^name = \"kib\"\$/{n;s/^version = .*/version = \"$new\"/}" Cargo.lock
+    awk -v v="$new" '!done && /^version = "/ { sub(/^version = "[^"]*"/, "version = \"" v "\""); done = 1 } { print }' Cargo.toml > Cargo.toml.tmp && mv Cargo.toml.tmp Cargo.toml
+    awk -v v="$new" 'seen { sub(/^version = "[^"]*"/, "version = \"" v "\""); seen = 0 } /^name = "kib"/ { seen = 1 } { print }' Cargo.lock > Cargo.lock.tmp && mv Cargo.lock.tmp Cargo.lock
     [[ $new == *-rc.* ]] && exit 0
-    sed -i "s/^VERSION=[0-9.]*\$/VERSION=$new/" README.md
-    sed -i "s/the kib release ([0-9.]*)/the kib release ($new)/" deploy/cloud-init/lib.sh
-    sed -i "s/a release, \`[0-9.]*\` or \`v[0-9.]*\`/a release, \`$new\` or \`v$new\`/" docs/install.md
+    for pair in \
+      "README.md:s/^VERSION=[0-9.]*\$/VERSION=$new/" \
+      "deploy/cloud-init/lib.sh:s/the kib release ([0-9.]*)/the kib release ($new)/" \
+      "docs/install.md:s/a release, \`[0-9.]*\` or \`v[0-9.]*\`/a release, \`$new\` or \`v$new\`/"; do
+      file=${pair%%:*}
+      expr=${pair#*:}
+      sed "$expr" "$file" > "$file.tmp" && mv "$file.tmp" "$file"
+    done
     ;;
 esac

@@ -37,24 +37,29 @@ fn dns_label(n: &str) -> bool {
 const LABEL_MSG: &str = "a lowercase RFC 1123 label must consist of lower case alphanumeric characters or '-', and must start and end with an alphanumeric character (e.g. 'my-name',  or '123-abc', regex used for validation is '[a-z0-9]([-a-z0-9]*[a-z0-9])?')";
 
 /// A key of a ConfigMap or Secret (IsConfigMapKey).
-fn config_key(errs: &mut Errs, field: &str, k: &str) {
+fn config_key(errs: &mut Errs, field_name: &str, k: &str) {
     let ok = !k.is_empty() && k.len() <= 253 && k.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'));
     if !ok {
-        errs.invalid(field, k, "a valid config key must consist of alphanumeric characters, '-', '_' or '.' (e.g. 'key.name',  or 'KEY_NAME',  or 'key-name', regex used for validation is '[-._a-zA-Z0-9]+')");
+        errs.invalid(&format!("{field_name}[{k}]"), k, "a valid config key must consist of alphanumeric characters, '-', '_' or '.' (e.g. 'key.name',  or 'KEY_NAME',  or 'key-name', regex used for validation is '[-._a-zA-Z0-9]+')");
     } else if k == "." || k == ".." || k.starts_with("..") {
-        errs.invalid(field, k, "must not be '.' or '..' or start with '..'");
+        errs.invalid(&format!("{field_name}[{k}]"), k, "must not be '.' or '..' or start with '..'");
     }
 }
 
 /// The data of a ConfigMap (`data`, `binaryData`) or a Secret (`data`, `stringData`).
 pub fn config(kind: &str, o: &Value) -> Result<(), String> {
     let mut errs = Errs(Vec::new());
-    let fields: &[&str] = if kind == "ConfigMap" { &["data", "binaryData"] } else { &["data", "stringData"] };
-    let mut seen = std::collections::HashSet::new();
-    for f in fields {
-        for k in o[f].as_object().into_iter().flatten().map(|(k, _)| k) {
-            config_key(&mut errs, &format!("{f}[{k}]"), k);
-            if kind == "ConfigMap" && !seen.insert(k.clone()) {
+    let data = o["data"].as_object();
+    if let Some(map) = data {
+        for k in map.keys() {
+            config_key(&mut errs, "data", k);
+        }
+    }
+    let second = if kind == "ConfigMap" { "binaryData" } else { "stringData" };
+    if let Some(map) = o[second].as_object() {
+        for k in map.keys() {
+            config_key(&mut errs, second, k);
+            if kind == "ConfigMap" && data.is_some_and(|d| d.contains_key(k)) {
                 errs.invalid(&format!("data[{k}]"), k, "duplicate of key present in binaryData");
             }
         }
@@ -88,9 +93,10 @@ pub fn pod_spec(spec: &Value, path: &str) -> Result<(), String> {
 /// volumeClaimTemplates become volumes of its pods.
 pub fn pod_spec_with(spec: &Value, path: &str, claims: &[&str]) -> Result<(), String> {
     let mut errs = Errs(Vec::new());
-    let volumes: Vec<&str> = spec["volumes"].as_array().into_iter().flatten().map(|v| s(&v["name"])).collect();
+    let vol_arr = spec["volumes"].as_array().map(Vec::as_slice).unwrap_or_default();
+    let volumes: Vec<&str> = if vol_arr.is_empty() { Vec::new() } else { vol_arr.iter().map(|v| s(&v["name"])).collect() };
     // Pod certificates: a lifetime between one hour and 91 days, a key type the API knows.
-    for (i, v) in spec["volumes"].as_array().into_iter().flatten().enumerate() {
+    for (i, v) in vol_arr.iter().enumerate() {
         for (j, src) in v["projected"]["sources"].as_array().into_iter().flatten().enumerate() {
             let pc = &src["podCertificate"];
             if !pc.is_object() {
@@ -113,46 +119,66 @@ pub fn pod_spec_with(spec: &Value, path: &str, claims: &[&str]) -> Result<(), St
             }
         }
     }
-    let mut seen = std::collections::HashSet::new();
-    for (i, v) in volumes.iter().enumerate() {
-        let f = format!("{path}.volumes[{i}].name");
+    if volumes.len() == 1 {
+        let v = volumes[0];
         if v.is_empty() {
-            errs.required(&f);
+            errs.required(&format!("{path}.volumes[0].name"));
         } else if !dns_label(v) {
-            errs.invalid(&f, v, LABEL_MSG);
-        } else if !seen.insert(*v) {
-            errs.duplicate(&f, v);
+            errs.invalid(&format!("{path}.volumes[0].name"), v, LABEL_MSG);
+        }
+    } else if volumes.len() > 1 {
+        let mut seen = std::collections::HashSet::with_capacity(volumes.len());
+        for (i, v) in volumes.iter().enumerate() {
+            if v.is_empty() {
+                errs.required(&format!("{path}.volumes[{i}].name"));
+            } else if !dns_label(v) {
+                errs.invalid(&format!("{path}.volumes[{i}].name"), v, LABEL_MSG);
+            } else if !seen.insert(*v) {
+                errs.duplicate(&format!("{path}.volumes[{i}].name"), v);
+            }
         }
     }
-    let mut names = std::collections::HashSet::new();
+    let mut first_name: Option<&str> = None;
+    let mut names: Option<std::collections::HashSet<&str>> = None;
     for list in ["initContainers", "containers", "ephemeralContainers"] {
         for (i, c) in spec[list].as_array().into_iter().flatten().enumerate() {
-            let at = format!("{path}.{list}[{i}]");
             let name = s(&c["name"]);
             if name.is_empty() {
-                errs.required(&format!("{at}.name"));
+                errs.required(&format!("{path}.{list}[{i}].name"));
             } else if !dns_label(name) {
-                errs.invalid(&format!("{at}.name"), name, LABEL_MSG);
-            } else if !names.insert(name.to_string()) {
-                errs.duplicate(&format!("{at}.name"), name);
+                errs.invalid(&format!("{path}.{list}[{i}].name"), name, LABEL_MSG);
+            } else if let Some(set) = &mut names {
+                if !set.insert(name) {
+                    errs.duplicate(&format!("{path}.{list}[{i}].name"), name);
+                }
+            } else if let Some(prev) = first_name {
+                if prev == name {
+                    errs.duplicate(&format!("{path}.{list}[{i}].name"), name);
+                } else {
+                    let mut set = std::collections::HashSet::with_capacity(4);
+                    set.insert(prev);
+                    set.insert(name);
+                    names = Some(set);
+                }
+            } else {
+                first_name = Some(name);
             }
             if list != "ephemeralContainers" && s(&c["image"]).trim().is_empty() {
-                errs.required(&format!("{at}.image"));
+                errs.required(&format!("{path}.{list}[{i}].image"));
             }
-            if list == "containers" {
-                container_restart(&mut errs, &at, c);
+            if list == "containers" && (!c["restartPolicy"].is_null() || c["restartPolicyRules"].as_array().is_some_and(|r| !r.is_empty())) {
+                container_restart(&mut errs, &format!("{path}.{list}[{i}]"), c);
             }
             if let Some(p) = c["securityContext"]["procMount"].as_str() {
-                let f = format!("{at}.securityContext.procMount");
                 if !["Default", "Unmasked"].contains(&p) {
-                    errs.unsupported(&f, p, &["Default", "Unmasked"]);
+                    errs.unsupported(&format!("{path}.{list}[{i}].securityContext.procMount"), p, &["Default", "Unmasked"]);
                 } else if p == "Unmasked" && spec["hostUsers"] != false {
-                    errs.invalid(&f, p, "`hostUsers` must be false to use `Unmasked`");
+                    errs.invalid(&format!("{path}.{list}[{i}].securityContext.procMount"), p, "`hostUsers` must be false to use `Unmasked`");
                 }
             }
             // lifecycle.stopSignal (ContainerStopSignals): only with the pod's OS named, one of its signals.
             if let Some(sig) = c["lifecycle"]["stopSignal"].as_str() {
-                let f = format!("{at}.lifecycle.stopSignal");
+                let f = format!("{path}.{list}[{i}].lifecycle.stopSignal");
                 match s(&spec["os"]["name"]) {
                     "" => errs.0.push(format!("{f}: Forbidden: may not be set for containers with empty `spec.os.name`")),
                     "windows" if !["SIGKILL", "SIGTERM"].contains(&sig) => errs.unsupported(&f, sig, &["SIGKILL", "SIGTERM"]),
@@ -168,32 +194,32 @@ pub fn pod_spec_with(spec: &Value, path: &str, claims: &[&str]) -> Result<(), St
             for (j, e) in c["env"].as_array().into_iter().flatten().enumerate() {
                 let n = s(&e["name"]);
                 if n.is_empty() {
-                    errs.required(&format!("{at}.env[{j}].name"));
+                    errs.required(&format!("{path}.{list}[{i}].env[{j}].name"));
                 } else if !env_name(n) {
-                    errs.invalid(&format!("{at}.env[{j}].name"), n, "a valid environment variable name must consist only of printable ASCII characters other than '='");
+                    errs.invalid(&format!("{path}.{list}[{i}].env[{j}].name"), n, "a valid environment variable name must consist only of printable ASCII characters other than '='");
                 }
                 let file = &e["valueFrom"]["fileKeyRef"];
                 if file.is_object() {
-                    file_key(&mut errs, &format!("{at}.env[{j}].valueFrom.fileKeyRef"), file);
+                    file_key(&mut errs, &format!("{path}.{list}[{i}].env[{j}].valueFrom.fileKeyRef"), file);
                 }
             }
             for (j, p) in c["ports"].as_array().into_iter().flatten().enumerate() {
                 let port = p["containerPort"].as_i64().unwrap_or(0);
                 if !(1..=65535).contains(&port) {
-                    errs.invalid(&format!("{at}.ports[{j}].containerPort"), &port.to_string(), "must be between 1 and 65535, inclusive");
+                    errs.invalid(&format!("{path}.{list}[{i}].ports[{j}].containerPort"), &port.to_string(), "must be between 1 and 65535, inclusive");
                 }
                 let proto = p["protocol"].as_str().unwrap_or("TCP");
                 if !["TCP", "UDP", "SCTP"].contains(&proto) {
-                    errs.unsupported(&format!("{at}.ports[{j}].protocol"), proto, &["SCTP", "TCP", "UDP"]);
+                    errs.unsupported(&format!("{path}.{list}[{i}].ports[{j}].protocol"), proto, &["SCTP", "TCP", "UDP"]);
                 }
             }
             for (j, m) in c["volumeMounts"].as_array().into_iter().flatten().enumerate() {
                 let n = s(&m["name"]);
                 if !volumes.contains(&n) && !claims.contains(&n) {
-                    errs.0.push(format!("{at}.volumeMounts[{j}].name: Not found: {}", Value::String(n.into())));
+                    errs.0.push(format!("{path}.{list}[{i}].volumeMounts[{j}].name: Not found: {}", Value::String(n.into())));
                 }
                 if s(&m["mountPath"]).is_empty() {
-                    errs.required(&format!("{at}.volumeMounts[{j}].mountPath"));
+                    errs.required(&format!("{path}.{list}[{i}].volumeMounts[{j}].mountPath"));
                 }
             }
         }
@@ -214,34 +240,45 @@ pub fn pod_spec_with(spec: &Value, path: &str, claims: &[&str]) -> Result<(), St
             errs.required(&format!("{path}.dnsConfig"));
         }
     }
-    let mut sysctls = std::collections::HashSet::new();
-    for (i, x) in spec["securityContext"]["sysctls"].as_array().into_iter().flatten().enumerate() {
-        let n = s(&x["name"]);
-        let f = format!("{path}.securityContext.sysctls[{i}].name");
-        if n.is_empty() {
-            errs.required(&f);
-        } else if !sysctl_name(n) {
-            errs.invalid(&f, n, "must have at most 253 characters and match regex ^([a-z0-9]([-_a-z0-9]*[a-z0-9])?[\\./])*[a-z0-9]([-_a-z0-9]*[a-z0-9])?$");
-        } else if !sysctls.insert(n) {
-            errs.duplicate(&f, n);
+    if let Some(sc_arr) = spec["securityContext"]["sysctls"].as_array().filter(|a| !a.is_empty()) {
+        let mut sysctls = std::collections::HashSet::with_capacity(sc_arr.len());
+        for (i, x) in sc_arr.iter().enumerate() {
+            let n = s(&x["name"]);
+            if n.is_empty() {
+                errs.required(&format!("{path}.securityContext.sysctls[{i}].name"));
+            } else if !sysctl_name(n) {
+                errs.invalid(&format!("{path}.securityContext.sysctls[{i}].name"), n, "must have at most 253 characters and match regex ^([a-z0-9]([-_a-z0-9]*[a-z0-9])?[\\./])*[a-z0-9]([-_a-z0-9]*[a-z0-9])?$");
+            } else if !sysctls.insert(n) {
+                errs.duplicate(&format!("{path}.securityContext.sysctls[{i}].name"), n);
+            }
         }
     }
     // Users and groups are of 31 bits: the node would read another as none, or as root.
-    let ids = |errs: &mut Errs, at: &str, v: &Value| {
-        if !v.is_null() && !v.as_i64().is_some_and(|n| (0..=i64::from(i32::MAX)).contains(&n)) {
-            errs.0.push(format!("{at}: Invalid value: {v}: must be between 0 and 2147483647, inclusive"));
+    let bad_id = |v: &Value| !v.is_null() && !v.as_i64().is_some_and(|n| (0..=i64::from(i32::MAX)).contains(&n));
+    let sc = &spec["securityContext"];
+    if sc.is_object() {
+        for f in ["runAsUser", "runAsGroup", "fsGroup"] {
+            let v = &sc[f];
+            if bad_id(v) {
+                errs.0.push(format!("{path}.securityContext.{f}: Invalid value: {v}: must be between 0 and 2147483647, inclusive"));
+            }
         }
-    };
-    for f in ["runAsUser", "runAsGroup", "fsGroup"] {
-        ids(&mut errs, &format!("{path}.securityContext.{f}"), &spec["securityContext"][f]);
-    }
-    for (i, g) in spec["securityContext"]["supplementalGroups"].as_array().into_iter().flatten().enumerate() {
-        ids(&mut errs, &format!("{path}.securityContext.supplementalGroups[{i}]"), g);
+        for (i, g) in sc["supplementalGroups"].as_array().into_iter().flatten().enumerate() {
+            if bad_id(g) {
+                errs.0.push(format!("{path}.securityContext.supplementalGroups[{i}]: Invalid value: {g}: must be between 0 and 2147483647, inclusive"));
+            }
+        }
     }
     for list in ["initContainers", "containers", "ephemeralContainers"] {
         for (i, c) in spec[list].as_array().into_iter().flatten().enumerate() {
-            for f in ["runAsUser", "runAsGroup"] {
-                ids(&mut errs, &format!("{path}.{list}[{i}].securityContext.{f}"), &c["securityContext"][f]);
+            let csc = &c["securityContext"];
+            if csc.is_object() {
+                for f in ["runAsUser", "runAsGroup"] {
+                    let v = &csc[f];
+                    if bad_id(v) {
+                        errs.0.push(format!("{path}.{list}[{i}].securityContext.{f}: Invalid value: {v}: must be between 0 and 2147483647, inclusive"));
+                    }
+                }
             }
         }
     }
