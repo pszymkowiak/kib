@@ -844,6 +844,45 @@ fn ready_of(key: &str, mut obj: Value) -> (Ready, Value) {
     (Ready { node: node_of(key, &obj), at, raw }, obj)
 }
 
+/// Like `ready`, merging pre-serialized top-level JSON fields verbatim without building `Value`
+/// trees for large arrays (Endpoints `subsets`, EndpointSlice `endpoints`/`ports`).
+pub fn ready_with_raw(key: &str, mut obj: Value, raw_fields: &[(&str, &str)]) -> Ready {
+    obj["metadata"]["resourceVersion"] = Value::String(mark().0.clone());
+    let node = node_of(key, &obj);
+    let Some(map) = obj.as_object() else {
+        let raw = obj.to_string();
+        let at = raw.find(mark().1.as_str()).map(|at| at..at + mark().1.len());
+        return Ready { node, at, raw };
+    };
+    let mut keys: Vec<&str> = map.keys().map(String::as_str).filter(|k| !raw_fields.iter().any(|(rk, _)| rk == k)).collect();
+    keys.extend(raw_fields.iter().map(|(k, _)| *k));
+    keys.sort_unstable();
+    let est = raw_fields.iter().map(|(k, v)| k.len() + v.len() + 4).sum::<usize>() + 512;
+    let mut raw = String::with_capacity(est);
+    raw.push('{');
+    let mut at = None;
+    for (i, k) in keys.into_iter().enumerate() {
+        if i > 0 {
+            raw.push(',');
+        }
+        raw.push('"');
+        raw.push_str(k);
+        raw.push_str("\":");
+        if let Some((_, val)) = raw_fields.iter().find(|(rk, _)| *rk == k) {
+            raw.push_str(val);
+        } else if let Some(v) = map.get(k) {
+            let start = raw.len();
+            let s = v.to_string();
+            if k == "metadata" {
+                at = s.find(mark().1.as_str()).map(|p| start + p..start + p + mark().1.len());
+            }
+            raw.push_str(&s);
+        }
+    }
+    raw.push('}');
+    Ready { node, at, raw }
+}
+
 fn node_of(key: &str, v: &Value) -> Option<Box<str>> {
     if !key.starts_with("pods/") {
         return None;

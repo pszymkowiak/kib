@@ -935,37 +935,49 @@ fn endpoint_labels(sv: &Value, fixed: &[(&str, &str)]) -> Value {
     Value::Object(l)
 }
 
-/// Whether `text` is `v` as it is written: told as it is being written, up to where they differ.
-fn is_text_of(text: &str, v: &Value) -> bool {
-    struct Left<'a>(&'a str);
-    impl std::fmt::Write for Left<'_> {
-        fn write_str(&mut self, part: &str) -> std::fmt::Result {
-            self.0 = self.0.strip_prefix(part).ok_or(std::fmt::Error)?;
-            Ok(())
-        }
+/// Appends `s` as a JSON string literal, fast-pathing unescaped ASCII/UTF-8 text.
+fn push_json_str(out: &mut String, s: &str) {
+    if s.bytes().all(|b| b >= 0x20 && b != b'"' && b != b'\\') {
+        out.push('"');
+        out.push_str(s);
+        out.push('"');
+    } else {
+        out.push_str(&serde_json::to_string(s).unwrap_or_else(|_| "\"\"".into()));
     }
-    let mut left = Left(text);
-    std::fmt::Write::write_fmt(&mut left, format_args!("{v}")).is_ok() && left.0.is_empty()
 }
 
-/// A service's Endpoints or slice with these labels and lists of addresses instead of its own,
-/// its text made; `None` when it has them already. Its lists, long for a large service, are told
-/// from the new ones by their text and not read: the rest of it is short.
-fn republished(k: &str, now: &crate::store::Obj, labels: &Value, lists: Vec<(&str, Value)>) -> Option<crate::store::Ready> {
+/// Appends an unsigned integer in decimal without temporary `String` allocations.
+fn push_u64(out: &mut String, mut n: u64) {
+    if n == 0 {
+        out.push('0');
+        return;
+    }
+    let mut buf = [0u8; 20];
+    let mut i = buf.len();
+    while n > 0 {
+        i -= 1;
+        buf[i] = b'0' + (n % 10) as u8;
+        n /= 10;
+    }
+    out.push_str(unsafe { std::str::from_utf8_unchecked(&buf[i..]) });
+}
+
+/// A service's Endpoints or slice with these labels and pre-serialized JSON lists instead of its
+/// own, its text made; `None` when it has them already. Comparing the pre-serialized JSON bytes
+/// avoids building and re-serializing `serde_json::Value` trees for large services.
+fn republished_raw(k: &str, now: &crate::store::Obj, labels: &Value, lists: &[(&str, &str)]) -> Option<crate::store::Ready> {
     let mut texts: std::collections::BTreeMap<&str, &serde_json::value::RawValue> = serde_json::from_str(&now.raw).unwrap_or_default();
     let mut same = true;
-    for (f, list) in &lists {
-        same &= texts.remove(f).is_some_and(|t| same && is_text_of(t.get(), list));
+    for (f, raw) in lists {
+        let matched = texts.remove(f).is_some_and(|t| t.get() == *raw);
+        same &= matched;
     }
     let mut o = Value::Object(texts.into_iter().map(|(f, t)| (f.to_string(), serde_json::from_str(t.get()).unwrap_or(Value::Null))).collect());
     if same && o["metadata"]["labels"] == *labels {
         return None;
     }
     o["metadata"]["labels"] = labels.clone();
-    for (f, list) in lists {
-        o[f] = list;
-    }
-    Some(crate::store::ready(k, o))
+    Some(crate::store::ready_with_raw(k, o, lists))
 }
 
 /// The Services an EndpointSlice's text names as its own (`"kubernetes.io/service-name":"x"`),
@@ -3271,81 +3283,206 @@ impl Ctl {
             return;
         }
         let Some(sv) = st.lock().value(k) else { return };
-        let svc_ports: Vec<Value> = sv["spec"]["ports"].as_array().cloned().unwrap_or_default();
+        struct SvcPort<'a> {
+            name: Option<&'a str>,
+            proto: &'a str,
+            fixed: Option<u64>,
+            target_name: Option<&'a str>,
+        }
+        let svc_ports: Vec<SvcPort> = sv["spec"]["ports"].as_array().into_iter().flatten().map(|sp| {
+            let proto = sp["protocol"].as_str().unwrap_or("TCP");
+            let (fixed, target_name) = match &sp["targetPort"] {
+                Value::Number(n) => (n.as_u64(), None),
+                Value::String(t) => match t.parse::<u64>() {
+                    Ok(n) => (Some(n), None),
+                    Err(_) => (None, Some(t.as_str())),
+                },
+                _ => (sp["port"].as_u64(), None),
+            };
+            SvcPort { name: sp["name"].as_str(), proto, fixed, target_name }
+        }).collect();
         let publish_all = sv["spec"]["publishNotReadyAddresses"] == true;
         // Pods grouped by the ports they give the service: a named target port is looked up
         // in each pod's own declared ports, which may differ between pods.
-        type Port = (Option<String>, u64, String);
-        let mut groups: std::collections::BTreeMap<Vec<Port>, (Vec<Value>, Vec<Value>, Vec<Value>)> = std::collections::BTreeMap::new();
+        type Port<'a> = (Option<&'a str>, u64, &'a str);
+        #[derive(Default)]
+        struct GroupBuf {
+            ready: String,
+            not_ready: String,
+            eps: String,
+        }
+        let mut groups: std::collections::BTreeMap<Vec<Port>, GroupBuf> = std::collections::BTreeMap::new();
         // By address, and by name on the same one (its node's): the order they are listed in.
         let mut pods: Vec<(&str, &Arc<str>, &Pod)> = svc.pods.iter().filter_map(|pk| Some((pk, self.pods.get(pk)?)))
             .filter(|(_, p)| p.phase != Phase::Done && selects(&svc.selector, &p.labels)).filter_map(|(pk, p)| Some((p.ip.as_deref()?, pk, p))).collect();
         pods.sort_unstable_by_key(|(ip, pk, _)| (*ip, *pk));
+        let mut cur_ports: Vec<Port> = Vec::with_capacity(svc_ports.len());
+        let mut single_key: Option<Vec<Port>> = None;
+        let mut single_buf = GroupBuf::default();
+        let mut multi = false;
+        let est = pods.len();
+        if est > 16 {
+            single_buf.ready.reserve(est * 128);
+            single_buf.eps.reserve(est * 192);
+        }
         for (ip, pk, p) in pods {
-            let ports: Vec<Port> = svc_ports.iter().filter_map(|sp| {
-                let proto = sp["protocol"].as_str().unwrap_or("TCP").to_string();
-                let target = match &sp["targetPort"] {
-                    Value::Number(n) => n.as_u64(),
-                    Value::String(t) => t.parse().ok().or_else(|| p.ports().iter().find(|(n, _, pr)| &**n == t && **pr == *proto).map(|(_, port, _)| *port as u64)),
-                    _ => sp["port"].as_u64(),
-                }?;
-                Some((sp["name"].as_str().map(String::from), target, proto))
-            }).collect();
-            if ports.is_empty() && !svc_ports.is_empty() {
+            cur_ports.clear();
+            for sp in &svc_ports {
+                let target = match (sp.fixed, sp.target_name) {
+                    (Some(n), _) => Some(n),
+                    (None, Some(t)) => p.ports().iter().find(|(n, _, pr)| &**n == t && &**pr == sp.proto).map(|(_, port, _)| *port as u64),
+                    (None, None) => None,
+                };
+                if let Some(target) = target {
+                    cur_ports.push((sp.name, target, sp.proto));
+                }
+            }
+            if cur_ports.is_empty() && !svc_ports.is_empty() {
                 continue;
             }
+            let g: &mut GroupBuf = if !multi {
+                match &single_key {
+                    None => {
+                        single_key = Some(cur_ports.clone());
+                        &mut single_buf
+                    }
+                    Some(k) if *k == cur_ports => &mut single_buf,
+                    Some(_) => {
+                        multi = true;
+                        let first = single_key.take().unwrap();
+                        groups.insert(first, std::mem::take(&mut single_buf));
+                        groups.entry(cur_ports.clone()).or_default()
+                    }
+                }
+            } else if let Some(existing) = groups.get_mut(&cur_ports) {
+                existing
+            } else {
+                groups.entry(cur_ports.clone()).or_default()
+            };
             let (pns, pname) = obj::split_key(pk);
-            let target = json!({"kind": "Pod", "namespace": pns, "name": pname, "uid": &*p.uid});
-            let mut a = json!({"ip": ip, "nodeName": p.node.as_deref(), "targetRef": target});
             // publishNotReadyAddresses: every pod an address, ready or not (StatefulSets' peers).
             let ready = (p.ready || publish_all) && !p.deleting;
-            let mut slice_ep = json!({"addresses": [ip], "conditions": {"ready": ready, "serving": p.ready || publish_all, "terminating": p.deleting},
-                "nodeName": p.node.as_deref(), "targetRef": target});
-            // A pod whose subdomain is this Service is named in DNS by its hostname.
-            if let (Some(h), Some(d)) = (p.hostname(), p.subdomain()) {
-                if d == name {
-                    a["hostname"] = json!(h);
-                    slice_ep["hostname"] = json!(h);
-                }
+            let serving = p.ready || publish_all;
+            let host = match (p.hostname(), p.subdomain()) {
+                (Some(h), Some(d)) if d == name => Some(h),
+                _ => None,
+            };
+            if !g.eps.is_empty() {
+                g.eps.push(',');
             }
-            let g = groups.entry(ports).or_default();
+            g.eps.push_str("{\"addresses\":[");
+            push_json_str(&mut g.eps, ip);
+            g.eps.push_str("],\"conditions\":{\"ready\":");
+            g.eps.push_str(if ready { "true" } else { "false" });
+            g.eps.push_str(",\"serving\":");
+            g.eps.push_str(if serving { "true" } else { "false" });
+            g.eps.push_str(",\"terminating\":");
+            g.eps.push_str(if p.deleting { "true" } else { "false" });
+            g.eps.push('}');
+            if let Some(h) = host {
+                g.eps.push_str(",\"hostname\":");
+                push_json_str(&mut g.eps, h);
+            }
+            g.eps.push_str(",\"nodeName\":");
+            match p.node.as_deref() {
+                Some(n) => push_json_str(&mut g.eps, n),
+                None => g.eps.push_str("null"),
+            }
+            g.eps.push_str(",\"targetRef\":{\"kind\":\"Pod\",\"name\":");
+            push_json_str(&mut g.eps, pname);
+            g.eps.push_str(",\"namespace\":");
+            push_json_str(&mut g.eps, pns);
+            g.eps.push_str(",\"uid\":");
+            push_json_str(&mut g.eps, &p.uid);
+            g.eps.push_str("}}");
             if p.deleting {
-                g.2.push(slice_ep);
                 continue;
             }
-            if ready { g.0.push(a) } else { g.1.push(a) }
-            g.2.push(slice_ep);
-        }
-        let port_json = |ports: &[Port]| -> Vec<Value> {
-            ports.iter().map(|(n, p, proto)| {
-                // name always there ("" when the port has none), as the EndpointSlice controller writes it.
-                json!({"port": p, "protocol": proto, "name": n.as_deref().unwrap_or("")})
-            }).collect()
-        };
-        let mut subsets = Vec::new();
-        let mut slices = Vec::new();
-        for (ports, (ready, not_ready, eps)) in groups {
-            if !ready.is_empty() || !not_ready.is_empty() {
-                // (The lists are put in as they are: `json!` would write a copy of each.)
-                let mut subset = json!({"ports": port_json(&ports)});
-                if !ready.is_empty() {
-                    subset["addresses"] = Value::Array(ready);
-                }
-                if !not_ready.is_empty() {
-                    subset["notReadyAddresses"] = Value::Array(not_ready);
-                }
-                subsets.push(subset);
+            let addr = if ready { &mut g.ready } else { &mut g.not_ready };
+            if !addr.is_empty() {
+                addr.push(',');
             }
-            slices.push((port_json(&ports), eps));
+            addr.push('{');
+            if let Some(h) = host {
+                addr.push_str("\"hostname\":");
+                push_json_str(addr, h);
+                addr.push(',');
+            }
+            addr.push_str("\"ip\":");
+            push_json_str(addr, ip);
+            addr.push_str(",\"nodeName\":");
+            match p.node.as_deref() {
+                Some(n) => push_json_str(addr, n),
+                None => addr.push_str("null"),
+            }
+            addr.push_str(",\"targetRef\":{\"kind\":\"Pod\",\"name\":");
+            push_json_str(addr, pname);
+            addr.push_str(",\"namespace\":");
+            push_json_str(addr, pns);
+            addr.push_str(",\"uid\":");
+            push_json_str(addr, &p.uid);
+            addr.push_str("}}");
         }
-        let subsets = Value::Array(subsets);
+        if let Some(first) = single_key {
+            groups.insert(first, single_buf);
+        }
+        let port_raw = |ports: &[Port]| -> String {
+            let mut s = String::with_capacity(ports.len() * 48 + 2);
+            s.push('[');
+            for (i, (n, p, proto)) in ports.iter().enumerate() {
+                if i > 0 {
+                    s.push(',');
+                }
+                s.push_str("{\"name\":");
+                push_json_str(&mut s, n.unwrap_or(""));
+                s.push_str(",\"port\":");
+                push_u64(&mut s, *p);
+                s.push_str(",\"protocol\":");
+                push_json_str(&mut s, proto);
+                s.push('}');
+            }
+            s.push(']');
+            s
+        };
+        let mut subsets_raw = String::from("[");
+        let mut slices: Vec<(String, String)> = Vec::with_capacity(groups.len().max(1));
+        let mut first_sub = true;
+        for (ports, g) in groups {
+            let pr = port_raw(&ports);
+            if !g.ready.is_empty() || !g.not_ready.is_empty() {
+                if !first_sub {
+                    subsets_raw.push(',');
+                }
+                first_sub = false;
+                subsets_raw.push('{');
+                if !g.ready.is_empty() {
+                    subsets_raw.push_str("\"addresses\":[");
+                    subsets_raw.push_str(&g.ready);
+                    subsets_raw.push_str("],");
+                }
+                if !g.not_ready.is_empty() {
+                    subsets_raw.push_str("\"notReadyAddresses\":[");
+                    subsets_raw.push_str(&g.not_ready);
+                    subsets_raw.push_str("],");
+                }
+                subsets_raw.push_str("\"ports\":");
+                subsets_raw.push_str(&pr);
+                subsets_raw.push('}');
+            }
+            let mut eps_raw = String::with_capacity(g.eps.len() + 2);
+            eps_raw.push('[');
+            eps_raw.push_str(&g.eps);
+            eps_raw.push(']');
+            slices.push((pr, eps_raw));
+        }
+        subsets_raw.push(']');
         let (ns, name) = (ns.to_string(), name.to_string());
         let svc_uid = s(&sv["metadata"]["uid"]).to_string();
         let labels = endpoint_labels(&sv, &[("endpoints.kubernetes.io/managed-by", "kib")]);
         let slice_labels = endpoint_labels(&sv, &[("kubernetes.io/service-name", &name), ("endpointslice.kubernetes.io/managed-by", "endpointslice-controller.k8s.io")]);
         // EndpointSlices: one per group of ports, named after the service, owned by it.
         if slices.is_empty() {
-            slices.push((Vec::new(), Vec::new()));
+            slices.push(("[]".into(), "[]".into()));
         }
         let wanted: Vec<String> = (0..slices.len()).map(|i| key("endpointslices", &ns, &format!("{name}-{}", util::hex(&util::sha1(format!("{ns}/{name}/{i}").as_bytes())[..3])))).collect();
         // What changes is worked out, and its text made, without the lock, which every request
@@ -3355,14 +3492,18 @@ impl Ctl {
         let mut puts = Vec::new();
         let mut news = Vec::new();
         match olds.next().flatten() {
-            Some(old) => puts.extend(republished(&ek, &old, &labels, vec![("subsets", subsets)]).map(|r| (ek, old, r))),
-            None => news.push(("endpoints", json!({"metadata": {"name": name, "labels": labels}, "subsets": subsets}))),
+            Some(old) => puts.extend(republished_raw(&ek, &old, &labels, &[("subsets", &subsets_raw)]).map(|r| (ek, old, r))),
+            None => {
+                let subsets: Value = serde_json::from_str(&subsets_raw).unwrap_or(Value::Array(Vec::new()));
+                news.push(("endpoints", json!({"metadata": {"name": name, "labels": labels}, "subsets": subsets})));
+            }
         }
-        for ((sk, old), (ports, eps)) in wanted.iter().zip(olds).zip(slices) {
-            let (eps, ports) = (Value::Array(eps), Value::Array(ports));
+        for ((sk, old), (ports_raw, eps_raw)) in wanted.iter().zip(olds).zip(slices) {
             match old {
-                Some(old) => puts.extend(republished(sk, &old, &slice_labels, vec![("endpoints", eps), ("ports", ports)]).map(|r| (sk.clone(), old, r))),
+                Some(old) => puts.extend(republished_raw(sk, &old, &slice_labels, &[("endpoints", &eps_raw), ("ports", &ports_raw)]).map(|r| (sk.clone(), old, r))),
                 None => {
+                    let eps: Value = serde_json::from_str(&eps_raw).unwrap_or(Value::Array(Vec::new()));
+                    let ports: Value = serde_json::from_str(&ports_raw).unwrap_or(Value::Array(Vec::new()));
                     let mut slice = json!({"addressType": "IPv4", "metadata": {"name": obj::split_key(sk).1, "labels": slice_labels,
                         "ownerReferences": [{"apiVersion": "v1", "kind": "Service", "name": name, "uid": svc_uid, "controller": true, "blockOwnerDeletion": true}]}});
                     (slice["endpoints"], slice["ports"]) = (eps, ports);
@@ -4472,13 +4613,15 @@ mod tests {
         let k = "endpointslices/default/x-1";
         st.write_async(|g| drop(g.put(k, json!({"apiVersion": "discovery.k8s.io/v1", "kind": "EndpointSlice", "addressType": "IPv4", "metadata": {"name": "x-1", "uid": "u", "labels": labels}, "endpoints": eps(2), "ports": []}))));
         let now = st.get(k).unwrap();
-        assert!(republished(k, &now, &labels, vec![("endpoints", eps(2)), ("ports", json!([]))]).is_none());
-        let v = json!({"b": [1, null, "a\"\u{e9}\n"], "a": {}});
-        let text = v.to_string();
-        assert!(is_text_of(&text, &v) && !is_text_of(&format!("{text} "), &v) && !is_text_of(&text[..text.len() - 1], &v) && !is_text_of(&text.replace('1', "2"), &v));
+        let e2 = eps(2).to_string();
+        assert!(republished_raw(k, &now, &labels, &[("endpoints", &e2), ("ports", "[]")]).is_none());
+        let mut esc = String::new();
+        push_json_str(&mut esc, "a\"\u{e9}\n");
+        assert_eq!(esc, serde_json::to_string("a\"\u{e9}\n").unwrap());
         // Another address, another label, a list that was not there: the rest of it stays.
         for (labels, n, ports) in [(json!({"app": "x"}), 3, "ports"), (json!({"app": "y"}), 2, "ports"), (json!({"app": "x"}), 2, "others")] {
-            let r = republished(k, &now, &labels, vec![("endpoints", eps(n)), (ports, json!([]))]).unwrap();
+            let en = eps(n).to_string();
+            let r = republished_raw(k, &now, &labels, &[("endpoints", &en), (ports, "[]")]).unwrap();
             let v = st.write_async(|g| g.put_ready(k, r).0.value());
             assert_eq!((&v["metadata"]["labels"], &v["endpoints"], &v[ports]), (&labels, &eps(n), &json!([])));
             assert_eq!((&v["kind"], &v["addressType"], &v["metadata"]["uid"]), (&json!("EndpointSlice"), &json!("IPv4"), &json!("u")));
