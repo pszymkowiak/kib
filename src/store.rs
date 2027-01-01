@@ -19,7 +19,7 @@ use serde_json::value::RawValue;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
+use std::io::{self, Read, Write};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -813,9 +813,62 @@ fn node_of(key: &str, v: &Value) -> Option<Box<str>> {
     v["spec"]["nodeName"].as_str().filter(|n| !n.is_empty()).map(Into::into)
 }
 
+/// Whether `slice` (starting immediately after an object's `{`) ends at brace/bracket depth 0
+/// outside any string literal.
+fn at_top_level_of_obj(slice: &[u8]) -> bool {
+    let mut depth = 0i32;
+    let mut in_str = false;
+    let mut esc = false;
+    for &b in slice {
+        if in_str {
+            if esc {
+                esc = false;
+            } else if b == b'\\' {
+                esc = true;
+            } else if b == b'"' {
+                in_str = false;
+            }
+        } else {
+            match b {
+                b'"' => in_str = true,
+                b'{' | b'[' => depth += 1,
+                b'}' | b']' => {
+                    depth -= 1;
+                    if depth < 0 {
+                        return false;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    !in_str && depth == 0
+}
+
 fn node_of_raw(key: &str, raw: &str) -> Option<Box<str>> {
     if !key.starts_with("pods/") {
         return None;
+    }
+    const NEEDLE: &str = "\"nodeName\":\"";
+    let Some(i) = raw.find(NEEDLE) else {
+        if !raw.contains("\"nodeName\"") {
+            return None;
+        }
+        return serde_json::from_str::<NodeOf>(raw).ok()?.spec?.node_name.filter(|n| !n.is_empty()).map(Into::into);
+    };
+    let b = raw.as_bytes();
+    let after = &raw[i + NEEDLE.len()..];
+    if b.first() == Some(&b'{') && !after.contains("\"nodeName\"") {
+        if let Some(sp) = raw[..i].find("\"spec\":{") {
+            if at_top_level_of_obj(&b[1..sp]) && at_top_level_of_obj(&b[sp + 8..i]) {
+                if let Some(end) = after.find('"') {
+                    let val = &after[..end];
+                    if !val.contains('\\') {
+                        return (!val.is_empty()).then(|| val.into());
+                    }
+                }
+            }
+        }
     }
     serde_json::from_str::<NodeOf>(raw).ok()?.spec?.node_name.filter(|n| !n.is_empty()).map(Into::into)
 }
@@ -951,14 +1004,54 @@ pub fn snapshot_version(bytes: &[u8]) -> Option<u64> {
     std::str::from_utf8(last.strip_prefix(b"{\"end\":")?.strip_suffix(b"}")?).ok()?.parse().ok()
 }
 
+fn is_hashed(b: &[u8]) -> bool {
+    let n = b.len();
+    n >= 24 && &b[n - 24..n - 18] == b",\"c\":\"" && &b[n - 2..] == b"\"}" && b[n - 18..n - 2].iter().all(u8::is_ascii_hexdigit)
+}
+
 /// Whether a line read back is whole: its hash, when it has one, is that of what precedes it.
 fn intact(l: &str) -> bool {
     // A hashed line ends `,"c":"<16 hex>"}`; a line from before hashes ends with its object's
     // `}}` or `null}`, never so (nor does the end marker).
     let b = l.as_bytes();
+    if !is_hashed(b) {
+        return true;
+    }
     let n = b.len();
-    let hashed = n >= 24 && &b[n - 24..n - 18] == b",\"c\":\"" && &b[n - 2..] == b"\"}" && b[n - 18..n - 2].iter().all(u8::is_ascii_hexdigit);
-    !hashed || format!("{:016x}", crate::util::fnv(&b[..n - 24])) == l[n - 18..n - 2]
+    let mut hex = [0u8; 16];
+    write_u64_hex(&mut hex, crate::util::fnv(&b[..n - 24]));
+    &hex[..] == &b[n - 18..n - 2]
+}
+
+/// Fast parser for canonical hashed object lines `{"rv":N,"k":"...","o":...,"c":"..."}` whose hash
+/// was already verified by `intact`. Returns `None` for control lines, unhashed lines, or escaped
+/// keys, which fall back to `serde_json::from_str::<Line>`.
+fn fast_object_line(l: &str) -> Option<(u64, &str, Option<&str>)> {
+    let b = l.as_bytes();
+    if !is_hashed(b) {
+        return None;
+    }
+    let body = &l[..l.len() - 24];
+    let rest = body.strip_prefix("{\"rv\":")?;
+    let comma = rest.as_bytes().iter().position(|&c| !c.is_ascii_digit())?;
+    if comma == 0 {
+        return None;
+    }
+    let rv: u64 = rest[..comma].parse().ok()?;
+    let after_rv = rest[comma..].strip_prefix(",\"k\":\"")?;
+    let k_end = after_rv.as_bytes().iter().position(|&c| c == b'"' || c == b'\\')?;
+    if after_rv.as_bytes()[k_end] != b'"' {
+        return None;
+    }
+    let key = &after_rv[..k_end];
+    let o = after_rv[k_end + 1..].strip_prefix(",\"o\":")?;
+    if o == "null" {
+        return Some((rv, key, None));
+    }
+    if o.starts_with('{') && o.ends_with('}') {
+        return Some((rv, key, Some(o)));
+    }
+    None
 }
 
 /// The numbered files of one kind in the state directory, oldest first.
@@ -974,33 +1067,110 @@ fn numbered(dir: &Path, prefix: &str) -> Vec<(u64, PathBuf)> {
     out
 }
 
-/// Reads a snapshot: its version, or why it cannot be read whole (a snapshot is renamed into
-/// place only once complete and synced, so a damaged one is damage, not a crash).
-fn read_snap(path: &Path, objs: &mut BTreeMap<Arc<str>, O>, raft: &mut u64) -> Result<u64, String> {
-    let f = File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let mut tmp = BTreeMap::new();
-    for (i, l) in BufReader::with_capacity(1 << 20, f).lines().enumerate() {
-        let bad = |why: &str| format!("{} line {}: {why}", path.display(), i + 1);
-        let l = l.map_err(|e| bad(&e.to_string()))?;
-        if !intact(&l) {
+struct SnapChunk {
+    items: Vec<(Arc<str>, O)>,
+    raft: Option<u64>,
+    end: Option<u64>,
+}
+
+fn parse_snap_chunk(chunk: &[u8], path: &Path) -> Result<SnapChunk, String> {
+    let mut items = Vec::with_capacity(chunk.len() / 1024);
+    let mut raft = None;
+    let mut end = None;
+    let mut pos = 0usize;
+    let mut line_no = 0usize;
+    while pos < chunk.len() {
+        let nl = chunk[pos..].iter().position(|&b| b == b'\n').map_or(chunk.len(), |i| pos + i);
+        let mut raw_line = &chunk[pos..nl];
+        if raw_line.last() == Some(&b'\r') {
+            raw_line = &raw_line[..raw_line.len() - 1];
+        }
+        pos = if nl < chunk.len() { nl + 1 } else { chunk.len() };
+        line_no += 1;
+        let bad = |why: &str| format!("{} line {}: {why}", path.display(), line_no);
+        let l = std::str::from_utf8(raw_line).map_err(|e| bad(&e.to_string()))?;
+        if !intact(l) {
             return Err(bad("its hash does not match"));
         }
-        let line: Line = serde_json::from_str(&l).map_err(|e| bad(&e.to_string()))?;
-        if let Some(r) = line.raft {
-            *raft = r;
+        if let Some((_, k, o)) = fast_object_line(l) {
+            if let Some(o_str) = o {
+                let raw: Box<str> = o_str.into();
+                let node = node_of_raw(k, &raw);
+                items.push((Arc::from(k), Arc::new(Obj::new(raw, node))));
+            }
+            continue;
         }
-        if let Some(end) = line.end {
-            *objs = tmp;
-            return Ok(end);
+        let line: Line = serde_json::from_str(l).map_err(|e| bad(&e.to_string()))?;
+        if let Some(r) = line.raft {
+            raft = Some(r);
+        }
+        if let Some(e) = line.end {
+            end = Some(e);
+            break;
         }
         let (Some(k), Some(o)) = (line.k, line.o) else { continue };
         let raw: Box<str> = o.get().into();
-        tmp.insert(Arc::from(&*k), {
-            let node = node_of_raw(&k, &raw);
-            Arc::new(Obj::new(raw, node))
-        });
+        let node = node_of_raw(&k, &raw);
+        items.push((Arc::from(&*k), Arc::new(Obj::new(raw, node))));
     }
-    Err(format!("{}: no end marker (cut short)", path.display()))
+    Ok(SnapChunk { items, raft, end })
+}
+
+/// Reads a snapshot: its version, or why it cannot be read whole (a snapshot is renamed into
+/// place only once complete and synced, so a damaged one is damage, not a crash).
+fn read_snap(path: &Path, objs: &mut BTreeMap<Arc<str>, O>, raft: &mut u64) -> Result<u64, String> {
+    let data = fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let threads = crate::util::threads_for(data.len() / 1024, 512);
+    let chunks: Vec<SnapChunk> = if threads < 2 {
+        vec![parse_snap_chunk(&data, path)?]
+    } else {
+        let mut ranges = Vec::with_capacity(threads);
+        let step = data.len() / threads;
+        let mut start = 0usize;
+        for t in 0..threads {
+            if start >= data.len() {
+                break;
+            }
+            let stop = if t + 1 == threads {
+                data.len()
+            } else {
+                let guess = (start + step).min(data.len());
+                data[guess..].iter().position(|&b| b == b'\n').map_or(data.len(), |i| guess + i + 1)
+            };
+            ranges.push(&data[start..stop]);
+            start = stop;
+        }
+        std::thread::scope(|sc| {
+            let handles: Vec<_> = ranges.into_iter().map(|slice| sc.spawn(move || parse_snap_chunk(slice, path))).collect();
+            let mut out = Vec::with_capacity(handles.len());
+            for h in handles {
+                out.push(h.join().map_err(|_| format!("{}: snapshot reader panicked", path.display()))??);
+            }
+            Ok::<_, String>(out)
+        })?
+    };
+    drop(data);
+    let mut tmp = BTreeMap::new();
+    let mut found_end = None;
+    for c in chunks {
+        if let Some(r) = c.raft {
+            *raft = r;
+        }
+        for (k, o) in c.items {
+            tmp.insert(k, o);
+        }
+        if let Some(e) = c.end {
+            found_end = Some(e);
+            break;
+        }
+    }
+    match found_end {
+        Some(end) => {
+            *objs = tmp;
+            Ok(end)
+        }
+        None => Err(format!("{}: no end marker (cut short)", path.display())),
+    }
 }
 
 /// Applies a log on top of the objects: the last version seen, and the length of the log's
@@ -1016,8 +1186,26 @@ fn replay(path: &Path, after: u64, objs: &mut BTreeMap<Arc<str>, O>, last: bool,
     while at < text.len() {
         let end = text[at..].iter().position(|b| *b == b'\n').map(|i| at + i);
         let l = &text[at..end.unwrap_or(text.len())];
-        let parsed = std::str::from_utf8(l).ok().filter(|l| intact(l)).and_then(|l| serde_json::from_str::<Line>(l).ok());
-        let Some(line) = parsed.filter(|l| end.is_some() && l.at.is_none_or(|p| p == at as u64)) else {
+        let text_line = std::str::from_utf8(l).ok().filter(|l| end.is_some() && intact(l));
+        if let Some((line_rv, k, o)) = text_line.and_then(fast_object_line) {
+            at = end.map_or(text.len(), |e| e + 1);
+            good = at as u64;
+            if line_rv <= after {
+                continue;
+            }
+            rv = rv.max(line_rv);
+            match o {
+                Some(raw) => {
+                    objs.insert(Arc::from(k), Arc::new(Obj::new(raw.into(), node_of_raw(k, raw))));
+                }
+                None => {
+                    objs.remove(k);
+                }
+            }
+            continue;
+        }
+        let parsed = text_line.and_then(|l| serde_json::from_str::<Line>(l).ok());
+        let Some(line) = parsed.filter(|l| l.at.is_none_or(|p| p == at as u64)) else {
             let tail = end.is_none() || end == Some(text.len() - 1) || (starts && !on_disk_by_later(&text, at));
             if tail && last {
                 break;
@@ -1054,20 +1242,53 @@ fn sync_dir(dir: &Path) {
 }
 
 /// Writes every object at version `rv` to `snap.rv`, then removes the files it makes useless.
-fn write_snap(dir: &Path, rv: u64, objs: &[(Arc<str>, O)], raft: u64) -> io::Result<()> {
+/// For large stores, lines and their hashes are formatted in parallel slices to keep startup and
+/// compaction fast while bounding temporary buffer memory.
+fn write_snap_refs(dir: &Path, rv: u64, objs: &[(&Arc<str>, &O)], raft: u64) -> io::Result<()> {
     let tmp = dir.join(format!("snap.{rv}.tmp"));
-    let mut f = BufWriter::with_capacity(1 << 20, File::create(&tmp)?);
-    let mut line_buf = Vec::with_capacity(4096);
-    for (k, o) in objs {
-        line_buf.clear();
-        line_to_vec(&mut line_buf, rv, k, Some(&o.raw));
-        f.write_all(&line_buf)?;
+    let mut f = File::create(&tmp)?;
+    let threads = crate::util::threads_for(objs.len(), 2048);
+    if threads < 2 {
+        let mut buf = Vec::with_capacity((objs.len() * 256).min(256 << 10));
+        for &(k, o) in objs {
+            line_to_vec(&mut buf, rv, k, Some(&o.raw));
+            if buf.len() >= 256 << 10 {
+                f.write_all(&buf)?;
+                buf.clear();
+            }
+        }
+        if raft > 0 {
+            raft_line(&mut buf, raft)?;
+        }
+        let _ = writeln!(buf, "{{\"end\":{rv}}}");
+        f.write_all(&buf)?;
+    } else {
+        // Format waves of 8192 objects in parallel (~10 MB peak temporary buffer) and stream each
+        // wave straight to disk.
+        for wave in objs.chunks(8192) {
+            let sub = wave.len().div_ceil(threads);
+            let parts: Vec<Vec<u8>> = std::thread::scope(|sc| {
+                let handles: Vec<_> = wave.chunks(sub).map(|part| sc.spawn(move || {
+                    let est: usize = part.iter().map(|(k, o)| k.len() + o.raw.len() + 64).sum();
+                    let mut buf = Vec::with_capacity(est);
+                    for &(k, o) in part {
+                        line_to_vec(&mut buf, rv, k, Some(&o.raw));
+                    }
+                    buf
+                })).collect();
+                handles.into_iter().map(|h| h.join().unwrap_or_default()).collect()
+            });
+            for p in parts {
+                f.write_all(&p)?;
+            }
+        }
+        let mut tail = Vec::with_capacity(96);
+        if raft > 0 {
+            raft_line(&mut tail, raft)?;
+        }
+        let _ = writeln!(tail, "{{\"end\":{rv}}}");
+        f.write_all(&tail)?;
     }
-    if raft > 0 {
-        raft_line(&mut f, raft)?;
-    }
-    f.write_all(format!("{{\"end\":{rv}}}\n").as_bytes())?;
-    let f = f.into_inner().map_err(|e| e.into_error())?;
     f.sync_all()?;
     fs::rename(&tmp, dir.join(format!("snap.{rv}")))?;
     sync_dir(dir);
@@ -1077,6 +1298,11 @@ fn write_snap(dir: &Path, rv: u64, objs: &[(Arc<str>, O)], raft: u64) -> io::Res
         }
     }
     Ok(())
+}
+
+fn write_snap(dir: &Path, rv: u64, objs: &[(Arc<str>, O)], raft: u64) -> io::Result<()> {
+    let refs: Vec<(&Arc<str>, &O)> = objs.iter().map(|(k, o)| (k, o)).collect();
+    write_snap_refs(dir, rv, &refs, raft)
 }
 
 impl Store {
@@ -1102,15 +1328,19 @@ impl Store {
         let mut objs = BTreeMap::new();
         let mut rv = 0;
         let mut raft = 0u64;
+        let mut had_snap = false;
         // The newest snapshot: if it cannot be read whole, the store does not start (starting
         // from the logs alone would lose all it held, and the nodes would then stop every pod).
         if let Some((_, p)) = numbered(dir, "snap.").into_iter().next_back() {
             rv = read_snap(&p, &mut objs, &mut raft).map_err(|e| io::Error::other(format!("{e}; the store does not start from less than it had (move the file away to start without it)")))?;
+            had_snap = true;
         }
+        let had_legacy = legacy.is_some_and(|l| l.exists());
         if let Some(l) = legacy.filter(|l| l.exists() && rv == 0) {
             rv = replay(l, 0, &mut objs, true, &mut raft)?.0;
         }
         let base = rv;
+        let base_raft = raft;
         let logs = numbered(dir, "log.");
         let n = logs.len();
         for (i, (_, p)) in logs.into_iter().enumerate() {
@@ -1121,17 +1351,24 @@ impl Store {
                 OpenOptions::new().write(true).open(&p).and_then(|f| f.set_len(good).and_then(|_| f.sync_all()))?;
             }
         }
-        // Start from a clean snapshot of what was read, so the next start has one file to read.
-        let all: Vec<(Arc<str>, O)> = objs.iter().map(|(k, o)| (k.clone(), o.clone())).collect();
-        write_snap(dir, rv, &all, raft)?;
+        // Start from a clean snapshot of what was read whenever state exists or advanced, so the
+        // next start has one file to read. Skip rewriting when already at an exact clean snapshot
+        // or starting from a brand-new empty directory.
+        let need_snap = (rv > 0 || had_legacy) && (!had_snap || rv != base || raft != base_raft);
+        if need_snap {
+            let refs: Vec<(&Arc<str>, &O)> = objs.iter().collect();
+            write_snap_refs(dir, rv, &refs, raft)?;
+        }
         if let Some(l) = legacy.filter(|l| l.exists()) {
             match fs::rename(l, l.with_extension("jsonl.migrated")) {
                 Ok(()) => info!("store: {} migrated", l.display()),
                 Err(e) => warn!("store: {} read, but not renamed: {e}; it is read again at the next start", l.display()),
             }
         }
-        for (_, p) in numbered(dir, "snap.").into_iter().filter(|(n, _)| *n < rv) {
-            let _ = fs::remove_file(p);
+        if rv > 0 {
+            for (_, p) in numbered(dir, "snap.").into_iter().filter(|(n, _)| *n < rv) {
+                let _ = fs::remove_file(p);
+            }
         }
         let log = Log::open(&dir.join(format!("log.{rv}")), log_sync())?;
         sync_dir(dir);
@@ -1141,10 +1378,14 @@ impl Store {
         let podsec_ns = Arc::new(AtomicUsize::new(0));
         count_all(&counts, &podsec_ns, &objs);
         let pods_by_node = build_pods_by_node(&objs);
+        let big = objs.len() >= 1000;
         let on_disk = Arc::new(AtomicU64::new(rv));
         let inner = Inner { objs, pods_by_node, events: VecDeque::new(), event_meta: VecDeque::new(), event_bytes: 0, uncooled_bytes: 0, cooled_bytes: 0, restores: 0, rv, on_disk: on_disk.clone(), pending: Vec::new(), gone: Vec::new(), counts: counts.clone(), podsec_ns: podsec_ns.clone(), live_bytes, orphans: HashSet::new(), failed: None, raft_applied: raft, rotate: None };
         let st = Arc::new(Store { replicate: std::sync::OnceLock::new(), inner: RwLock::new(inner), watchers: Watchers::new(rv), work_seq: AtomicU64::new(0), work_asleep: AtomicBool::new(false), work_lock: Mutex::new(()), work: Condvar::new(), dir: dir.to_path_buf(),
             on_disk, disk_lock: Mutex::new(()), disk: Condvar::new(), counts, podsec_ns });
+        if big {
+            crate::client::rest();
+        }
         let s = st.clone();
         std::thread::Builder::new().name("commit".into()).spawn(move || s.commit(log))?;
         Ok(st)
@@ -2505,6 +2746,26 @@ mod tests {
         assert_eq!(on(&other, "n2", "pods/", ""), ["pods/a/p1", "pods/a/p2"]);
         fs::remove_dir_all(&d).unwrap();
         fs::remove_dir_all(&e).unwrap();
+    }
+
+    #[test]
+    fn fast_node_of_raw_matches_serde_on_edge_cases() {
+        let cases = [
+            json!({"apiVersion": "v1", "kind": "Pod", "metadata": {"name": "p1"}, "spec": {"nodeName": "node-a"}}),
+            json!({"apiVersion": "v1", "kind": "Pod", "metadata": {"name": "p2"}, "spec": {"containers": []}}),
+            json!({"apiVersion": "v1", "kind": "Pod", "metadata": {"name": "p3", "annotations": {"nodeName": "fake"}}, "spec": {"containers": []}}),
+            json!({"apiVersion": "v1", "kind": "Pod", "metadata": {"name": "p4"}, "spec": {"nodeSelector": {"nodeName": "fake"}, "containers": []}}),
+            json!({"apiVersion": "v1", "kind": "Pod", "metadata": {"name": "p5", "annotations": {"x": "\"spec\":{\"nodeName\":\"fake\"}"}}, "spec": {"containers": []}}),
+            json!({"apiVersion": "v1", "kind": "Pod", "metadata": {"name": "p6"}, "spec": {"nodeSelector": {"nodeName": "fake"}, "nodeName": "real-node"}}),
+            json!({"apiVersion": "v1", "kind": "Pod", "metadata": {"name": "p7"}, "spec": {"nodeName": ""}}),
+            json!({"apiVersion": "v1", "kind": "Pod", "metadata": {"name": "p8"}, "spec": {"nodeName": "esc\\\"node"}}),
+        ];
+        for v in cases {
+            let raw = v.to_string();
+            let expected = serde_json::from_str::<NodeOf>(&raw).ok().and_then(|n| n.spec).and_then(|s| s.node_name).filter(|n| !n.is_empty()).map(Into::into);
+            assert_eq!(node_of_raw("pods/default/p", &raw), expected, "{raw}");
+        }
+        assert_eq!(node_of_raw("configmaps/default/c", r#"{"spec":{"nodeName":"x"}}"#), None);
     }
 
     #[test]
