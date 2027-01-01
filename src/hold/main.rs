@@ -142,6 +142,11 @@ fn panic(_: &core::panic::PanicInfo) -> ! {
     unsafe { c::_exit(255) }
 }
 
+// ARM32 EABI's compiler_builtins ships .ARM.extab unwind entries referencing this symbol even under panic=abort.
+#[cfg(target_arch = "arm")]
+#[no_mangle]
+pub extern "C" fn rust_eh_personality() {}
+
 fn errno() -> i32 {
     unsafe { *c::__errno_location() }
 }

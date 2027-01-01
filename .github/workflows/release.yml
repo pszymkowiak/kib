@@ -258,8 +258,8 @@ jobs:
   release:
     needs: [binaries, darwin, windows, packages]
     # A Mac or Windows build that waited too long for a machine is cancelled, which is no failure:
-    # the release then waits for it to be run again.
-    if: ${{ !failure() && !cancelled() && needs.darwin.result == 'success' && needs.windows.result == 'success' }}
+    # a stable release waits for every platform; a pre-release still publishes if macOS was queued out.
+    if: ${{ !cancelled() && needs.binaries.result == 'success' && needs.packages.result == 'success' && needs.windows.result == 'success' && (needs.darwin.result == 'success' || (inputs.prerelease && needs.darwin.result == 'cancelled')) }}
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -273,7 +273,8 @@ jobs:
           cd dist && rm -f kib-linux-*
           # The packages of a pre-release have a ~, which GitHub would replace in the name.
           for f in *~*; do if [ -e "$f" ]; then mv -- "$f" "${f//\~/-}"; fi; done
-          want="linux-amd64.tar.gz linux-arm64.tar.gz linux-riscv64.tar.gz linux-armv7.tar.gz amd64.deb arm64.deb riscv64.deb armhf.deb x86_64.rpm aarch64.rpm riscv64.rpm armv7hl.rpm x86_64.apk aarch64.apk riscv64.apk armv7.apk x86_64.pkg.tar.zst aarch64.pkg.tar.zst riscv64.pkg.tar.zst armv7h.pkg.tar.zst darwin-amd64.tar.gz darwin-arm64.tar.gz windows-amd64.zip windows-arm64.zip"
+          want="linux-amd64.tar.gz linux-arm64.tar.gz linux-riscv64.tar.gz linux-armv7.tar.gz amd64.deb arm64.deb riscv64.deb armhf.deb x86_64.rpm aarch64.rpm riscv64.rpm armv7hl.rpm x86_64.apk aarch64.apk riscv64.apk armv7.apk x86_64.pkg.tar.zst aarch64.pkg.tar.zst riscv64.pkg.tar.zst armv7h.pkg.tar.zst windows-amd64.zip windows-arm64.zip"
+          if [ "${{ needs.darwin.result }}" = success ]; then want="$want darwin-amd64.tar.gz darwin-arm64.tar.gz"; fi
           for end in $want; do ls -- *"$end"; done
           if [ "$(ls | wc -l)" != "$(wc -w <<< "$want")" ]; then echo "::error::files that no release has:"; ls -l; exit 1; fi
           sha256sum -- * > SHA256SUMS && cat SHA256SUMS
