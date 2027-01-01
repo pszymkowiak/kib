@@ -1,7 +1,7 @@
 # Delivery, from two branches:
 #   dev   where pull requests are merged and pile up. Each push publishes a pre-release,
-#         vX.Y.Z-rc.N, for Linux: no node updates itself to one (docs/update.md), and the
-#         installer, the APT and YUM repositories and Homebrew leave it out.
+#         vX.Y.Z-rc.N, for every platform: no node updates itself to one (docs/update.md), and
+#         the installer, the APT and YUM repositories and Homebrew leave it out.
 #   main  what users run. A push whose version has no tag yet publishes it, vX.Y.Z, for every
 #         platform. dev then takes main back and the next version's number.
 # So a release is the merge of dev into main, with nothing to tag by hand. Its number is

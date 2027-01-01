@@ -1,7 +1,8 @@
-# Every pull request and push to dev, and main before a release (cd.yml): build, unit tests, static binaries for x86_64 and arm64,
-# the macOS build (client and control plane) run against itself,
-# a 3-node cluster in Docker with the pod smoke test. Every night on dev (or by hand): the
-# Kubernetes conformance suite against that cluster; the run fails if one test does.
+# Every pull request and push to dev, and main before a release (cd.yml): build, unit tests, static binaries
+# for x86_64, arm64, riscv64 and armv7, Linux packages via nfpm, the macOS (arm64, x86_64) and Windows
+# (amd64, arm64) builds (client and control plane) run against themselves, and a 3-node cluster in Docker
+# with the pod smoke test. Every night on dev (or by hand): the Kubernetes conformance suite against that
+# cluster; the run fails if one test does.
 name: ci
 
 on:
@@ -52,7 +53,14 @@ jobs:
           name: kib-linux-amd64
           path: target/x86_64-unknown-linux-musl/release/kib
 
-  arm64:
+  cross:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {arch: arm64, target: aarch64-unknown-linux-musl, atomic: ""}
+          - {arch: riscv64, target: riscv64gc-unknown-linux-musl, atomic: ""}
+          - {arch: armv7, target: armv7-unknown-linux-musleabihf, atomic: c}
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -60,21 +68,58 @@ jobs:
           ref: ${{ env.REF }}
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: aarch64-unknown-linux-musl
+          targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
+        with:
+          key: cross-${{ matrix.arch }}
       - name: Zig as the cross C compiler (ring and mimalloc have C)
         run: |
           pip install ziglang
           cargo install --locked cargo-zigbuild
-      - name: Static binary (arm64)
-        run: cargo zigbuild --release --locked --target aarch64-unknown-linux-musl
+      - name: Static binary (${{ matrix.arch }})
+        run: |
+          if [ -n "${{ matrix.atomic }}" ]; then export DEP_ATOMIC="${{ matrix.atomic }}"; fi
+          cargo zigbuild --release --locked --target ${{ matrix.target }}
       - uses: actions/upload-artifact@v4
         with:
-          name: kib-linux-arm64
-          path: target/aarch64-unknown-linux-musl/release/kib
+          name: kib-linux-${{ matrix.arch }}
+          path: target/${{ matrix.target }}/release/kib
 
-  # The node needs Linux; on macOS kib is the client and the control plane. Built natively,
-  # then a server on loopback, a ConfigMap applied and read back, and the node refused.
+  packages:
+    needs: [test, cross]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.REF }}
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: kib-linux-*
+          path: dist
+      - name: nfpm
+        run: |
+          echo 'deb [trusted=yes] https://repo.goreleaser.com/apt/ /' | sudo tee /etc/apt/sources.list.d/goreleaser.list
+          sudo apt-get update -q && sudo apt-get install -yq nfpm
+      - name: Verify deb, rpm, apk, archlinux packaging for all Linux arches
+        run: |
+          VERSION=$(hack/version.sh)
+          export VERSION
+          mkdir -p out
+          for pair in amd64:amd64 arm64:arm64 riscv64:riscv64 armv7:arm7; do
+            bin=${pair%%:*}
+            ARCH=${pair##*:}
+            export ARCH
+            cp "dist/kib-linux-$bin/kib" kib && chmod +x kib
+            for fmt in deb rpm apk archlinux; do nfpm package -f packaging/nfpm.yaml -p "$fmt" -t out/; done
+          done
+          cd out && ls -l
+          want="amd64.deb arm64.deb riscv64.deb armhf.deb x86_64.rpm aarch64.rpm riscv64.rpm armv7hl.rpm x86_64.apk aarch64.apk riscv64.apk armv7.apk x86_64.pkg.tar.zst aarch64.pkg.tar.zst riscv64.pkg.tar.zst armv7h.pkg.tar.zst"
+          for end in $want; do ls -- *"$end"; done
+          if [ "$(ls | wc -l)" != "$(wc -w <<< "$want")" ]; then echo "::error::unexpected package set"; exit 1; fi
+
+  # The node needs Linux; on macOS kib is the client and the control plane. Built natively
+  # (arm64) and cross-built for x86_64, then a server on loopback, a ConfigMap applied and
+  # read back, and the node refused.
   macos:
     runs-on: macos-15
     steps:
@@ -82,9 +127,14 @@ jobs:
         with:
           ref: ${{ env.REF }}
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-apple-darwin
       - uses: Swatinem/rust-cache@v2
-      - name: Build, tests compiled
-        run: cargo build --release --locked && cargo test --release --locked --no-run
+      - name: Build (arm64, x86_64), tests compiled
+        run: |
+          cargo build --release --locked
+          cargo test --release --locked --no-run
+          cargo build --release --locked --target x86_64-apple-darwin
       - name: Client and control plane on macOS
         run: |
           kib=target/release/kib
@@ -100,6 +150,62 @@ jobs:
           curl -sf http://127.0.0.1:18080/api/v1/namespaces/default/configmaps/mac | grep '"k": *"v"'
           "$kib" tui --server http://127.0.0.1:18080 --once pods
           kill %1
+
+  # The node needs Linux; on Windows kib is the client and the control plane. Built natively
+  # for amd64 and arm64, then a server on loopback, a ConfigMap applied and read back, and the
+  # node refused.
+  windows:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {arch: amd64, runner: windows-latest}
+          - {arch: arm64, runner: windows-11-arm}
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.REF }}
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: windows-${{ matrix.arch }}
+      - name: Build, tests compiled
+        run: cargo build --release --locked && cargo test --release --locked --no-run
+      - name: Client and control plane on Windows
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $kib = "target\release\kib.exe"
+          & $kib version
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          cmd /c "$kib node 2>err.txt"
+          if ($LASTEXITCODE -eq 0) { throw "kib node should fail on Windows" }
+          if (-not ((Get-Content err.txt -Raw) -match 'needs Linux')) { throw "expected 'needs Linux'" }
+          $dir = Join-Path $env:TEMP "kib-ci-$([guid]::NewGuid().ToString('N'))"
+          New-Item -ItemType Directory -Force -Path $dir | Out-Null
+          $srv = Start-Process -FilePath $kib -ArgumentList "server","--dir",$dir,"--listen","127.0.0.1:18080","--log-sync","none" -RedirectStandardOutput "$dir\server.log" -RedirectStandardError "$dir\server.err" -PassThru
+          try {
+            $ok = $false
+            for ($i = 0; $i -lt 50; $i++) {
+              try {
+                if ((Invoke-WebRequest -UseBasicParsing http://127.0.0.1:18080/healthz).StatusCode -eq 200) { $ok = $true; break }
+              } catch {}
+              Start-Sleep -Milliseconds 200
+            }
+            if (-not $ok) { throw "server did not become healthy" }
+            Set-Content -Path "$dir\cm.yaml" -Value "apiVersion: v1`nkind: ConfigMap`nmetadata: {name: win}`ndata: {k: v}`n"
+            & $kib convert -f "$dir\cm.yaml" --to toon
+            if ($LASTEXITCODE -ne 0) { exit 1 }
+            & $kib apply -f "$dir\cm.yaml" --server http://127.0.0.1:18080
+            if ($LASTEXITCODE -ne 0) { exit 1 }
+            $body = (Invoke-WebRequest -UseBasicParsing http://127.0.0.1:18080/api/v1/namespaces/default/configmaps/win).Content
+            if (-not ($body -match '"k": *"v"')) { throw "unexpected configmap: $body" }
+            & $kib tui --server http://127.0.0.1:18080 --once pods
+            if ($LASTEXITCODE -ne 0) { exit 1 }
+          } finally {
+            Stop-Process -Id $srv.Id -Force -ErrorAction SilentlyContinue
+          }
 
   cluster:
     needs: test
