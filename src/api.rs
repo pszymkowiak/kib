@@ -92,6 +92,7 @@ pub fn serve(sv: Server, listener: TcpListener) -> std::io::Result<()> {
     let _ = SERVED.set(sv.st.clone());
     // Rust listens with a backlog of 128: a burst of clients connecting at once then gets
     // resets. listen() again on the same socket raises it (the kernel caps it at somaxconn).
+    #[cfg(unix)]
     {
         use std::os::fd::AsRawFd;
         unsafe { libc::listen(listener.as_raw_fd(), 4096) };

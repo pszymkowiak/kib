@@ -444,6 +444,7 @@ pub fn apiserver(objects: &[(String, usize)]) -> String {
 }
 
 /// The process's own figures, as Prometheus's client libraries give them.
+#[cfg(unix)]
 pub fn process(p: &mut Page) {
     let tick = unsafe { libc::sysconf(libc::_SC_CLK_TCK) }.max(1) as f64;
     let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(1) as f64;
@@ -576,6 +577,7 @@ pub fn read_cgroup(path: &str, u: &mut Usage) {
 }
 
 /// When a process started, in seconds since the epoch.
+#[cfg(unix)]
 pub fn started(pid: u32) -> f64 {
     let tick = unsafe { libc::sysconf(libc::_SC_CLK_TCK) }.max(1) as f64;
     let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
@@ -583,6 +585,14 @@ pub fn started(pid: u32) -> f64 {
     let boot = std::fs::read_to_string("/proc/stat").unwrap_or_default().lines()
         .find_map(|l| l.strip_prefix("btime ")).and_then(|v| v.trim().parse::<f64>().ok()).unwrap_or(0.0);
     (boot + at / tick).floor()
+}
+
+#[cfg(not(unix))]
+pub fn process(_p: &mut Page) {}
+
+#[cfg(not(unix))]
+pub fn started(_pid: u32) -> f64 {
+    0.0
 }
 
 /// The interfaces a process sees (its network namespace's), but the loopback.
@@ -600,6 +610,7 @@ pub fn net_of(pid: u32) -> Vec<(String, [f64; 8])> {
 pub fn node_usage() -> Usage {
     let mut u = Usage::default();
     read_cgroup("/", &mut u);
+    #[cfg(unix)]
     if u.cpu == 0.0 {
         let tick = unsafe { libc::sysconf(libc::_SC_CLK_TCK) }.max(1) as f64;
         let line = std::fs::read_to_string("/proc/stat").unwrap_or_default().lines().next().unwrap_or("").to_string();
@@ -777,6 +788,7 @@ impl PodDisk {
 /// filesystem only and following no link; at most `budget` entries looked at, so that no
 /// volume keeps the thread for ever (what is beyond is not counted). Only the directories
 /// still to read are kept: a million files in one take no memory here.
+#[cfg(unix)]
 pub fn du(p: &std::path::Path, budget: &mut u64) -> u64 {
     use std::os::unix::fs::MetadataExt;
     let Ok(top) = std::fs::symlink_metadata(p) else { return 0 };
@@ -808,8 +820,14 @@ pub fn du(p: &std::path::Path, budget: &mut u64) -> u64 {
     total
 }
 
+#[cfg(not(unix))]
+pub fn du(_p: &std::path::Path, _budget: &mut u64) -> u64 {
+    0
+}
+
 /// The size, free and used bytes of the filesystem holding `dir` (free: what is available
 /// to others than root, as df shows it).
+#[cfg(unix)]
 pub fn fs_of(dir: &std::path::Path) -> Option<(u64, u64, u64)> {
     let c = std::ffi::CString::new(dir.as_os_str().as_encoded_bytes()).ok()?;
     let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
@@ -818,6 +836,11 @@ pub fn fs_of(dir: &std::path::Path) -> Option<(u64, u64, u64)> {
     }
     let f = st.f_frsize as u64;
     Some((st.f_blocks as u64 * f, st.f_bavail as u64 * f, (st.f_blocks - st.f_bfree) as u64 * f))
+}
+
+#[cfg(not(unix))]
+pub fn fs_of(_dir: &std::path::Path) -> Option<(u64, u64, u64)> {
+    None
 }
 
 /// kubelet's Summary API (/stats/summary): the node and each pod, their CPU, memory and
@@ -899,6 +922,7 @@ mod tests {
         forget("u-2");
     }
 
+    #[cfg(unix)]
     #[test]
     fn ephemeral_storage() {
         let d = std::env::temp_dir().join(format!("kib-du-{}", std::process::id()));

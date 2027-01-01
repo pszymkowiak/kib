@@ -913,22 +913,21 @@ impl Log {
 
     /// Writes a batch after the others (on disk once back, if `sync`). Failed, it is to be cut.
     fn put(&mut self, batch: &[u8], sync: bool) -> io::Result<()> {
-        use std::os::unix::fs::FileExt;
         static NOTHING: [u8; 16 << 10] = [0; 16 << 10];
         let mut at = self.len;
         if self.ahead {
             let start = start_line(at, self.synced);
-            self.f.write_all_at(start.as_bytes(), at)?;
+            crate::util::write_all_at(&self.f, start.as_bytes(), at)?;
             at += start.len() as u64;
         }
-        self.f.write_all_at(batch, at)?;
+        crate::util::write_all_at(&self.f, batch, at)?;
         at += batch.len() as u64;
         let mut room = self.room.max(at);
         if self.ahead && at >= self.room {
             let to = (at + 1).next_multiple_of(AHEAD);
             while room < to {
                 let n = (to - room).min(NOTHING.len() as u64);
-                if self.f.write_all_at(&NOTHING[..n as usize], room).is_err() {
+                if crate::util::write_all_at(&self.f, &NOTHING[..n as usize], room).is_err() {
                     // No place for more than the batch: it goes alone.
                     self.f.set_len(at)?;
                     room = at;
@@ -1312,13 +1311,12 @@ impl Store {
         // One server per directory: two would interleave their logs. The lock is the process's,
         // held as long as it lives (a store reopened by the same process keeps it).
         {
-            use std::os::fd::AsRawFd;
             static HELD: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
             let mut held = HELD.lock().unwrap_or_else(|e| e.into_inner());
             let at = fs::canonicalize(dir)?;
             if !held.contains(&at) {
                 let lock = OpenOptions::new().create(true).truncate(false).write(true).open(dir.join("lock"))?;
-                if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+                if crate::util::lock_exclusive(&lock, false).is_err() {
                     return Err(io::Error::other(format!("{}: another kib server uses this state directory", dir.display())));
                 }
                 std::mem::forget(lock);
@@ -2575,6 +2573,7 @@ mod tests {
         fs::remove_dir_all(&d).unwrap();
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_batch_the_disk_refuses_is_written_again_whole_and_in_order() {
         use std::os::fd::AsRawFd;

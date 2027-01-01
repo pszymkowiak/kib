@@ -7,6 +7,7 @@ use crate::{client, pki, util, yaml};
 use serde_json::{json, Value};
 use std::fs;
 use std::io::Write;
+#[cfg(unix)]
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -177,7 +178,12 @@ pub fn free_port(avoid: &[u16]) -> Result<u16, String> {
 }
 
 fn euid() -> u32 {
-    unsafe { libc::geteuid() }
+    #[cfg(unix)]
+    {
+        unsafe { libc::geteuid() }
+    }
+    #[cfg(not(unix))]
+    1000
 }
 
 /// The user kib works for: under sudo the one who ran it (their home, their kubeconfig), with
@@ -194,18 +200,26 @@ fn user() -> (PathBuf, Option<(u32, u32)>) {
             }
         }
     }
-    (PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| "/root".into())), None)
+    let home = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")).unwrap_or_else(|_| "/root".into());
+    (PathBuf::from(home), None)
 }
 
 fn give_back(path: &Path) {
+    #[cfg(unix)]
     if let (_, Some((uid, gid))) = user() {
         if let Ok(c) = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()) {
             unsafe { libc::chown(c.as_ptr(), uid, gid) };
         }
     }
+    #[cfg(not(unix))]
+    let _ = path;
 }
 
 fn clusters_root() -> PathBuf {
+    #[cfg(windows)]
+    if let Some(d) = std::env::var_os("LOCALAPPDATA") {
+        return PathBuf::from(d).join("kib/clusters");
+    }
     let data = std::env::var("XDG_DATA_HOME").ok().filter(|d| d.starts_with('/')).map(PathBuf::from)
         .unwrap_or_else(|| user().0.join(".local/share"));
     data.join("kib/clusters")
@@ -263,9 +277,16 @@ fn records() -> Vec<Record> {
 
 fn write_file(path: &Path, data: &[u8], mode: u32) -> Result<(), String> {
     // In its place, for a file that is another's or a link; on the disk before anything relies on it.
-    let mut f = fs::OpenOptions::new().write(true).create(true).truncate(true).mode(mode).open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    opts.mode(mode);
+    let mut f = opts.open(path).map_err(|e| format!("{}: {e}", path.display()))?;
     f.write_all(data).and_then(|_| f.sync_all()).map_err(|e| format!("{}: {e}", path.display()))?;
+    #[cfg(unix)]
     let _ = fs::set_permissions(path, fs::Permissions::from_mode(mode));
+    #[cfg(not(unix))]
+    let _ = mode;
     Ok(())
 }
 
@@ -396,7 +417,10 @@ pub fn edit_kubeconfig(path: &Path, f: impl FnOnce(&mut Value) -> bool) -> Resul
             Ok(text) if text.trim().is_empty() => (json!({}), 0o600),
             Ok(text) => {
                 let v = yaml::parse(&text).map_err(|e| format!("{}: {e}; left as it is", path.display()))?.value;
+                #[cfg(unix)]
                 let mode = fs::metadata(&path).map(|m| m.permissions().mode() & 0o777).unwrap_or(0o600);
+                #[cfg(not(unix))]
+                let mode = 0o600u32;
                 (if v.is_null() { json!({}) } else { v }, mode)
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => (json!({}), 0o600),
@@ -411,7 +435,13 @@ pub fn edit_kubeconfig(path: &Path, f: impl FnOnce(&mut Value) -> bool) -> Resul
         let tmp = dir.join(format!(".{}.kib-{}", path.file_name().map_or("config".into(), |n| n.to_string_lossy()), std::process::id()));
         let text = yaml::emit(&cfg);
         let wrote = (|| {
-            let mut file = fs::OpenOptions::new().write(true).create(true).truncate(true).mode(mode).open(&tmp)?;
+            let mut opts = fs::OpenOptions::new();
+            opts.write(true).create(true).truncate(true);
+            #[cfg(unix)]
+            opts.mode(mode);
+            #[cfg(not(unix))]
+            let _ = mode;
+            let mut file = opts.open(&tmp)?;
             file.write_all(text.as_bytes())?;
             file.sync_all()
         })();
@@ -420,6 +450,7 @@ pub fn edit_kubeconfig(path: &Path, f: impl FnOnce(&mut Value) -> bool) -> Resul
             return Err(format!("{}: {e}", tmp.display()));
         }
         // The owner of the file it replaces, else the user's (under sudo).
+        #[cfg(unix)]
         match fs::metadata(&path) {
             Ok(m) => {
                 use std::os::unix::fs::MetadataExt;
@@ -532,6 +563,7 @@ fn create(args: &[String]) -> Result<(), String> {
         }
         say(&format!("Creating cluster {}: one node on this host (kib serve)", o.name));
         fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        #[cfg(unix)]
         let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o755));
         give_back(&dir);
         create_process(&o, &mut rec, &dir)
@@ -622,12 +654,13 @@ fn create_process(o: &Opts, rec: &mut Record, dir: &Path) -> Result<(String, Str
 
 /// A process of its own session (so no terminal's hangup stops it), its output to `log`.
 fn detach(exe: &Path, args: &[String], log: &Path) -> Result<std::process::Child, String> {
-    use std::os::unix::process::CommandExt;
     let out = fs::File::create(log).map_err(|e| format!("{}: {e}", log.display()))?;
     let err = out.try_clone().map_err(|e| e.to_string())?;
     let mut cmd = Command::new(exe);
     cmd.args(args).stdin(Stdio::null()).stdout(out).stderr(err);
+    #[cfg(unix)]
     unsafe {
+        use std::os::unix::process::CommandExt;
         cmd.pre_exec(|| {
             libc::setsid();
             Ok(())
@@ -940,6 +973,7 @@ fn stop_process(rec: &Record, dir: &Path, gone: &mut Vec<String>) -> Result<(), 
             }
         }
     }
+    #[cfg(unix)]
     for pid in &running {
         unsafe { libc::kill(-(*pid as i32), libc::SIGTERM) };
     }
@@ -947,6 +981,7 @@ fn stop_process(rec: &Record, dir: &Path, gone: &mut Vec<String>) -> Result<(), 
     while Instant::now() < deadline && running.iter().any(|p| ours(*p, dir)) {
         std::thread::sleep(Duration::from_millis(100));
     }
+    #[cfg(unix)]
     for pid in running.iter().filter(|p| ours(**p, dir)) {
         unsafe { libc::kill(-(*pid as i32), libc::SIGKILL) };
     }
@@ -1114,6 +1149,7 @@ users:
             merge_kubeconfig(c, "kib-a", "https://127.0.0.1:1", "CA", "t", true);
             true
         }).unwrap();
+        #[cfg(unix)]
         assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
         fs::write(&path, KIND).unwrap();
         edit_kubeconfig(&path, |c| {
@@ -1137,13 +1173,16 @@ users:
         }).is_err());
         assert_eq!(fs::read_to_string(&path).unwrap(), "clusters: [unclosed\n");
         // Through a link, the file it points to.
-        let real = dir.join("real");
-        fs::write(&real, KIND).unwrap();
-        let link = dir.join("link");
-        std::os::unix::fs::symlink(&real, &link).unwrap();
-        edit_kubeconfig(&link, |c| unmerge_kubeconfig(c, "kind-kind", "")).unwrap();
-        assert!(fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
-        assert_eq!(names(&yaml::parse(&fs::read_to_string(&real).unwrap()).unwrap().value, "clusters"), Vec::<String>::new());
+        #[cfg(unix)]
+        {
+            let real = dir.join("real");
+            fs::write(&real, KIND).unwrap();
+            let link = dir.join("link");
+            std::os::unix::fs::symlink(&real, &link).unwrap();
+            edit_kubeconfig(&link, |c| unmerge_kubeconfig(c, "kind-kind", "")).unwrap();
+            assert!(fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+            assert_eq!(names(&yaml::parse(&fs::read_to_string(&real).unwrap()).unwrap().value, "clusters"), Vec::<String>::new());
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 

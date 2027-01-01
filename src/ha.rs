@@ -980,13 +980,12 @@ impl Storage {
     /// The storage in `dir`, created with `bootstrap` and `held` as its first snapshot if new;
     /// and the latest snapshot's data.
     fn open(dir: &Path, bootstrap: SnapMeta, held: Vec<u8>) -> io::Result<(Storage, Vec<u8>)> {
-        use std::os::fd::AsRawFd;
         fs::create_dir_all(dir)?;
         let lock = OpenOptions::new().create(true).truncate(false).write(true).open(dir.join("lock"))?;
         // A child the process just forked (a plugin, crun) holds the lock's file until its exec
         // closes it: a moment, waited for; another server holding it for good is refused.
         let deadline = std::time::Instant::now() + Duration::from_secs(2);
-        while unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        while crate::util::lock_exclusive(&lock, false).is_err() {
             if std::time::Instant::now() >= deadline {
                 return Err(io::Error::other(format!("{}: in use by another process", dir.display())));
             }
@@ -1089,20 +1088,19 @@ impl Storage {
     /// Writes a batch after the others, on disk once back: over room made ahead where the last
     /// record and this one's say where their batches begin (`says`), else at the file's end.
     fn put(&mut self, batch: &[u8], says: bool) -> io::Result<()> {
-        use std::os::unix::fs::FileExt;
         static NOTHING: [u8; 16 << 10] = [0; 16 << 10];
         let ahead = self.marked && says;
         if !ahead && self.room > self.len {
             self.cut(self.len)?;
         }
-        self.log.write_all_at(batch, self.len)?;
+        crate::util::write_all_at(&self.log, batch, self.len)?;
         let at = self.len + batch.len() as u64;
         let mut room = self.room.max(at);
         if ahead && at >= self.room {
             let to = (at + 1).next_multiple_of(AHEAD);
             while room < to {
                 let n = (to - room).min(NOTHING.len() as u64);
-                if self.log.write_all_at(&NOTHING[..n as usize], room).is_err() {
+                if crate::util::write_all_at(&self.log, &NOTHING[..n as usize], room).is_err() {
                     // No place for more than the batch: it goes alone.
                     self.log.set_len(at)?;
                     room = at;

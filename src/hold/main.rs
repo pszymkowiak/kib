@@ -16,7 +16,7 @@ use core::ptr::{null, null_mut};
 use core::sync::atomic::{AtomicBool, AtomicI32, Ordering::Relaxed};
 use relay::{digits, Entries, Log, Relay, PART};
 
-/// The C library's, and Linux's numbers: the same on x86_64 and arm64.
+/// The C library's, and Linux's numbers: x86_64, arm64, riscv64 and armv7 (little-endian musl).
 mod c {
     #[repr(C)]
     pub struct PollFd {
@@ -27,7 +27,7 @@ mod c {
     #[repr(C)]
     pub struct Time {
         pub sec: i64,
-        pub nano: i64,
+        pub nano: isize,
     }
     #[repr(C, align(8))]
     pub struct SigSet(pub [u8; 128]);
@@ -59,6 +59,7 @@ mod c {
         pub level: i32,
         pub kind: i32,
         pub fd: i32,
+        #[cfg(target_pointer_width = "64")]
         pub pad: i32,
     }
     pub const POLLIN: i16 = 1;
@@ -78,7 +79,7 @@ mod c {
     pub const O_CLOEXEC: i32 = 0o2000000;
     pub const F_GETFL: i32 = 3;
     pub const F_SETFL: i32 = 4;
-    pub const TIOCSWINSZ: u64 = 0x5414;
+    pub const TIOCSWINSZ: usize = 0x5414;
     pub const AF_UNIX: i32 = 1;
     pub const SOCK_STREAM: i32 = 1;
     pub const SOCK_CLOEXEC: i32 = O_CLOEXEC;
@@ -93,10 +94,14 @@ mod c {
     pub const SYS_CAPGET: isize = 125;
     #[cfg(target_arch = "x86_64")]
     pub const SYS_CAPSET: isize = 126;
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
     pub const SYS_CAPGET: isize = 90;
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
     pub const SYS_CAPSET: isize = 91;
+    #[cfg(target_arch = "arm")]
+    pub const SYS_CAPGET: isize = 184;
+    #[cfg(target_arch = "arm")]
+    pub const SYS_CAPSET: isize = 185;
 
     #[link(name = "c")]
     extern "C" {
@@ -114,7 +119,7 @@ mod c {
         pub fn syscall(number: isize, ...) -> isize;
         pub fn unlink(path: *const u8) -> i32;
         pub fn fcntl(fd: i32, cmd: i32, ...) -> i32;
-        pub fn ioctl(fd: i32, request: u64, ...) -> i32;
+        pub fn ioctl(fd: i32, request: usize, ...) -> i32;
         pub fn kill(pid: i32, sig: i32) -> i32;
         pub fn waitpid(pid: i32, status: *mut i32, options: i32) -> i32;
         pub fn signal(sig: i32, handler: extern "C" fn(i32)) -> usize;
@@ -195,7 +200,7 @@ fn capabilities_not_inherited() {
 fn now() -> i64 {
     let mut t = c::Time { sec: 0, nano: 0 };
     unsafe { c::clock_gettime(c::MONOTONIC, &mut t) };
-    t.sec * 1000 + t.nano / 1_000_000
+    t.sec * 1000 + t.nano as i64 / 1_000_000
 }
 
 /// The command, while it runs, and the signal SIGTERM is for it.
@@ -460,7 +465,7 @@ struct Hold {
 impl Hold {
     /// Until a signal comes, one of `fds` has something or is at its end, or `deadline`.
     fn wait(&self, fds: &mut [c::PollFd], deadline: Option<i64>) {
-        let left = deadline.map(|d| (d - now()).max(0)).map(|ms| c::Time { sec: ms / 1000, nano: ms % 1000 * 1_000_000 });
+        let left = deadline.map(|d| (d - now()).max(0)).map(|ms| c::Time { sec: ms / 1000, nano: (ms % 1000 * 1_000_000) as isize });
         let mut n = unsafe { c::ppoll(fds.as_mut_ptr(), fds.len(), left.as_ref().map_or(null(), |t| t), &self.waiting) };
         let refused = n < 0 && errno() != c::EINTR;
         if n > 0 || refused {
@@ -626,7 +631,14 @@ fn to_kib() -> Option<i32> {
 fn received(s: i32) -> Option<i32> {
     let mut data = [0u8; 16];
     let mut iov = c::IoVec { base: data.as_mut_ptr(), len: data.len() };
-    let mut control = c::Control { len: 0, level: 0, kind: 0, fd: -1, pad: 0 };
+    let mut control = c::Control {
+        len: 0,
+        level: 0,
+        kind: 0,
+        fd: -1,
+        #[cfg(target_pointer_width = "64")]
+        pad: 0,
+    };
     let size = core::mem::size_of::<c::Control>();
     let mut msg = c::MsgHdr { name: null_mut(), name_len: 0, iov: &mut iov, iov_len: 1, control: (&raw mut control).cast(), control_len: size, flags: 0 };
     let got = unsafe { c::recvmsg(s, &mut msg, c::MSG_CMSG_CLOEXEC) };

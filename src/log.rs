@@ -62,7 +62,8 @@ pub struct Config {
 static CONFIG: OnceLock<Config> = OnceLock::new();
 
 fn tty() -> bool {
-    unsafe { libc::isatty(2) == 1 }
+    use std::io::IsTerminal;
+    std::io::stderr().is_terminal()
 }
 
 /// Sets the logger from the configuration's `log:` block (`level`, `color`, `format`, `time`,

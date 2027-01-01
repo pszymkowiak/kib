@@ -190,28 +190,36 @@ pub fn sha1(data: &[u8]) -> [u8; 20] {
 /// Fills `b` with random bytes from the kernel: getrandom(2), which needs no file descriptor
 /// (a server out of them must still make uids), falling back to /dev/urandom on old kernels.
 pub fn random_into(b: &mut [u8]) {
-    let n = b.len();
-    let mut got = 0;
-    #[cfg(target_os = "linux")]
-    while got < n {
-        let r = unsafe { libc::getrandom(b[got..].as_mut_ptr() as *mut libc::c_void, n - got, 0) };
-        if r > 0 {
-            got += r as usize;
-        } else if std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
-            break;
-        }
+    #[cfg(windows)]
+    {
+        let _ = ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), b);
+        return;
     }
-    // macOS has no getrandom(2); getentropy(2) is its kind, at most 256 bytes a call.
-    #[cfg(not(target_os = "linux"))]
-    while got < n {
-        let k = (n - got).min(256);
-        if unsafe { libc::getentropy(b[got..].as_mut_ptr() as *mut libc::c_void, k) } != 0 {
-            break;
+    #[cfg(unix)]
+    {
+        let n = b.len();
+        let mut got = 0;
+        #[cfg(target_os = "linux")]
+        while got < n {
+            let r = unsafe { libc::getrandom(b[got..].as_mut_ptr() as *mut libc::c_void, n - got, 0) };
+            if r > 0 {
+                got += r as usize;
+            } else if std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
+                break;
+            }
         }
-        got += k;
-    }
-    if got < n {
-        let _ = std::fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(b));
+        // macOS has no getrandom(2); getentropy(2) is its kind, at most 256 bytes a call.
+        #[cfg(not(target_os = "linux"))]
+        while got < n {
+            let k = (n - got).min(256);
+            if unsafe { libc::getentropy(b[got..].as_mut_ptr() as *mut libc::c_void, k) } != 0 {
+                break;
+            }
+            got += k;
+        }
+        if got < n {
+            let _ = std::fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(b));
+        }
     }
 }
 
@@ -224,16 +232,19 @@ pub fn random(n: usize) -> Vec<u8> {
 /// Raises the soft limit of open files to the hard one: a server holds a file per
 /// connection and watch, and containers often start with 1024.
 pub fn raise_nofile() {
-    let mut l = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
-    unsafe {
-        if libc::getrlimit(libc::RLIMIT_NOFILE, &mut l) == 0 && l.rlim_cur < l.rlim_max {
-            l.rlim_cur = l.rlim_max;
-            // macOS's hard limit is unlimited, but a soft one past OPEN_MAX is refused.
-            #[cfg(target_os = "macos")]
-            {
-                l.rlim_cur = l.rlim_cur.min(10240);
+    #[cfg(unix)]
+    {
+        let mut l = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+        unsafe {
+            if libc::getrlimit(libc::RLIMIT_NOFILE, &mut l) == 0 && l.rlim_cur < l.rlim_max {
+                l.rlim_cur = l.rlim_max;
+                // macOS's hard limit is unlimited, but a soft one past OPEN_MAX is refused.
+                #[cfg(target_os = "macos")]
+                {
+                    l.rlim_cur = l.rlim_cur.min(10240);
+                }
+                libc::setrlimit(libc::RLIMIT_NOFILE, &l);
             }
-            libc::setrlimit(libc::RLIMIT_NOFILE, &l);
         }
     }
 }
@@ -317,18 +328,127 @@ pub fn suffix() -> String {
 /// Writes a file whole or not at all: beside it, on the disk, then under its name.
 pub fn write_atomic(path: &std::path::Path, data: &[u8], mode: u32) -> std::io::Result<()> {
     use std::io::Write;
-    use std::os::unix::fs::OpenOptionsExt;
     if let Some(d) = path.parent() {
         std::fs::create_dir_all(d)?;
     }
     let tmp = path.with_extension(format!("tmp{}", std::process::id()));
-    let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(mode).open(&tmp)?;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(mode);
+    }
+    #[cfg(not(unix))]
+    let _ = mode;
+    let mut f = opts.open(&tmp)?;
     f.write_all(data)?;
     f.sync_all()?;
     drop(f);
     std::fs::rename(&tmp, path)?;
     // The name too: else a crash may leave the file under neither.
-    path.parent().map_or(Ok(()), |d| std::fs::File::open(if d.as_os_str().is_empty() { std::path::Path::new(".") } else { d })?.sync_all())
+    #[cfg(unix)]
+    path.parent().map_or(Ok(()), |d| std::fs::File::open(if d.as_os_str().is_empty() { std::path::Path::new(".") } else { d })?.sync_all())?;
+    Ok(())
+}
+
+/// Writes `buf` whole at byte offset `off` in `f` without changing its seek cursor on Unix.
+pub fn write_all_at(f: &std::fs::File, buf: &[u8], off: u64) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileExt;
+        f.write_all_at(buf, off)
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::FileExt;
+        let (mut slice, mut at) = (buf, off);
+        while !slice.is_empty() {
+            let n = f.seek_write(slice, at)?;
+            if n == 0 {
+                return Err(std::io::Error::from(std::io::ErrorKind::WriteZero));
+            }
+            slice = &slice[n..];
+            at += n as u64;
+        }
+        Ok(())
+    }
+}
+
+/// Takes an exclusive advisory lock on `f`, waiting when `wait`, else returning `WouldBlock`.
+pub fn lock_exclusive(f: &std::fs::File, wait: bool) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | if wait { 0 } else { libc::LOCK_NB }) } == 0 {
+            Ok(())
+        } else {
+            Err(std::io::Error::last_os_error())
+        }
+    }
+    #[cfg(windows)]
+    {
+        if wait {
+            f.lock()
+        } else {
+            f.try_lock().map_err(|e| match e {
+                std::fs::TryLockError::WouldBlock => std::io::Error::from(std::io::ErrorKind::WouldBlock),
+                std::fs::TryLockError::Error(e) => e,
+            })
+        }
+    }
+}
+
+/// Waits up to `timeout_ms` (-1: forever) for any of `socks` to be readable (or closed/errored).
+/// Returns how many sockets are ready, setting `ready[i]` for each.
+pub fn poll_sockets(socks: &[Option<&std::net::TcpStream>], ready: &mut [bool], timeout_ms: i32) -> std::io::Result<usize> {
+    debug_assert_eq!(socks.len(), ready.len());
+    ready.fill(false);
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        let mut fds: Vec<libc::pollfd> = socks.iter().map(|s| libc::pollfd { fd: s.map_or(-1, |s| s.as_raw_fd()), events: libc::POLLIN, revents: 0 }).collect();
+        let n = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout_ms) };
+        if n < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let mut count = 0;
+        for (r, f) in ready.iter_mut().zip(&fds) {
+            if f.revents != 0 {
+                *r = true;
+                count += 1;
+            }
+        }
+        Ok(count)
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawSocket;
+        #[repr(C)]
+        struct WsaPollFd {
+            fd: usize,
+            events: i16,
+            revents: i16,
+        }
+        #[link(name = "ws2_32")]
+        extern "system" {
+            fn WSAPoll(fds: *mut WsaPollFd, nfds: u32, timeout: i32) -> i32;
+        }
+        const POLLRDNORM: i16 = 0x0100;
+        let mut fds: Vec<WsaPollFd> = socks.iter().map(|s| WsaPollFd { fd: s.map_or(usize::MAX, |s| s.as_raw_socket() as usize), events: POLLRDNORM, revents: 0 }).collect();
+        let n = unsafe { WSAPoll(fds.as_mut_ptr(), fds.len() as u32, timeout_ms) };
+        if n < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let mut count = 0;
+        for (r, f) in ready.iter_mut().zip(&fds) {
+            if f.revents != 0 {
+                *r = true;
+                count += 1;
+            }
+        }
+        Ok(count)
+    }
 }
 
 #[cfg(test)]
@@ -507,12 +627,19 @@ pub fn output_within(mut child: std::process::Child, limit: std::time::Duration)
 /// A directory of kib's state that only root may enter, made or, from a kib before, closed: a
 /// file in it that is open to all (a Secret's, 0644 by default) is then no other user's to read.
 pub fn private_dir(p: &std::path::Path) -> std::io::Result<()> {
-    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
-    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(p)?;
-    if std::fs::metadata(p)?.permissions().mode() & 0o777 != 0o700 {
-        std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o700))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        std::fs::DirBuilder::new().recursive(true).mode(0o700).create(p)?;
+        if std::fs::metadata(p)?.permissions().mode() & 0o777 != 0o700 {
+            std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o700))?;
+        }
+        Ok(())
     }
-    Ok(())
+    #[cfg(not(unix))]
+    {
+        std::fs::create_dir_all(p)
+    }
 }
 
 #[cfg(test)]
@@ -520,6 +647,7 @@ mod bounded_tests {
     use super::*;
     use std::time::{Duration, Instant};
 
+    #[cfg(unix)]
     #[test]
     fn a_private_directory_is_made_closed_or_closed_later() {
         use std::os::unix::fs::PermissionsExt;

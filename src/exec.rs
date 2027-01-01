@@ -195,10 +195,9 @@ pub fn relay(client: &mut dyn ReadWrite, raw: &TcpStream, node: TcpStream, comma
     let result = loop {
         let (mut ask_node, mut ask_client) = (waits, waits);
         if waits && !more {
-            use std::os::fd::AsRawFd;
-            let mut fds = [libc::pollfd { fd: node_r.as_raw_fd(), events: libc::POLLIN, revents: 0 }, libc::pollfd { fd: raw.as_raw_fd(), events: libc::POLLIN, revents: 0 }];
-            if unsafe { libc::poll(fds.as_mut_ptr(), 2, 1000) } > 0 {
-                (ask_node, ask_client) = (fds[0].revents != 0, fds[1].revents != 0);
+            let mut flags = [false; 2];
+            if crate::util::poll_sockets(&[Some(&node_r), Some(raw)], &mut flags, 1000).unwrap_or(0) > 0 {
+                (ask_node, ask_client) = (flags[0], flags[1]);
             }
         }
         (waits, more) = (true, false);
@@ -280,6 +279,7 @@ pub trait ReadWrite: Read + Write {}
 impl<T: Read + Write + ?Sized> ReadWrite for T {}
 
 /// On the node: runs `child` and carries its streams over `link`.
+#[cfg(unix)]
 pub fn serve(link: TcpStream, mut child: std::process::Child) -> std::io::Result<()> {
     let out = std::sync::Arc::new(std::sync::Mutex::new(link.try_clone()?));
     let mut input = link;
@@ -349,6 +349,7 @@ pub fn serve(link: TcpStream, mut child: std::process::Child) -> std::io::Result
 /// On the node: a command on a terminal (`exec -t`), `master` its side: the output (stdout
 /// and stderr are the terminal's) to the link; input, its end (an EOT, as a keyboard's
 /// Ctrl-D) and resizes from it. A link that closes hangs the terminal up: SIGHUP.
+#[cfg(unix)]
 pub fn serve_tty(link: TcpStream, mut child: std::process::Child, master: std::fs::File) -> std::io::Result<()> {
     use std::os::fd::AsRawFd;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -421,6 +422,7 @@ pub fn serve_tty(link: TcpStream, mut child: std::process::Child, master: std::f
 }
 
 /// SIGHUP to a terminal's session and its foreground group, as a terminal that goes away sends.
+#[cfg(unix)]
 fn hang_up(master: &std::fs::File) {
     use std::os::fd::AsRawFd;
     #[cfg(target_os = "linux")]
@@ -441,6 +443,7 @@ fn hang_up(master: &std::fs::File) {
 /// A terminal's size from the client (`{"Width":..,"Height":..}`) to the FIFO of a container's
 /// init, as `columns rows`. The container can put anything at that path: it is opened without
 /// following a link, without waiting, and written only when it is a FIFO.
+#[cfg(unix)]
 fn send_size(fifo: &std::path::Path, data: &[u8]) -> std::io::Result<()> {
     use std::os::fd::AsRawFd;
     use std::os::unix::fs::OpenOptionsExt;
@@ -551,6 +554,7 @@ pub fn attach(link: TcpStream, a: crate::node::Attach) -> std::io::Result<()> {
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
     #[test]
     fn sizes_go_only_to_a_fifo() {
         let d = std::env::temp_dir().join(format!("kib-size-{}", std::process::id()));

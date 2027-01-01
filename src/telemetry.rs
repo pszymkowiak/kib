@@ -1063,12 +1063,17 @@ pub fn cluster<'a>(objs: impl Iterator<Item = (&'a str, &'a str)>) -> Map<String
 /// The system: OS, its distribution if well known, architecture, kernel major.minor, CPUs
 /// and memory in a range. Never the host's name or addresses.
 fn system() -> Map<String, Value> {
-    let mut u: libc::utsname = unsafe { std::mem::zeroed() };
-    let release = if unsafe { libc::uname(&mut u) } == 0 {
-        unsafe { std::ffi::CStr::from_ptr(u.release.as_ptr()) }.to_string_lossy().into_owned()
-    } else {
-        String::new()
+    #[cfg(unix)]
+    let release = {
+        let mut u: libc::utsname = unsafe { std::mem::zeroed() };
+        if unsafe { libc::uname(&mut u) } == 0 {
+            unsafe { std::ffi::CStr::from_ptr(u.release.as_ptr()) }.to_string_lossy().into_owned()
+        } else {
+            String::new()
+        }
     };
+    #[cfg(not(unix))]
+    let release = String::new();
     let os_release = std::fs::read_to_string("/etc/os-release").unwrap_or_default();
     let os_id = os_release.lines().find_map(|l| l.strip_prefix("ID=")).map(|v| v.trim().trim_matches('"').to_string()).unwrap_or_default();
     let mut m = Map::new();
@@ -1076,6 +1081,7 @@ fn system() -> Map<String, Value> {
     let known = OSES.iter().find(|o| **o == os_id).copied();
     let (id, version) = match known {
         _ if cfg!(target_os = "macos") => ("macos", macos_version(&std::fs::read_to_string("/System/Library/CoreServices/SystemVersion.plist").unwrap_or_default())),
+        _ if cfg!(target_os = "windows") => ("windows", String::new()),
         Some(k) => (k, os_version(&os_release)),
         None => ("other", String::new()),
     };
@@ -1178,6 +1184,7 @@ fn cloud(dmi: &str, virt: &str) -> &'static str {
 }
 
 /// The filesystem kib's directory is on, by its magic number.
+#[cfg(unix)]
 fn fs_type(dir: &Path) -> &'static str {
     let Ok(c) = std::ffi::CString::new(dir.as_os_str().as_encoded_bytes()) else { return "unknown" };
     let mut s: libc::statfs = unsafe { std::mem::zeroed() };
@@ -1197,6 +1204,11 @@ fn fs_type(dir: &Path) -> &'static str {
         0x0102_1997 => "9p",
         _ => "other",
     }
+}
+
+#[cfg(not(unix))]
+fn fs_type(_dir: &Path) -> &'static str {
+    "unknown"
 }
 
 fn cpu_vendor(arch: &str, cpuinfo: &str) -> &'static str {
@@ -1301,7 +1313,11 @@ fn system_parts(release: &str) -> Map<String, Value> {
     });
     m.insert("libc".into(), json!(if loader("ld-musl-") { "musl" } else if loader("ld-linux") { "glibc" } else { "none" }));
     m.insert("kernel_flavor".into(), json!(kernel_flavor(release)));
-    m.insert("page_size_kb".into(), json!(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(0) / 1024));
+    #[cfg(unix)]
+    let page_kb = unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(0) / 1024;
+    #[cfg(not(unix))]
+    let page_kb = 4i64;
+    m.insert("page_size_kb".into(), json!(page_kb));
     m.insert("swap".into(), json!(swap(&read("/proc/swaps"))));
     m.insert("cgroup_controllers".into(), json!(of_list(&read("/sys/fs/cgroup/cgroup.controllers"), &["cpu", "cpuset", "hugetlb", "io", "memory", "pids"])));
     // securityfs is not mounted everywhere: the modules' own files, then.
@@ -1400,6 +1416,7 @@ fn cpu_level(arch: &str, cpuinfo: &str) -> &'static str {
 
 /// The kind of disk under a directory: its device in sysfs, through the volumes and
 /// partitions over it.
+#[cfg(unix)]
 fn disk(dir: &Path) -> &'static str {
     use std::os::unix::fs::MetadataExt;
     let Ok(dir) = dir.canonicalize() else { return "unknown" };
@@ -1428,6 +1445,11 @@ fn disk(dir: &Path) -> &'static str {
     disk_kind(&at.file_name().unwrap_or_default().to_string_lossy(), &read("queue/rotational"), &format!("{} {}", read("device/vendor"), read("device/model")))
 }
 
+#[cfg(not(unix))]
+fn disk(_dir: &Path) -> &'static str {
+    "unknown"
+}
+
 /// The source of the mount a directory is on: the deepest mount point over it, the last of
 /// equal ones.
 fn mount_source<'a>(mountinfo: &'a str, dir: &Path) -> Option<&'a str> {
@@ -1450,6 +1472,7 @@ fn disk_kind(name: &str, rotational: &str, maker: &str) -> &'static str {
 }
 
 /// The size of a directory's filesystem and what is used of it, in bytes.
+#[cfg(unix)]
 fn disk_space(dir: &Path) -> Option<(u64, u64)> {
     let c = std::ffi::CString::new(dir.as_os_str().as_encoded_bytes()).ok()?;
     let mut s: libc::statvfs = unsafe { std::mem::zeroed() };
@@ -1459,6 +1482,11 @@ fn disk_space(dir: &Path) -> Option<(u64, u64)> {
     #[allow(clippy::unnecessary_cast)]
     let (unit, blocks, free) = (s.f_frsize as u64, s.f_blocks as u64, s.f_bfree as u64);
     Some((blocks.saturating_mul(unit), blocks.saturating_sub(free).saturating_mul(unit)))
+}
+
+#[cfg(not(unix))]
+fn disk_space(_dir: &Path) -> Option<(u64, u64)> {
+    None
 }
 
 fn gpu_vendor(id: &str) -> &'static str {
@@ -1590,9 +1618,15 @@ fn keep_nobody(p: &mut Map<String, Value>) {
 }
 
 /// The process's resident memory, in bytes.
+#[cfg(unix)]
 pub fn rss_bytes() -> u64 {
     let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(1) as u64;
     std::fs::read_to_string("/proc/self/statm").unwrap_or_default().split_whitespace().nth(1).and_then(|v| v.parse::<u64>().ok()).unwrap_or(0) * page
+}
+
+#[cfg(not(unix))]
+pub fn rss_bytes() -> u64 {
+    0
 }
 
 /// A runtime's version as kib's node gives it ("crun://1.21"): its name if well known, and
@@ -1616,6 +1650,7 @@ fn kernel_version(release: &str) -> String {
 }
 
 /// The process: its memory in a range, its average CPU and how long it has run.
+#[cfg(unix)]
 fn process() -> Map<String, Value> {
     let tick = unsafe { libc::sysconf(libc::_SC_CLK_TCK) }.max(1) as f64;
     let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(1) as u64;
@@ -1629,6 +1664,15 @@ fn process() -> Map<String, Value> {
     m.insert("rss".into(), json!(memory_range(field(24) as u64 * page)));
     m.insert("cpu_percent".into(), json!(((cpu / ran) * 1000.0).round() / 10.0));
     m.insert("uptime_hours".into(), json!((ran / 3600.0) as u64));
+    m
+}
+
+#[cfg(not(unix))]
+fn process() -> Map<String, Value> {
+    let mut m = Map::new();
+    m.insert("rss".into(), json!(memory_range(0)));
+    m.insert("cpu_percent".into(), json!(0.0));
+    m.insert("uptime_hours".into(), json!(0u64));
     m
 }
 
@@ -1740,9 +1784,8 @@ pub fn due(last: Option<i64>, now: i64) -> bool {
 
 /// The counters file, changed under a lock: commands and the daemon of one directory share it.
 fn with_counts<T>(dir: &Path, role: &str, f: impl FnOnce(&mut BTreeMap<String, u64>) -> T) -> io::Result<T> {
-    use std::os::unix::io::AsRawFd;
     let lock = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(dir.join("telemetry.lock"))?;
-    unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) };
+    let _ = crate::util::lock_exclusive(&lock, true);
     let file = state(dir, role, "counts.json");
     let mut m: BTreeMap<String, u64> = std::fs::read(&file).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
     m.retain(|k, _| allowed(k));
@@ -1960,13 +2003,21 @@ pub fn client_dir(given: Option<&str>) -> Option<PathBuf> {
     if let Some(d) = given {
         return Some(PathBuf::from(d));
     }
-    let ours = Path::new("/var/lib/kib");
-    let c = std::ffi::CString::new("/var/lib/kib").ok()?;
-    if ours.is_dir() && unsafe { libc::access(c.as_ptr(), libc::W_OK) } == 0 {
-        return Some(ours.to_path_buf());
+    #[cfg(unix)]
+    {
+        let ours = Path::new("/var/lib/kib");
+        let c = std::ffi::CString::new("/var/lib/kib").ok()?;
+        if ours.is_dir() && unsafe { libc::access(c.as_ptr(), libc::W_OK) } == 0 {
+            return Some(ours.to_path_buf());
+        }
+        let base = std::env::var_os("XDG_STATE_HOME").map(PathBuf::from).or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/state")))?;
+        return Some(base.join("kib"));
     }
-    let base = std::env::var_os("XDG_STATE_HOME").map(PathBuf::from).or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/state")))?;
-    Some(base.join("kib"))
+    #[cfg(not(unix))]
+    {
+        let base = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).or_else(|| std::env::var_os("USERPROFILE").map(|h| PathBuf::from(h).join(".local/state")))?;
+        Some(base.join("kib"))
+    }
 }
 
 /// Telemetry for a command (`cmd`): counted in the counters file; when a report is due, it
@@ -2241,9 +2292,14 @@ mod tests {
     }
 
     fn hostname() -> String {
-        let mut b = [0u8; 256];
-        unsafe { libc::gethostname(b.as_mut_ptr() as *mut libc::c_char, b.len()) };
-        String::from_utf8_lossy(&b[..b.iter().position(|c| *c == 0).unwrap_or(0)]).into_owned()
+        #[cfg(unix)]
+        {
+            let mut b = [0u8; 256];
+            unsafe { libc::gethostname(b.as_mut_ptr() as *mut libc::c_char, b.len()) };
+            String::from_utf8_lossy(&b[..b.iter().position(|c| *c == 0).unwrap_or(0)]).into_owned()
+        }
+        #[cfg(not(unix))]
+        std::env::var("COMPUTERNAME").unwrap_or_default()
     }
 
     /// Whatever a cluster holds, none of its names, addresses or contents reach the payload.
