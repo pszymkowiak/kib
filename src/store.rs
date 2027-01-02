@@ -2685,8 +2685,12 @@ mod tests {
         let d = tmp();
         let st = Store::open(&d, None).unwrap();
         st.write(|g| g.put("pods/default/first", json!({}))).unwrap();
-        let sub = st.subscribe("pods/");
         let mut cur = st.lock().durable();
+        // A write is answered before the watches are told of it: this one is not what wakes ours.
+        while st.notified_rv() < cur {
+            std::thread::yield_now();
+        }
+        let sub = st.subscribe("pods/");
         let begun = cur;
         let st2 = st.clone();
         let watch = std::thread::spawn(move || loop {
