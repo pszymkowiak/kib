@@ -1,0 +1,16 @@
+Package: kib
+Version: 0.5.74
+Architecture: riscv64
+Maintainer: kib maintainers <noreply@github.com>
+Installed-Size: 8310
+Recommends: crun, iproute2, iptables
+Filename: pool/kib_0.5.74_riscv64.deb
+Size: 4454534
+MD5sum: 6f75a8d292d5b758716c0a04ed1eccce
+SHA1: e8db69dd9a46f02862972d30743df6c955d5262e
+SHA256: 74c9a5fb3bd277a022a1ca9c0e4297eac80cd923d965289bbe81f3a7e91e9eec
+Section: admin
+Priority: optional
+Homepage: https://github.com/pszymkowiak/kib
+Description: A small, fast, Kubernetes-compatible control plane and node agent in one static binary.
+
