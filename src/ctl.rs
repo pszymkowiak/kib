@@ -1028,6 +1028,16 @@ fn host_ports(pod: &Value) -> Vec<(Box<str>, u16, Box<str>)> {
         .filter_map(|p| Some((p["protocol"].as_str().unwrap_or("TCP").into(), p["hostPort"].as_u64().filter(|h| *h > 0)? as u16, s(&p["hostIP"]).into()))).collect()
 }
 
+/// What becomes of an object when one of its owners is gone.
+enum Left {
+    /// Nothing: it does not name that owner, or is gone itself.
+    Free,
+    /// Another owner holds it: it stays, without the reference to the one that is gone.
+    Held,
+    /// No owner is left: it goes, if it is still at this version.
+    Alone(Option<String>),
+}
+
 fn owner_uids(v: &Value) -> Vec<String> {
     v["metadata"]["ownerReferences"].as_array().into_iter().flatten().map(|o| s(&o["uid"]).to_string()).filter(|u| !u.is_empty()).collect()
 }
@@ -1316,13 +1326,13 @@ impl Ctl {
         // What lost its owner while we were away goes now: the dependents of the uids that are
         // not there, when none of their owners is; in the order of their keys.
         let lost = |owners: &[&str]| !owners.is_empty() && owners.iter().all(|u| !uids.contains(*u));
-        let orphaned: std::collections::BTreeSet<Arc<str>> = self.deps.iter().filter(|(u, _)| !uids.contains(&***u)).flat_map(|(_, of)| of.iter())
-            .filter(|k| match self.pods.get(*k) {
+        let orphaned: std::collections::BTreeMap<Arc<str>, Box<str>> = self.deps.iter().filter(|(u, _)| !uids.contains(&***u)).flat_map(|(u, of)| of.iter().map(move |k| (k, u)))
+            .filter(|(k, _)| match self.pods.get(*k) {
                 Some(p) => lost(&p.owners().iter().map(|u| &**u).collect::<Vec<_>>()),
                 None => lost(&self.owners_of.get(*k).into_iter().flatten().map(String::as_str).collect::<Vec<_>>()),
-            }).cloned().collect();
-        for k in orphaned {
-            self.remove(&k, &DelOpts::default());
+            }).map(|(k, u)| (k.clone(), (**u).into())).collect();
+        for (k, gone) in orphaned {
+            self.release(&k, &gone);
         }
     }
 
@@ -2214,36 +2224,45 @@ impl Ctl {
         }
         for k in dependents {
             if orphan {
-                let st = self.st.clone();
-                let u = uid.clone();
-                st.write_async(|g| {
-                    if let Some(mut o) = g.value(&k) {
-                        if let Some(refs) = o["metadata"].get_mut("ownerReferences").and_then(Value::as_array_mut) {
-                            refs.retain(|r| r["uid"] != u.as_str());
-                        }
-                        g.put(&k, o);
-                    }
-                });
-            } else if self.other_owner_alive(&k, &uid) {
-                // Another owner still holds it: only the reference to this one goes.
-                let st = self.st.clone();
-                let u = uid.clone();
-                st.write_async(|g| {
-                    if let Some(mut o) = g.value(&k) {
-                        if let Some(refs) = o["metadata"].get_mut("ownerReferences").and_then(Value::as_array_mut) {
-                            refs.retain(|r| r["uid"] != u.as_str());
-                        }
-                        g.put(&k, o);
-                    }
-                });
+                self.drop_owner(&k, &uid);
             } else {
-                self.remove(&k, &DelOpts::default());
+                self.release(&k, &uid);
             }
         }
     }
 
-    /// Whether an object has an owner other than `gone` that exists and is not being deleted.
-    fn other_owner_alive(&self, k: &str, gone: &str) -> bool {
+    /// The reference of an object to an owner that is gone goes, and nothing else of it.
+    fn drop_owner(&self, k: &str, gone: &str) {
+        self.st.clone().write_async(|g| {
+            if let Some(mut o) = g.value(k) {
+                if let Some(refs) = o["metadata"].get_mut("ownerReferences").and_then(Value::as_array_mut) {
+                    refs.retain(|r| r["uid"] != gone);
+                }
+                g.put(k, o);
+            }
+        });
+    }
+
+    /// An object's owner is gone: it goes too, unless another holds it. Told from what is stored,
+    /// not from the index, which learns of a change later; and deleted at the version that was read
+    /// only. Given to another owner meanwhile, or to none, it stays.
+    fn release(&mut self, k: &str, gone: &str) {
+        loop {
+            match self.left_by(k, gone) {
+                Left::Free => return,
+                Left::Held => return self.drop_owner(k, gone),
+                Left::Alone(rv) => {
+                    if self.try_remove(k, &DelOpts { rv, ..Default::default() }).is_none() {
+                        return;
+                    }
+                    // Refused: it was written since. Read again.
+                }
+            }
+        }
+    }
+
+    /// What becomes of an object whose owner `gone` no longer exists, as it is stored now.
+    fn left_by(&self, k: &str, gone: &str) -> Left {
         // Its owners alone are read of it: the owner of thousands of pods may be going.
         #[derive(serde::Deserialize)]
         struct Lite {
@@ -2254,15 +2273,21 @@ impl Ctl {
         struct Meta {
             #[serde(default)]
             owner_references: Vec<Value>,
+            resource_version: Option<String>,
         }
         let g = self.st.lock();
-        let owners = g.get(k).and_then(|o| serde_json::from_str::<Lite>(&o.raw).ok()).map_or(Vec::new(), |o| o.metadata.owner_references);
+        let Some(Lite { metadata: Meta { owner_references: owners, resource_version } }) = g.get(k).and_then(|o| serde_json::from_str(&o.raw).ok()) else { return Left::Free };
+        if !owners.iter().any(|r| r["uid"] == gone) {
+            return Left::Free;
+        }
         let ns = obj::split_key(k).0.to_string();
-        owners.iter().filter(|r| r["uid"] != gone).any(|r| {
+        // An owner that is being deleted holds nothing.
+        let held = owners.iter().filter(|r| r["uid"] != gone).any(|r| {
             let Some(res) = obj::all().find(|x| x.kind == s(&r["kind"]) && x.gv() == s(&r["apiVersion"])) else { return false };
             let ok = key(res.store(), if res.namespaced { &ns } else { "" }, s(&r["name"]));
             g.value(&ok).map_or(false, |owner| owner["metadata"]["uid"] == r["uid"] && owner["metadata"]["deletionTimestamp"].is_null())
-        })
+        });
+        if held { Left::Held } else { Left::Alone(resource_version) }
     }
 
     /// A pod marked with a DisruptionTarget condition, then deleted, in one write: the
@@ -5162,6 +5187,50 @@ mod tests {
         more["spec"]["podGroupTemplates"].as_array_mut().unwrap().push(json!({"name": "extra", "schedulingPolicy": {"basic": {}}}));
         assert_eq!(crate::valid::immutable("workloads", &more, &w).unwrap_err(), "spec.podGroupTemplates[1]: Forbidden: item may not be added");
         drop(st);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// An owner is deleted, and what it owned given to another or to none before the controllers
+    /// come to it: what was acknowledged stays. Left with the dead owner, it goes.
+    #[test]
+    fn what_was_given_away_outlives_its_old_owner() {
+        let (st, dir) = bench_store();
+        let mut c = Ctl::new(st.clone());
+        c.resync();
+        let cm = |g: &mut crate::store::Inner, name: &str, owners: &[&Value]| {
+            let refs: Vec<Value> = owners.iter().map(|o| json!({"apiVersion": "v1", "kind": "ConfigMap", "name": o["metadata"]["name"], "uid": o["metadata"]["uid"]})).collect();
+            api::create(g, obj::res("configmaps"), "default", json!({"metadata": {"name": name, "ownerReferences": refs}})).unwrap().value()
+        };
+        let (old, new) = st.write_async(|g| {
+            let (old, new) = (cm(g, "old", &[]), cm(g, "new", &[]));
+            for name in ["moved", "freed", "left", "late"] {
+                cm(g, name, &[&old]);
+            }
+            cm(g, "shared", &[&old, &new]);
+            (old, new)
+        });
+        pump(&mut c);
+        let to_new = json!([{"apiVersion": "v1", "kind": "ConfigMap", "name": "new", "uid": new["metadata"]["uid"]}]);
+        let give = |g: &mut crate::store::Inner, name: &str, refs: &Value| {
+            let k = key("configmaps", "default", name);
+            let mut v = g.value(&k).unwrap();
+            v["metadata"]["ownerReferences"] = refs.clone();
+            g.put(&k, v);
+        };
+        // Read as nobody's, then given away: it is not deleted as it was read.
+        let gone = s(&old["metadata"]["uid"]).to_string();
+        st.write_async(|g| drop(g.del("configmaps/default/old")));
+        let Left::Alone(rv) = c.left_by("configmaps/default/late", &gone) else { panic!("it has no other owner") };
+        st.write_async(|g| give(g, "late", &to_new));
+        assert!(c.try_remove("configmaps/default/late", &DelOpts { rv, ..Default::default() }).is_some(), "deleted at a version it no longer is at");
+        st.write_async(|g| {
+            give(g, "moved", &to_new);
+            give(g, "freed", &json!([]));
+        });
+        pump(&mut c);
+        let left: Vec<String> = st.lock().list("configmaps/default/").map(|(k, _)| obj::split_key(k).1.to_string()).filter(|n| n != "kube-root-ca.crt").collect();
+        assert_eq!(left, ["freed", "late", "moved", "new", "shared"]);
+        assert_eq!(st.lock().value("configmaps/default/shared").unwrap()["metadata"]["ownerReferences"], to_new);
         let _ = std::fs::remove_dir_all(dir);
     }
 
