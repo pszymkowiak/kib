@@ -138,6 +138,12 @@ struct Sniff<'a> {
 impl Sniff<'_> {
     /// The code of `HTTP/1.1 NNN`, once written.
     fn code(&self) -> u16 {
+        if self.len >= 12 {
+            let (a, b, c) = (self.head[9], self.head[10], self.head[11]);
+            if a.is_ascii_digit() && b.is_ascii_digit() && c.is_ascii_digit() {
+                return (a - b'0') as u16 * 100 + (b - b'0') as u16 * 10 + (c - b'0') as u16;
+            }
+        }
         std::str::from_utf8(&self.head[9..self.len.max(9)]).ok().and_then(|c| c.parse().ok()).unwrap_or(0)
     }
 }
@@ -185,8 +191,8 @@ fn conn(raw: TcpStream, sv: &Server) -> std::io::Result<()> {
     // Not less: with 4 or 8 KiB, one full list of 10,000 pods in ten takes a quarter longer.
     let mut rd = BufReader::with_capacity(16 << 10, stream);
     let mut h = String::new();
-    let (mut method_buf, mut target_buf, mut path_buf, mut ctype_buf, mut auth_buf, mut body_buf) =
-        (String::new(), String::new(), String::new(), String::new(), String::new(), Vec::<u8>::new());
+    let (mut method_buf, mut target_buf, mut path_buf, mut ctype_buf, mut auth_buf, mut body_buf, mut q_buf) =
+        (String::new(), String::new(), String::new(), String::new(), String::new(), Vec::<u8>::new(), HashMap::<String, String>::new());
     loop {
         line(&mut rd, &mut h)?;
         if h.is_empty() {
@@ -246,16 +252,19 @@ fn conn(raw: TcpStream, sv: &Server) -> std::io::Result<()> {
                     ctype_buf.push_str(v.trim());
                 }
                 "accept" => {
-                    table = v.contains("as=Table");
-                    meta = v.contains("as=PartialObjectMetadata");
-                    openapi_pb = v.contains("com.github.proto-openapi.spec.v2");
-                    // Aggregated discovery, in JSON (kib has no protobuf schema for it).
-                    aggregated = v.split(',').map(str::trim).filter(|m| m.starts_with("application/json") && m.contains("g=apidiscovery.k8s.io") && m.contains("as=APIGroupDiscoveryList"))
-                        .find_map(|m| if m.contains("v=v2beta1") { Some("v2beta1") } else if m.contains("v=v2") { Some("v2") } else { None });
-                    proto = !table && !meta && aggregated.is_none() && v.contains("application/vnd.kubernetes.protobuf");
-                    // YAML, TOML or TOON asked for before JSON: objects are answered so.
-                    if !table && !meta && aggregated.is_none() {
-                        format = crate::formats::Format::of_accept(v);
+                    let vt = v.trim();
+                    if vt != "application/json" && vt != "*/*" {
+                        table = vt.contains("as=Table");
+                        meta = vt.contains("as=PartialObjectMetadata");
+                        openapi_pb = vt.contains("com.github.proto-openapi.spec.v2");
+                        // Aggregated discovery, in JSON (kib has no protobuf schema for it).
+                        aggregated = vt.split(',').map(str::trim).filter(|m| m.starts_with("application/json") && m.contains("g=apidiscovery.k8s.io") && m.contains("as=APIGroupDiscoveryList"))
+                            .find_map(|m| if m.contains("v=v2beta1") { Some("v2beta1") } else if m.contains("v=v2") { Some("v2") } else { None });
+                        proto = !table && !meta && aggregated.is_none() && vt.contains("application/vnd.kubernetes.protobuf");
+                        // YAML, TOML or TOON asked for before JSON: objects are answered so.
+                        if !table && !meta && aggregated.is_none() {
+                            format = crate::formats::Format::of_accept(vt);
+                        }
                     }
                 }
                 "connection" => close = v.trim().eq_ignore_ascii_case("close"),
@@ -316,11 +325,16 @@ fn conn(raw: TcpStream, sv: &Server) -> std::io::Result<()> {
         }
         let (raw_path, query) = target_buf.split_once('?').unwrap_or((&target_buf, ""));
         pct_into(raw_path, &mut path_buf);
-        let q = if query.is_empty() {
-            HashMap::new()
-        } else {
-            query.split('&').filter_map(|p| p.split_once('=').or(Some((p, "")))).filter(|(k, _)| !k.is_empty()).map(|(k, v)| (pct(k), pct(v))).collect()
-        };
+        q_buf.clear();
+        if !query.is_empty() {
+            for p in query.split('&') {
+                let (k, v) = p.split_once('=').unwrap_or((p, ""));
+                if !k.is_empty() {
+                    q_buf.insert(pct(k), pct(v));
+                }
+            }
+        }
+        let q = std::mem::take(&mut q_buf);
         let raw_query = if query.is_empty() { String::new() } else { query.to_string() };
         let req = Req {
             method: std::mem::take(&mut method_buf),
@@ -372,13 +386,17 @@ fn conn(raw: TcpStream, sv: &Server) -> std::io::Result<()> {
         }
         let open = matches!(req.path.as_str(), "/healthz" | "/readyz" | "/livez" | "/version" | "/.well-known/openid-configuration" | "/openid/v1/jwks");
         let bearer = bearer_of(&auth_buf);
+        // Check the server's static token first so admin traffic skips JWT and join-key parsing.
+        let static_admin = sv.token.as_deref().is_some_and(|t| same(bearer, t));
         // A service account's token this server signed: its signature is checked once.
-        let claims = (bearer.matches('.').count() == 2).then(|| crate::sa::verify(bearer)).flatten()
+        let claims = (!open && !static_admin && !bearer.is_empty() && bearer.as_bytes().iter().filter(|&&b| b == b'.').count() == 2)
+            .then(|| crate::sa::verify(bearer)).flatten()
             .filter(|c| crate::sa::audiences(c).iter().any(|a| crate::sa::is_api(a)) && token_live(&sv.st, c));
         // A join key: it may ask for a node's certificate, no more (join.rs).
-        let joining = (sv.token.is_some() && crate::join::parse(bearer).is_some()).then(|| crate::join::user(&sv.st.lock(), bearer)).flatten();
+        let joining = (!open && !static_admin && claims.is_none() && sv.token.is_some() && !bearer.is_empty() && crate::join::parse(bearer).is_some())
+            .then(|| crate::join::user(&sv.st.lock(), bearer)).flatten();
         // The server's token, a service account's, a join key, or a client certificate.
-        let allowed = open || sv.token.as_ref().map_or(true, |t| same(bearer, t)) || claims.is_some() || joining.is_some() || (bearer.is_empty() && cert_user.is_some());
+        let allowed = open || sv.token.is_none() || static_admin || claims.is_some() || joining.is_some() || (bearer.is_empty() && cert_user.is_some());
         // None: the admin, whose userInfo is made only where it is asked for (`who`).
         let mut user = if let Some(claims) = claims {
             Some(crate::sa::user(&claims))
@@ -491,6 +509,10 @@ fn conn(raw: TcpStream, sv: &Server) -> std::io::Result<()> {
         path_buf = req.path;
         ctype_buf = req.ctype;
         body_buf = req.body;
+        q_buf = req.q;
+        if q_buf.capacity() > 16 {
+            q_buf = HashMap::new();
+        }
         if body_buf.capacity() > 16 << 10 {
             body_buf = Vec::new();
         }
@@ -2486,7 +2508,15 @@ fn list_answer(st: &Store, r: &Req, res: &Res, prefix: &str) -> Result<Answer, F
     // The list's resourceVersion: the first page's, for every page of a consistent list.
     let rv = given.as_ref().map(|t| t.rv).filter(|rv| *rv != 0).unwrap_or(g.rv);
     // The objects, and the key of the last one, where a next page goes on from.
-    let mut items: Vec<O> = Vec::new();
+    let prefix_total = if after.is_empty() { g.prefix_count(prefix) } else { None };
+    let cap = if f.all() {
+        prefix_total.map_or(0, |n| n.min(limit))
+    } else if res.store() == "pods" && f.node_eq().is_some() {
+        0
+    } else {
+        limit.min(64)
+    };
+    let mut items: Vec<O> = Vec::with_capacity(cap);
     let mut last: Option<&Arc<str>> = None;
     let mut more = false;
     let view = network_view(r, res);
@@ -2519,8 +2549,11 @@ fn list_answer(st: &Store, r: &Req, res: &Res, prefix: &str) -> Result<Answer, F
             last = Some(k);
         }
         // How many follow, when nothing filters them (as the API server, which counts only then):
-        // the one the page stopped at, and the rest.
-        remaining = (more && f.all()).then(|| 1 + rest.count());
+        // O(1) from the prefix count index when starting from the beginning, else by counting rest.
+        remaining = (more && f.all()).then(|| match prefix_total {
+            Some(total) => total.saturating_sub(items.len()),
+            None => 1 + rest.count(),
+        });
     }
     let last = last.filter(|_| more).cloned();
     drop(g);
@@ -2596,7 +2629,7 @@ impl DelOpts {
 /// kubelet's is; a pod deleted on it stays terminating till then, or till its node is deleted or
 /// declared out of service (the pod garbage collector), never run twice for a moment.
 fn node_known(g: &Inner, node: &str) -> bool {
-    g.get(&key("nodes", "", node)).is_some()
+    obj::with_key("nodes", "", node, |k| g.contains(k))
 }
 
 /// The eviction API: a pod's deletion the PodDisruptionBudgets that cover it allow (else 429),
@@ -3065,23 +3098,25 @@ fn act_core_answer(st: &Store, r: &Req, res: &Res, ns: &str, name: Option<&str>,
         (m, None) => return Err(fail(405, "MethodNotAllowed", &format!("{m} is not allowed on a collection"))),
         (_, Some(n)) => n,
     };
-    let k = key(res.store(), ns, n);
-    match (r.method.as_str(), sub) {
-        ("GET", "scale") if res.scale => {
-            let cur = st.get(&k).ok_or_else(|| not_found(res, n))?;
-            Ok(Answer::Text(200, scale(&cur.value()).to_string()))
+    if r.method == "GET" {
+        if sub == "scale" && res.scale {
+            let cur = obj::with_key(res.store(), ns, n, |k| st.get(k)).ok_or_else(|| not_found(res, n))?;
+            return Ok(Answer::Text(200, scale(&cur.value()).to_string()));
         }
-        ("GET", "" | "status" | "approval" | "ephemeralcontainers" | "resize" | "finalize") => {
-            let (cur, rv) = {
+        if matches!(sub, "" | "status" | "approval" | "ephemeralcontainers" | "resize" | "finalize") {
+            let (cur, rv) = obj::with_key(res.store(), ns, n, |k| {
                 let g = st.lock();
-                (g.get(&k).cloned().ok_or_else(|| not_found(res, n))?, g.rv)
-            };
+                Ok((g.get(k).cloned().ok_or_else(|| not_found(res, n))?, g.rv))
+            })?;
             st.sync(rv).map_err(|e| fail(500, "InternalError", &e))?;
             if r.table {
                 return Ok(Answer::Text(200, table(res, &[cur.value()], rv, r.q("includeObject")).to_string()));
             }
-            Ok(Answer::Obj(200, cur))
+            return Ok(Answer::Obj(200, cur));
         }
+    }
+    let k = key(res.store(), ns, n);
+    match (r.method.as_str(), sub) {
         ("DELETE", "") => {
             let opts = DelOpts::of(r);
             if let Some(cur) = st.get(&k).map(|o| o.value()) {
@@ -3305,7 +3340,7 @@ fn patched(doc: &mut Value, b: &Value, r: &Req) -> Result<(), Fail> {
 }
 
 fn change_of(res: &Res, cur: &Value, b: &Value, r: &Req, sub: &str, n: &str) -> Result<Value, Fail> {
-    if res.custom.is_none() {
+    if res.custom.is_none() && FIELD_VALIDATION.with(|f| f.get()) != FieldValidation::Ignore {
         let unknown = if sub.is_empty() && b.is_object() { crate::proto::unknown_paths(b, &res.gv(), res.kind).unwrap_or_default() } else { Vec::new() };
         unknown_fields(unknown).map_err(|e| fail(400, "BadRequest", &e))?;
     }
@@ -3595,10 +3630,15 @@ fn bindable(g: &Inner, k: &str) -> Result<Value, Fail> {
 
 /// A pod as it is once on `node`: its nodeName, and PodScheduled true.
 pub fn bound(p: &mut Value, node: &str) {
+    bound_at(p, node, &util::now());
+}
+
+/// Like `bound`, reusing a caller-formatted timestamp across a scheduling batch.
+pub fn bound_at(p: &mut Value, node: &str, now: &str) {
     p["spec"]["nodeName"] = json!(node);
     let mut conds: Vec<Value> = p["status"]["conditions"].as_array().cloned().unwrap_or_default();
     conds.retain(|c| c["type"] != "PodScheduled");
-    conds.push(json!({"type": "PodScheduled", "status": "True", "lastProbeTime": null, "lastTransitionTime": util::now()}));
+    conds.push(json!({"type": "PodScheduled", "status": "True", "lastProbeTime": null, "lastTransitionTime": now}));
     p["status"]["conditions"] = json!(conds);
 }
 
@@ -3649,6 +3689,92 @@ fn pod_cidr(g: &Inner) -> Option<String> {
     taken.iter().position(|t| !t).map(|i| format!("{base}.{i}.0/24"))
 }
 
+/// Prepares controller-created pods outside the store write lock using one shared `Around` snapshot.
+/// Returns `None` when the cluster has ResourceQuotas or PodSecurity labels so the caller falls back
+/// to `create` under the write lock.
+pub fn prepare_controller_pods<T: Send>(
+    st: &Store,
+    ns: &str,
+    pods: Vec<Value>,
+    extract: impl Fn(&Value) -> T + Sync,
+) -> Option<Result<Vec<(String, crate::store::Ready, T)>, Fail>> {
+    if pods.is_empty() {
+        return Some(Ok(Vec::new()));
+    }
+    if st.any("resourcequotas") || st.has_podsec() {
+        return None;
+    }
+    let res = obj::res("pods");
+    let around = {
+        let g = st.lock();
+        Around::of(&g, res, ns, &pods[0])
+    };
+    let one = |pod: Value| -> Result<(String, crate::store::Ready, T), Fail> {
+        let (key, ns, mut o) = prepare(res, ns, pod)?;
+        builtin_admission(&around, res, &ns, &mut o)?;
+        let extra = extract(&o);
+        let ready = crate::store::ready(&key, o);
+        Ok((key, ready, extra))
+    };
+    let mut it = pods.into_iter();
+    let first = match one(it.next().expect("non-empty")) {
+        Ok(x) => x,
+        Err(e) => return Some(Err(e)),
+    };
+    let rest: Vec<Value> = it.collect();
+    if rest.is_empty() {
+        return Some(Ok(vec![first]));
+    }
+    let prepared = crate::util::par_map_into(rest, one);
+    let mut out = Vec::with_capacity(1 + prepared.len());
+    out.push(first);
+    for r in prepared {
+        match r {
+            Ok(x) => out.push(x),
+            Err(e) => return Some(Err(e)),
+        }
+    }
+    Some(Ok(out))
+}
+
+/// Stores one pod already prepared by `prepare_controller_pods`.
+pub fn put_prepared_pod(g: &mut Inner, ns: &str, key: &str, ready: crate::store::Ready) -> Result<(O, u64), Fail> {
+    check_new(g, obj::res("pods"), key, ns)?;
+    Ok(g.put_ready(key, ready))
+}
+
+/// Checks whether a pod deletion can be prepared outside the store write lock (graceful or with
+/// finalizers, no preconditions/orphan/dry-run): returns `(ready, node_to_verify, updated_value)`.
+pub fn prepare_graceful_pod_delete(old: &Obj, key: &str, known_node: bool, opts: &DelOpts, now_unix: i64) -> Option<(crate::store::Ready, Option<String>, Value)> {
+    if opts.dry || opts.orphan || opts.uid.is_some() || opts.rv.is_some() {
+        return None;
+    }
+    let mut cur = old.value();
+    let meta = &cur["metadata"];
+    if !meta["deletionTimestamp"].is_null() {
+        return None;
+    }
+    let finalizers = meta["finalizers"].as_array().map_or(false, |f| !f.is_empty());
+    let node = s(&cur["spec"]["nodeName"]).to_string();
+    let phase = s(&cur["status"]["phase"]);
+    let grace = opts.grace.unwrap_or_else(|| cur["spec"]["terminationGracePeriodSeconds"].as_i64().unwrap_or(30));
+    let graceful = !node.is_empty() && !matches!(phase, "Succeeded" | "Failed") && grace > 0 && known_node;
+    if !(finalizers || graceful) {
+        return None;
+    }
+    let grace = if graceful { grace } else { 0 };
+    cur["metadata"]["deletionTimestamp"] = json!(util::stamp(now_unix + grace));
+    cur["metadata"]["deletionGracePeriodSeconds"] = json!(grace);
+    cur["metadata"]["generation"] = json!(cur["metadata"]["generation"].as_i64().unwrap_or(1) + 1);
+    let (ready, cur) = crate::store::ready_with_value(key, cur);
+    Some((ready, graceful.then_some(node), cur))
+}
+
+/// Whether `node` exists in `g` (exposed for batched controller pod deletion checks).
+pub fn has_node(g: &Inner, node: &str) -> bool {
+    node_known(g, node)
+}
+
 /// Store a new object, with the checks and defaults of the API server. Controllers use it too.
 pub fn create(g: &mut Inner, res: &Res, ns: &str, o: Value) -> Result<O, Fail> {
     let (k, ns, mut o) = prepare(res, ns, o)?;
@@ -3666,10 +3792,101 @@ pub struct NewEvent {
     ready: crate::store::Ready,
 }
 
+#[cfg(test)]
 pub fn new_event(ns: &str, event: Value) -> Result<NewEvent, Fail> {
     let (key, ns, o) = prepare(obj::res("events"), ns, event)?;
     let ready = crate::store::ready(&key, o);
     Ok(NewEvent { key, ns, ready })
+}
+
+/// Builds a scheduler Event directly as canonical JSON without intermediate `Value` trees,
+/// schema walks, or per-event clock syscalls (same fields and key order as `new_event`).
+#[allow(clippy::too_many_arguments)]
+pub fn new_scheduler_event(
+    ns: &str,
+    pod_name: &str,
+    pod_uid: &str,
+    warning: bool,
+    reason: &str,
+    message: &str,
+    now: &str,
+    now_micro: &str,
+) -> NewEvent {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let push_str = |out: &mut String, s: &str| {
+        if s.bytes().all(|b| b >= 0x20 && b != b'"' && b != b'\\') {
+            out.push('"');
+            out.push_str(s);
+            out.push('"');
+        } else {
+            out.push_str(&serde_json::to_string(s).unwrap_or_else(|_| "\"\"".into()));
+        }
+    };
+    let mut rand = [0u8; 24];
+    util::random_into(&mut rand);
+    // 16 hex chars from rand[0..8] for event name suffix.
+    let mut sfx = [0u8; 16];
+    for (i, &b) in rand[..8].iter().enumerate() {
+        sfx[i * 2] = HEX[(b >> 4) as usize];
+        sfx[i * 2 + 1] = HEX[(b & 0xf) as usize];
+    }
+    let sfx = unsafe { std::str::from_utf8_unchecked(&sfx) };
+    // UUID v4-style from rand[8..24] (matches util::uid).
+    let mut uid = [0u8; 36];
+    let mut p = 0;
+    for (i, &b) in rand[8..24].iter().enumerate() {
+        if matches!(i, 4 | 6 | 8 | 10) {
+            uid[p] = b'-';
+            p += 1;
+        }
+        uid[p] = HEX[(b >> 4) as usize];
+        uid[p + 1] = HEX[(b & 0xf) as usize];
+        p += 2;
+    }
+    let uid = unsafe { std::str::from_utf8_unchecked(&uid) };
+    let ns_eff = if ns.is_empty() { "default" } else { ns };
+    let mut ev_name = String::with_capacity(pod_name.len() + 17);
+    ev_name.push_str(pod_name);
+    ev_name.push('.');
+    ev_name.push_str(sfx);
+    let key = key("events", ns_eff, &ev_name);
+    let mark = crate::store::rv_placeholder();
+    let mut raw = String::with_capacity(512 + message.len());
+    raw.push_str("{\"action\":\"");
+    raw.push_str(if warning { "Scheduling" } else { "Binding" });
+    raw.push_str("\",\"apiVersion\":\"v1\",\"count\":1,\"eventTime\":");
+    push_str(&mut raw, now_micro);
+    raw.push_str(",\"firstTimestamp\":");
+    push_str(&mut raw, now);
+    raw.push_str(",\"involvedObject\":{\"apiVersion\":\"v1\",\"kind\":\"Pod\",\"name\":");
+    push_str(&mut raw, pod_name);
+    raw.push_str(",\"namespace\":");
+    push_str(&mut raw, ns_eff);
+    raw.push_str(",\"uid\":");
+    push_str(&mut raw, pod_uid);
+    raw.push_str("},\"kind\":\"Event\",\"lastTimestamp\":");
+    push_str(&mut raw, now);
+    raw.push_str(",\"message\":");
+    push_str(&mut raw, message);
+    raw.push_str(",\"metadata\":{\"creationTimestamp\":");
+    push_str(&mut raw, now);
+    raw.push_str(",\"name\":");
+    push_str(&mut raw, &ev_name);
+    raw.push_str(",\"namespace\":");
+    push_str(&mut raw, ns_eff);
+    raw.push_str(",\"resourceVersion\":");
+    let rv_start = raw.len();
+    raw.push_str(mark);
+    let rv_end = raw.len();
+    raw.push_str(",\"uid\":\"");
+    raw.push_str(uid);
+    raw.push_str("\"},\"reason\":");
+    push_str(&mut raw, reason);
+    raw.push_str(",\"reportingComponent\":\"default-scheduler\",\"reportingInstance\":\"default-scheduler-kib\",\"source\":{\"component\":\"default-scheduler\"},\"type\":\"");
+    raw.push_str(if warning { "Warning" } else { "Normal" });
+    raw.push_str("\"}");
+    let ready = crate::store::ready_raw(raw, Some(rv_start..rv_end), None);
+    NewEvent { key, ns: ns_eff.to_string(), ready }
 }
 
 /// Stores it, unless its namespace is gone. Not for a namespace with quotas, which may count its
@@ -3728,12 +3945,12 @@ impl Around {
         let all = |prefix: &str| -> Vec<O> { g.list(prefix).map(|(_, x)| x.clone()).collect() };
         if res.store() == "pods" {
             let spec = &o["spec"];
-            a.account = g.get(&key("serviceaccounts", ns, account_of(spec))).cloned();
-            a.runtime_class = spec["runtimeClassName"].as_str().filter(|c| !c.is_empty()).and_then(|c| g.get(&key("runtimeclasses", "", c))).cloned();
+            a.account = obj::with_key("serviceaccounts", ns, account_of(spec), |k| g.get(k).cloned());
+            a.runtime_class = spec["runtimeClassName"].as_str().filter(|c| !c.is_empty()).and_then(|c| obj::with_key("runtimeclasses", "", c, |k| g.get(k).cloned()));
             if g.any("priorityclasses") {
                 a.priority = match s(&spec["priorityClassName"]) {
                     "" => all("priorityclasses/"),
-                    named => g.get(&key("priorityclasses", "", named)).cloned().into_iter().collect(),
+                    named => obj::with_key("priorityclasses", "", named, |k| g.get(k).cloned()).into_iter().collect(),
                 };
             }
         }
@@ -3857,13 +4074,13 @@ fn create_shared(st: &Store, res: &Res, ns: &str, o: Value, dry: bool) -> Result
 /// The checks of a new object against what is stored: its namespace, and its name being free.
 fn check_new(g: &Inner, res: &Res, k: &str, ns: &str) -> Result<(), Fail> {
     if res.namespaced {
-        match g.get(&key("namespaces", "", ns)) {
-            None => return Err(fail(404, "NotFound", &format!("namespaces \"{ns}\" not found"))),
+        obj::with_key("namespaces", "", ns, |nk| match g.get(nk) {
+            None => Err(fail(404, "NotFound", &format!("namespaces \"{ns}\" not found"))),
             Some(n) if n.raw.contains("\"deletionTimestamp\"") && !n.value()["metadata"]["deletionTimestamp"].is_null() => {
-                return Err(fail(403, "Forbidden", &format!("unable to create new content in namespace {ns} because it is being terminated")))
+                Err(fail(403, "Forbidden", &format!("unable to create new content in namespace {ns} because it is being terminated")))
             }
-            _ => {}
-        }
+            _ => Ok(()),
+        })?;
     }
     if g.contains(k) {
         let (_, name) = obj::split_key(k);
@@ -3879,7 +4096,7 @@ fn prepare(res: &Res, ns: &str, mut o: Value) -> Result<(String, String, Value),
     if !o["metadata"].is_object() {
         o["metadata"] = json!({});
     }
-    if res.custom.is_none() {
+    if res.custom.is_none() && FIELD_VALIDATION.with(|f| f.get()) != FieldValidation::Ignore {
         let unknown = crate::proto::unknown_paths(&o, &res.gv(), res.kind).unwrap_or_default();
         unknown_fields(unknown).map_err(|e| fail(400, "BadRequest", &e))?;
     }
@@ -6210,5 +6427,55 @@ mod tests {
         assert_eq!(seen(&ev(Kind::Modified, Some(o(Some("n1"))), o(Some("n1"))), &f), Some("MODIFIED"));
         assert_eq!(seen(&ev(Kind::Modified, Some(o(Some("n1"))), o(Some("n2"))), &f), Some("DELETED"));
         assert_eq!(seen(&ev(Kind::Added, None, o(Some("n2"))), &f), None);
+    }
+
+    #[test]
+    fn new_scheduler_event_matches_new_event() {
+        let (st, dir) = store();
+        let now = "2027-01-01T00:00:00Z";
+        let now_micro = "2027-01-01T00:00:00.123456Z";
+        for (ns, pod, uid, warning, reason, msg) in [
+            ("default", "web-0", "u-1", false, "Scheduled", "Successfully assigned default/web-0 to n1"),
+            ("", "pod-1", "u-2", true, "FailedScheduling", "0/1 nodes are available: \"quoted\" \\ line\n2."),
+        ] {
+            let ns_eff = if ns.is_empty() { "default" } else { ns };
+            let ev_val = json!({
+                "apiVersion": "v1", "kind": "Event",
+                "metadata": {"name": format!("{pod}.0123456789abcdef"), "namespace": ns_eff, "creationTimestamp": now},
+                "involvedObject": {"apiVersion": "v1", "kind": "Pod", "name": pod, "namespace": ns_eff, "uid": uid},
+                "reason": reason, "message": msg, "type": if warning { "Warning" } else { "Normal" },
+                "action": if warning { "Scheduling" } else { "Binding" }, "eventTime": now_micro,
+                "reportingComponent": "default-scheduler", "reportingInstance": "default-scheduler-kib",
+                "source": {"component": "default-scheduler"}, "firstTimestamp": now, "lastTimestamp": now, "count": 1,
+            });
+            let slow = new_event(ns, ev_val).unwrap();
+            let fast = new_scheduler_event(ns, pod, uid, warning, reason, msg, now, now_micro);
+            let (raw_slow, raw_fast) = st.write(|g| {
+                let s = g.put_ready(&slow.key, slow.ready).0.raw.clone();
+                let f = g.put_ready(&fast.key, fast.ready).0.raw.clone();
+                (s, f)
+            }).unwrap();
+            let mut vs: Value = serde_json::from_str(&raw_slow).unwrap();
+            let mut vf: Value = serde_json::from_str(&raw_fast).unwrap();
+            // Compare key order directly on serialized JSON after normalizing random name/uid/rv.
+            assert_eq!(vf["metadata"]["namespace"], vs["metadata"]["namespace"]);
+            assert!(vf["metadata"]["name"].as_str().unwrap().starts_with(&format!("{pod}.")));
+            assert_eq!(vf["metadata"]["uid"].as_str().unwrap().len(), 36);
+            assert!(vf["metadata"]["resourceVersion"].as_str().unwrap().parse::<u64>().is_ok());
+            assert_eq!(vf["metadata"]["creationTimestamp"], now);
+            for v in [&mut vs, &mut vf] {
+                v["metadata"]["creationTimestamp"] = json!("NORM");
+                v["metadata"]["name"] = json!("NORM");
+                v["metadata"]["uid"] = json!("NORM");
+                v["metadata"]["resourceVersion"] = json!("NORM");
+            }
+            assert_eq!(vf, vs);
+            // Canonical JSON key ordering matches serde_json::Value serialization.
+            assert_eq!(
+                serde_json::from_str::<Value>(&raw_fast).unwrap().to_string(),
+                &*raw_fast,
+            );
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

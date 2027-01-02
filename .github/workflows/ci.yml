@@ -174,8 +174,11 @@ jobs:
         run: cargo build --release --locked && cargo test --release --locked --no-run
       - name: Client and control plane on Windows
         shell: pwsh
+        env:
+          KIB_TELEMETRY: "0"
         run: |
           $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $false
           $kib = "target\release\kib.exe"
           & $kib version
           if ($LASTEXITCODE -ne 0) { exit 1 }

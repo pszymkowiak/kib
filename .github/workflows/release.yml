@@ -129,12 +129,15 @@ jobs:
           KIB_TELEMETRY_KEY: ${{ secrets.KIB_TELEMETRY_KEY }}
       - name: Verify and archive
         shell: pwsh
+        env:
+          KIB_TELEMETRY: "0"
         run: |
           $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $false
           $v = $env:VERSION
           $bin = "target\${{ matrix.target }}\release\kib.exe"
           $ver = (& $bin version).Trim()
-          if ($ver -ne "kib $v") { throw "expected 'kib $v', got '$ver'" }
+          if ($LASTEXITCODE -ne 0 -or $ver -ne "kib $v") { throw "expected 'kib $v', got '$ver'" }
           cmd /c "$bin node 2>err.txt"
           if ($LASTEXITCODE -eq 0) { throw "kib node should fail on Windows" }
           if (-not ((Get-Content err.txt -Raw) -match 'needs Linux')) { throw "expected 'needs Linux'" }

@@ -199,34 +199,18 @@ enum Seen {
 impl Seen {
     fn of(k: &str, o: &crate::store::Obj) -> Seen {
         if k.starts_with("pods/") {
-            return Seen::Pod(Pod::of(&pod_lite(&o.raw)));
+            return Seen::Pod(Pod::of_raw(&o.raw));
         }
         if k.starts_with("events/") && !o.raw.contains("\"ownerReferences\"") {
-            #[derive(serde::Deserialize)]
-            struct Lite {
-                #[serde(default)]
-                metadata: Meta,
-            }
-            #[derive(serde::Deserialize, Default)]
-            struct Meta {
-                #[serde(default)]
-                uid: String,
-            }
-            // (One the light shape cannot take is read whole, as anything else.)
-            if let Ok(l) = serde_json::from_str::<Lite>(&o.raw) {
-                return Seen::Bare(l.metadata.uid.into());
+            if let Some(uid) = event_uid_fast(&o.raw) {
+                return Seen::Bare(uid);
             }
         }
         // Endpoints and EndpointSlices: `observe` reads their metadata only (their labels,
         // owners and version), and a large Service's are large: their addresses are passed over.
         if k.starts_with("endpoints/") || k.starts_with("endpointslices/") {
-            #[derive(serde::Deserialize)]
-            struct Lite {
-                #[serde(default)]
-                metadata: Value,
-            }
-            if let Ok(l) = serde_json::from_str::<Lite>(&o.raw) {
-                return Seen::Other(Value::Object([("metadata".to_string(), l.metadata)].into_iter().collect()));
+            if let Some(meta) = metadata_fast(&o.raw) {
+                return Seen::Other(Value::Object([("metadata".to_string(), meta)].into_iter().collect()));
             }
         }
         Seen::Other(o.value())
@@ -322,6 +306,9 @@ pub struct Ctl {
     dirty_rs: HashSet<String>,
     dirty_deploy: HashSet<String>,
     dirty_svc: HashSet<String>,
+    /// Last publish time and deferred deadline for large Services (>= 256 pods) in `Ctl::run`.
+    svc_pub: HashMap<String, Instant>,
+    svc_deferred: HashMap<String, Instant>,
     dirty_ns: HashSet<String>,
     /// Namespaces still emptying: looked at again on the tick.
     dirty_ns_later: HashSet<String>,
@@ -615,84 +602,1159 @@ fn bootstrap(st: &Store, advertise: Option<(String, u16)>) {
     }
 }
 
-/// The fields of an object that are read (in a list, of each of its elements): the rest is passed
-/// over, for which nothing is allocated.
-enum Keep {
-    Whole,
-    Only(&'static [(&'static str, Keep)]),
-}
-
-/// What the controllers' pod index reads of a pod (`Pod::of`), and only that.
-const OF_A_POD: Keep = {
-    use Keep::*;
-    const CONTAINERS: Keep = Only(&[("resources", Whole), ("ports", Whole), ("restartPolicy", Whole)]);
-    Only(&[
-        ("metadata", Only(&[("uid", Whole), ("labels", Whole), ("ownerReferences", Whole), ("deletionTimestamp", Whole), ("creationTimestamp", Whole),
-            ("annotations", Only(&[("batch.kubernetes.io/job-completion-index", Whole)]))])),
-        ("spec", Only(&[("priority", Whole), ("preemptionPolicy", Whole), ("nodeName", Whole), ("hostname", Whole), ("subdomain", Whole), ("schedulingGroup", Whole),
-            ("resources", Whole), ("overhead", Whole), ("initContainers", CONTAINERS), ("containers", CONTAINERS)])),
-        ("status", Only(&[("phase", Whole), ("podIP", Whole), ("nominatedNodeName", Whole), ("conditions", Only(&[("type", Whole), ("status", Whole), ("lastTransitionTime", Whole)]))])),
-    ])
-};
-
-impl<'de> serde::de::DeserializeSeed<'de> for &Keep {
-    type Value = Value;
-    fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<Value, D::Error> {
-        match self {
-            Keep::Whole => serde::Deserialize::deserialize(d),
-            Keep::Only(_) => d.deserialize_any(self),
+/// Early-exit JSON reader for top-level `metadata` (skips trailing multi-MB `subsets` in Endpoints).
+fn metadata_fast(raw: &str) -> Option<Value> {
+    struct MetaOf<'a>(&'a mut Option<Value>);
+    impl<'de> serde::de::DeserializeSeed<'de> for MetaOf<'_> {
+        type Value = ();
+        fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<(), D::Error> {
+            d.deserialize_any(self)
         }
     }
+    impl<'de> serde::de::Visitor<'de> for MetaOf<'_> {
+        type Value = ();
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("an object")
+        }
+        fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+            while let Some(k) = map.next_key_seed(obj::Text)? {
+                if k == "metadata" {
+                    *self.0 = Some(map.next_value::<Value>()?);
+                    return Ok(());
+                }
+                map.next_value::<serde::de::IgnoredAny>()?;
+            }
+            *self.0 = Some(Value::Null);
+            Ok(())
+        }
+    }
+    let mut found = None;
+    let _ = serde::de::DeserializeSeed::deserialize(MetaOf(&mut found), &mut serde_json::Deserializer::from_str(raw));
+    found
 }
 
-impl<'de> serde::de::Visitor<'de> for &Keep {
-    type Value = Value;
-    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        f.write_str("JSON")
+enum OwnerState {
+    Leave,
+    StripGone,
+    Delete,
+}
+
+/// Re-reads `k`'s stored `metadata.ownerReferences` under the store write lock `g` immediately
+/// before GC deletion: leaves the object untouched if `gone` is no longer listed (owner changed or
+/// disowned), strips `gone` if another owner is still alive, or allows deletion otherwise.
+fn check_stored_owners(g: &crate::store::Inner, k: &str, gone: &str) -> OwnerState {
+    let Some(o) = g.get(k) else {
+        return OwnerState::Leave;
+    };
+    if !o.raw.contains("\"ownerReferences\"") {
+        return OwnerState::Leave;
     }
-    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Value, A::Error> {
-        let Keep::Only(fields) = self else { return Ok(Value::Null) };
-        let mut kept = serde_json::Map::new();
-        while let Some(name) = map.next_key_seed(obj::Text)? {
-            match fields.iter().find(|(f, _)| *f == name) {
-                Some((f, keep)) => drop(kept.insert(f.to_string(), map.next_value_seed(keep)?)),
-                None => drop(map.next_value::<serde::de::IgnoredAny>()?),
+    let meta = metadata_fast(&o.raw).unwrap_or(Value::Null);
+    let Some(owners) = meta["ownerReferences"].as_array() else {
+        return OwnerState::Leave;
+    };
+    if !owners.iter().any(|r| r["uid"] == gone) {
+        return OwnerState::Leave;
+    }
+    let ns = obj::split_key(k).0;
+    let other_alive = owners.iter().filter(|r| r["uid"] != gone).any(|r| {
+        let Some(res) = obj::all().find(|x| x.kind == s(&r["kind"]) && x.gv() == s(&r["apiVersion"])) else { return false };
+        let ok = key(res.store(), if res.namespaced { ns } else { "" }, s(&r["name"]));
+        g.get(&ok).and_then(|ow| metadata_fast(&ow.raw)).is_some_and(|m| m["uid"] == r["uid"] && m["deletionTimestamp"].is_null())
+    });
+    if other_alive { OwnerState::StripGone } else { OwnerState::Delete }
+}
+
+/// Early-exit JSON reader for `metadata.uid` on unowned Events without building a `Value` tree.
+fn event_uid_fast(raw: &str) -> Option<Box<str>> {
+    struct MetaUid<'a>(&'a mut Option<Box<str>>);
+    impl<'de> serde::de::DeserializeSeed<'de> for MetaUid<'_> {
+        type Value = ();
+        fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<(), D::Error> {
+            d.deserialize_any(self)
+        }
+    }
+    impl<'de> serde::de::Visitor<'de> for MetaUid<'_> {
+        type Value = ();
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("metadata object")
+        }
+        fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+            while let Some(k) = map.next_key_seed(obj::Text)? {
+                if k == "uid" {
+                    if let Some(u) = map.next_value_seed(OptStr)? {
+                        *self.0 = Some(u.as_ref().into());
+                        return Ok(());
+                    }
+                    return Ok(());
+                }
+                map.next_value::<serde::de::IgnoredAny>()?;
+            }
+            *self.0 = Some(Box::from(""));
+            Ok(())
+        }
+    }
+    struct Top<'a>(&'a mut Option<Box<str>>);
+    impl<'de> serde::de::DeserializeSeed<'de> for Top<'_> {
+        type Value = ();
+        fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<(), D::Error> {
+            d.deserialize_any(self)
+        }
+    }
+    impl<'de> serde::de::Visitor<'de> for Top<'_> {
+        type Value = ();
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("event object")
+        }
+        fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+            while let Some(k) = map.next_key_seed(obj::Text)? {
+                if k == "metadata" {
+                    let _ = map.next_value_seed(MetaUid(self.0));
+                    return Ok(());
+                }
+                map.next_value::<serde::de::IgnoredAny>()?;
+            }
+            *self.0 = Some(Box::from(""));
+            Ok(())
+        }
+    }
+    let mut found = None;
+    let _ = serde::de::DeserializeSeed::deserialize(Top(&mut found), &mut serde_json::Deserializer::from_str(raw));
+    found
+}
+
+/// Lenient JSON scalar seeds that silently ignore unexpected types (matching `serde_json::Value`
+/// accessors such as `.as_str()`, `.as_i64()`, `.as_u64()`, `obj::quantity`, and `!is_null()`).
+struct OptStr;
+impl<'de> serde::de::DeserializeSeed<'de> for OptStr {
+    type Value = Option<std::borrow::Cow<'de, str>>;
+    fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+        d.deserialize_any(self)
+    }
+}
+impl<'de> serde::de::Visitor<'de> for OptStr {
+    type Value = Option<std::borrow::Cow<'de, str>>;
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { f.write_str("any") }
+    fn visit_borrowed_str<E>(self, v: &'de str) -> Result<Self::Value, E> { Ok(Some(std::borrow::Cow::Borrowed(v))) }
+    fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> { Ok(Some(std::borrow::Cow::Owned(v.to_string()))) }
+    fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> { Ok(None) }
+    fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> { Ok(None) }
+    fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> { Ok(None) }
+    fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> { Ok(None) }
+    fn visit_unit<E>(self) -> Result<Self::Value, E> { Ok(None) }
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+        Ok(None)
+    }
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        while map.next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?.is_some() {}
+        Ok(None)
+    }
+}
+
+struct OptI64;
+impl<'de> serde::de::DeserializeSeed<'de> for OptI64 {
+    type Value = Option<i64>;
+    fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> { d.deserialize_any(self) }
+}
+impl<'de> serde::de::Visitor<'de> for OptI64 {
+    type Value = Option<i64>;
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { f.write_str("any") }
+    fn visit_i64<E>(self, v: i64) -> Result<Self::Value, E> { Ok(Some(v)) }
+    fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E> { Ok(i64::try_from(v).ok()) }
+    fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> { Ok(None) }
+    fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> { Ok(None) }
+    fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> { Ok(None) }
+    fn visit_unit<E>(self) -> Result<Self::Value, E> { Ok(None) }
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+        Ok(None)
+    }
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        while map.next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?.is_some() {}
+        Ok(None)
+    }
+}
+
+struct OptU64;
+impl<'de> serde::de::DeserializeSeed<'de> for OptU64 {
+    type Value = Option<u64>;
+    fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> { d.deserialize_any(self) }
+}
+impl<'de> serde::de::Visitor<'de> for OptU64 {
+    type Value = Option<u64>;
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { f.write_str("any") }
+    fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E> { Ok(Some(v)) }
+    fn visit_i64<E>(self, v: i64) -> Result<Self::Value, E> { Ok(u64::try_from(v).ok()) }
+    fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> { Ok(None) }
+    fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> { Ok(None) }
+    fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> { Ok(None) }
+    fn visit_unit<E>(self) -> Result<Self::Value, E> { Ok(None) }
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+        Ok(None)
+    }
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        while map.next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?.is_some() {}
+        Ok(None)
+    }
+}
+
+struct OptBool;
+impl<'de> serde::de::DeserializeSeed<'de> for OptBool {
+    type Value = Option<bool>;
+    fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> { d.deserialize_any(self) }
+}
+impl<'de> serde::de::Visitor<'de> for OptBool {
+    type Value = Option<bool>;
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { f.write_str("any") }
+    fn visit_bool<E>(self, v: bool) -> Result<Self::Value, E> { Ok(Some(v)) }
+    fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> { Ok(None) }
+    fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> { Ok(None) }
+    fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> { Ok(None) }
+    fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> { Ok(None) }
+    fn visit_unit<E>(self) -> Result<Self::Value, E> { Ok(None) }
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+        Ok(None)
+    }
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        while map.next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?.is_some() {}
+        Ok(None)
+    }
+}
+
+struct OptQty;
+impl<'de> serde::de::DeserializeSeed<'de> for OptQty {
+    type Value = Option<f64>;
+    fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> { d.deserialize_any(self) }
+}
+impl<'de> serde::de::Visitor<'de> for OptQty {
+    type Value = Option<f64>;
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { f.write_str("any") }
+    fn visit_f64<E>(self, v: f64) -> Result<Self::Value, E> { Ok(Some(v)) }
+    fn visit_i64<E>(self, v: i64) -> Result<Self::Value, E> { Ok(Some(v as f64)) }
+    fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E> { Ok(Some(v as f64)) }
+    fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> { Ok(obj::quantity_str(v)) }
+    fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> { Ok(None) }
+    fn visit_unit<E>(self) -> Result<Self::Value, E> { Ok(None) }
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+        Ok(None)
+    }
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        while map.next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?.is_some() {}
+        Ok(None)
+    }
+}
+
+struct IsNonNull;
+impl<'de> serde::de::DeserializeSeed<'de> for IsNonNull {
+    type Value = bool;
+    fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<bool, D::Error> { d.deserialize_any(self) }
+}
+impl<'de> serde::de::Visitor<'de> for IsNonNull {
+    type Value = bool;
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { f.write_str("any") }
+    fn visit_unit<E>(self) -> Result<bool, E> { Ok(false) }
+    fn visit_bool<E>(self, _: bool) -> Result<bool, E> { Ok(true) }
+    fn visit_i64<E>(self, _: i64) -> Result<bool, E> { Ok(true) }
+    fn visit_u64<E>(self, _: u64) -> Result<bool, E> { Ok(true) }
+    fn visit_f64<E>(self, _: f64) -> Result<bool, E> { Ok(true) }
+    fn visit_str<E>(self, _: &str) -> Result<bool, E> { Ok(true) }
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<bool, A::Error> {
+        while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+        Ok(true)
+    }
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<bool, A::Error> {
+        while map.next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?.is_some() {}
+        Ok(true)
+    }
+}
+
+impl Pod {
+    /// Parses a stored pod's JSON directly into an indexed `Pod` in a single streaming pass with
+    /// zero intermediate `serde_json::Value` trees.
+    fn of_raw(raw: &str) -> Pod {
+        #[derive(Default)]
+        struct ResMap {
+            cpu: Option<f64>,
+            mem: Option<f64>,
+            ext: Vec<(Box<str>, Option<f64>)>,
+        }
+        #[derive(Default)]
+        struct ResPair {
+            req: ResMap,
+            lim: ResMap,
+        }
+        struct RawPod {
+            uid: Box<str>,
+            node: Option<Box<str>>,
+            ip: Option<Box<str>>,
+            labels: Box<str>,
+            owner: Option<Box<str>>,
+            owners: Vec<Box<str>>,
+            ports: Vec<(Box<str>, u16, Box<str>)>,
+            host_ports: Vec<(Box<str>, u16, Box<str>)>,
+            index: Option<u32>,
+            hostname: Option<Box<str>>,
+            subdomain: Option<Box<str>>,
+            nominated: Option<Box<str>>,
+            group: Option<Box<str>>,
+            created: i64,
+            ready_at: i64,
+            priority: i64,
+            phase: Phase,
+            ready: bool,
+            deleting: bool,
+            succeeded: bool,
+            preempts: bool,
+            // Pod-level resources and RuntimeClass overhead (cpu, mem only).
+            pod_req_cpu: Option<f64>,
+            pod_req_mem: Option<f64>,
+            pod_lim_cpu: Option<f64>,
+            pod_lim_mem: Option<f64>,
+            over_cpu: Option<f64>,
+            over_mem: Option<f64>,
+            // Regular containers' accumulated cpu/mem requests.
+            c_cpu_any: bool,
+            c_cpu_sum: f64,
+            c_mem_any: bool,
+            c_mem_sum: f64,
+            // Init containers' accumulated sidecar/peak cpu/mem requests.
+            i_cpu_any: bool,
+            i_cpu_sidecars: f64,
+            i_cpu_peak: f64,
+            i_mem_any: bool,
+            i_mem_sidecars: f64,
+            i_mem_peak: f64,
+            // Extended resources (empty = 0 allocs on normal pods).
+            c_ext: Vec<(Vec<(Box<str>, Option<f64>)>, Vec<(Box<str>, Option<f64>)>)>,
+            init_ext: Vec<(bool, Vec<(Box<str>, Option<f64>)>, Vec<(Box<str>, Option<f64>)>)>,
+        }
+        impl Default for RawPod {
+            fn default() -> Self {
+                RawPod {
+                    uid: Box::from(""),
+                    node: None,
+                    ip: None,
+                    labels: Box::from(""),
+                    owner: None,
+                    owners: Vec::new(),
+                    ports: Vec::new(),
+                    host_ports: Vec::new(),
+                    index: None,
+                    hostname: None,
+                    subdomain: None,
+                    nominated: None,
+                    group: None,
+                    created: util::epoch(""),
+                    ready_at: 0,
+                    priority: 0,
+                    phase: Phase::Pending,
+                    ready: false,
+                    deleting: false,
+                    succeeded: false,
+                    preempts: true,
+                    pod_req_cpu: None,
+                    pod_req_mem: None,
+                    pod_lim_cpu: None,
+                    pod_lim_mem: None,
+                    over_cpu: None,
+                    over_mem: None,
+                    c_cpu_any: false,
+                    c_cpu_sum: 0.0,
+                    c_mem_any: false,
+                    c_mem_sum: 0.0,
+                    i_cpu_any: false,
+                    i_cpu_sidecars: 0.0,
+                    i_cpu_peak: 0.0,
+                    i_mem_any: false,
+                    i_mem_sidecars: 0.0,
+                    i_mem_peak: 0.0,
+                    c_ext: Vec::new(),
+                    init_ext: Vec::new(),
+                }
             }
         }
-        Ok(Value::Object(kept))
-    }
-    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut list: A) -> Result<Value, A::Error> {
-        let mut kept = Vec::new();
-        while let Some(v) = list.next_element_seed(self)? {
-            kept.push(v);
-        }
-        Ok(Value::Array(kept))
-    }
-    // Not what has fields: as it is.
-    fn visit_unit<E>(self) -> Result<Value, E> {
-        Ok(Value::Null)
-    }
-    fn visit_bool<E>(self, v: bool) -> Result<Value, E> {
-        Ok(v.into())
-    }
-    fn visit_i64<E>(self, v: i64) -> Result<Value, E> {
-        Ok(v.into())
-    }
-    fn visit_u64<E>(self, v: u64) -> Result<Value, E> {
-        Ok(v.into())
-    }
-    fn visit_f64<E>(self, v: f64) -> Result<Value, E> {
-        Ok(v.into())
-    }
-    fn visit_str<E>(self, v: &str) -> Result<Value, E> {
-        Ok(v.into())
-    }
-}
 
-/// A pod without what the index does not read, straight from its text: a few times cheaper than the
-/// whole tree, for the events of every pod.
-fn pod_lite(raw: &str) -> Value {
-    serde::de::DeserializeSeed::deserialize(&OF_A_POD, &mut serde_json::Deserializer::from_str(raw)).unwrap_or(Value::Null)
+        struct LabelsSeed;
+        impl<'de> serde::de::DeserializeSeed<'de> for LabelsSeed {
+            type Value = Box<str>;
+            fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<Box<str>, D::Error> { d.deserialize_any(self) }
+        }
+        impl<'de> serde::de::Visitor<'de> for LabelsSeed {
+            type Value = Box<str>;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { f.write_str("labels") }
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Box<str>, A::Error> {
+                let mut buf = String::new();
+                let mut prev = (0usize, 0usize);
+                let mut has_prev = false;
+                let mut sorted = true;
+                let mut pairs: Vec<(String, String)> = Vec::new();
+                while let Some(k) = map.next_key_seed(obj::Text)? {
+                    let v = map.next_value_seed(OptStr)?.unwrap_or(std::borrow::Cow::Borrowed(""));
+                    if sorted {
+                        if has_prev && k.as_ref() <= &buf[prev.0..prev.1] {
+                            sorted = false;
+                            let mut it = buf.split('\0');
+                            while let (Some(ek), Some(ev)) = (it.next(), it.next()) {
+                                pairs.push((ek.to_string(), ev.to_string()));
+                            }
+                            buf.clear();
+                            pairs.push((k.into_owned(), v.into_owned()));
+                        } else {
+                            let s = buf.len();
+                            buf.push_str(&k);
+                            prev = (s, buf.len());
+                            buf.push('\0');
+                            buf.push_str(&v);
+                            buf.push('\0');
+                            has_prev = true;
+                        }
+                    } else {
+                        pairs.push((k.into_owned(), v.into_owned()));
+                    }
+                }
+                if !sorted {
+                    let mut ordered = std::collections::BTreeMap::new();
+                    for (k, v) in pairs {
+                        ordered.insert(k, v);
+                    }
+                    for (k, v) in ordered {
+                        buf.push_str(&k);
+                        buf.push('\0');
+                        buf.push_str(&v);
+                        buf.push('\0');
+                    }
+                }
+                Ok(buf.into_boxed_str())
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<Box<str>, E> { Ok(Box::from("")) }
+            fn visit_i64<E>(self, _: i64) -> Result<Box<str>, E> { Ok(Box::from("")) }
+            fn visit_u64<E>(self, _: u64) -> Result<Box<str>, E> { Ok(Box::from("")) }
+            fn visit_f64<E>(self, _: f64) -> Result<Box<str>, E> { Ok(Box::from("")) }
+            fn visit_str<E>(self, _: &str) -> Result<Box<str>, E> { Ok(Box::from("")) }
+            fn visit_unit<E>(self) -> Result<Box<str>, E> { Ok(Box::from("")) }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Box<str>, A::Error> {
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(Box::from(""))
+            }
+        }
+
+        struct OwnerOne<'a>(&'a mut Option<Box<str>>, &'a mut Vec<Box<str>>);
+        impl<'de> serde::de::DeserializeSeed<'de> for OwnerOne<'_> {
+            type Value = ();
+            fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<(), D::Error> { d.deserialize_any(self) }
+        }
+        impl<'de> serde::de::Visitor<'de> for OwnerOne<'_> {
+            type Value = ();
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { f.write_str("ownerRef") }
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+                let mut controller = false;
+                let mut uid: Option<Box<str>> = None;
+                while let Some(k) = map.next_key_seed(obj::Text)? {
+                    match &*k {
+                        "controller" => controller = map.next_value_seed(OptBool)? == Some(true),
+                        "uid" => uid = map.next_value_seed(OptStr)?.map(|s| s.as_ref().into()),
+                        _ => drop(map.next_value::<serde::de::IgnoredAny>()?),
+                    }
+                }
+                if controller && self.0.is_none() {
+                    *self.0 = Some(uid.clone().unwrap_or_else(|| Box::from("")));
+                }
+                if let Some(u) = uid.filter(|u| !u.is_empty()) {
+                    self.1.push(u);
+                }
+                Ok(())
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<(), E> { Ok(()) }
+            fn visit_i64<E>(self, _: i64) -> Result<(), E> { Ok(()) }
+            fn visit_u64<E>(self, _: u64) -> Result<(), E> { Ok(()) }
+            fn visit_f64<E>(self, _: f64) -> Result<(), E> { Ok(()) }
+            fn visit_str<E>(self, _: &str) -> Result<(), E> { Ok(()) }
+            fn visit_unit<E>(self) -> Result<(), E> { Ok(()) }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(())
+            }
+        }
+
+        struct OwnersSeed<'a>(&'a mut Option<Box<str>>, &'a mut Vec<Box<str>>);
+        impl<'de> serde::de::DeserializeSeed<'de> for OwnersSeed<'_> {
+            type Value = ();
+            fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<(), D::Error> { d.deserialize_any(self) }
+        }
+        impl<'de> serde::de::Visitor<'de> for OwnersSeed<'_> {
+            type Value = ();
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { f.write_str("ownerReferences") }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+                while seq.next_element_seed(OwnerOne(self.0, self.1))?.is_some() {}
+                Ok(())
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<(), E> { Ok(()) }
+            fn visit_i64<E>(self, _: i64) -> Result<(), E> { Ok(()) }
+            fn visit_u64<E>(self, _: u64) -> Result<(), E> { Ok(()) }
+            fn visit_f64<E>(self, _: f64) -> Result<(), E> { Ok(()) }
+            fn visit_str<E>(self, _: &str) -> Result<(), E> { Ok(()) }
+            fn visit_unit<E>(self) -> Result<(), E> { Ok(()) }
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+                while map.next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?.is_some() {}
+                Ok(())
+            }
+        }
+
+        struct AnnSeed<'a>(&'a mut Option<u32>);
+        impl<'de> serde::de::DeserializeSeed<'de> for AnnSeed<'_> {
+            type Value = ();
+            fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<(), D::Error> { d.deserialize_any(self) }
+        }
+        impl<'de> serde::de::Visitor<'de> for AnnSeed<'_> {
+            type Value = ();
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { f.write_str("annotations") }
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+                while let Some(k) = map.next_key_seed(obj::Text)? {
+                    if k == "batch.kubernetes.io/job-completion-index" {
+                        *self.0 = map.next_value_seed(OptStr)?.and_then(|s| s.parse().ok());
+                    } else {
+                        map.next_value::<serde::de::IgnoredAny>()?;
+                    }
+                }
+                Ok(())
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<(), E> { Ok(()) }
+            fn visit_i64<E>(self, _: i64) -> Result<(), E> { Ok(()) }
+            fn visit_u64<E>(self, _: u64) -> Result<(), E> { Ok(()) }
+            fn visit_f64<E>(self, _: f64) -> Result<(), E> { Ok(()) }
+            fn visit_str<E>(self, _: &str) -> Result<(), E> { Ok(()) }
+            fn visit_unit<E>(self) -> Result<(), E> { Ok(()) }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(())
+            }
+        }
+
+        struct MetaSeed<'a>(&'a mut RawPod);
+        impl<'de> serde::de::DeserializeSeed<'de> for MetaSeed<'_> {
+            type Value = ();
+            fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<(), D::Error> { d.deserialize_any(self) }
+        }
+        impl<'de> serde::de::Visitor<'de> for MetaSeed<'_> {
+            type Value = ();
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { f.write_str("metadata") }
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+                while let Some(k) = map.next_key_seed(obj::Text)? {
+                    match &*k {
+                        "uid" => {
+                            if let Some(u) = map.next_value_seed(OptStr)? {
+                                self.0.uid = u.as_ref().into();
+                            }
+                        }
+                        "labels" => self.0.labels = map.next_value_seed(LabelsSeed)?,
+                        "ownerReferences" => map.next_value_seed(OwnersSeed(&mut self.0.owner, &mut self.0.owners))?,
+                        "deletionTimestamp" => self.0.deleting = map.next_value_seed(IsNonNull)?,
+                        "creationTimestamp" => {
+                            if let Some(t) = map.next_value_seed(OptStr)? {
+                                self.0.created = util::epoch(&t);
+                            }
+                        }
+                        "annotations" => map.next_value_seed(AnnSeed(&mut self.0.index))?,
+                        _ => drop(map.next_value::<serde::de::IgnoredAny>()?),
+                    }
+                }
+                Ok(())
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<(), E> { Ok(()) }
+            fn visit_i64<E>(self, _: i64) -> Result<(), E> { Ok(()) }
+            fn visit_u64<E>(self, _: u64) -> Result<(), E> { Ok(()) }
+            fn visit_f64<E>(self, _: f64) -> Result<(), E> { Ok(()) }
+            fn visit_str<E>(self, _: &str) -> Result<(), E> { Ok(()) }
+            fn visit_unit<E>(self) -> Result<(), E> { Ok(()) }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(())
+            }
+        }
+
+        struct ResMapSeed {
+            want_ext: bool,
+        }
+        impl<'de> serde::de::DeserializeSeed<'de> for ResMapSeed {
+            type Value = ResMap;
+            fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<ResMap, D::Error> { d.deserialize_any(self) }
+        }
+        impl<'de> serde::de::Visitor<'de> for ResMapSeed {
+            type Value = ResMap;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { f.write_str("resMap") }
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<ResMap, A::Error> {
+                let mut out = ResMap::default();
+                while let Some(k) = map.next_key_seed(obj::Text)? {
+                    match &*k {
+                        "cpu" => out.cpu = map.next_value_seed(OptQty)?,
+                        "memory" => out.mem = map.next_value_seed(OptQty)?,
+                        _ if self.want_ext && is_extended(&k) => {
+                            let q = map.next_value_seed(OptQty)?;
+                            if let Some((_, slot)) = out.ext.iter_mut().find(|(x, _)| &**x == &*k) {
+                                *slot = q;
+                            } else {
+                                out.ext.push((k.as_ref().into(), q));
+                            }
+                        }
+                        _ => drop(map.next_value::<serde::de::IgnoredAny>()?),
+                    }
+                }
+                if out.ext.len() > 1 {
+                    out.ext.sort_by(|a, b| a.0.cmp(&b.0));
+                }
+                Ok(out)
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<ResMap, E> { Ok(ResMap::default()) }
+            fn visit_i64<E>(self, _: i64) -> Result<ResMap, E> { Ok(ResMap::default()) }
+            fn visit_u64<E>(self, _: u64) -> Result<ResMap, E> { Ok(ResMap::default()) }
+            fn visit_f64<E>(self, _: f64) -> Result<ResMap, E> { Ok(ResMap::default()) }
+            fn visit_str<E>(self, _: &str) -> Result<ResMap, E> { Ok(ResMap::default()) }
+            fn visit_unit<E>(self) -> Result<ResMap, E> { Ok(ResMap::default()) }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<ResMap, A::Error> {
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(ResMap::default())
+            }
+        }
+
+        struct ResPairSeed {
+            want_ext: bool,
+        }
+        impl<'de> serde::de::DeserializeSeed<'de> for ResPairSeed {
+            type Value = ResPair;
+            fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<ResPair, D::Error> { d.deserialize_any(self) }
+        }
+        impl<'de> serde::de::Visitor<'de> for ResPairSeed {
+            type Value = ResPair;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { f.write_str("resources") }
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<ResPair, A::Error> {
+                let mut out = ResPair::default();
+                while let Some(k) = map.next_key_seed(obj::Text)? {
+                    match &*k {
+                        "requests" => out.req = map.next_value_seed(ResMapSeed { want_ext: self.want_ext })?,
+                        "limits" => out.lim = map.next_value_seed(ResMapSeed { want_ext: self.want_ext })?,
+                        _ => drop(map.next_value::<serde::de::IgnoredAny>()?),
+                    }
+                }
+                Ok(out)
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<ResPair, E> { Ok(ResPair::default()) }
+            fn visit_i64<E>(self, _: i64) -> Result<ResPair, E> { Ok(ResPair::default()) }
+            fn visit_u64<E>(self, _: u64) -> Result<ResPair, E> { Ok(ResPair::default()) }
+            fn visit_f64<E>(self, _: f64) -> Result<ResPair, E> { Ok(ResPair::default()) }
+            fn visit_str<E>(self, _: &str) -> Result<ResPair, E> { Ok(ResPair::default()) }
+            fn visit_unit<E>(self) -> Result<ResPair, E> { Ok(ResPair::default()) }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<ResPair, A::Error> {
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(ResPair::default())
+            }
+        }
+
+        struct PortOne<'a>(&'a mut Vec<(Box<str>, u16, Box<str>)>, &'a mut Vec<(Box<str>, u16, Box<str>)>);
+        impl<'de> serde::de::DeserializeSeed<'de> for PortOne<'_> {
+            type Value = ();
+            fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<(), D::Error> { d.deserialize_any(self) }
+        }
+        impl<'de> serde::de::Visitor<'de> for PortOne<'_> {
+            type Value = ();
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { f.write_str("port") }
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+                let mut name: Option<Box<str>> = None;
+                let mut protocol: Option<Box<str>> = None;
+                let mut host_ip: Option<Box<str>> = None;
+                let mut cport: Option<u64> = None;
+                let mut hport: Option<u64> = None;
+                while let Some(k) = map.next_key_seed(obj::Text)? {
+                    match &*k {
+                        "name" => name = map.next_value_seed(OptStr)?.map(|s| s.as_ref().into()),
+                        "protocol" => protocol = map.next_value_seed(OptStr)?.map(|s| s.as_ref().into()),
+                        "hostIP" => host_ip = map.next_value_seed(OptStr)?.map(|s| s.as_ref().into()),
+                        "containerPort" => cport = map.next_value_seed(OptU64)?,
+                        "hostPort" => hport = map.next_value_seed(OptU64)?,
+                        _ => drop(map.next_value::<serde::de::IgnoredAny>()?),
+                    }
+                }
+                if let Some(cp) = cport {
+                    let proto = protocol.clone().unwrap_or_else(|| Box::from("TCP"));
+                    self.0.push((name.unwrap_or_else(|| Box::from("")), cp as u16, proto));
+                }
+                if let Some(hp) = hport.filter(|h| *h > 0) {
+                    let proto = protocol.unwrap_or_else(|| Box::from("TCP"));
+                    self.1.push((proto, hp as u16, host_ip.unwrap_or_else(|| Box::from(""))));
+                }
+                Ok(())
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<(), E> { Ok(()) }
+            fn visit_i64<E>(self, _: i64) -> Result<(), E> { Ok(()) }
+            fn visit_u64<E>(self, _: u64) -> Result<(), E> { Ok(()) }
+            fn visit_f64<E>(self, _: f64) -> Result<(), E> { Ok(()) }
+            fn visit_str<E>(self, _: &str) -> Result<(), E> { Ok(()) }
+            fn visit_unit<E>(self) -> Result<(), E> { Ok(()) }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(())
+            }
+        }
+
+        struct PortsSeed<'a>(&'a mut Vec<(Box<str>, u16, Box<str>)>, &'a mut Vec<(Box<str>, u16, Box<str>)>);
+        impl<'de> serde::de::DeserializeSeed<'de> for PortsSeed<'_> {
+            type Value = ();
+            fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<(), D::Error> { d.deserialize_any(self) }
+        }
+        impl<'de> serde::de::Visitor<'de> for PortsSeed<'_> {
+            type Value = ();
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { f.write_str("ports") }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+                while seq.next_element_seed(PortOne(self.0, self.1))?.is_some() {}
+                Ok(())
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<(), E> { Ok(()) }
+            fn visit_i64<E>(self, _: i64) -> Result<(), E> { Ok(()) }
+            fn visit_u64<E>(self, _: u64) -> Result<(), E> { Ok(()) }
+            fn visit_f64<E>(self, _: f64) -> Result<(), E> { Ok(()) }
+            fn visit_str<E>(self, _: &str) -> Result<(), E> { Ok(()) }
+            fn visit_unit<E>(self) -> Result<(), E> { Ok(()) }
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+                while map.next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?.is_some() {}
+                Ok(())
+            }
+        }
+
+        struct ContainerOne<'a> {
+            pod: &'a mut RawPod,
+            init: bool,
+        }
+        impl<'de> serde::de::DeserializeSeed<'de> for ContainerOne<'_> {
+            type Value = ();
+            fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<(), D::Error> { d.deserialize_any(self) }
+        }
+        impl<'de> serde::de::Visitor<'de> for ContainerOne<'_> {
+            type Value = ();
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { f.write_str("container") }
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+                let mut res = ResPair::default();
+                let mut sidecar = false;
+                while let Some(k) = map.next_key_seed(obj::Text)? {
+                    match &*k {
+                        "resources" => res = map.next_value_seed(ResPairSeed { want_ext: true })?,
+                        "ports" if !self.init => map.next_value_seed(PortsSeed(&mut self.pod.ports, &mut self.pod.host_ports))?,
+                        "restartPolicy" if self.init => {
+                            sidecar = map.next_value_seed(OptStr)?.as_deref() == Some("Always");
+                        }
+                        _ => drop(map.next_value::<serde::de::IgnoredAny>()?),
+                    }
+                }
+                let cpu = res.req.cpu.or(res.lim.cpu);
+                let mem = res.req.mem.or(res.lim.mem);
+                if self.init {
+                    if let Some(q) = cpu {
+                        self.pod.i_cpu_any = true;
+                        if sidecar {
+                            self.pod.i_cpu_sidecars += q;
+                            self.pod.i_cpu_peak = self.pod.i_cpu_peak.max(self.pod.i_cpu_sidecars);
+                        } else {
+                            self.pod.i_cpu_peak = self.pod.i_cpu_peak.max(self.pod.i_cpu_sidecars + q);
+                        }
+                    } else if sidecar {
+                        self.pod.i_cpu_peak = self.pod.i_cpu_peak.max(self.pod.i_cpu_sidecars);
+                    } else {
+                        self.pod.i_cpu_peak = self.pod.i_cpu_peak.max(self.pod.i_cpu_sidecars);
+                    }
+                    if let Some(q) = mem {
+                        self.pod.i_mem_any = true;
+                        if sidecar {
+                            self.pod.i_mem_sidecars += q;
+                            self.pod.i_mem_peak = self.pod.i_mem_peak.max(self.pod.i_mem_sidecars);
+                        } else {
+                            self.pod.i_mem_peak = self.pod.i_mem_peak.max(self.pod.i_mem_sidecars + q);
+                        }
+                    }
+                    if !res.req.ext.is_empty() || !res.lim.ext.is_empty() {
+                        self.pod.init_ext.push((sidecar, res.req.ext, res.lim.ext));
+                    }
+                } else {
+                    if let Some(q) = cpu {
+                        self.pod.c_cpu_any = true;
+                        self.pod.c_cpu_sum += q;
+                    }
+                    if let Some(q) = mem {
+                        self.pod.c_mem_any = true;
+                        self.pod.c_mem_sum += q;
+                    }
+                    if !res.req.ext.is_empty() || !res.lim.ext.is_empty() {
+                        self.pod.c_ext.push((res.req.ext, res.lim.ext));
+                    }
+                }
+                Ok(())
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<(), E> { Ok(()) }
+            fn visit_i64<E>(self, _: i64) -> Result<(), E> { Ok(()) }
+            fn visit_u64<E>(self, _: u64) -> Result<(), E> { Ok(()) }
+            fn visit_f64<E>(self, _: f64) -> Result<(), E> { Ok(()) }
+            fn visit_str<E>(self, _: &str) -> Result<(), E> { Ok(()) }
+            fn visit_unit<E>(self) -> Result<(), E> { Ok(()) }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(())
+            }
+        }
+
+        struct ContainersSeed<'a> {
+            pod: &'a mut RawPod,
+            init: bool,
+        }
+        impl<'de> serde::de::DeserializeSeed<'de> for ContainersSeed<'_> {
+            type Value = ();
+            fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<(), D::Error> { d.deserialize_any(self) }
+        }
+        impl<'de> serde::de::Visitor<'de> for ContainersSeed<'_> {
+            type Value = ();
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { f.write_str("containers") }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+                while seq.next_element_seed(ContainerOne { pod: self.pod, init: self.init })?.is_some() {}
+                Ok(())
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<(), E> { Ok(()) }
+            fn visit_i64<E>(self, _: i64) -> Result<(), E> { Ok(()) }
+            fn visit_u64<E>(self, _: u64) -> Result<(), E> { Ok(()) }
+            fn visit_f64<E>(self, _: f64) -> Result<(), E> { Ok(()) }
+            fn visit_str<E>(self, _: &str) -> Result<(), E> { Ok(()) }
+            fn visit_unit<E>(self) -> Result<(), E> { Ok(()) }
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+                while map.next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?.is_some() {}
+                Ok(())
+            }
+        }
+
+        struct SchedGroupSeed<'a>(&'a mut Option<Box<str>>);
+        impl<'de> serde::de::DeserializeSeed<'de> for SchedGroupSeed<'_> {
+            type Value = ();
+            fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<(), D::Error> { d.deserialize_any(self) }
+        }
+        impl<'de> serde::de::Visitor<'de> for SchedGroupSeed<'_> {
+            type Value = ();
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { f.write_str("schedulingGroup") }
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+                while let Some(k) = map.next_key_seed(obj::Text)? {
+                    if k == "podGroupName" {
+                        *self.0 = map.next_value_seed(OptStr)?.filter(|s| !s.is_empty()).map(|s| s.as_ref().into());
+                    } else {
+                        map.next_value::<serde::de::IgnoredAny>()?;
+                    }
+                }
+                Ok(())
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<(), E> { Ok(()) }
+            fn visit_i64<E>(self, _: i64) -> Result<(), E> { Ok(()) }
+            fn visit_u64<E>(self, _: u64) -> Result<(), E> { Ok(()) }
+            fn visit_f64<E>(self, _: f64) -> Result<(), E> { Ok(()) }
+            fn visit_str<E>(self, _: &str) -> Result<(), E> { Ok(()) }
+            fn visit_unit<E>(self) -> Result<(), E> { Ok(()) }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(())
+            }
+        }
+
+        struct SpecSeed<'a>(&'a mut RawPod);
+        impl<'de> serde::de::DeserializeSeed<'de> for SpecSeed<'_> {
+            type Value = ();
+            fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<(), D::Error> { d.deserialize_any(self) }
+        }
+        impl<'de> serde::de::Visitor<'de> for SpecSeed<'_> {
+            type Value = ();
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { f.write_str("spec") }
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+                while let Some(k) = map.next_key_seed(obj::Text)? {
+                    match &*k {
+                        "priority" => self.0.priority = map.next_value_seed(OptI64)?.unwrap_or(0),
+                        "preemptionPolicy" => {
+                            self.0.preempts = map.next_value_seed(OptStr)?.as_deref() != Some("Never");
+                        }
+                        "nodeName" => {
+                            self.0.node = map.next_value_seed(OptStr)?.filter(|s| !s.is_empty()).map(|s| s.as_ref().into());
+                        }
+                        "hostname" => {
+                            self.0.hostname = map.next_value_seed(OptStr)?.filter(|s| !s.is_empty()).map(|s| s.as_ref().into());
+                        }
+                        "subdomain" => {
+                            self.0.subdomain = map.next_value_seed(OptStr)?.filter(|s| !s.is_empty()).map(|s| s.as_ref().into());
+                        }
+                        "schedulingGroup" => map.next_value_seed(SchedGroupSeed(&mut self.0.group))?,
+                        "resources" => {
+                            let r = map.next_value_seed(ResPairSeed { want_ext: false })?;
+                            self.0.pod_req_cpu = r.req.cpu;
+                            self.0.pod_req_mem = r.req.mem;
+                            self.0.pod_lim_cpu = r.lim.cpu;
+                            self.0.pod_lim_mem = r.lim.mem;
+                        }
+                        "overhead" => {
+                            let o = map.next_value_seed(ResMapSeed { want_ext: false })?;
+                            self.0.over_cpu = o.cpu;
+                            self.0.over_mem = o.mem;
+                        }
+                        "containers" => map.next_value_seed(ContainersSeed { pod: self.0, init: false })?,
+                        "initContainers" => map.next_value_seed(ContainersSeed { pod: self.0, init: true })?,
+                        _ => drop(map.next_value::<serde::de::IgnoredAny>()?),
+                    }
+                }
+                Ok(())
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<(), E> { Ok(()) }
+            fn visit_i64<E>(self, _: i64) -> Result<(), E> { Ok(()) }
+            fn visit_u64<E>(self, _: u64) -> Result<(), E> { Ok(()) }
+            fn visit_f64<E>(self, _: f64) -> Result<(), E> { Ok(()) }
+            fn visit_str<E>(self, _: &str) -> Result<(), E> { Ok(()) }
+            fn visit_unit<E>(self) -> Result<(), E> { Ok(()) }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(())
+            }
+        }
+
+        struct CondOne<'a>(&'a mut bool, &'a mut i64);
+        impl<'de> serde::de::DeserializeSeed<'de> for CondOne<'_> {
+            type Value = ();
+            fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<(), D::Error> { d.deserialize_any(self) }
+        }
+        impl<'de> serde::de::Visitor<'de> for CondOne<'_> {
+            type Value = ();
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { f.write_str("condition") }
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+                let mut is_ready_type = false;
+                let mut is_true = false;
+                let mut trans: i64 = 0;
+                while let Some(k) = map.next_key_seed(obj::Text)? {
+                    match &*k {
+                        "type" => is_ready_type = map.next_value_seed(OptStr)?.as_deref() == Some("Ready"),
+                        "status" => is_true = map.next_value_seed(OptStr)?.as_deref() == Some("True"),
+                        "lastTransitionTime" => {
+                            if let Some(t) = map.next_value_seed(OptStr)? {
+                                trans = util::epoch(&t);
+                            }
+                        }
+                        _ => drop(map.next_value::<serde::de::IgnoredAny>()?),
+                    }
+                }
+                if is_ready_type && is_true && !*self.0 {
+                    *self.0 = true;
+                    *self.1 = trans;
+                }
+                Ok(())
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<(), E> { Ok(()) }
+            fn visit_i64<E>(self, _: i64) -> Result<(), E> { Ok(()) }
+            fn visit_u64<E>(self, _: u64) -> Result<(), E> { Ok(()) }
+            fn visit_f64<E>(self, _: f64) -> Result<(), E> { Ok(()) }
+            fn visit_str<E>(self, _: &str) -> Result<(), E> { Ok(()) }
+            fn visit_unit<E>(self) -> Result<(), E> { Ok(()) }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(())
+            }
+        }
+
+        struct CondsSeed<'a>(&'a mut bool, &'a mut i64);
+        impl<'de> serde::de::DeserializeSeed<'de> for CondsSeed<'_> {
+            type Value = ();
+            fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<(), D::Error> { d.deserialize_any(self) }
+        }
+        impl<'de> serde::de::Visitor<'de> for CondsSeed<'_> {
+            type Value = ();
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { f.write_str("conditions") }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+                while !*self.0 && seq.next_element_seed(CondOne(self.0, self.1))?.is_some() {}
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(())
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<(), E> { Ok(()) }
+            fn visit_i64<E>(self, _: i64) -> Result<(), E> { Ok(()) }
+            fn visit_u64<E>(self, _: u64) -> Result<(), E> { Ok(()) }
+            fn visit_f64<E>(self, _: f64) -> Result<(), E> { Ok(()) }
+            fn visit_str<E>(self, _: &str) -> Result<(), E> { Ok(()) }
+            fn visit_unit<E>(self) -> Result<(), E> { Ok(()) }
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+                while map.next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?.is_some() {}
+                Ok(())
+            }
+        }
+
+        struct StatusSeed<'a>(&'a mut RawPod);
+        impl<'de> serde::de::DeserializeSeed<'de> for StatusSeed<'_> {
+            type Value = ();
+            fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<(), D::Error> { d.deserialize_any(self) }
+        }
+        impl<'de> serde::de::Visitor<'de> for StatusSeed<'_> {
+            type Value = ();
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { f.write_str("status") }
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+                while let Some(k) = map.next_key_seed(obj::Text)? {
+                    match &*k {
+                        "phase" => {
+                            if let Some(p) = map.next_value_seed(OptStr)? {
+                                self.0.succeeded = &*p == "Succeeded";
+                                self.0.phase = match &*p {
+                                    "Succeeded" | "Failed" => Phase::Done,
+                                    "Running" => Phase::Running,
+                                    _ => Phase::Pending,
+                                };
+                            }
+                        }
+                        "podIP" => {
+                            self.0.ip = map.next_value_seed(OptStr)?.filter(|s| !s.is_empty()).map(|s| s.as_ref().into());
+                        }
+                        "nominatedNodeName" => {
+                            self.0.nominated = map.next_value_seed(OptStr)?.filter(|s| !s.is_empty()).map(|s| s.as_ref().into());
+                        }
+                        "conditions" => map.next_value_seed(CondsSeed(&mut self.0.ready, &mut self.0.ready_at))?,
+                        _ => drop(map.next_value::<serde::de::IgnoredAny>()?),
+                    }
+                }
+                Ok(())
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<(), E> { Ok(()) }
+            fn visit_i64<E>(self, _: i64) -> Result<(), E> { Ok(()) }
+            fn visit_u64<E>(self, _: u64) -> Result<(), E> { Ok(()) }
+            fn visit_f64<E>(self, _: f64) -> Result<(), E> { Ok(()) }
+            fn visit_str<E>(self, _: &str) -> Result<(), E> { Ok(()) }
+            fn visit_unit<E>(self) -> Result<(), E> { Ok(()) }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(())
+            }
+        }
+
+        struct PodSeed<'a>(&'a mut RawPod);
+        impl<'de> serde::de::DeserializeSeed<'de> for PodSeed<'_> {
+            type Value = ();
+            fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<(), D::Error> { d.deserialize_any(self) }
+        }
+        impl<'de> serde::de::Visitor<'de> for PodSeed<'_> {
+            type Value = ();
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { f.write_str("pod") }
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+                while let Some(k) = map.next_key_seed(obj::Text)? {
+                    match &*k {
+                        "metadata" => map.next_value_seed(MetaSeed(self.0))?,
+                        "spec" => map.next_value_seed(SpecSeed(self.0))?,
+                        "status" => map.next_value_seed(StatusSeed(self.0))?,
+                        _ => drop(map.next_value::<serde::de::IgnoredAny>()?),
+                    }
+                }
+                Ok(())
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<(), E> { Ok(()) }
+            fn visit_i64<E>(self, _: i64) -> Result<(), E> { Ok(()) }
+            fn visit_u64<E>(self, _: u64) -> Result<(), E> { Ok(()) }
+            fn visit_f64<E>(self, _: f64) -> Result<(), E> { Ok(()) }
+            fn visit_str<E>(self, _: &str) -> Result<(), E> { Ok(()) }
+            fn visit_unit<E>(self) -> Result<(), E> { Ok(()) }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(())
+            }
+        }
+
+        let mut p = RawPod::default();
+        if serde::de::DeserializeSeed::deserialize(PodSeed(&mut p), &mut serde_json::Deserializer::from_str(raw)).is_err() {
+            p = RawPod::default();
+        }
+        let ask = |own_req: Option<f64>, own_lim: Option<f64>, c_any: bool, c_sum: f64, i_any: bool, i_side: f64, i_peak: f64, over: Option<f64>| -> f64 {
+            let cont = (c_any || i_any).then(|| (i_side + c_sum).max(i_peak));
+            let asks = own_req.or(cont).or(own_lim);
+            match over {
+                Some(o) => asks.unwrap_or(0.0) + o,
+                None => asks.unwrap_or(0.0),
+            }
+        };
+        let cpu_f = ask(p.pod_req_cpu, p.pod_lim_cpu, p.c_cpu_any, p.c_cpu_sum, p.i_cpu_any, p.i_cpu_sidecars, p.i_cpu_peak, p.over_cpu);
+        let mem_f = ask(p.pod_req_mem, p.pod_lim_mem, p.c_mem_any, p.c_mem_sum, p.i_mem_any, p.i_mem_sidecars, p.i_mem_peak, p.over_mem);
+        let cpu = (cpu_f * 1000.0 - 1e-6).ceil() as u64;
+        let mem = mem_f as u64;
+
+        let ext: Box<[(Box<str>, u64)]> = if p.c_ext.is_empty() && p.init_ext.is_empty() {
+            Box::default()
+        } else {
+            let mut keys: Vec<Box<str>> = Vec::new();
+            for (req, lim) in &p.c_ext {
+                for (k, _) in req.iter().chain(lim.iter()) {
+                    if !keys.iter().any(|x| x == k) {
+                        keys.push(k.clone());
+                    }
+                }
+            }
+            for (_, req, lim) in &p.init_ext {
+                for (k, _) in req.iter().chain(lim.iter()) {
+                    if !keys.iter().any(|x| x == k) {
+                        keys.push(k.clone());
+                    }
+                }
+            }
+            let lookup = |list: &[(Box<str>, Option<f64>)], key: &str| list.iter().find(|(k, _)| &**k == key).and_then(|(_, v)| *v);
+            keys.into_iter().map(|k| {
+                let (mut any, mut sidecars, mut peak) = (false, 0.0, 0.0f64);
+                for (sidecar, req, lim) in &p.init_ext {
+                    let q = lookup(req, &k).or_else(|| lookup(lim, &k));
+                    any |= q.is_some();
+                    let q = q.unwrap_or(0.0);
+                    if *sidecar {
+                        sidecars += q;
+                        peak = peak.max(sidecars);
+                    } else {
+                        peak = peak.max(sidecars + q);
+                    }
+                }
+                let mut sum = sidecars;
+                for (req, lim) in &p.c_ext {
+                    if let Some(q) = lookup(req, &k).or_else(|| lookup(lim, &k)) {
+                        any = true;
+                        sum += q;
+                    }
+                }
+                let v = any.then(|| sum.max(peak)).unwrap_or(0.0);
+                (k, (v * 1000.0) as u64)
+            }).collect()
+        };
+
+        let owners = p.owners.into_boxed_slice();
+        let ports = p.ports.into_boxed_slice();
+        let host_ports = p.host_ports.into_boxed_slice();
+        let has_extra = p.owner.is_some() || !owners.is_empty() || !ports.is_empty() || p.index.is_some()
+            || p.hostname.is_some() || p.subdomain.is_some() || !host_ports.is_empty() || !ext.is_empty()
+            || p.nominated.is_some() || p.group.is_some();
+        let extra = has_extra.then(|| Box::new(PodExtra {
+            owner: p.owner,
+            owners,
+            ports,
+            index: p.index,
+            hostname: p.hostname,
+            subdomain: p.subdomain,
+            host_ports,
+            ext,
+            nominated: p.nominated,
+            group: p.group,
+        }));
+        Pod {
+            uid: p.uid,
+            node: p.node,
+            ip: p.ip,
+            labels: p.labels,
+            extra,
+            cpu,
+            mem,
+            created: p.created,
+            ready_at: p.ready_at,
+            priority: p.priority,
+            phase: p.phase,
+            ready: p.ready,
+            deleting: p.deleting,
+            succeeded: p.succeeded,
+            preempts: p.preempts,
+        }
+    }
 }
 
 /// Whether `pod` fits on node `n`, which has `extra` (pods, cpu, mem) more than it counts:
@@ -935,37 +1997,49 @@ fn endpoint_labels(sv: &Value, fixed: &[(&str, &str)]) -> Value {
     Value::Object(l)
 }
 
-/// Whether `text` is `v` as it is written: told as it is being written, up to where they differ.
-fn is_text_of(text: &str, v: &Value) -> bool {
-    struct Left<'a>(&'a str);
-    impl std::fmt::Write for Left<'_> {
-        fn write_str(&mut self, part: &str) -> std::fmt::Result {
-            self.0 = self.0.strip_prefix(part).ok_or(std::fmt::Error)?;
-            Ok(())
-        }
+/// Appends `s` as a JSON string literal, fast-pathing unescaped ASCII/UTF-8 text.
+fn push_json_str(out: &mut String, s: &str) {
+    if s.bytes().all(|b| b >= 0x20 && b != b'"' && b != b'\\') {
+        out.push('"');
+        out.push_str(s);
+        out.push('"');
+    } else {
+        out.push_str(&serde_json::to_string(s).unwrap_or_else(|_| "\"\"".into()));
     }
-    let mut left = Left(text);
-    std::fmt::Write::write_fmt(&mut left, format_args!("{v}")).is_ok() && left.0.is_empty()
 }
 
-/// A service's Endpoints or slice with these labels and lists of addresses instead of its own,
-/// its text made; `None` when it has them already. Its lists, long for a large service, are told
-/// from the new ones by their text and not read: the rest of it is short.
-fn republished(k: &str, now: &crate::store::Obj, labels: &Value, lists: Vec<(&str, Value)>) -> Option<crate::store::Ready> {
+/// Appends an unsigned integer in decimal without temporary `String` allocations.
+fn push_u64(out: &mut String, mut n: u64) {
+    if n == 0 {
+        out.push('0');
+        return;
+    }
+    let mut buf = [0u8; 20];
+    let mut i = buf.len();
+    while n > 0 {
+        i -= 1;
+        buf[i] = b'0' + (n % 10) as u8;
+        n /= 10;
+    }
+    out.push_str(unsafe { std::str::from_utf8_unchecked(&buf[i..]) });
+}
+
+/// A service's Endpoints or slice with these labels and pre-serialized JSON lists instead of its
+/// own, its text made; `None` when it has them already. Comparing the pre-serialized JSON bytes
+/// avoids building and re-serializing `serde_json::Value` trees for large services.
+fn republished_raw(k: &str, now: &crate::store::Obj, labels: &Value, lists: &[(&str, &str)]) -> Option<crate::store::Ready> {
     let mut texts: std::collections::BTreeMap<&str, &serde_json::value::RawValue> = serde_json::from_str(&now.raw).unwrap_or_default();
     let mut same = true;
-    for (f, list) in &lists {
-        same &= texts.remove(f).is_some_and(|t| same && is_text_of(t.get(), list));
+    for (f, raw) in lists {
+        let matched = texts.remove(f).is_some_and(|t| t.get() == *raw);
+        same &= matched;
     }
     let mut o = Value::Object(texts.into_iter().map(|(f, t)| (f.to_string(), serde_json::from_str(t.get()).unwrap_or(Value::Null))).collect());
     if same && o["metadata"]["labels"] == *labels {
         return None;
     }
     o["metadata"]["labels"] = labels.clone();
-    for (f, list) in lists {
-        o[f] = list;
-    }
-    Some(crate::store::ready(k, o))
+    Some(crate::store::ready_with_raw(k, o, lists))
 }
 
 /// The Services an EndpointSlice's text names as its own (`"kubernetes.io/service-name":"x"`),
@@ -1142,30 +2216,43 @@ impl Ctl {
         let sub = st.subscribe("");
         Ctl { st, sub, next_node: 0, retry_unschedulable: false, crds: crd::Seen::default(), pods_by_ns: HashMap::new(), loose: HashMap::new(), nominated: HashSet::new(), quotas_by_ns: HashMap::new(), pdbs_by_ns: HashMap::new(), recheck: HashSet::new(), rs_by_ns: HashMap::new(), cursor: 0, pods: HashMap::new(), ahead: HashMap::new(), deps: HashMap::new(), owners_of: HashMap::new(), rs_by_uid: HashMap::new(), nodes: HashMap::new(),
             services: HashMap::new(), slice_names: HashMap::new(), own_slices: HashMap::new(), pending: VecDeque::new(), queued: HashSet::new(), unschedulable: HashSet::new(), dirty_rs: HashSet::new(),
-            dirty_deploy: HashSet::new(), dirty_svc: HashSet::new(), dirty_ns: HashSet::new(), dirty_ns_later: HashSet::new(), retry_ss: HashSet::new(), refused: HashMap::new(),
+            dirty_deploy: HashSet::new(), dirty_svc: HashSet::new(), svc_pub: HashMap::new(), svc_deferred: HashMap::new(), dirty_ns: HashSet::new(), dirty_ns_later: HashSet::new(), retry_ss: HashSet::new(), refused: HashMap::new(),
             cfg_users: HashMap::new(), cfg_index: HashMap::new(), dirty_cfg: HashSet::new(), gc: heal::Gc::default(), vols: heal::Storage::default(), unbound: claims::Unbound::default(), groups: HashMap::new(), job_backoff: HashMap::new() }
     }
 
     /// The next events of the store, at most 20,000, after waiting for some when there is
     /// nothing else to do; `None` when the events moved on without us.
+    #[cfg(test)]
     fn take(&mut self, wait: bool) -> Option<Vec<Event>> {
+        self.take_live(wait.then_some(Duration::from_millis(500))).0
+    }
+
+    fn take_live(&mut self, wait_for: Option<Duration>) -> (Option<Vec<Event>>, bool) {
         let seen = self.sub.seq();
         let mut g = self.st.lock();
         let mut durable = g.durable();
-        if wait && durable <= self.cursor && self.pending.is_empty() && self.dirty() == 0 {
-            drop(g);
-            self.sub.wait_timeout(seen, Duration::from_millis(500));
-            g = self.st.lock();
-            durable = g.durable();
+        let mut waited = false;
+        if let Some(limit) = wait_for {
+            if durable <= self.cursor && self.pending.is_empty() && self.dirty() == 0 {
+                drop(g);
+                if !limit.is_zero() {
+                    self.sub.wait_timeout(seen, limit);
+                    waited = true;
+                }
+                g = self.st.lock();
+                durable = g.durable();
+            }
         }
-        let evs = g.since_until(self.cursor, durable)?;
+        let Some(evs) = g.since_until(self.cursor, durable) else {
+            return (None, waited);
+        };
         let mut raw = Vec::new();
         for e in evs.take(20_000) {
             raw.push((e.rv, e.kind, e.key.clone(), e.obj.clone()));
             self.cursor = e.rv;
         }
         drop(g);
-        Some(raw.into_iter().map(|(rv, kind, k, o)| (rv, kind, k, o.to_obj())).collect())
+        (Some(raw.into_iter().map(|(rv, kind, k, o)| (rv, kind, k, o.to_obj())).collect()), waited)
     }
 
     /// Takes in a batch of events: read in parallel, observed in order.
@@ -1196,6 +2283,7 @@ impl Ctl {
         let mut tick = Instant::now();
         let mut retried = Instant::now();
         let mut busy = false;
+        let mut streak = 0u32;
         // The events taken in since this thread last gave back what it had free, and since the
         // last tick; the first list is as many.
         let (mut since, mut lately) = (BURST, 0);
@@ -1205,15 +2293,27 @@ impl Ctl {
             if busy {
                 std::thread::sleep(Duration::from_millis(5));
             }
-            let batch = self.take(true);
-            busy = batch.as_ref().map_or(false, |e| e.len() >= 64);
+            let wait_for = self.svc_deferred.values().copied().min()
+                .map(|at| at.saturating_duration_since(Instant::now()))
+                .unwrap_or(Duration::from_millis(500))
+                .min(Duration::from_millis(500));
+            let (batch, waited) = self.take_live(Some(wait_for));
+            let n_evs = batch.as_ref().map_or(0, Vec::len);
+            if waited || n_evs == 0 {
+                streak = 0;
+            } else {
+                streak = streak.saturating_add(1);
+            }
             lately += batch.as_ref().map_or(BURST, Vec::len);
             match batch {
                 None => self.resync(),
                 Some(evs) => self.digest(evs),
             }
             self.schedule();
-            self.reconcile();
+            self.reconcile_live();
+            // Batch continuous incoming streams (such as thousands of pods becoming Ready)
+            // without delaying whenever unscheduled pods are already queued.
+            busy = self.pending.is_empty() && (n_evs >= 64 || streak >= 2);
             if self.retry_unschedulable && retried.elapsed() >= Duration::from_secs(5) {
                 self.retry_unschedulable = false;
                 retried = Instant::now();
@@ -1274,6 +2374,8 @@ impl Ctl {
         self.rs_by_uid.clear();
         self.nodes.clear();
         self.services.clear();
+        self.svc_pub.clear();
+        self.svc_deferred.clear();
         self.slice_names.clear();
         self.own_slices.clear();
         self.pending.clear();
@@ -1576,6 +2678,8 @@ impl Ctl {
             "services" => {
                 let ns = obj::split_key(k).0;
                 if gone {
+                    self.svc_pub.remove(&**k);
+                    self.svc_deferred.remove(&**k);
                     if let Some(of_ns) = self.services.get_mut(ns) {
                         of_ns.remove(&**k);
                         if of_ns.is_empty() {
@@ -2212,8 +3316,8 @@ impl Ctl {
             info!("garbage collection: owner {uid} gone, its {} dependents {}", dependents.len(), if orphan { "orphaned" } else { "deleted (unless another owner holds them)" });
             debug!("garbage collection: dependents of {uid}: {dependents:?}");
         }
-        for k in dependents {
-            if orphan {
+        if orphan {
+            for k in dependents {
                 let st = self.st.clone();
                 let u = uid.clone();
                 st.write_async(|g| {
@@ -2224,45 +3328,12 @@ impl Ctl {
                         g.put(&k, o);
                     }
                 });
-            } else if self.other_owner_alive(&k, &uid) {
-                // Another owner still holds it: only the reference to this one goes.
-                let st = self.st.clone();
-                let u = uid.clone();
-                st.write_async(|g| {
-                    if let Some(mut o) = g.value(&k) {
-                        if let Some(refs) = o["metadata"].get_mut("ownerReferences").and_then(Value::as_array_mut) {
-                            refs.retain(|r| r["uid"] != u.as_str());
-                        }
-                        g.put(&k, o);
-                    }
-                });
-            } else {
-                self.remove(&k, &DelOpts::default());
             }
+        } else if !dependents.is_empty() {
+            // Re-read each dependent's stored ownerReferences under the store write lock right
+            // before deleting so objects whose owner just changed are never deleted.
+            self.remove_batch(&dependents, &DelOpts::default(), Some(&uid));
         }
-    }
-
-    /// Whether an object has an owner other than `gone` that exists and is not being deleted.
-    fn other_owner_alive(&self, k: &str, gone: &str) -> bool {
-        // Its owners alone are read of it: the owner of thousands of pods may be going.
-        #[derive(serde::Deserialize)]
-        struct Lite {
-            metadata: Meta,
-        }
-        #[derive(serde::Deserialize)]
-        #[serde(rename_all = "camelCase")]
-        struct Meta {
-            #[serde(default)]
-            owner_references: Vec<Value>,
-        }
-        let g = self.st.lock();
-        let owners = g.get(k).and_then(|o| serde_json::from_str::<Lite>(&o.raw).ok()).map_or(Vec::new(), |o| o.metadata.owner_references);
-        let ns = obj::split_key(k).0.to_string();
-        owners.iter().filter(|r| r["uid"] != gone).any(|r| {
-            let Some(res) = obj::all().find(|x| x.kind == s(&r["kind"]) && x.gv() == s(&r["apiVersion"])) else { return false };
-            let ok = key(res.store(), if res.namespaced { &ns } else { "" }, s(&r["name"]));
-            g.value(&ok).map_or(false, |owner| owner["metadata"]["uid"] == r["uid"] && owner["metadata"]["deletionTimestamp"].is_null())
-        })
     }
 
     /// A pod marked with a DisruptionTarget condition, then deleted, in one write: the
@@ -2286,9 +3357,139 @@ impl Ctl {
     }
 
     /// Deletes one object through the same path as the API, and takes the result in at once.
-    /// Deletes one object through the same path as the API, and takes the result in at once.
     fn remove(&mut self, k: &str, opts: &DelOpts) {
         let _ = self.try_remove(k, opts);
+    }
+
+    /// Deletes many objects in bounded write-lock slices, preparing graceful pod deletions in
+    /// bounded slices outside the lock and taking their updated index entries in directly.
+    /// When `gone_owner` is set (garbage collection), each object's stored `ownerReferences` are
+    /// re-read under the store write lock immediately before deleting it.
+    fn remove_batch(&mut self, keys: &[Arc<str>], opts: &DelOpts, gone_owner: Option<&str>) {
+        if gone_owner.is_none() && keys.len() <= 1 {
+            if let Some(k) = keys.first() {
+                self.remove(k, opts);
+            }
+            return;
+        }
+        let st = self.st.clone();
+        // Fast path for batches of pods: prepare graceful deletions in bounded 256-pod slices
+        // outside the write lock to avoid large temporary allocations.
+        if keys.iter().all(|k| k.starts_with("pods/")) && !opts.dry && !opts.orphan && opts.uid.is_none() && opts.rv.is_none() {
+            let now_unix = util::unix();
+            for chunk in keys.chunks(256) {
+                let snap: Vec<(Arc<str>, Option<(crate::store::O, bool)>)> = {
+                    let g = st.lock();
+                    chunk.iter().map(|k| {
+                        let info = g.get(k).map(|o| {
+                            let known = o.node.as_deref().is_some_and(|n| api::has_node(&g, n));
+                            (o.clone(), known)
+                        });
+                        (k.clone(), info)
+                    }).collect()
+                };
+                let prepped: Vec<_> = snap.into_iter().map(|(k, info)| {
+                    let Some((o, known)) = info else { return (k, None) };
+                    let p = api::prepare_graceful_pod_delete(&o, &k, known, opts, now_unix).map(|(ready, node, cur)| {
+                        let pod = Pod::of(&cur);
+                        (o, ready, node, pod)
+                    });
+                    (k, p)
+                }).collect();
+                let mut applied: Vec<(Arc<str>, u64, Option<Pod>)> = Vec::with_capacity(prepped.len());
+                let mut fallback: Vec<(Arc<str>, Value, bool)> = Vec::new();
+                st.write_async(|g| {
+                    let res = obj::res("pods");
+                    for (k, p) in prepped {
+                        if let Some(gone) = gone_owner {
+                            match check_stored_owners(g, &k, gone) {
+                                OwnerState::Leave => continue,
+                                OwnerState::StripGone => {
+                                    if let Some(mut o) = g.value(&k) {
+                                        if let Some(refs) = o["metadata"].get_mut("ownerReferences").and_then(Value::as_array_mut) {
+                                            refs.retain(|r| r["uid"] != gone);
+                                        }
+                                        let (stored, _) = g.put(&k, o);
+                                        fallback.push((k, stored.value(), true));
+                                    }
+                                    continue;
+                                }
+                                OwnerState::Delete => {}
+                            }
+                        }
+                        if let Some((old, ready, node, pod)) = p {
+                            let same = g.get(&k).is_some_and(|now| crate::store::same(now, &old));
+                            let node_ok = node.as_deref().is_none_or(|n| api::has_node(g, n));
+                            if same && node_ok {
+                                let (_, rv) = g.put_ready(&k, ready);
+                                applied.push((k, rv, Some(pod)));
+                                continue;
+                            }
+                        }
+                        if let Ok(v) = api::delete(g, res, &k, opts) {
+                            let still = g.contains(&k);
+                            if still {
+                                fallback.push((k, v, true));
+                            } else {
+                                applied.push((k, g.rv, None));
+                            }
+                        }
+                    }
+                });
+                for (k, rv, pod) in applied {
+                    self.mark_ahead(&k, rv);
+                    self.observe_pod(&k, pod);
+                }
+                for (k, v, still) in fallback {
+                    self.observe_own(&k, &v, still);
+                }
+            }
+            return;
+        }
+        for chunk in keys.chunks(256) {
+            let mut updated: Vec<(Arc<str>, Value, bool)> = Vec::new();
+            let mut gone_pods: Vec<(Arc<str>, u64)> = Vec::new();
+            st.write_async(|g| {
+                for k in chunk {
+                    if let Some(gone) = gone_owner {
+                        match check_stored_owners(g, k, gone) {
+                            OwnerState::Leave => continue,
+                            OwnerState::StripGone => {
+                                if let Some(mut o) = g.value(k) {
+                                    if let Some(refs) = o["metadata"].get_mut("ownerReferences").and_then(Value::as_array_mut) {
+                                        refs.retain(|r| r["uid"] != gone);
+                                    }
+                                    let (stored, _) = g.put(k, o);
+                                    if k.starts_with("pods/") {
+                                        updated.push((k.clone(), stored.value(), true));
+                                    }
+                                }
+                                continue;
+                            }
+                            OwnerState::Delete => {}
+                        }
+                    }
+                    let res = obj::res(resource_of(k));
+                    if let Ok(v) = api::delete(g, res, k, opts) {
+                        if res.store() == "pods" {
+                            let still = g.contains(k);
+                            if still {
+                                updated.push((k.clone(), v, true));
+                            } else {
+                                gone_pods.push((k.clone(), g.rv));
+                            }
+                        }
+                    }
+                }
+            });
+            for (k, rv) in gone_pods {
+                self.mark_ahead(&k, rv);
+                self.observe_pod(&k, None);
+            }
+            for (k, v, still) in updated {
+                self.observe_own(&k, &v, still);
+            }
+        }
     }
 
     /// `remove`, saying why the deletion was refused, if it was (gone already is not a refusal).
@@ -2461,6 +3662,7 @@ impl Ctl {
         // changes): kept from one pod to the next of the same constraints, so a round of pods
         // alike has each node's labels and taints looked at once, not once per pod.
         let mut suiting: Option<([Value; 3], Vec<Result<(), &'static str>>)> = None;
+        let now_str = util::now();
         for (Cand { k, o, pod, p }, plan) in items {
             let (cpu, mem) = (p.cpu, p.mem);
             // Every node, in one pass, for the best choice and, failing that, the reasons.
@@ -2511,7 +3713,7 @@ impl Ctl {
                         format!(" (not fit: {})", w.join(", "))
                     });
                     let mut v = pod;
-                    api::bound(&mut v, &node);
+                    api::bound_at(&mut v, &node, &now_str);
                     crate::telemetry::scheduled(util::epoch(s(&v["metadata"]["creationTimestamp"])));
                     // Counted on its node at once, so the next pods of this round see it there;
                     // as the index would read it bound: only its node is new. What else changed
@@ -2543,7 +3745,7 @@ impl Ctl {
                     let before = conds.iter().find(|c| c["type"] == "PodScheduled").cloned();
                     if before.as_ref().map_or(true, |c| c["message"] != msg.as_str()) {
                         conds.retain(|c| c["type"] != "PodScheduled");
-                        conds.push(json!({"type": "PodScheduled", "status": "False", "reason": "Unschedulable", "message": msg, "lastProbeTime": null, "lastTransitionTime": util::now()}));
+                        conds.push(json!({"type": "PodScheduled", "status": "False", "reason": "Unschedulable", "message": msg, "lastProbeTime": null, "lastTransitionTime": now_str}));
                         v["status"]["conditions"] = json!(conds);
                         writes.push((k.clone(), o, v));
                     }
@@ -2709,9 +3911,12 @@ impl Ctl {
                 debug!("scheduler: {k}: no event: {}", e["message"]);
             }
         };
+        let now_str = util::now();
+        let now_micro = util::now_micro();
         let readies = par_map_into(writes, |(k, o, v)| {
             // The scheduler's event: Scheduled to its node, or FailedScheduling and why.
             let (ns, name) = (s(&v["metadata"]["namespace"]).to_string(), s(&v["metadata"]["name"]).to_string());
+            let pod_uid = s(&v["metadata"]["uid"]).to_string();
             let node = s(&v["spec"]["nodeName"]).to_string();
             let (warning, reason, message) = if node.is_empty() {
                 let why = v["status"]["conditions"].as_array().into_iter().flatten().find(|c| c["type"] == "PodScheduled").map(|c| s(&c["message"]).to_string()).unwrap_or_default();
@@ -2719,14 +3924,17 @@ impl Ctl {
             } else {
                 (false, "Scheduled", format!("Successfully assigned {ns}/{name} to {node}"))
             };
-            let now = util::now_micro();
-            let ev = json!({"metadata": {"name": format!("{name}.{}", util::hex(&util::random(8)))},
-                "involvedObject": {"kind": "Pod", "namespace": ns, "name": name, "uid": v["metadata"]["uid"], "apiVersion": "v1"},
-                "reason": reason, "message": message, "type": if warning { "Warning" } else { "Normal" }, "eventTime": now,
-                "action": if warning { "Scheduling" } else { "Binding" }, "reportingComponent": "default-scheduler", "reportingInstance": "default-scheduler-kib",
-                "source": {"component": "default-scheduler"}, "count": 1, "firstTimestamp": util::now(), "lastTimestamp": util::now()});
+            let ev = if counted.contains(&ns) {
+                let e = json!({"metadata": {"name": format!("{name}.{}", util::hex(&util::random(8)))},
+                    "involvedObject": {"kind": "Pod", "namespace": ns, "name": name, "uid": pod_uid, "apiVersion": "v1"},
+                    "reason": reason, "message": message, "type": if warning { "Warning" } else { "Normal" }, "eventTime": now_micro,
+                    "action": if warning { "Scheduling" } else { "Binding" }, "reportingComponent": "default-scheduler", "reportingInstance": "default-scheduler-kib",
+                    "source": {"component": "default-scheduler"}, "count": 1, "firstTimestamp": now_str, "lastTimestamp": now_str});
+                Err((ns, e))
+            } else {
+                Ok(Ok(api::new_scheduler_event(&ns, &name, &pod_uid, warning, reason, &message, &now_str, &now_micro)))
+            };
             let r = crate::store::ready(&k, v);
-            let ev = if counted.contains(&ns) { Err((ns, ev)) } else { Ok(api::new_event(&ns, ev)) };
             (k, o, r, ev)
         });
         if whole {
@@ -2782,7 +3990,16 @@ impl Ctl {
         }
     }
 
+    #[cfg(test)]
     fn reconcile(&mut self) {
+        self.reconcile_inner(false);
+    }
+
+    fn reconcile_live(&mut self) {
+        self.reconcile_inner(true);
+    }
+
+    fn reconcile_inner(&mut self, pace_big_svcs: bool) {
         // First: a template given a new hash is rolled out by its controller in this round.
         let cfg: Vec<String> = self.dirty_cfg.drain().collect();
         for k in cfg {
@@ -2804,8 +4021,34 @@ impl Ctl {
         for k in ds {
             self.deployment(&k);
         }
+        if pace_big_svcs && !self.svc_deferred.is_empty() {
+            let now = Instant::now();
+            let due: Vec<String> = self.svc_deferred.iter().filter(|(_, &at)| at <= now).map(|(k, _)| k.clone()).collect();
+            for k in due {
+                self.svc_deferred.remove(&k);
+                self.dirty_svc.insert(k);
+            }
+        }
         let svcs: Vec<String> = self.dirty_svc.drain().collect();
         for k in svcs {
+            if pace_big_svcs {
+                const BIG_SVC_PODS: usize = 256;
+                const BIG_SVC_COALESCE: Duration = Duration::from_millis(50);
+                let big = self.service(&k).is_some_and(|s| s.pods.len() >= BIG_SVC_PODS);
+                if big {
+                    if let Some(&last) = self.svc_pub.get(&k) {
+                        if last.elapsed() < BIG_SVC_COALESCE {
+                            self.svc_deferred.entry(k).or_insert(last + BIG_SVC_COALESCE);
+                            continue;
+                        }
+                    }
+                    self.endpoints(&k);
+                    self.svc_pub.insert(k, Instant::now());
+                    continue;
+                }
+                self.svc_pub.remove(&k);
+                self.svc_deferred.remove(&k);
+            }
             self.endpoints(&k);
         }
         let ns: Vec<String> = self.dirty_ns.drain().collect();
@@ -2919,27 +4162,56 @@ impl Ctl {
             let t = &rs["spec"]["template"];
             let st = self.st.clone();
             let mut made = 0;
-            // In slices, each read again once the lock is let go: held for thousands of pods, it
-            // would stall every request meanwhile. Up to the first refused: the others are the
-            // same pod, refused too.
+            // Prepare pods outside the write lock in bounded 256-pod slices when no quotas or pod
+            // security policies apply, avoiding large temporary peaks and cross-thread allocations.
+            let gen_prefix = format!("{name}-");
+            let owner_ref = json!([{"apiVersion": api_version, "kind": kind, "name": name, "uid": uid, "controller": true, "blockOwnerDeletion": true}]);
+            let template_pod = || json!({"metadata": {"generateName": gen_prefix, "labels": t["metadata"]["labels"], "annotations": t["metadata"]["annotations"],
+                "ownerReferences": owner_ref}, "spec": t["spec"]});
             for from in (0..n).step_by(256) {
-                let slice: Vec<crate::store::O> = st.write_async(|g| {
-                    (from..n.min(from + 256)).map_while(|_| {
-                        let pod = json!({"metadata": {"generateName": format!("{name}-"), "labels": t["metadata"]["labels"], "annotations": t["metadata"]["annotations"],
-                            "ownerReferences": [{"apiVersion": api_version, "kind": kind, "name": name, "uid": uid, "controller": true, "blockOwnerDeletion": true}]},
-                            "spec": t["spec"]});
-                        match api::create(g, obj::res("pods"), &ns, pod) {
-                            Ok(o) => Some(o),
-                            Err((_, e)) => {
-                                create_error = Some(s(&e["message"]).to_string());
-                                None
+                let count = (n - from).min(256);
+                let batch: Vec<Value> = (0..count).map(|_| template_pod()).collect();
+                match api::prepare_controller_pods(&st, &ns, batch, Pod::of) {
+                    Some(Ok(prepared)) => {
+                        let mut stored: Vec<(Arc<str>, u64, Pod)> = Vec::with_capacity(prepared.len());
+                        st.write_async(|g| {
+                            for (pk, ready, pod) in prepared {
+                                match api::put_prepared_pod(g, &ns, &pk, ready) {
+                                    Ok((_, rv)) => stored.push((Arc::from(pk.as_str()), rv, pod)),
+                                    Err((409, _)) => {} // random suffix collision: next pass creates the rest
+                                    Err((_, e)) => {
+                                        create_error = Some(s(&e["message"]).to_string());
+                                        break;
+                                    }
+                                }
                             }
+                        });
+                        made += stored.len();
+                        for (ka, rv, pod) in stored {
+                            self.mark_ahead(&ka, rv);
+                            self.observe_pod(&ka, Some(pod));
                         }
-                    }).collect()
-                });
-                made += slice.len();
-                for v in par_map(&slice, |o| o.value()) {
-                    self.observe_own(&Arc::from(obj::key_of(obj::res("pods"), &v)), &v, true);
+                    }
+                    Some(Err((_, e))) => {
+                        create_error = Some(s(&e["message"]).to_string());
+                    }
+                    None => {
+                        let slice: Vec<crate::store::O> = st.write_async(|g| {
+                            (0..count).map_while(|_| {
+                                match api::create(g, obj::res("pods"), &ns, template_pod()) {
+                                    Ok(o) => Some(o),
+                                    Err((_, e)) => {
+                                        create_error = Some(s(&e["message"]).to_string());
+                                        None
+                                    }
+                                }
+                            }).collect()
+                        });
+                        made += slice.len();
+                        for v in par_map(&slice, |o| o.value()) {
+                            self.observe_own(&Arc::from(obj::key_of(obj::res("pods"), &v)), &v, true);
+                        }
+                    }
                 }
                 if create_error.is_some() {
                     break;
@@ -2960,9 +4232,7 @@ impl Ctl {
             active.sort_by_key(|(_, bound, ready, created)| (*bound, *ready, -created));
             let extra: Vec<Arc<str>> = active.iter().take(active.len() - want).map(|(k, ..)| k.clone()).collect();
             debug!("{kind} {ns}/{name}: {} pods deleted, {} wanted", extra.len(), want);
-            for pk in extra {
-                self.remove(&pk, &DelOpts::default());
-            }
+            self.remove_batch(&extra, &DelOpts::default(), None);
             owned = self.count_owned(&uid, &selector, min_ready);
         }
         let Owned { active: replicas, ready, available, .. } = owned;
@@ -3271,81 +4541,206 @@ impl Ctl {
             return;
         }
         let Some(sv) = st.lock().value(k) else { return };
-        let svc_ports: Vec<Value> = sv["spec"]["ports"].as_array().cloned().unwrap_or_default();
+        struct SvcPort<'a> {
+            name: Option<&'a str>,
+            proto: &'a str,
+            fixed: Option<u64>,
+            target_name: Option<&'a str>,
+        }
+        let svc_ports: Vec<SvcPort> = sv["spec"]["ports"].as_array().into_iter().flatten().map(|sp| {
+            let proto = sp["protocol"].as_str().unwrap_or("TCP");
+            let (fixed, target_name) = match &sp["targetPort"] {
+                Value::Number(n) => (n.as_u64(), None),
+                Value::String(t) => match t.parse::<u64>() {
+                    Ok(n) => (Some(n), None),
+                    Err(_) => (None, Some(t.as_str())),
+                },
+                _ => (sp["port"].as_u64(), None),
+            };
+            SvcPort { name: sp["name"].as_str(), proto, fixed, target_name }
+        }).collect();
         let publish_all = sv["spec"]["publishNotReadyAddresses"] == true;
         // Pods grouped by the ports they give the service: a named target port is looked up
         // in each pod's own declared ports, which may differ between pods.
-        type Port = (Option<String>, u64, String);
-        let mut groups: std::collections::BTreeMap<Vec<Port>, (Vec<Value>, Vec<Value>, Vec<Value>)> = std::collections::BTreeMap::new();
+        type Port<'a> = (Option<&'a str>, u64, &'a str);
+        #[derive(Default)]
+        struct GroupBuf {
+            ready: String,
+            not_ready: String,
+            eps: String,
+        }
+        let mut groups: std::collections::BTreeMap<Vec<Port>, GroupBuf> = std::collections::BTreeMap::new();
         // By address, and by name on the same one (its node's): the order they are listed in.
         let mut pods: Vec<(&str, &Arc<str>, &Pod)> = svc.pods.iter().filter_map(|pk| Some((pk, self.pods.get(pk)?)))
             .filter(|(_, p)| p.phase != Phase::Done && selects(&svc.selector, &p.labels)).filter_map(|(pk, p)| Some((p.ip.as_deref()?, pk, p))).collect();
         pods.sort_unstable_by_key(|(ip, pk, _)| (*ip, *pk));
+        let mut cur_ports: Vec<Port> = Vec::with_capacity(svc_ports.len());
+        let mut single_key: Option<Vec<Port>> = None;
+        let mut single_buf = GroupBuf::default();
+        let mut multi = false;
+        let est = pods.len();
+        if est > 16 {
+            single_buf.ready.reserve(est * 128);
+            single_buf.eps.reserve(est * 192);
+        }
         for (ip, pk, p) in pods {
-            let ports: Vec<Port> = svc_ports.iter().filter_map(|sp| {
-                let proto = sp["protocol"].as_str().unwrap_or("TCP").to_string();
-                let target = match &sp["targetPort"] {
-                    Value::Number(n) => n.as_u64(),
-                    Value::String(t) => t.parse().ok().or_else(|| p.ports().iter().find(|(n, _, pr)| &**n == t && **pr == *proto).map(|(_, port, _)| *port as u64)),
-                    _ => sp["port"].as_u64(),
-                }?;
-                Some((sp["name"].as_str().map(String::from), target, proto))
-            }).collect();
-            if ports.is_empty() && !svc_ports.is_empty() {
+            cur_ports.clear();
+            for sp in &svc_ports {
+                let target = match (sp.fixed, sp.target_name) {
+                    (Some(n), _) => Some(n),
+                    (None, Some(t)) => p.ports().iter().find(|(n, _, pr)| &**n == t && &**pr == sp.proto).map(|(_, port, _)| *port as u64),
+                    (None, None) => None,
+                };
+                if let Some(target) = target {
+                    cur_ports.push((sp.name, target, sp.proto));
+                }
+            }
+            if cur_ports.is_empty() && !svc_ports.is_empty() {
                 continue;
             }
+            let g: &mut GroupBuf = if !multi {
+                match &single_key {
+                    None => {
+                        single_key = Some(cur_ports.clone());
+                        &mut single_buf
+                    }
+                    Some(k) if *k == cur_ports => &mut single_buf,
+                    Some(_) => {
+                        multi = true;
+                        let first = single_key.take().unwrap();
+                        groups.insert(first, std::mem::take(&mut single_buf));
+                        groups.entry(cur_ports.clone()).or_default()
+                    }
+                }
+            } else if let Some(existing) = groups.get_mut(&cur_ports) {
+                existing
+            } else {
+                groups.entry(cur_ports.clone()).or_default()
+            };
             let (pns, pname) = obj::split_key(pk);
-            let target = json!({"kind": "Pod", "namespace": pns, "name": pname, "uid": &*p.uid});
-            let mut a = json!({"ip": ip, "nodeName": p.node.as_deref(), "targetRef": target});
             // publishNotReadyAddresses: every pod an address, ready or not (StatefulSets' peers).
             let ready = (p.ready || publish_all) && !p.deleting;
-            let mut slice_ep = json!({"addresses": [ip], "conditions": {"ready": ready, "serving": p.ready || publish_all, "terminating": p.deleting},
-                "nodeName": p.node.as_deref(), "targetRef": target});
-            // A pod whose subdomain is this Service is named in DNS by its hostname.
-            if let (Some(h), Some(d)) = (p.hostname(), p.subdomain()) {
-                if d == name {
-                    a["hostname"] = json!(h);
-                    slice_ep["hostname"] = json!(h);
-                }
+            let serving = p.ready || publish_all;
+            let host = match (p.hostname(), p.subdomain()) {
+                (Some(h), Some(d)) if d == name => Some(h),
+                _ => None,
+            };
+            if !g.eps.is_empty() {
+                g.eps.push(',');
             }
-            let g = groups.entry(ports).or_default();
+            g.eps.push_str("{\"addresses\":[");
+            push_json_str(&mut g.eps, ip);
+            g.eps.push_str("],\"conditions\":{\"ready\":");
+            g.eps.push_str(if ready { "true" } else { "false" });
+            g.eps.push_str(",\"serving\":");
+            g.eps.push_str(if serving { "true" } else { "false" });
+            g.eps.push_str(",\"terminating\":");
+            g.eps.push_str(if p.deleting { "true" } else { "false" });
+            g.eps.push('}');
+            if let Some(h) = host {
+                g.eps.push_str(",\"hostname\":");
+                push_json_str(&mut g.eps, h);
+            }
+            g.eps.push_str(",\"nodeName\":");
+            match p.node.as_deref() {
+                Some(n) => push_json_str(&mut g.eps, n),
+                None => g.eps.push_str("null"),
+            }
+            g.eps.push_str(",\"targetRef\":{\"kind\":\"Pod\",\"name\":");
+            push_json_str(&mut g.eps, pname);
+            g.eps.push_str(",\"namespace\":");
+            push_json_str(&mut g.eps, pns);
+            g.eps.push_str(",\"uid\":");
+            push_json_str(&mut g.eps, &p.uid);
+            g.eps.push_str("}}");
             if p.deleting {
-                g.2.push(slice_ep);
                 continue;
             }
-            if ready { g.0.push(a) } else { g.1.push(a) }
-            g.2.push(slice_ep);
-        }
-        let port_json = |ports: &[Port]| -> Vec<Value> {
-            ports.iter().map(|(n, p, proto)| {
-                // name always there ("" when the port has none), as the EndpointSlice controller writes it.
-                json!({"port": p, "protocol": proto, "name": n.as_deref().unwrap_or("")})
-            }).collect()
-        };
-        let mut subsets = Vec::new();
-        let mut slices = Vec::new();
-        for (ports, (ready, not_ready, eps)) in groups {
-            if !ready.is_empty() || !not_ready.is_empty() {
-                // (The lists are put in as they are: `json!` would write a copy of each.)
-                let mut subset = json!({"ports": port_json(&ports)});
-                if !ready.is_empty() {
-                    subset["addresses"] = Value::Array(ready);
-                }
-                if !not_ready.is_empty() {
-                    subset["notReadyAddresses"] = Value::Array(not_ready);
-                }
-                subsets.push(subset);
+            let addr = if ready { &mut g.ready } else { &mut g.not_ready };
+            if !addr.is_empty() {
+                addr.push(',');
             }
-            slices.push((port_json(&ports), eps));
+            addr.push('{');
+            if let Some(h) = host {
+                addr.push_str("\"hostname\":");
+                push_json_str(addr, h);
+                addr.push(',');
+            }
+            addr.push_str("\"ip\":");
+            push_json_str(addr, ip);
+            addr.push_str(",\"nodeName\":");
+            match p.node.as_deref() {
+                Some(n) => push_json_str(addr, n),
+                None => addr.push_str("null"),
+            }
+            addr.push_str(",\"targetRef\":{\"kind\":\"Pod\",\"name\":");
+            push_json_str(addr, pname);
+            addr.push_str(",\"namespace\":");
+            push_json_str(addr, pns);
+            addr.push_str(",\"uid\":");
+            push_json_str(addr, &p.uid);
+            addr.push_str("}}");
         }
-        let subsets = Value::Array(subsets);
+        if let Some(first) = single_key {
+            groups.insert(first, single_buf);
+        }
+        let port_raw = |ports: &[Port]| -> String {
+            let mut s = String::with_capacity(ports.len() * 48 + 2);
+            s.push('[');
+            for (i, (n, p, proto)) in ports.iter().enumerate() {
+                if i > 0 {
+                    s.push(',');
+                }
+                s.push_str("{\"name\":");
+                push_json_str(&mut s, n.unwrap_or(""));
+                s.push_str(",\"port\":");
+                push_u64(&mut s, *p);
+                s.push_str(",\"protocol\":");
+                push_json_str(&mut s, proto);
+                s.push('}');
+            }
+            s.push(']');
+            s
+        };
+        let mut subsets_raw = String::from("[");
+        let mut slices: Vec<(String, String)> = Vec::with_capacity(groups.len().max(1));
+        let mut first_sub = true;
+        for (ports, g) in groups {
+            let pr = port_raw(&ports);
+            if !g.ready.is_empty() || !g.not_ready.is_empty() {
+                if !first_sub {
+                    subsets_raw.push(',');
+                }
+                first_sub = false;
+                subsets_raw.push('{');
+                if !g.ready.is_empty() {
+                    subsets_raw.push_str("\"addresses\":[");
+                    subsets_raw.push_str(&g.ready);
+                    subsets_raw.push_str("],");
+                }
+                if !g.not_ready.is_empty() {
+                    subsets_raw.push_str("\"notReadyAddresses\":[");
+                    subsets_raw.push_str(&g.not_ready);
+                    subsets_raw.push_str("],");
+                }
+                subsets_raw.push_str("\"ports\":");
+                subsets_raw.push_str(&pr);
+                subsets_raw.push('}');
+            }
+            let mut eps_raw = String::with_capacity(g.eps.len() + 2);
+            eps_raw.push('[');
+            eps_raw.push_str(&g.eps);
+            eps_raw.push(']');
+            slices.push((pr, eps_raw));
+        }
+        subsets_raw.push(']');
         let (ns, name) = (ns.to_string(), name.to_string());
         let svc_uid = s(&sv["metadata"]["uid"]).to_string();
         let labels = endpoint_labels(&sv, &[("endpoints.kubernetes.io/managed-by", "kib")]);
         let slice_labels = endpoint_labels(&sv, &[("kubernetes.io/service-name", &name), ("endpointslice.kubernetes.io/managed-by", "endpointslice-controller.k8s.io")]);
         // EndpointSlices: one per group of ports, named after the service, owned by it.
         if slices.is_empty() {
-            slices.push((Vec::new(), Vec::new()));
+            slices.push(("[]".into(), "[]".into()));
         }
         let wanted: Vec<String> = (0..slices.len()).map(|i| key("endpointslices", &ns, &format!("{name}-{}", util::hex(&util::sha1(format!("{ns}/{name}/{i}").as_bytes())[..3])))).collect();
         // What changes is worked out, and its text made, without the lock, which every request
@@ -3355,14 +4750,18 @@ impl Ctl {
         let mut puts = Vec::new();
         let mut news = Vec::new();
         match olds.next().flatten() {
-            Some(old) => puts.extend(republished(&ek, &old, &labels, vec![("subsets", subsets)]).map(|r| (ek, old, r))),
-            None => news.push(("endpoints", json!({"metadata": {"name": name, "labels": labels}, "subsets": subsets}))),
+            Some(old) => puts.extend(republished_raw(&ek, &old, &labels, &[("subsets", &subsets_raw)]).map(|r| (ek, old, r))),
+            None => {
+                let subsets: Value = serde_json::from_str(&subsets_raw).unwrap_or(Value::Array(Vec::new()));
+                news.push(("endpoints", json!({"metadata": {"name": name, "labels": labels}, "subsets": subsets})));
+            }
         }
-        for ((sk, old), (ports, eps)) in wanted.iter().zip(olds).zip(slices) {
-            let (eps, ports) = (Value::Array(eps), Value::Array(ports));
+        for ((sk, old), (ports_raw, eps_raw)) in wanted.iter().zip(olds).zip(slices) {
             match old {
-                Some(old) => puts.extend(republished(sk, &old, &slice_labels, vec![("endpoints", eps), ("ports", ports)]).map(|r| (sk.clone(), old, r))),
+                Some(old) => puts.extend(republished_raw(sk, &old, &slice_labels, &[("endpoints", &eps_raw), ("ports", &ports_raw)]).map(|r| (sk.clone(), old, r))),
                 None => {
+                    let eps: Value = serde_json::from_str(&eps_raw).unwrap_or(Value::Array(Vec::new()));
+                    let ports: Value = serde_json::from_str(&ports_raw).unwrap_or(Value::Array(Vec::new()));
                     let mut slice = json!({"addressType": "IPv4", "metadata": {"name": obj::split_key(sk).1, "labels": slice_labels,
                         "ownerReferences": [{"apiVersion": "v1", "kind": "Service", "name": name, "uid": svc_uid, "controller": true, "blockOwnerDeletion": true}]}});
                     (slice["endpoints"], slice["ports"]) = (eps, ports);
@@ -4161,9 +5560,8 @@ mod tests {
             "ownerReferences": [{"uid": "o", "controller": true, "kind": "ReplicaSet", "name": "rs"}]},
             "spec": {"nodeName": "n1", "containers": [{"name": "c", "image": "i", "resources": {"requests": {"cpu": "250m"}}}]},
             "status": {"phase": "Running", "podIP": "10.0.0.2", "conditions": [{"type": "Ready", "status": "True", "lastTransitionTime": "x"}]}});
-        let (full, lite) = (Pod::of(&pod), Pod::of(&pod_lite(&pod.to_string())));
+        let (full, lite) = (Pod::of(&pod), Pod::of_raw(&pod.to_string()));
         assert_eq!(full, lite);
-        assert_eq!(owner_uids(&pod), owner_uids(&pod_lite(&pod.to_string())));
         // All it may have, and what it should not: of another type, null, with escapes.
         let mut all = pod.clone();
         for (at, v) in [("/metadata/annotations", json!({"batch.kubernetes.io/job-completion-index": "3", "other": {"a": [1]}})), ("/metadata/deletionTimestamp", json!("2026-12-13T09:58:20Z")),
@@ -4172,19 +5570,27 @@ mod tests {
             ("/metadata/ownerReferences", Value::Null), ("/status/conditions", json!([null, 1.5, true, [{"type": "Ready"}], {"type": "Ready", "status": "True", "lastTransitionTime": "2026-12-12T10:00:00Z"}])), ("/spec/containers", json!("none")), ("/status", json!(null))] {
             let (parent, name) = at.rsplit_once('/').unwrap();
             all.pointer_mut(parent).unwrap()[name] = v;
-            assert_eq!(Pod::of(&all), Pod::of(&pod_lite(&all.to_string())), "{at}");
+            assert_eq!(Pod::of(&all), Pod::of_raw(&all.to_string()), "{at}");
         }
         let mut grouped = pod.clone();
         grouped["spec"]["schedulingGroup"] = json!({"podGroupName": "g"});
-        assert_eq!((Pod::of(&grouped).group(), Pod::of(&pod_lite(&grouped.to_string())).group(), lite.group()), (Some("g"), Some("g"), None));
+        assert_eq!((Pod::of(&grouped).group(), Pod::of_raw(&grouped.to_string()).group(), lite.group()), (Some("g"), Some("g"), None));
         // A plain pod without optional metadata/scheduling fields allocates no PodExtra.
-        let bare = Pod::of(&json!({"metadata": {"name": "b", "uid": "ub", "labels": {"app": "web"}}, "spec": {"nodeName": "n1"}, "status": {"phase": "Running", "podIP": "10.0.0.3"}}));
+        let bare = Pod::of_raw(&json!({"metadata": {"name": "b", "uid": "ub", "labels": {"app": "web"}}, "spec": {"nodeName": "n1"}, "status": {"phase": "Running", "podIP": "10.0.0.3"}}).to_string());
         assert!(bare.extra.is_none() && bare.label("app") == Some("web") && std::mem::size_of::<Pod>() <= 128);
+        // Unsorted raw JSON labels match sorted BTreeMap order from Pod::of.
+        let unsorted = r#"{"metadata":{"uid":"u","labels":{"z":"1","a":"2","m":"3"}}}"#;
+        assert_eq!(Pod::of(&serde_json::from_str(unsorted).unwrap()), Pod::of_raw(unsorted));
         // A null map (a template without annotations, copied) keeps the pod's owner.
         let mut nulls = pod.clone();
         nulls["metadata"]["annotations"] = Value::Null;
         nulls["metadata"]["labels"] = Value::Null;
-        assert_eq!(owner_uids(&pod), owner_uids(&pod_lite(&nulls.to_string())));
+        assert_eq!(Pod::of(&nulls), Pod::of_raw(&nulls.to_string()));
+        // Early-exit metadata/event readers match full JSON parsing.
+        let ep = json!({"apiVersion": "v1", "kind": "Endpoints", "metadata": {"name": "s", "namespace": "default", "resourceVersion": "5"}, "subsets": [{"addresses": [{"ip": "10.0.0.1"}]}]});
+        assert_eq!(metadata_fast(&ep.to_string()), Some(ep["metadata"].clone()));
+        let ev = json!({"apiVersion": "v1", "kind": "Event", "metadata": {"name": "e", "uid": "ev-uid"}, "type": "Normal"});
+        assert_eq!(event_uid_fast(&ev.to_string()).as_deref(), Some("ev-uid"));
     }
 
     /// What a pod asks beside its containers: its init containers (a sidecar's added, another's as
@@ -4200,15 +5606,16 @@ mod tests {
             (json!({"containers": [c("100m")], "initContainers": [c("900m")]}), 900),
             (json!({"containers": [c("100m")], "overhead": {"cpu": "100m", "memory": "8Mi"}}), 200),
             (json!({"containers": [c("100m")], "resources": {"requests": {"cpu": "2"}}}), 2000),
+            (json!({"containers": [with(c("100m"), "resources", json!({"limits": {"nvidia.com/gpu": "2", "cpu": "500m"}}))], "initContainers": [with(c("100m"), "resources", json!({"requests": {"nvidia.com/gpu": "1"}}))]}), 500),
         ] {
             let pod = json!({"metadata": {"name": "p", "uid": "u", "creationTimestamp": "2026-12-12T09:58:20Z"}, "spec": spec, "status": {"phase": "Pending"}});
-            let (full, lite) = (Pod::of(&pod), Pod::of(&pod_lite(&pod.to_string())));
+            let (full, lite) = (Pod::of(&pod), Pod::of_raw(&pod.to_string()));
             assert_eq!((full.cpu, lite.cpu), (cpu, cpu), "{pod}");
             assert_eq!(full, lite);
         }
-        // One that has none, as it is stored, is still read by the light shape (which has no name).
+        // One with null initContainers parses cleanly identically to Pod::of.
         let stored = json!({"metadata": {"name": "p"}, "spec": {"containers": [c("100m")], "initContainers": null}});
-        assert_eq!(pod_lite(&stored.to_string())["metadata"].get("name"), None);
+        assert_eq!(Pod::of(&stored), Pod::of_raw(&stored.to_string()));
     }
 
     #[test]
@@ -4472,13 +5879,15 @@ mod tests {
         let k = "endpointslices/default/x-1";
         st.write_async(|g| drop(g.put(k, json!({"apiVersion": "discovery.k8s.io/v1", "kind": "EndpointSlice", "addressType": "IPv4", "metadata": {"name": "x-1", "uid": "u", "labels": labels}, "endpoints": eps(2), "ports": []}))));
         let now = st.get(k).unwrap();
-        assert!(republished(k, &now, &labels, vec![("endpoints", eps(2)), ("ports", json!([]))]).is_none());
-        let v = json!({"b": [1, null, "a\"\u{e9}\n"], "a": {}});
-        let text = v.to_string();
-        assert!(is_text_of(&text, &v) && !is_text_of(&format!("{text} "), &v) && !is_text_of(&text[..text.len() - 1], &v) && !is_text_of(&text.replace('1', "2"), &v));
+        let e2 = eps(2).to_string();
+        assert!(republished_raw(k, &now, &labels, &[("endpoints", &e2), ("ports", "[]")]).is_none());
+        let mut esc = String::new();
+        push_json_str(&mut esc, "a\"\u{e9}\n");
+        assert_eq!(esc, serde_json::to_string("a\"\u{e9}\n").unwrap());
         // Another address, another label, a list that was not there: the rest of it stays.
         for (labels, n, ports) in [(json!({"app": "x"}), 3, "ports"), (json!({"app": "y"}), 2, "ports"), (json!({"app": "x"}), 2, "others")] {
-            let r = republished(k, &now, &labels, vec![("endpoints", eps(n)), (ports, json!([]))]).unwrap();
+            let en = eps(n).to_string();
+            let r = republished_raw(k, &now, &labels, &[("endpoints", &en), (ports, "[]")]).unwrap();
             let v = st.write_async(|g| g.put_ready(k, r).0.value());
             assert_eq!((&v["metadata"]["labels"], &v["endpoints"], &v[ports]), (&labels, &eps(n), &json!([])));
             assert_eq!((&v["kind"], &v["addressType"], &v["metadata"]["uid"]), (&json!("EndpointSlice"), &json!("IPv4"), &json!("u")));
@@ -5521,6 +6930,101 @@ mod tests {
         pump(&mut c);
         assert_eq!((size("logs-db-0"), condition()), (json!("1Gi"), Some(json!("ExpansionNotAllowed"))));
         assert_eq!(pvc("logs-db-0")["spec"]["storageClassName"], Value::Null);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn collect_rechecks_stored_owners_under_lock() {
+        let (st, dir) = bench_store();
+        let mut c = Ctl::new(st.clone());
+        c.resync();
+        // Create two ConfigMap owners (owner-a and owner-b) and dependents initially owned only by owner-a.
+        let (uid_a, uid_b) = st.write(|g| {
+            let a = api::create(g, obj::res("configmaps"), "default", json!({"metadata": {"name": "owner-a"}})).unwrap().value();
+            let b = api::create(g, obj::res("configmaps"), "default", json!({"metadata": {"name": "owner-b"}})).unwrap().value();
+            let ua = s(&a["metadata"]["uid"]).to_string();
+            let ub = s(&b["metadata"]["uid"]).to_string();
+            let ref_a = json!([{"apiVersion": "v1", "kind": "ConfigMap", "name": "owner-a", "uid": ua}]);
+            for name in ["adopted", "shared", "disowned", "doomed"] {
+                let p = json!({"metadata": {"name": name, "ownerReferences": ref_a}, "spec": {"containers": [{"name": "c", "image": "i"}]}});
+                api::create(g, obj::res("pods"), "default", p).unwrap();
+            }
+            for name in ["cm-adopted", "cm-doomed"] {
+                let cm = json!({"metadata": {"name": name, "ownerReferences": ref_a}});
+                api::create(g, obj::res("configmaps"), "default", cm).unwrap();
+            }
+            (ua, ub)
+        }).unwrap();
+        pump(&mut c);
+        // Ctl's cached index now records every dependent as having a single owner (`uid_a`).
+        // Before `collect(&uid_a)` runs (simulating a concurrent owner change not yet digested by Ctl),
+        // mutate the stored objects directly in the store:
+        let ref_a = json!({"apiVersion": "v1", "kind": "ConfigMap", "name": "owner-a", "uid": uid_a});
+        let ref_b = json!({"apiVersion": "v1", "kind": "ConfigMap", "name": "owner-b", "uid": uid_b});
+        st.write(|g| {
+            // `adopted` and `cm-adopted` changed owner from owner-a to live owner-b.
+            for k in ["pods/default/adopted", "configmaps/default/cm-adopted"] {
+                let mut v = g.value(k).unwrap();
+                v["metadata"]["ownerReferences"] = json!([ref_b]);
+                g.put(k, v);
+            }
+            // `shared` added live owner-b alongside owner-a.
+            let mut shared = g.value("pods/default/shared").unwrap();
+            shared["metadata"]["ownerReferences"] = json!([ref_a, ref_b]);
+            g.put("pods/default/shared", shared);
+            // `disowned` removed ownerReferences altogether.
+            let mut disowned = g.value("pods/default/disowned").unwrap();
+            disowned["metadata"].as_object_mut().unwrap().remove("ownerReferences");
+            g.put("pods/default/disowned", disowned);
+            // Delete owner-a itself.
+            g.del("configmaps/default/owner-a");
+        }).unwrap();
+        // Run collect directly while Ctl's index still has the stale single-owner entries for `uid_a`.
+        c.collect(&uid_a);
+        // Wait for async store writes to land.
+        st.write(|_| ()).unwrap();
+        // Objects that changed owner, gained a live owner, or were disowned MUST survive.
+        assert_eq!(st.get("pods/default/adopted").unwrap().value()["metadata"]["ownerReferences"], json!([ref_b]));
+        assert_eq!(st.get("configmaps/default/cm-adopted").unwrap().value()["metadata"]["ownerReferences"], json!([ref_b]));
+        assert_eq!(st.get("pods/default/shared").unwrap().value()["metadata"]["ownerReferences"], json!([ref_b]));
+        assert!(st.get("pods/default/disowned").is_some());
+        // Objects still solely owned by deleted owner-a MUST be deleted.
+        assert!(st.get("pods/default/doomed").is_none());
+        assert!(st.get("configmaps/default/cm-doomed").is_none());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn big_service_endpoints_coalesce_in_live_reconcile() {
+        let (st, dir) = bench_store();
+        let mut c = Ctl::new(st.clone());
+        c.resync();
+        st.write(|g| {
+            let svc = json!({"metadata": {"name": "big"}, "spec": {"selector": {"app": "big"}, "ports": [{"port": 80}]}});
+            api::create(g, obj::res("services"), "default", svc).unwrap();
+            for i in 0..260 {
+                let p = json!({"metadata": {"name": format!("p{i}"), "labels": {"app": "big"}},
+                    "spec": {"nodeName": "n0", "containers": [{"name": "c", "image": "i"}]},
+                    "status": {"phase": "Running", "podIP": format!("10.0.{}.{}", i / 200, i % 200 + 1),
+                        "conditions": [{"type": "Ready", "status": "True"}]}});
+                api::create(g, obj::res("pods"), "default", p).unwrap();
+            }
+        }).unwrap();
+        let evs = c.take(false).unwrap();
+        c.digest(evs);
+        // First live reconcile publishes immediately (0 ms delay).
+        c.reconcile_live();
+        assert!(c.svc_deferred.is_empty());
+        assert!(c.svc_pub.contains_key("services/default/big"));
+        // Second dirty mark within 50 ms is deferred instead of rewriting immediately.
+        c.dirty_svc.insert("services/default/big".into());
+        c.reconcile_live();
+        assert!(c.svc_deferred.contains_key("services/default/big"));
+        // Once the deadline arrives, the next live reconcile flushes it.
+        c.svc_pub.insert("services/default/big".into(), Instant::now() - Duration::from_millis(60));
+        c.svc_deferred.insert("services/default/big".into(), Instant::now() - Duration::from_millis(1));
+        c.reconcile_live();
+        assert!(c.svc_deferred.is_empty());
         let _ = std::fs::remove_dir_all(dir);
     }
 }
