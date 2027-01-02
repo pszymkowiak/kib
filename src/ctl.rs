@@ -2416,15 +2416,19 @@ impl Ctl {
         }
         drop(all);
         // What lost its owner while we were away goes now: the dependents of the uids that are
-        // not there, when none of their owners is; in the order of their keys.
+        // not there, when none of their owners is. Like `collect`, as they are stored then.
         let lost = |owners: &[&str]| !owners.is_empty() && owners.iter().all(|u| !uids.contains(*u));
-        let orphaned: std::collections::BTreeSet<Arc<str>> = self.deps.iter().filter(|(u, _)| !uids.contains(&***u)).flat_map(|(_, of)| of.iter())
-            .filter(|k| match self.pods.get(*k) {
+        let orphaned: std::collections::BTreeMap<Arc<str>, Box<str>> = self.deps.iter().filter(|(u, _)| !uids.contains(&***u)).flat_map(|(u, of)| of.iter().map(move |k| (k, u)))
+            .filter(|(k, _)| match self.pods.get(*k) {
                 Some(p) => lost(&p.owners().iter().map(|u| &**u).collect::<Vec<_>>()),
                 None => lost(&self.owners_of.get(*k).into_iter().flatten().map(String::as_str).collect::<Vec<_>>()),
-            }).cloned().collect();
-        for k in orphaned {
-            self.remove(&k, &DelOpts::default());
+            }).map(|(k, u)| (k.clone(), (**u).into())).collect();
+        let mut of_gone: std::collections::BTreeMap<Box<str>, Vec<Arc<str>>> = Default::default();
+        for (k, gone) in orphaned {
+            of_gone.entry(gone).or_default().push(k);
+        }
+        for (gone, keys) in of_gone {
+            self.remove_batch(&keys, &DelOpts::default(), Some(&gone));
         }
     }
 
@@ -6571,6 +6575,45 @@ mod tests {
         more["spec"]["podGroupTemplates"].as_array_mut().unwrap().push(json!({"name": "extra", "schedulingPolicy": {"basic": {}}}));
         assert_eq!(crate::valid::immutable("workloads", &more, &w).unwrap_err(), "spec.podGroupTemplates[1]: Forbidden: item may not be added");
         drop(st);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// An owner is deleted, and what it owned given to another or to none before the controllers
+    /// come to it: what was acknowledged stays. Left with the dead owner, it goes.
+    #[test]
+    fn what_was_given_away_outlives_its_old_owner() {
+        let (st, dir) = bench_store();
+        let mut c = Ctl::new(st.clone());
+        c.resync();
+        let cm = |g: &mut crate::store::Inner, name: &str, owners: &[&Value]| {
+            let refs: Vec<Value> = owners.iter().map(|o| json!({"apiVersion": "v1", "kind": "ConfigMap", "name": o["metadata"]["name"], "uid": o["metadata"]["uid"]})).collect();
+            api::create(g, obj::res("configmaps"), "default", json!({"metadata": {"name": name, "ownerReferences": refs}})).unwrap().value()
+        };
+        let new = st.write_async(|g| {
+            let (old, new) = (cm(g, "old", &[]), cm(g, "new", &[]));
+            for name in ["moved", "freed", "left"] {
+                cm(g, name, &[&old]);
+            }
+            cm(g, "shared", &[&old, &new]);
+            new
+        });
+        pump(&mut c);
+        let to_new = json!([{"apiVersion": "v1", "kind": "ConfigMap", "name": "new", "uid": new["metadata"]["uid"]}]);
+        let give = |g: &mut crate::store::Inner, name: &str, refs: &Value| {
+            let k = key("configmaps", "default", name);
+            let mut v = g.value(&k).unwrap();
+            v["metadata"]["ownerReferences"] = refs.clone();
+            g.put(&k, v);
+        };
+        st.write_async(|g| {
+            g.del("configmaps/default/old");
+            give(g, "moved", &to_new);
+            give(g, "freed", &json!([]));
+        });
+        pump(&mut c);
+        let left: Vec<String> = st.lock().list("configmaps/default/").map(|(k, _)| obj::split_key(k).1.to_string()).filter(|n| n != "kube-root-ca.crt").collect();
+        assert_eq!(left, ["freed", "moved", "new", "shared"]);
+        assert_eq!(st.lock().value("configmaps/default/shared").unwrap()["metadata"]["ownerReferences"], to_new);
         let _ = std::fs::remove_dir_all(dir);
     }
 
