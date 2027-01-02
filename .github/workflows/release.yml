@@ -140,6 +140,8 @@ jobs:
           if (-not ((Get-Content err.txt -Raw) -match 'needs Linux')) { throw "expected 'needs Linux'" }
           New-Item -ItemType Directory -Force -Path dist | Out-Null
           Compress-Archive -Path $bin -DestinationPath "dist\kib-$v-windows-${{ matrix.arch }}.zip" -Force
+          # GitHub ends the step with the last program's exit code: that of `kib node`, refused above.
+          exit 0
       - uses: actions/upload-artifact@v4
         with:
           name: windows-${{ matrix.arch }}
