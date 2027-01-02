@@ -680,6 +680,14 @@ const EVENTS: usize = 100_000;
 const EVENTS_MIN: usize = 1_000;
 const EVENTS_AGE: std::time::Duration = std::time::Duration::from_secs(300);
 const EVENTS_BYTES: usize = 64 << 20;
+/// A watch nothing happens to sleeps at the version it knows, and would be told that it is too
+/// old once the ring has let go of it: the ring at `oldest..=newest`, where the watches just
+/// woken now are, the oldest version at which to wake them again. Half the ring at most, which
+/// holds few events when they are large.
+fn next_idle_wake(oldest: u64, newest: u64) -> u64 {
+    oldest + (newest.saturating_sub(oldest) / 2).min(4096)
+}
+
 /// Superseded objects in the event ring are deflated after a write burst settles, once enough
 /// bytes of them have accumulated to make a background pass worthwhile.
 const COOL_AGE: Duration = Duration::from_secs(5);
@@ -1760,7 +1768,8 @@ impl Store {
         let mut buf: Vec<u8> = Vec::new();
         // Prefixes touched by what is in `buf`, kept across disk retries so no watcher is missed.
         let mut touched: Vec<String> = Vec::new();
-        let mut last_evict_wake = self.on_disk.load(Ordering::Relaxed);
+        // The oldest version of the ring at which the watches at rest are woken again.
+        let mut idle_wake = 0;
         // What was already waiting when the batch before was done.
         let mut next: Option<Batch> = None;
         loop {
@@ -1890,8 +1899,8 @@ impl Store {
             drop(g);
             self.watchers.notify(&touched, rv);
             touched.clear();
-            if evicted && oldest_rv >= last_evict_wake + 4096 {
-                last_evict_wake = oldest_rv;
+            if evicted && oldest_rv >= idle_wake {
+                idle_wake = next_idle_wake(oldest_rv, rv);
                 self.watchers.notify_idle();
             }
             if cool_now {
@@ -2973,6 +2982,51 @@ mod tests {
         writers.into_iter().for_each(|w| w.join().unwrap());
         assert_eq!((cur, seen), (1000, 1000));
         fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// A burst of large objects empties the ring within a few thousand events: a watch of something
+    /// else, asleep meanwhile, then gets the next event of its own, and is not told to list again.
+    #[test]
+    fn a_watch_at_rest_outlives_a_burst_of_large_writes() {
+        let d = tmp();
+        let st = Store::open(&d, None).unwrap();
+        st.write(|g| g.put("pods/default/first", json!({}))).unwrap();
+        let sub = st.subscribe("pods/");
+        let mut cur = st.lock().durable();
+        let begun = cur;
+        let st2 = st.clone();
+        let watch = std::thread::spawn(move || loop {
+            // As `api::watch` does, but for its look every few seconds, which a burst is shorter than.
+            let seq = sub.seq();
+            let safe = st2.notified_rv();
+            if sub.seq() == seq {
+                cur = cur.max(safe);
+            }
+            if sub.wait_timeout(seq, Duration::from_secs(60)) {
+                let g = st2.lock();
+                let oldest = g.events.front().unwrap().rv;
+                return (oldest, g.since_until(cur, g.durable()).map(|e| e.filter(|e| e.key.starts_with("pods/")).count()));
+            }
+        });
+        let big = "x".repeat(34 << 10);
+        for _ in 0..52 {
+            st.write(|g| (0..50).for_each(|_| drop(g.put("configmaps/default/big", json!({"data": {"k": big}}))))).unwrap();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        st.write(|g| g.put("pods/default/second", json!({}))).unwrap();
+        let (oldest, got) = watch.join().unwrap();
+        assert!(oldest > begun + 1000, "the ring let go of what the watch began at, twice over its half: {oldest}");
+        assert_eq!(got, Some(1), "the event of the watch, which was not told to list again");
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn watches_at_rest_are_woken_before_the_ring_passes_them() {
+        // Large events: the ring holds the least it may. Small ones: no need to wait for half of it.
+        assert_eq!(next_idle_wake(1, 1_001), 501);
+        assert_eq!(next_idle_wake(1, 100_000), 4_097);
+        // The writers are a whole ring ahead of the log: at once again.
+        assert_eq!(next_idle_wake(5_000, 4_000), 5_000);
     }
 
     #[test]

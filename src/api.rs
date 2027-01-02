@@ -4354,6 +4354,12 @@ const LOOK: Duration = Duration::from_millis(if cfg!(test) { 200 } else { 5000 }
 const WATCH_REST: Duration = Duration::from_millis(if cfg!(test) { 100 } else { 500 });
 const BOOKMARK: Duration = Duration::from_millis(if cfg!(test) { 300 } else { 30_000 });
 
+/// How long a watch with nothing to send sleeps: until its next look, until it gives its buffers
+/// back after a burst, or until its own time is up, whichever comes first.
+fn nap(now: Instant, looked: Instant, rest_at: Option<Instant>, deadline: Option<Instant>) -> Duration {
+    [Some(looked + LOOK), rest_at, deadline].into_iter().flatten().min().map_or(Duration::ZERO, |t| t.saturating_duration_since(now))
+}
+
 /// Whether a watch's client left. Nothing is due from it during a watch: anything to read says so,
 /// and so does an error, told once (one that left with something unread resets the connection).
 fn left(raw: &TcpStream) -> std::io::Result<bool> {
@@ -4539,15 +4545,16 @@ fn watch(s: &mut dyn Write, raw: &TcpStream, st: &Store, r: &Req, res: &Res, pre
     let mut rested = false;
     let mut first_pass = true;
     loop {
+        // Its time is up, once it was sent what there was at its start: all up to `cur` is.
+        if !first_pass && deadline.is_some_and(|d| Instant::now() >= d) {
+            s.write_all(b"0\r\n\r\n")?;
+            s.flush()?;
+            return Ok(true);
+        }
         // By this watch's own clock, not once nothing was written for a while: something always
         // is (the leader's Leases, every two seconds). All up to `cur` is sent here.
         if looked.elapsed() >= LOOK {
             looked = Instant::now();
-            if deadline.map_or(false, |d| looked >= d) {
-                s.write_all(b"0\r\n\r\n")?;
-                s.flush()?;
-                return Ok(true);
-            }
             if bookmarks && last_bookmark.elapsed() > BOOKMARK {
                 if !first_pass && cur >= sub.covered_after() {
                     let safe = st.notified_rv();
@@ -4591,11 +4598,8 @@ fn watch(s: &mut dyn Write, raw: &TcpStream, st: &Store, r: &Req, res: &Res, pre
             }
         }
         if !need_read {
-            let mut rest = LOOK.saturating_sub(looked.elapsed());
-            if !rested {
-                let until = last_send.map_or(Duration::ZERO, |t| WATCH_REST.saturating_sub(t.elapsed()));
-                rest = rest.min(until);
-            }
+            let now = Instant::now();
+            let rest = nap(now, looked, (!rested).then(|| last_send.map_or(now, |t| t + WATCH_REST)), deadline);
             if rest.is_zero() {
                 continue;
             }
@@ -4713,11 +4717,6 @@ fn watch(s: &mut dyn Write, raw: &TcpStream, st: &Store, r: &Req, res: &Res, pre
         }
         if mine.capacity() > 64 {
             mine = Vec::new();
-        }
-        if deadline.map_or(false, |d| Instant::now() >= d) {
-            s.write_all(b"0\r\n\r\n")?;
-            s.flush()?;
-            return Ok(true);
         }
     }
 }
@@ -6061,11 +6060,24 @@ mod tests {
     }
 
     #[test]
+    fn a_watch_does_not_sleep_past_its_end() {
+        let now = Instant::now();
+        let ms = Duration::from_millis;
+        assert_eq!(nap(now, now, None, None), LOOK);
+        assert_eq!(nap(now, now, None, Some(now + ms(50))), ms(50), "its time is up before its next look");
+        assert_eq!(nap(now, now, None, Some(now + LOOK * 9)), LOOK);
+        assert_eq!(nap(now, now, Some(now + ms(20)), Some(now + ms(50))), ms(20));
+        assert_eq!(nap(now + ms(60), now, None, Some(now + ms(50))), Duration::ZERO);
+    }
+
+    #[test]
     fn a_watch_ends_when_its_time_is_up() {
         watching_pods(|_, open, store| {
+            let begun = Instant::now();
             let (mut c, ended) = open(&[("timeoutSeconds", "1")]);
             // Told so, by the last chunk: the connection serves another request.
             assert_eq!(ended.recv_timeout(Duration::from_secs(5)), Ok(true), "{store}");
+            assert!(begun.elapsed() >= Duration::from_secs(1), "before its time, {store}");
             let mut last = String::new();
             c.read_to_string(&mut last).unwrap();
             assert_eq!(last, "0\r\n\r\n", "{store}");
