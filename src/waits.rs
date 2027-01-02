@@ -3,7 +3,7 @@
 //! that take turns, more of them only while all are at work.
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 /// A process followed to its end: itself, not one that is given its pid later. It need not be our
@@ -159,44 +159,60 @@ impl Waits {
 
 type Task = Box<dyn FnOnce() + Send>;
 
-/// What is to be done, and how many threads wait for some.
-static HANDS: (Mutex<(VecDeque<Task>, usize)>, Condvar) = (Mutex::new((VecDeque::new(), 0)), Condvar::new());
+/// What is to be done, and the threads that wait for some, the last one that did something at the
+/// end. It is the first called again: the others, of a busier moment, then end, where by turns
+/// each would have had something to do now and then, for ever.
+struct Hands {
+    tasks: VecDeque<Task>,
+    idle: Vec<Arc<Condvar>>,
+}
+
+static HANDS: Mutex<Hands> = Mutex::new(Hands { tasks: VecDeque::new(), idle: Vec::new() });
 
 /// How long a thread waits for more to do before it ends: longer than a probe's usual period.
 const IDLE: Duration = Duration::from_secs(15);
+/// And before it gives its free memory back.
+const SOON: Duration = Duration::from_secs(2);
 
 /// `what` at once, by a thread that waits for something to do, or else a new one.
 pub fn hand(what: Task) {
-    let mut q = locked(&HANDS.0);
-    q.0.push_back(what);
-    if q.1 >= q.0.len() {
-        return HANDS.1.notify_one();
+    let mut q = locked(&HANDS);
+    q.tasks.push_back(what);
+    if let Some(last) = q.idle.pop() {
+        return last.notify_one();
     }
     drop(q);
     // The machine out of threads: as soon as it has one, unless another took it meanwhile.
     while std::thread::Builder::new().stack_size(512 << 10).spawn(work).is_err() {
         std::thread::sleep(Duration::from_millis(100));
-        if locked(&HANDS.0).0.is_empty() {
+        if locked(&HANDS).tasks.is_empty() {
             return;
         }
     }
 }
 
 fn work() {
-    let mut q = locked(&HANDS.0);
+    let me = Arc::new(Condvar::new());
+    // Not called yet, it is still among those that wait.
+    let waits = |q: &mut Hands| q.idle.iter().any(|c| Arc::ptr_eq(c, &me));
+    let mut q = locked(&HANDS);
     loop {
-        if let Some(what) = q.0.pop_front() {
+        if let Some(what) = q.tasks.pop_front() {
             drop(q);
             what();
-            crate::heap::rest();
-            q = locked(&HANDS.0);
+            q = locked(&HANDS);
             continue;
         }
-        q.1 += 1;
-        let (back, waited) = HANDS.1.wait_timeout(q, IDLE).unwrap_or_else(|e| e.into_inner());
-        q = back;
-        q.1 -= 1;
-        if waited.timed_out() && q.0.is_empty() {
+        q.idle.push(me.clone());
+        q = me.wait_timeout_while(q, SOON, waits).unwrap_or_else(|e| e.into_inner()).0;
+        if !waits(&mut q) {
+            continue;
+        }
+        drop(q);
+        crate::heap::rest();
+        q = me.wait_timeout_while(locked(&HANDS), IDLE - SOON, waits).unwrap_or_else(|e| e.into_inner()).0;
+        if waits(&mut q) {
+            q.idle.retain(|c| !Arc::ptr_eq(c, &me));
             return;
         }
     }

@@ -3,243 +3,348 @@
 //! ready addresses of its Endpoints, or keeps a client on one with ClientIP
 //! affinity; an iptables DNAT rule sends the Service's ClusterIP and port to
 //! that listener, from pods and from the node alike. NodePort and LoadBalancer
-//! ports listen on their node port too.
+//! ports listen on their node port too. `relay.rs` has the listeners and the connections; here is
+//! which there are to be, and where they lead.
+//!
+//! A node knows all of the cluster's Services: of each only what this needs is kept, and a change
+//! is worked out for the Service it is of alone.
+mod relay;
+
 use crate::client::Api;
-use crate::node::follow;
+use crate::dns::{Kept, Names};
+use crate::netpol::protocol;
+use crate::node::follow_pages;
 use crate::obj::s;
+use relay::{Front, Relay};
 use serde_json::Value;
-use std::collections::{BTreeSet, HashMap};
-use std::io::{self, Write};
-use std::net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream, UdpSocket};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::io::Write;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-struct Proxy {
-    stop: AtomicBool,
-    backends: Mutex<Vec<SocketAddr>>,
-    next: AtomicUsize,
-    /// The port the listener got.
-    port: u16,
-    udp: bool,
-    /// ClientIP session affinity: for how long a client keeps its backend; the choices.
-    affinity: Mutex<Option<Duration>>,
-    sticky: Mutex<HashMap<IpAddr, (SocketAddr, Instant)>>,
-}
+const UDP: u8 = 17;
+/// The kernel's alone (see netpol.rs): no proxy here relays it.
+const SCTP: u8 = 132;
 
-impl Proxy {
-    /// The backend for a client: its own while affinity holds, else the next in turn.
-    fn pick(&self, client: IpAddr, skip: usize) -> Option<SocketAddr> {
-        let all = self.backends.lock().unwrap_or_else(|e| e.into_inner());
-        if all.is_empty() {
-            return None;
-        }
-        let affinity = *self.affinity.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(ttl) = affinity {
-            let mut st = self.sticky.lock().unwrap_or_else(|e| e.into_inner());
-            if skip == 0 {
-                if let Some((b, at)) = st.get(&client) {
-                    if at.elapsed() < ttl && all.contains(b) {
-                        let b = *b;
-                        st.insert(client, (b, Instant::now()));
-                        return Some(b);
-                    }
-                }
-            }
-            let b = all[self.next.fetch_add(1, SeqCst) % all.len()];
-            st.insert(client, (b, Instant::now()));
-            return Some(b);
-        }
-        Some(all[self.next.fetch_add(1, SeqCst) % all.len()])
-    }
-
-    /// Whether `backend` is still one of the ready addresses.
-    fn has(&self, backend: &SocketAddr) -> bool {
-        self.backends.lock().unwrap_or_else(|e| e.into_inner()).contains(backend)
-    }
-}
-
+/// A Service, and what is behind it.
 #[derive(Default)]
+struct Known {
+    /// Its ClusterIP; None when it is not this proxy's, or not known yet.
+    address: Option<Ipv4Addr>,
+    affinity: Option<Duration>,
+    ports: Vec<Port>,
+    endpoints: Vec<Group>,
+    /// Its EndpointSlices, by their names.
+    slices: Vec<(Box<str>, Group)>,
+}
+
+/// One of its ports.
+struct Port {
+    /// Empty for the only one of a Service that does not name it.
+    name: Box<str>,
+    port: u16,
+    /// As its number: 6, 17 or 132.
+    proto: u8,
+    node_port: Option<u16>,
+    /// The ready ones, in order.
+    backends: Arc<[SocketAddr]>,
+    front: Option<Arc<Front>>,
+}
+
+/// Ready addresses that all listen on the same ports: an EndpointSlice, or a subset of Endpoints.
+struct Group {
+    ports: Box<[(Box<str>, u16)]>,
+    addresses: Box<[IpAddr]>,
+}
+
+impl Known {
+    /// Of that name, instead of the one it had.
+    fn has_slice(&mut self, name: Box<str>, now: Option<Group>) {
+        self.slices.retain(|(n, _)| *n != name);
+        self.slices.extend(now.map(|g| (name, g)));
+    }
+}
+
+impl Port {
+    /// Its name or number, and its protocol: another port of that is the same one, changed.
+    fn id(&self) -> String {
+        let proto = match self.proto {
+            UDP => "UDP",
+            SCTP => "SCTP",
+            _ => "TCP",
+        };
+        if self.name.is_empty() { format!("{}/{proto}", self.port) } else { format!("{}/{proto}", self.name) }
+    }
+}
+
 struct State {
-    services: HashMap<String, Arc<Value>>,
-    endpoints: HashMap<String, Arc<Value>>,
-    /// EndpointSlices by their service (namespace/service-name), then by slice name.
-    slices: HashMap<String, HashMap<String, Value>>,
-    /// Keyed by service key and port name or number.
-    live: HashMap<(String, String), Arc<Proxy>>,
-    rules: String,
+    /// The pod network's address of this node, where the listeners are reached.
+    gateway: String,
+    relay: Arc<Relay>,
+    /// By namespace/name.
+    known: BTreeMap<String, Known>,
     /// The Services, the Endpoints and the EndpointSlices have each been listed.
     listed: [bool; 3],
+    /// Those with a port that could not be listened on: tried again at the next change.
+    unheard: BTreeSet<String>,
+    /// Something changed for the network policies; the iptables rules are of other listeners.
+    changed: bool,
+    stale: bool,
     /// When the KIB-SERVICES chain was last seen hooked into the nat table, or hooked in.
     hooked: Option<Instant>,
 }
 
-/// Another who needs the Services and the Endpoints, told of each change (DELETED or not) and of
-/// each whole list: one watch, and one copy, for both.
-pub trait Also: Send + Sync {
-    fn listed(&self, endpoints: bool, all: &HashMap<String, Arc<Value>>);
-    fn changed(&self, endpoints: bool, ty: &str, key: &str, v: &Arc<Value>);
+/// `names`, the node's DNS, is told of each Service and Endpoints too: one watch for both.
+pub fn run(api: Api, gateway: String, names: Option<Arc<Names>>) {
+    let relay = loop {
+        match Relay::start() {
+            Ok(r) => break r,
+            Err(e) => error!("services: no proxy: {e}; tried again in 5 s"),
+        }
+        std::thread::sleep(Duration::from_secs(5));
+    };
+    let st = Arc::new(Mutex::new(State::new(gateway, relay)));
+    let _ = PROXY.set(Some(st.clone()));
+    let (a, s1, names1) = (api.clone(), st.clone(), names.clone());
+    std::thread::spawn(move || follow(&a, "/api/v1/endpoints", names1.as_deref().map(|n| (n, true)), &|v| (key(v), subsets(v)), &mut |all| change(&s1, |g| {
+        g.known.values_mut().for_each(|k| k.endpoints = Vec::new());
+        for (key, l) in all {
+            g.known.entry(key).or_default().endpoints = l;
+        }
+        g.listed(1);
+    }), &mut |gone, (key, l)| change(&s1, |g| {
+        g.known.entry(key.clone()).or_default().endpoints = if gone { Vec::new() } else { l };
+        g.settle(&key);
+    })));
+    let (a, s2) = (api.clone(), st.clone());
+    std::thread::spawn(move || follow(&a, "/apis/discovery.k8s.io/v1/endpointslices", None, &slice, &mut |all| change(&s2, |g| {
+        g.known.values_mut().for_each(|k| k.slices = Vec::new());
+        for (key, name, l) in all {
+            g.known.entry(key).or_default().has_slice(name, Some(l));
+        }
+        g.listed(2);
+    }), &mut |gone, (key, name, l)| change(&s2, |g| {
+        g.known.entry(key.clone()).or_default().has_slice(name, Some(l).filter(|_| !gone));
+        g.settle(&key);
+    })));
+    follow(&api, "/api/v1/services", names.as_deref().map(|n| (n, false)), &|v| (key(v), service(v)), &mut |all| change(&st, |g| {
+        let mut all: HashMap<String, Known> = all.into_iter().collect();
+        let keys: BTreeSet<String> = g.known.keys().chain(all.keys()).cloned().collect();
+        for key in keys {
+            let now = all.remove(&key).unwrap_or_default();
+            g.is_now(&key, now);
+        }
+        g.listed(0);
+    }), &mut |gone, (key, now)| change(&st, |g| {
+        g.is_now(&key, if gone { Known::default() } else { now });
+        g.settle(&key);
+    }));
 }
 
-pub fn run(api: Api, gateway: String, also: Option<Arc<dyn Also>>) {
-    let st = Arc::new(Mutex::new(State::default()));
-    let _ = PROXY.set(Some(st.clone()));
-    let (a, s1) = (api.clone(), st.clone());
-    let (gw, also1) = (gateway.clone(), also.clone());
-    std::thread::spawn(move || {
-        follow(&a, "/api/v1/endpoints", |items| {
-            let all = items.into_iter().map(|(_, v)| (key(&v), Arc::new(v))).collect();
-            if let Some(also) = &also1 {
-                also.listed(true, &all);
+/// Lists, then watches, what `read` keeps of the objects at `path`: `listed` gets it whole, `changed`
+/// each one that comes, or is gone. The DNS is told first.
+pub fn follow<T>(api: &Api, path: &str, names: Option<(&Names, bool)>, read: &dyn Fn(&Value) -> T, listed: &mut dyn FnMut(Vec<T>), changed: &mut dyn FnMut(bool, T)) {
+    let (mut all, mut told) = (Vec::new(), Vec::new());
+    follow_pages(api, path, |page, last| {
+        for (_, v) in page {
+            all.push(read(&v));
+            if let Some((_, endpoints)) = names {
+                told.push((key(&v), Kept::of(&v, endpoints)));
             }
-            let mut g = s1.lock().unwrap_or_else(|e| e.into_inner());
-            g.endpoints = all;
-            g.listed[1] = true;
-            sync(&mut g, &gw);
-        }, |ty, _, v| {
-            let (k, v) = (key(&v), Arc::new(v));
-            if let Some(also) = &also1 {
-                also.changed(true, ty, &k, &v);
-            }
-            let mut g = s1.lock().unwrap_or_else(|e| e.into_inner());
-            if ty == "DELETED" {
-                g.endpoints.remove(&k);
-            } else {
-                g.endpoints.insert(k, v);
-            }
-            sync(&mut g, &gw);
-        });
-    });
-    let (a, s2) = (api.clone(), st.clone());
-    let gw2 = gateway.clone();
-    std::thread::spawn(move || {
-        let svc_of = |v: &Value| format!("{}/{}", s(&v["metadata"]["namespace"]), s(&v["metadata"]["labels"]["kubernetes.io/service-name"]));
-        follow(&a, "/apis/discovery.k8s.io/v1/endpointslices", |items| {
-            let mut g = s2.lock().unwrap_or_else(|e| e.into_inner());
-            g.slices.clear();
-            g.listed[2] = true;
-            for (_, v) in items {
-                g.slices.entry(svc_of(&v)).or_default().insert(s(&v["metadata"]["name"]).to_string(), v);
-            }
-            sync(&mut g, &gw2);
-        }, |ty, _, v| {
-            let mut g = s2.lock().unwrap_or_else(|e| e.into_inner());
-            let (svc, name) = (svc_of(&v), s(&v["metadata"]["name"]).to_string());
-            if ty == "DELETED" {
-                if let Some(m) = g.slices.get_mut(&svc) {
-                    m.remove(&name);
-                }
-            } else {
-                g.slices.entry(svc).or_default().insert(name, v);
-            }
-            sync(&mut g, &gw2);
-        });
-    });
-    follow(&api, "/api/v1/services", |items| {
-        let all = items.into_iter().map(|(_, v)| (key(&v), Arc::new(v))).collect();
-        if let Some(also) = &also {
-            also.listed(false, &all);
         }
-        let mut g = st.lock().unwrap_or_else(|e| e.into_inner());
-        g.services = all;
-        g.listed[0] = true;
-        sync(&mut g, &gateway);
+        if last {
+            let told = std::mem::take(&mut told);
+            if let Some((names, endpoints)) = names {
+                names.listed(endpoints, told);
+            }
+            listed(std::mem::take(&mut all));
+        }
     }, |ty, _, v| {
-        let (k, v) = (key(&v), Arc::new(v));
-        if let Some(also) = &also {
-            also.changed(false, ty, &k, &v);
+        let gone = ty == "DELETED";
+        if let Some((names, endpoints)) = names {
+            names.changed(gone, key(&v), Kept::of(&v, endpoints));
         }
-        let mut g = st.lock().unwrap_or_else(|e| e.into_inner());
-        if ty == "DELETED" {
-            g.services.remove(&k);
-        } else {
-            g.services.insert(k, v);
-        }
-        sync(&mut g, &gateway);
+        changed(gone, read(&v));
     });
+}
+
+/// Changes what is known, and has the kernel follow.
+fn change(st: &Mutex<State>, f: impl FnOnce(&mut State)) {
+    let mut g = st.lock().unwrap_or_else(|e| e.into_inner());
+    let unheard = std::mem::take(&mut g.unheard);
+    f(&mut g);
+    for key in unheard {
+        g.settle(&key);
+    }
+    if std::mem::take(&mut g.changed) {
+        crate::netpol::services_changed();
+    }
+    if g.stale {
+        g.apply();
+    }
 }
 
 pub fn key(v: &Value) -> String {
     format!("{}/{}", s(&v["metadata"]["namespace"]), s(&v["metadata"]["name"]))
 }
 
-/// The ready addresses of a Service port, from its Endpoints.
-fn backends(ep: Option<&Value>, port: &Value, single: bool) -> Vec<SocketAddr> {
-    let mut out = Vec::new();
-    for sub in ep.and_then(|e| e["subsets"].as_array()).into_iter().flatten() {
-        let ports: Vec<&Value> = sub["ports"].as_array().into_iter().flatten().collect();
-        let p = ports.iter().find(|p| (single && ports.len() == 1) || p["name"] == port["name"] || (p["name"].is_null() && port["name"].is_null()));
-        let Some(n) = p.and_then(|p| p["port"].as_u64()) else { continue };
-        for a in sub["addresses"].as_array().into_iter().flatten() {
-            if let Ok(addr) = format!("{}:{n}", s(&a["ip"])).parse() {
-                out.push(addr);
-            }
-        }
+/// A Service as the API has it, nothing behind it yet.
+fn service(v: &Value) -> Known {
+    let spec = &v["spec"];
+    // An address only: what goes into iptables-restore's input is parsed, never copied as sent.
+    let address = s(&spec["clusterIP"]).parse().ok()
+        // The cluster DNS address is sent to this node's DNS server (dns.rs), not proxied.
+        .filter(|_| spec["type"] != "ExternalName" && !(v["metadata"]["namespace"] == "kube-system" && v["metadata"]["name"] == "kube-dns"));
+    if address.is_none() {
+        return Known::default();
     }
+    let affinity = (spec["sessionAffinity"] == "ClientIP")
+        .then(|| Duration::from_secs(spec["sessionAffinityConfig"]["clientIP"]["timeoutSeconds"].as_u64().unwrap_or(10800)));
+    let ports = spec["ports"].as_array().into_iter().flatten().filter_map(|p| Some(Port {
+        name: s(&p["name"]).into(),
+        port: p["port"].as_u64().unwrap_or(0) as u16,
+        proto: protocol(&p["protocol"])?,
+        node_port: p["nodePort"].as_u64().filter(|_| spec["type"] != "ClusterIP").map(|n| n as u16),
+        backends: Arc::default(),
+        front: None,
+    })).collect();
+    Known { address, affinity, ports, ..Default::default() }
+}
+
+fn ports(l: &Value) -> Box<[(Box<str>, u16)]> {
+    l.as_array().into_iter().flatten().filter_map(|p| Some((s(&p["name"]).into(), p["port"].as_u64()? as u16))).collect()
+}
+
+/// The ready addresses of Endpoints.
+fn subsets(v: &Value) -> Vec<Group> {
+    v["subsets"].as_array().into_iter().flatten().map(|l| Group {
+        ports: ports(&l["ports"]),
+        addresses: l["addresses"].as_array().into_iter().flatten().filter_map(|a| s(&a["ip"]).parse().ok()).collect(),
+    }).collect()
+}
+
+/// Those of an EndpointSlice, with its Service and its name.
+fn slice(v: &Value) -> (String, Box<str>, Group) {
+    let ready = v["endpoints"].as_array().into_iter().flatten().filter(|e| e["conditions"]["ready"] != false);
+    let addresses = ready.flat_map(|e| e["addresses"].as_array().into_iter().flatten()).filter_map(|a| s(a).parse().ok()).collect();
+    (format!("{}/{}", s(&v["metadata"]["namespace"]), s(&v["metadata"]["labels"]["kubernetes.io/service-name"])), s(&v["metadata"]["name"]).into(), Group { ports: ports(&v["ports"]), addresses })
+}
+
+/// The ready addresses of a Service's port, in order; `single` when it is its only one.
+fn backends<'a>(groups: impl Iterator<Item = &'a Group>, name: &str, single: bool) -> Vec<SocketAddr> {
+    let mut out = Vec::new();
+    for g in groups {
+        let port = g.ports.iter().find(|(n, _)| single && g.ports.len() == 1 || **n == *name);
+        out.extend(port.into_iter().flat_map(|(_, port)| g.addresses.iter().map(|a| SocketAddr::new(*a, *port))));
+    }
+    out.sort_unstable();
+    out.dedup();
     out
 }
 
-/// The ready addresses of a Service port, from its EndpointSlices.
-fn slice_backends(slices: &HashMap<String, Value>, port: &Value, single: bool) -> Vec<SocketAddr> {
-    let mut out = Vec::new();
-    for sl in slices.values() {
-        let ports: Vec<&Value> = sl["ports"].as_array().into_iter().flatten().collect();
-        let p = ports.iter().find(|p| (single && ports.len() == 1) || p["name"] == port["name"] || (p["name"].is_null() && port["name"].is_null()) || (p["name"] == "" && port["name"].is_null()));
-        let Some(n) = p.and_then(|p| p["port"].as_u64()) else { continue };
-        for e in sl["endpoints"].as_array().into_iter().flatten().filter(|e| e["conditions"]["ready"] != false) {
-            for a in e["addresses"].as_array().into_iter().flatten() {
-                let ip = s(a);
-                let text = if ip.contains(':') { format!("[{ip}]:{n}") } else { format!("{ip}:{n}") };
-                if let Ok(addr) = text.parse::<SocketAddr>() {
-                    if !out.contains(&addr) {
-                        out.push(addr);
+impl State {
+    fn new(gateway: String, relay: Arc<Relay>) -> State {
+        State { gateway, relay, known: BTreeMap::new(), listed: [false; 3], unheard: BTreeSet::new(), changed: false, stale: false, hooked: None }
+    }
+
+    /// A Service is what `now` says, the listeners of the ports it still has kept.
+    fn is_now(&mut self, key: &str, mut now: Known) {
+        let k = self.known.entry(key.to_string()).or_default();
+        let moved = k.address != now.address;
+        self.changed |= moved || k.affinity != now.affinity || k.ports.len() != now.ports.len();
+        for p in &mut now.ports {
+            let Some(was) = k.ports.iter_mut().find(|w| w.name == p.name && w.proto == p.proto && (!p.name.is_empty() || w.port == p.port)) else {
+                self.changed = true;
+                continue;
+            };
+            p.backends = was.backends.clone();
+            // On its node port, or on any if it has none now nor had one: that one is closed.
+            p.front = was.front.take_if(|f| p.node_port.map_or(was.node_port.is_none(), |n| n == f.port));
+            self.changed |= was.port != p.port || was.node_port != p.node_port;
+            self.stale |= p.front.is_some() && (moved || was.port != p.port);
+        }
+        (k.address, k.affinity) = (now.address, now.affinity);
+        for was in std::mem::replace(&mut k.ports, now.ports) {
+            if let Some(f) = &was.front {
+                debug!("service {key} port {}: the proxy on :{} stopped", was.id(), f.port);
+                self.relay.close(f);
+                (self.changed, self.stale) = (true, true);
+            }
+        }
+    }
+
+    /// Each port of a Service has a listener, which leads to its backends.
+    fn settle(&mut self, key: &str) {
+        let Some(k) = self.known.get_mut(key) else { return };
+        let single = k.ports.len() == 1;
+        for p in &mut k.ports {
+            // The Service's EndpointSlices, else (none yet) its Endpoints.
+            let ready = if k.slices.is_empty() { backends(k.endpoints.iter(), &p.name, single) } else { backends(k.slices.iter().map(|(_, g)| g), &p.name, single) };
+            if *p.backends != *ready {
+                debug!("service {key} port {}: {} backends {ready:?}", p.id(), ready.len());
+                p.backends = ready.into();
+                self.changed = true;
+            }
+            if p.front.is_none() && p.proto != SCTP {
+                match self.relay.open(p.proto == UDP, p.node_port.unwrap_or(0)) {
+                    Ok(f) => {
+                        debug!("service {key} port {}: a proxy on :{} for {:?}:{}", p.id(), f.port, k.address, p.port);
+                        p.front = Some(f);
+                        (self.changed, self.stale) = (true, true);
+                    }
+                    Err(e) => {
+                        error!("service {key} port {}: cannot listen: {e}", p.id());
+                        self.unheard.insert(key.to_string());
                     }
                 }
             }
+            if let Some(f) = &p.front {
+                f.leads_to(&p.backends, k.affinity);
+            }
+        }
+        if k.address.is_none() && k.endpoints.is_empty() && k.slices.is_empty() {
+            self.known.remove(key);
         }
     }
-    out
-}
 
-/// What one Service port needs.
-struct Want {
-    backends: Vec<SocketAddr>,
-    node_port: Option<u16>,
-    address: std::net::Ipv4Addr,
-    port: u16,
-    /// As its number: 6, 17 or 132 (SCTP: the kernel's alone, no proxy here relays it).
-    proto: u8,
-    affinity: Option<Duration>,
-}
-
-/// Every port of every Service of this proxy, by the Service's key and the port's name.
-fn wants(g: &State) -> HashMap<(String, String), Want> {
-    let mut want = HashMap::new();
-    for (k, svc) in &g.services {
-        let spec = &svc["spec"];
-        // An address only: what goes into iptables-restore's input is parsed, never copied as sent.
-        let Ok(address) = s(&spec["clusterIP"]).parse::<std::net::Ipv4Addr>() else { continue };
-        // The cluster DNS address is sent to this node's DNS server (dns.rs), not proxied.
-        if spec["type"] == "ExternalName" || k == "kube-system/kube-dns" {
-            continue;
-        }
-        let affinity = (spec["sessionAffinity"] == "ClientIP")
-            .then(|| Duration::from_secs(spec["sessionAffinityConfig"]["clientIP"]["timeoutSeconds"].as_u64().unwrap_or(10800)));
-        let all: Vec<&Value> = spec["ports"].as_array().into_iter().flatten().collect();
-        for p in &all {
-            let Some(proto) = crate::netpol::protocol(&p["protocol"]) else { continue };
-            let id = format!("{}/{}", p["name"].as_str().map(String::from).unwrap_or_else(|| p["port"].to_string()), p["protocol"].as_str().unwrap_or("TCP"));
-            let node_port = p["nodePort"].as_u64().filter(|_| spec["type"] != "ClusterIP").map(|n| n as u16);
-            // The service's EndpointSlices, else (none yet) its Endpoints.
-            let backends = match g.slices.get(k).filter(|m| !m.is_empty()) {
-                Some(m) => slice_backends(m, p, all.len() == 1),
-                None => backends(g.endpoints.get(k).map(|e| &**e), p, all.len() == 1),
-            };
-            want.insert((k.clone(), id), Want { backends, node_port, address, port: p["port"].as_u64().unwrap_or(0) as u16, proto, affinity });
+    /// All the Services, their Endpoints or their EndpointSlices are known now.
+    fn listed(&mut self, which: usize) {
+        self.listed[which] = true;
+        // Who waits for all three goes on, even if this one says nothing new.
+        self.changed = true;
+        for key in self.known.keys().cloned().collect::<Vec<_>>() {
+            self.settle(&key);
         }
     }
-    want
+
+    /// The iptables rules that send each Service's address and port to its listener.
+    fn rules(&self) -> String {
+        let mut rules = String::new();
+        for k in self.known.values() {
+            let Some(address) = k.address else { continue };
+            for (p, f) in k.ports.iter().filter_map(|p| Some((p, p.front.as_ref()?))) {
+                let proto = if p.proto == UDP { "udp" } else { "tcp" };
+                rules.push_str(&format!("-A KIB-SERVICES -d {address}/32 -p {proto} -m {proto} --dport {} -j DNAT --to-destination {}:{}\n", p.port, self.gateway, f.port));
+            }
+        }
+        rules
+    }
+
+    fn apply(&mut self) {
+        let (rules, hook) = (self.rules(), hook_due(self.hooked, Instant::now()));
+        match iptables(&rules, hook) {
+            Ok(()) => {
+                debug!("services: {} iptables rules applied", rules.lines().count());
+                self.stale = false;
+                if hook {
+                    self.hooked = Some(Instant::now());
+                }
+            }
+            Err(e) => warn!("services: {e}"),
+        }
+    }
 }
 
 /// The proxy of this node, for the network policies: `None` inside when it is another's.
@@ -258,97 +363,22 @@ pub fn wanted() -> Option<(Vec<crate::netpol::Service>, BTreeSet<(u8, u16)>)> {
     if g.listed != [true; 3] {
         return None;
     }
-    let mut l: Vec<crate::netpol::Service> = wants(&g).into_iter().map(|((k, id), w)| crate::netpol::Service {
-        id: format!("{k}/{id}"), address: Some(w.address.into()), port: w.port, proto: w.proto, node_port: w.node_port, affinity: w.affinity.map(|t| t.as_secs().clamp(1, 86400) as u32),
-        backends: {
-            let mut b: Vec<(u32, u16)> = w.backends.iter().filter_map(|b| match b {
-                SocketAddr::V4(b) => Some((u32::from(*b.ip()), b.port())),
-                SocketAddr::V6(_) => None,
-            }).collect();
-            b.sort();
-            b.dedup();
-            b
-        },
-    }).collect();
+    let (mut l, mut proxies) = (Vec::new(), BTreeSet::new());
+    for (key, k) in &g.known {
+        let Some(address) = k.address else { continue };
+        for p in &k.ports {
+            l.push(crate::netpol::Service {
+                id: format!("{key}/{}", p.id()), address: Some(address.into()), port: p.port, proto: p.proto, node_port: p.node_port, affinity: k.affinity.map(|t| t.as_secs().clamp(1, 86400) as u32),
+                backends: p.backends.iter().filter_map(|b| match b {
+                    SocketAddr::V4(b) => Some((u32::from(*b.ip()), b.port())),
+                    SocketAddr::V6(_) => None,
+                }).collect(),
+            });
+            proxies.extend(p.front.as_ref().map(|f| (p.proto, f.port)));
+        }
+    }
     l.sort_by(|a, b| a.id.cmp(&b.id));
-    Some((l, g.live.values().map(|p| (if p.udp { 17 } else { 6 }, p.port)).collect()))
-}
-
-fn sync(g: &mut State, gateway: &str) {
-    let mut want = wants(g);
-    want.retain(|_, w| w.proto != 132);
-    g.live.retain(|id, proxy| {
-        let keep = want.get(id).is_some_and(|w| (w.proto == 17) == proxy.udp && w.node_port.is_none_or(|n| n == proxy.port));
-        if !keep {
-            debug!("service {} port {}: the proxy on :{} stopped", id.0, id.1, proxy.port);
-            proxy.stop.store(true, SeqCst);
-            // Wakes the accept or receive loop so it can leave.
-            if proxy.udp {
-                let _ = UdpSocket::bind("127.0.0.1:0").and_then(|u| u.send_to(b"", ("127.0.0.1", proxy.port)));
-            } else {
-                let _ = TcpStream::connect(("127.0.0.1", proxy.port));
-            }
-        }
-        keep
-    });
-    let mut rules = String::new();
-    let mut ids: Vec<&(String, String)> = want.keys().collect();
-    ids.sort();
-    for id in ids {
-        let Want { backends: be, node_port, address: cip, port, proto, affinity } = &want[id];
-        let udp = &(*proto == 17);
-        let proxy = match g.live.get(id) {
-            Some(p) => p.clone(),
-            None => {
-                let made = if *udp {
-                    UdpSocket::bind(("0.0.0.0", node_port.unwrap_or(0))).map(|u| (u.local_addr().map(|a| a.port()).unwrap_or(0), Err(u)))
-                } else {
-                    TcpListener::bind(("0.0.0.0", node_port.unwrap_or(0))).map(|l| (l.local_addr().map(|a| a.port()).unwrap_or(0), Ok(l)))
-                };
-                let (got, listener) = match made {
-                    Ok(m) => m,
-                    Err(e) => {
-                        error!("service {} port {}: cannot listen: {e}", id.0, id.1);
-                        continue;
-                    }
-                };
-                let p = Arc::new(Proxy { stop: AtomicBool::new(false), backends: Mutex::new(Vec::new()), next: AtomicUsize::new(0), port: got, udp: *udp,
-                    affinity: Mutex::new(None), sticky: Mutex::new(HashMap::new()) });
-                let pc = p.clone();
-                match listener {
-                    Ok(l) => drop(std::thread::spawn(move || accept(l, &pc))),
-                    Err(u) => drop(std::thread::spawn(move || udp_relay(u, &pc))),
-                }
-                debug!("service {} port {}: a proxy on :{got} for {cip}:{port}", id.0, id.1);
-                g.live.insert(id.clone(), p.clone());
-                p
-            }
-        };
-        {
-            let mut cur = proxy.backends.lock().unwrap_or_else(|e| e.into_inner());
-            if *cur != *be {
-                debug!("service {} port {}: {} backends {be:?}", id.0, id.1, be.len());
-            }
-            *cur = be.clone();
-        }
-        *proxy.affinity.lock().unwrap_or_else(|e| e.into_inner()) = *affinity;
-        let proto = if *udp { "udp" } else { "tcp" };
-        rules.push_str(&format!("-A KIB-SERVICES -d {cip}/32 -p {proto} -m {proto} --dport {port} -j DNAT --to-destination {gateway}:{}\n", proxy.port));
-    }
-    crate::netpol::services_changed();
-    if rules != g.rules {
-        let hook = hook_due(g.hooked, Instant::now());
-        match iptables(&rules, hook) {
-            Ok(()) => {
-                debug!("services: {} iptables rules applied", rules.lines().count());
-                g.rules = rules;
-                if hook {
-                    g.hooked = Some(Instant::now());
-                }
-            }
-            Err(e) => warn!("services: {e}"),
-        }
-    }
+    Some((l, proxies))
 }
 
 /// Whether to look that the chain is hooked in: the first time, and again with a change of
@@ -381,205 +411,97 @@ fn iptables(rules: &str, hook: bool) -> Result<(), String> {
     Ok(())
 }
 
-fn accept(listener: TcpListener, proxy: &Arc<Proxy>) {
-    for client in listener.incoming().flatten() {
-        if proxy.stop.load(SeqCst) {
-            return;
-        }
-        let proxy = proxy.clone();
-        let _ = std::thread::Builder::new().stack_size(128 << 10).spawn(move || {
-            let from = client.peer_addr().map(|a| a.ip()).unwrap_or(IpAddr::from([0, 0, 0, 0]));
-            match connect(&proxy, from) {
-                Some(backend) => relay(client, backend),
-                None => debug!("services: a connection from {from} to :{}: no backend answered", proxy.port),
-            }
-        });
-    }
-}
-
-/// A connection to one backend: the client's own, or the next in turn, skipping any that refuse.
-fn connect(proxy: &Proxy, client: IpAddr) -> Option<TcpStream> {
-    let n = proxy.backends.lock().unwrap_or_else(|e| e.into_inner()).len();
-    (0..n).find_map(|i| TcpStream::connect_timeout(&proxy.pick(client, i)?, Duration::from_secs(2)).ok())
-}
-
-/// How long a UDP client may stay quiet before it is forgotten.
-const FLOW_TTL: Duration = Duration::from_secs(60);
-
-/// UDP: each client gets a socket to its backend, which relays the replies back to it;
-/// a client quiet for a minute is forgotten.
-fn udp_relay(sock: UdpSocket, proxy: &Arc<Proxy>) {
-    let sock = Arc::new(sock);
-    let flows: Arc<Mutex<HashMap<SocketAddr, (Arc<UdpSocket>, SocketAddr, Instant)>>> = Arc::default();
-    let mut buf = vec![0u8; 65536];
-    let mut swept = Instant::now();
-    loop {
-        let Ok((n, client)) = sock.recv_from(&mut buf) else { continue };
-        if proxy.stop.load(SeqCst) {
-            return;
-        }
-        let now = Instant::now();
-        let mut f = flows.lock().unwrap_or_else(|e| e.into_inner());
-        // The quiet clients go: all are looked at once a second, the one of this packet now.
-        if now.duration_since(swept) >= Duration::from_secs(1) {
-            swept = now;
-            f.retain(|_, (_, _, at)| now.duration_since(*at) < FLOW_TTL);
-        }
-        let flow = match f.get_mut(&client) {
-            Some(flow) if now.duration_since(flow.2) < FLOW_TTL && proxy.has(&flow.1) => {
-                flow.2 = now;
-                Some(flow.0.clone())
-            }
-            _ => proxy.pick(client.ip(), 0).and_then(|backend| {
-                let up = Arc::new(UdpSocket::bind("0.0.0.0:0").ok()?);
-                up.connect(backend).ok()?;
-                let _ = up.set_read_timeout(Some(FLOW_TTL));
-                f.insert(client, (up.clone(), backend, Instant::now()));
-                let (up2, back, flows2) = (up.clone(), sock.clone(), flows.clone());
-                let _ = std::thread::Builder::new().stack_size(128 << 10).spawn(move || {
-                    let mut b = vec![0u8; 65536];
-                    while let Ok(n) = up2.recv(&mut b) {
-                        let _ = back.send_to(&b[..n], client);
-                    }
-                    flows2.lock().unwrap_or_else(|e| e.into_inner()).remove(&client);
-                });
-                Some(up)
-            }),
-        };
-        drop(f);
-        if let Some(up) = flow {
-            let _ = up.send(&buf[..n]);
-        }
-    }
-}
-
-fn relay(client: TcpStream, backend: TcpStream) {
-    let _ = (client.set_nodelay(true), backend.set_nodelay(true));
-    let (client, backend) = (Arc::new(client), Arc::new(backend));
-    let (c2, b2) = (client.clone(), backend.clone());
-    let _ = std::thread::Builder::new().stack_size(128 << 10).spawn(move || {
-        pump(&c2, &b2);
-        let _ = b2.shutdown(Shutdown::Write);
-    });
-    pump(&backend, &client);
-    let _ = client.shutdown(Shutdown::Write);
-}
-
-/// Copies one way until the end of `from`. The buffer starts small, as most connections
-/// carry little, and grows with reads that fill it, so that a bulk transfer moves 64 KiB
-/// per pair of system calls.
-fn pump(mut from: &TcpStream, mut to: &TcpStream) {
-    use std::io::Read;
-    let mut buf = vec![0u8; PUMP_MIN];
-    loop {
-        match from.read(&mut buf) {
-            Ok(0) => return,
-            Ok(n) => {
-                if to.write_all(&buf[..n]).is_err() {
-                    return;
-                }
-                if n == buf.len() && n < PUMP_MAX {
-                    buf = vec![0u8; n * 2];
-                }
-            }
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-            Err(_) => return,
-        }
-    }
-}
-
-const PUMP_MIN: usize = 8 << 10;
-const PUMP_MAX: usize = 64 << 10;
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
 
-    #[test]
-    fn affinity_keeps_a_client_on_its_backend() {
-        let p = Proxy { stop: AtomicBool::new(false), backends: Mutex::new(vec!["10.0.0.1:80".parse().unwrap(), "10.0.0.2:80".parse().unwrap()]),
-            next: AtomicUsize::new(0), port: 0, udp: false, affinity: Mutex::new(Some(Duration::from_secs(60))), sticky: Mutex::new(HashMap::new()) };
-        let (a, b) = (IpAddr::from([10, 90, 0, 5]), IpAddr::from([10, 90, 0, 6]));
-        let first = p.pick(a, 0);
-        assert!((0..10).all(|_| p.pick(a, 0) == first));
-        assert_ne!(p.pick(b, 0), first);
-        *p.affinity.lock().unwrap() = None;
-        assert_ne!(p.pick(a, 0), p.pick(a, 0));
+    fn at(a: &str) -> SocketAddr {
+        a.parse().unwrap()
     }
 
     #[test]
     fn backends_follow_port_names() {
-        let ep = json!({"subsets": [{"addresses": [{"ip": "10.90.0.2"}, {"ip": "10.90.1.2"}], "ports": [{"name": "http", "port": 80}, {"name": "m", "port": 9090}]}]});
-        let got = backends(Some(&ep), &json!({"name": "m", "port": 90}), false);
-        assert_eq!(got, vec!["10.90.0.2:9090".parse().unwrap(), "10.90.1.2:9090".parse().unwrap()]);
-        let single = json!({"subsets": [{"addresses": [{"ip": "10.90.0.2"}], "ports": [{"port": 8080}]}]});
-        assert_eq!(backends(Some(&single), &json!({"port": 80}), true), vec!["10.90.0.2:8080".parse().unwrap()]);
-        assert!(backends(None, &json!({"port": 80}), true).is_empty());
+        let ep = subsets(&json!({"subsets": [{"addresses": [{"ip": "10.90.1.2"}, {"ip": "10.90.0.2"}], "ports": [{"name": "http", "port": 80}, {"name": "m", "port": 9090}]}]}));
+        assert_eq!(backends(ep.iter(), "m", false), [at("10.90.0.2:9090"), at("10.90.1.2:9090")]);
+        assert!(backends(ep.iter(), "other", false).is_empty());
+        // The only port of a Service is the only port of its pods, whatever their names.
+        let single = subsets(&json!({"subsets": [{"addresses": [{"ip": "10.90.0.2"}], "ports": [{"port": 8080}]}]}));
+        assert_eq!(backends(single.iter(), "http", true), [at("10.90.0.2:8080")]);
+        assert!(backends([].iter(), "", true).is_empty());
+        // Of slices: the ready ones, each once.
+        let of = |ips: Value, ready: Value| slice(&json!({"metadata": {"namespace": "a", "name": "s", "labels": {"kubernetes.io/service-name": "web"}}, "ports": [{"name": "", "port": 80}], "endpoints": [{"addresses": ips, "conditions": ready}]}));
+        let l = [of(json!(["10.90.0.3", "fd00::1"]), json!({})), of(json!(["10.90.0.3"]), json!({"ready": true})), of(json!(["10.90.0.4"]), json!({"ready": false}))];
+        assert_eq!((l[0].0.as_str(), &*l[0].1), ("a/web", "s"));
+        assert_eq!(backends(l.iter().map(|l| &l.2), "", false), [at("10.90.0.3:80"), at("[fd00::1]:80")]);
     }
 
-    #[test]
-    fn relay_carries_both_ways_and_passes_the_end_on() {
-        use std::io::Read;
-        let front = TcpListener::bind("127.0.0.1:0").unwrap();
-        let back = TcpListener::bind("127.0.0.1:0").unwrap();
-        let (fa, ba) = (front.local_addr().unwrap(), back.local_addr().unwrap());
-        std::thread::spawn(move || {
-            let (c, _) = front.accept().unwrap();
-            relay(c, TcpStream::connect(ba).unwrap());
-        });
-        // The backend answers only once the client's end has come through: all it got, twice.
-        std::thread::spawn(move || {
-            let (mut c, _) = back.accept().unwrap();
-            let mut all = Vec::new();
-            c.read_to_end(&mut all).unwrap();
-            c.write_all(&all).unwrap();
-            c.write_all(&all).unwrap();
-        });
-        // More than the largest buffer, so that every size of it is gone through.
-        let sent: Vec<u8> = (0..5 * PUMP_MAX + 123).map(|i| (i * 31 % 251) as u8).collect();
-        let mut c = TcpStream::connect(fa).unwrap();
-        c.write_all(&sent).unwrap();
-        c.shutdown(Shutdown::Write).unwrap();
-        let mut got = Vec::new();
-        c.read_to_end(&mut got).unwrap();
-        assert_eq!(got.len(), 2 * sent.len());
-        assert!(got[..sent.len()] == sent[..] && got[sent.len()..] == sent[..]);
+    fn web(more: Value) -> Value {
+        let mut spec = json!({"type": "NodePort", "clusterIP": "10.96.0.9", "ports": [{"name": "http", "port": 80}, {"name": "dns", "port": 53, "protocol": "UDP"}, {"name": "s", "port": 9, "protocol": "SCTP"}]});
+        spec.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        json!({"metadata": {"namespace": "a", "name": "web"}, "spec": spec})
     }
 
+    /// Only what changed of a Service is done anew: its listeners outlive its other changes.
     #[test]
-    fn udp_clients_get_their_own_replies() {
-        let back = UdpSocket::bind("127.0.0.1:0").unwrap();
-        let ba = back.local_addr().unwrap();
-        // The backend answers each datagram with it and the port it came from: one per client.
-        std::thread::spawn(move || {
-            let mut b = [0u8; 64];
-            while let Ok((n, from)) = back.recv_from(&mut b) {
-                let _ = back.send_to(format!("{} {}", String::from_utf8_lossy(&b[..n]), from.port()).as_bytes(), from);
-            }
-        });
-        let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
-        let fa = sock.local_addr().unwrap();
-        let proxy = Arc::new(Proxy { stop: AtomicBool::new(false), backends: Mutex::new(vec![ba]), next: AtomicUsize::new(0), port: fa.port(), udp: true,
-            affinity: Mutex::new(None), sticky: Mutex::new(HashMap::new()) });
-        std::thread::spawn(move || udp_relay(sock, &proxy));
-        let ask = |c: &UdpSocket, text: &str| {
-            let mut b = [0u8; 64];
-            c.send_to(text.as_bytes(), fa).unwrap();
-            let (n, from) = c.recv_from(&mut b).unwrap();
-            assert_eq!(from, fa);
-            String::from_utf8_lossy(&b[..n]).into_owned()
-        };
-        let (c1, c2) = (UdpSocket::bind("127.0.0.1:0").unwrap(), UdpSocket::bind("127.0.0.1:0").unwrap());
-        for c in [&c1, &c2] {
-            c.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    fn a_change_is_worked_out_for_its_service_alone() {
+        let mut g = State::new("10.90.0.1".into(), Relay::start().unwrap());
+        fn seen(g: &mut State) -> (bool, bool) {
+            (std::mem::take(&mut g.changed), std::mem::take(&mut g.stale))
         }
-        let (a1, a2) = (ask(&c1, "one"), ask(&c2, "two"));
-        assert!(a1.starts_with("one ") && a2.starts_with("two "));
-        // Each client keeps its socket to the backend, and the two differ.
-        assert_ne!(a1.split(' ').nth(1), a2.split(' ').nth(1));
-        assert_eq!(ask(&c1, "one"), a1);
-        assert_eq!(ask(&c2, "two"), a2);
+        let fronts = |g: &State| -> Vec<u16> { g.known["a/web"].ports.iter().filter_map(|p| Some(p.front.as_ref()?.port)).collect() };
+        let is = |g: &mut State, v: &Value| {
+            g.is_now("a/web", service(v));
+            g.settle("a/web");
+        };
+        // What is behind it may be known first.
+        g.known.entry("a/web".into()).or_default().endpoints = subsets(&json!({"subsets": [{"addresses": [{"ip": "10.90.0.2"}], "ports": [{"name": "http", "port": 8080}]}]}));
+        g.settle("a/web");
+        assert_eq!(seen(&mut g), (false, false));
+        is(&mut g, &web(json!({})));
+        assert_eq!(seen(&mut g), (true, true));
+        let had = fronts(&g);
+        assert_eq!(had.len(), 2, "none for SCTP");
+        assert_eq!(*g.known["a/web"].ports[0].backends, [at("10.90.0.2:8080")]);
+        assert_eq!(g.rules(), format!("-A KIB-SERVICES -d 10.96.0.9/32 -p tcp -m tcp --dport 80 -j DNAT --to-destination 10.90.0.1:{}\n-A KIB-SERVICES -d 10.96.0.9/32 -p udp -m udp --dport 53 -j DNAT --to-destination 10.90.0.1:{}\n", had[0], had[1]));
+        // The same again; its backends in slices; it keeps its clients: no rule changes.
+        is(&mut g, &web(json!({})));
+        assert_eq!(seen(&mut g), (false, false));
+        g.known.get_mut("a/web").unwrap().has_slice("s".into(), Some(Group { ports: [("http".into(), 81)].into(), addresses: ["10.90.0.7".parse().unwrap()].into() }));
+        g.settle("a/web");
+        assert_eq!((seen(&mut g), &*g.known["a/web"].ports[0].backends), ((true, false), &[at("10.90.0.7:81")][..]));
+        is(&mut g, &web(json!({"sessionAffinity": "ClientIP"})));
+        assert_eq!((seen(&mut g), fronts(&g)), ((true, false), had.clone()));
+        // Another port number: the listener stays, its rule changes. Another node port: another listener.
+        is(&mut g, &web(json!({"ports": [{"name": "http", "port": 8080}, {"name": "dns", "port": 53, "protocol": "UDP"}]})));
+        assert_eq!((seen(&mut g), fronts(&g)), ((true, true), had.clone()));
+        let free = std::net::TcpListener::bind("0.0.0.0:0").unwrap().local_addr().unwrap().port();
+        is(&mut g, &web(json!({"ports": [{"name": "http", "port": 8080, "nodePort": free}]})));
+        assert_eq!((seen(&mut g), fronts(&g)), ((true, true), vec![free]));
+        // No node port any more: that one is given up, and nobody is answered there.
+        is(&mut g, &web(json!({"type": "ClusterIP", "ports": [{"name": "http", "port": 8080}]})));
+        assert_eq!((seen(&mut g), fronts(&g).len()), ((true, true), 1));
+        assert!(fronts(&g) != [free] && std::net::TcpListener::bind(("0.0.0.0", free)).is_ok());
+        // A port that another program has is asked for again later.
+        let taken = std::net::TcpListener::bind("0.0.0.0:0").unwrap();
+        is(&mut g, &web(json!({"ports": [{"name": "http", "port": 8080, "nodePort": taken.local_addr().unwrap().port()}]})));
+        assert_eq!((g.unheard.len(), fronts(&g).len()), (1, 0));
+        // Gone, and nothing behind it either: forgotten.
+        is(&mut g, &web(json!({"type": "ExternalName"})));
+        assert!(g.rules().is_empty() && g.known.contains_key("a/web"));
+        let k = g.known.get_mut("a/web").unwrap();
+        (k.endpoints, k.slices) = Default::default();
+        g.settle("a/web");
+        assert!(g.known.is_empty());
+    }
+
+    #[test]
+    fn some_services_are_not_the_proxys() {
+        let none = |more: Value| service(&web(more)).address.is_none();
+        assert!(!none(json!({})) && none(json!({"clusterIP": "None"})) && none(json!({"clusterIP": "fd00::9"})) && none(json!({"type": "ExternalName"})));
+        let mut dns = web(json!({}));
+        dns["metadata"] = json!({"namespace": "kube-system", "name": "kube-dns"});
+        assert!(service(&dns).ports.is_empty());
     }
 
     #[test]
@@ -589,5 +511,4 @@ mod tests {
         assert!(!hook_due(Some(now), now) && !hook_due(Some(now), now + Duration::from_secs(59)));
         assert!(hook_due(Some(now), now + Duration::from_secs(60)));
     }
-
 }

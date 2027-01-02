@@ -185,6 +185,24 @@ pub fn tls_from_pem(ca: &[u8], cert: &[u8], key: &[u8], insecure: bool) -> io::R
     Ok(Arc::new(config))
 }
 
+/// For HTTPS probes, whose certificate is not checked, as kubelet's. Their keys are X25519's when the
+/// server has it, as kubelet's too: P-384, which rustls proposes first for what must stay secret for
+/// long, takes several times the work of all the rest, and a probe has no secret nor knows whom it
+/// speaks to.
+pub fn tls_of_probes() -> Arc<rustls::ClientConfig> {
+    static ONE: std::sync::OnceLock<Arc<rustls::ClientConfig>> = std::sync::OnceLock::new();
+    ONE.get_or_init(|| {
+        let mut p = rustls::crypto::CryptoProvider::clone(&provider());
+        p.kx_groups.sort_by_key(|g| g.name() != rustls::NamedGroup::X25519);
+        let p = Arc::new(p);
+        let mut config = rustls::ClientConfig::builder_with_provider(p.clone()).with_safe_default_protocol_versions().expect("ring has TLS 1.2 and 1.3")
+            .dangerous().with_custom_certificate_verifier(Arc::new(NoVerify(p))).with_no_client_auth();
+        // Each from the start, as kubelet's: a session taken up again saves next to nothing.
+        config.resumption = rustls::client::Resumption::disabled();
+        Arc::new(config)
+    }).clone()
+}
+
 /// For `insecure-skip-tls-verify`: any certificate goes.
 #[derive(Debug)]
 struct NoVerify(Arc<rustls::crypto::CryptoProvider>);
@@ -481,20 +499,25 @@ const RECORD: usize = 16 << 10;
 
 /// One GET, following redirects (registries send blobs to a CDN): status, headers and a body reader.
 pub fn get(url: &str, headers: &[(&str, &str)]) -> io::Result<(Response, Reader)> {
+    fetch("GET", url, headers)
+}
+
+/// As `get`, or a HEAD: what a GET would answer, without its body.
+pub fn fetch(method: &str, url: &str, headers: &[(&str, &str)]) -> io::Result<(Response, Reader)> {
     let mut u = Url::parse(url)?;
     let mut auth = true;
     for _ in 0..8 {
         let mut s = connect(&u, None, Duration::from_secs(15))?;
         // A redirect to another host must not carry our registry token.
         let hs: Vec<(&str, &str)> = headers.iter().copied().filter(|(k, _)| auth || !k.eq_ignore_ascii_case("authorization")).collect();
-        write_request(&mut *s, "GET", &u, &[hs.as_slice(), &[("Connection", "close")]].concat(), b"")?;
+        write_request(&mut *s, method, &u, &[hs.as_slice(), &[("Connection", "close")]].concat(), b"")?;
         let mut rd = BufReader::with_capacity(64 << 10, s);
-        let resp = head(&mut rd, "GET")?;
+        let resp = head(&mut rd, method)?;
         if matches!(resp.status, 301 | 302 | 303 | 307 | 308) {
             let loc = resp.header("location").unwrap_or("").to_string();
             let next = if loc.starts_with("http") { Url::parse(&loc)? } else { Url { path: loc, ..u.clone() } };
             // The path without its query: a CDN's carries a signature.
-            debug!("client: GET {}{} redirected ({}) to {}{}", u.host, u.path.split('?').next().unwrap_or(""), resp.status, next.host, next.path.split('?').next().unwrap_or(""));
+            debug!("client: {method} {}{} redirected ({}) to {}{}", u.host, u.path.split('?').next().unwrap_or(""), resp.status, next.host, next.path.split('?').next().unwrap_or(""));
             auth = auth && next.host == u.host;
             u = next;
             continue;
@@ -1003,7 +1026,6 @@ pub fn pipe(conn: impl Into<rustls::Connection>, tcp: TcpStream) -> io::Result<T
 }
 
 fn pump(conn: &mut rustls::Connection, tcp: &mut TcpStream, local: &mut TcpStream) -> io::Result<()> {
-    use std::os::fd::AsRawFd;
     let mut buf = vec![0u8; 64 << 10];
     // Read from the local side but not yet taken by rustls (its buffer is bounded, and full
     // until the handshake is done): the local side is not read again before it is.
@@ -1034,23 +1056,21 @@ fn pump(conn: &mut rustls::Connection, tcp: &mut TcpStream, local: &mut TcpStrea
             }
         }
         let read_local = local_open && pending.is_empty();
-        let mut fds = [libc::pollfd { fd: tcp.as_raw_fd(), events: libc::POLLIN, revents: 0 },
-            // A side not to be read is left out (a negative fd), not polled into a busy loop.
-            libc::pollfd { fd: if read_local { local.as_raw_fd() } else { -1 }, events: libc::POLLIN, revents: 0 }];
-        if unsafe { libc::poll(fds.as_mut_ptr(), 2, -1) } < 0 {
-            let e = io::Error::last_os_error();
+        // A side not to be read is left out, not polled into a busy loop.
+        let mut ready = [false; 2];
+        if let Err(e) = crate::util::poll_sockets(&[Some(&*tcp), read_local.then_some(&*local)], &mut ready, -1) {
             if e.kind() == io::ErrorKind::Interrupted {
                 continue;
             }
             return Err(e);
         }
-        if fds[0].revents != 0 {
+        if ready[0] {
             if conn.read_tls(tcp)? == 0 {
                 return Ok(());
             }
             conn.process_new_packets().map_err(io::Error::other)?;
         }
-        if read_local && fds[1].revents != 0 {
+        if read_local && ready[1] {
             let n = local.read(&mut buf)?;
             if n == 0 {
                 // Nothing more to send: close_notify once all is out, keep taking what comes.

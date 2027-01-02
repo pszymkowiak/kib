@@ -32,7 +32,7 @@ spec:
     volumeMounts: [{name: work, mountPath: /work}]
   - name: reader
     image: busybox
-    command: [sh, -c, 'sleep 1; cat /work/w.txt; cat /cfg/greeting; echo; cat /sec/password; echo; cat /info/labels; echo; cat /info/name; echo; cat /proj/color; echo; echo "env=$GREETING/$PASS/$color"']
+    command: [sh, -c, 'until [ -s /work/w.txt ]; do sleep 0.1; done; cat /work/w.txt; cat /cfg/greeting; echo; cat /sec/password; echo; cat /info/labels; echo; cat /info/name; echo; cat /proj/color; echo; echo "env=$GREETING/$PASS/$color"']
     env:
     - {name: GREETING, valueFrom: {configMapKeyRef: {name: cfg, key: greeting}}}
     - {name: PASS, valueFrom: {secretKeyRef: {name: sec, key: password}}}

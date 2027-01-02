@@ -1047,7 +1047,7 @@ pub fn run(cfg: Cfg) -> Result<(), String> {
         // The service proxy, whose watch of the Services and Endpoints is the DNS's too.
         if cfg.proxy {
             let (api, gateway) = (cfg.api.clone(), net.gateway());
-            std::thread::spawn(move || svc::run(api, gateway, names.map(|n| n as Arc<dyn svc::Also>)));
+            std::thread::spawn(move || svc::run(api, gateway, names));
         } else {
             svc::another_does_it();
             if let Some(names) = names {

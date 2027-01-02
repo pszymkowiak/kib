@@ -2,50 +2,46 @@
      runs kib: what changes for them, and first what they must know before updating. The release
      takes them as its notes, and the file starts over (.github/workflows/cd.yml). -->
 
-**Read this first**
-
-- **A namespace's Pod Security labels now hold** (`pod-security.kubernetes.io/enforce`, `warn`, `audit`, and their `-version`), with kib's own API server. They were kept and applied by nothing. In a namespace with `enforce: baseline` or `restricted`, a pod that asks for more is refused, whether you or a Deployment makes it. Those already there keep running, but are refused once they have to be made again. A label with another value than the three levels holds as `restricted`, as in Kubernetes.
-  - Which namespaces have one: `kubectl get ns -L pod-security.kubernetes.io/enforce`.
-  - Which pods there break it, once kib is updated: `kubectl label --dry-run=server --overwrite ns NAME pod-security.kubernetes.io/enforce-version=v1.37` names them and changes nothing.
-- **Settings of a pod that kib took and ignored now hold.** If a pod of yours has one of them, it changes at its next start:
-  - The pod's own limits (`spec.resources`, for all its containers together): a pod that went past them is now slowed down (cpu) or has a container killed (memory), as under Kubernetes.
-  - A pod that asks for a device by a ResourceClaim ran without it. It now waits, and says why: kib does not allocate them. Ask for the device in the container's resources (`nvidia.com/gpu: 1`).
-  - `procMount: Unmasked` without `hostUsers: false` is refused, as Kubernetes refuses it.
-- **NetworkPolicies hold on kib's own network.** kib kept them and applied nothing. If your cluster has some (a Helm chart often brings its own), they take effect as each node updates: look at them before (`kubectl get networkpolicy -A`), and delete those you do not want. Nodes that use a CNI plugin (`--cni-conf-dir`) are not concerned.
-- **A pod's requests count its sidecars, its init containers and the overhead of its RuntimeClass**, for the scheduler and the quotas. kib counted its main containers only and could put more on a node than it holds; a pod that just fitted may now wait.
-- **Your admission webhooks and policies are called in more cases**, the same as in Kubernetes. Mutating webhooks are now called for a delete. Webhooks and policies are now called for the eviction of a pod (`kubectl drain`) and for its binding. If one of yours has rules for these (`DELETE`, `pods/eviction`, `pods/binding`, `*/*`) with `failurePolicy: Fail`, they are refused while it does not answer.
-
-**New**
-
-- **NetworkPolicy**, on kib's own pod network: ingress and egress, by pods, namespaces and address blocks, ports by number, name or range, TCP, UDP and SCTP. Kubernetes' own 51 tests of it pass. A cluster without a policy works as before; in one that has some, the kernel does the Services instead of kib's proxy. A node that cannot apply them says why in its log, and `kubectl` warns when you write one. [What it does not do](https://github.com/pszymkowiak/kib/blob/main/docs/limits.md).
-
 **Lighter**
 
-- **A node's agent holds a third to a half less memory**, and spends a third less CPU when nothing happens. On a node of 44 pods, some with several containers or a sidecar, 60 Services and a cron job a minute: 21 MiB instead of 35. Each container that ran beside another kept a thread and its memory; and a probe that runs a command made the agent copy itself each time.
-- A pod with hundreds of thousands of files (CI runners, docker's data) is counted again every half hour, no longer every few minutes, as long as it writes next to nothing. On a node with two such runners those counts were most of the agent's CPU.
-- The API server does less for what a cluster does most. Against 0.5.72, with 10,000 pods: a pod's status change takes 35 % less CPU and a creation 24 % less, a list by label answers a third more requests, and the server holds 5 to 10 % less memory after such a load. A plain read or a full list costs what it did.
-- The controllers take 13 to 40 % fewer instructions to make, update and delete thousands of pods, the most with a Service in front. They no longer hold up other requests meanwhile: the slowest answer during the creation of 5,000 pods takes 29 ms instead of 78.
+- **A node's agent holds less than half the memory once its pods were replaced**, as after a rollout: 17 MiB instead of 34 on a node of 40 pods, 60 containers and 60 Services. On one just started, 13 MiB instead of 18. It has 26 threads instead of 148.
+  - A pod nothing happens to is kept as text, no longer as a tree of objects, and what its start leaves behind is put together.
+  - The volumes made from ConfigMaps and Secrets are still followed every ten seconds, but only those whose source changed are looked at. Their files are checked once a minute.
+- **Services cost far less** on kib's own network, whose proxy has one thread instead of two for each connection. A short connection takes a third to a fifth of the CPU, and 500 connections at rest take next to no memory instead of some 48 MiB. Large transfers take half the CPU for each GB. Nodes that use kube-proxy are not concerned.
+- **HTTPS health probes take 60 % less CPU**: 0.37 ms each instead of 0.93. They exchange their keys as kubelet's do; what goes to and from the API server keeps the slower kind, which its TLS library prefers for secrets.
+- A node's DNS keeps of the Services what it answers from: with 500 of them, its agent takes a third less memory at rest.
+
+**Faster**
+
+- **The API server takes many pods in a third sooner**: 100,000 pods made at once on 10,000 simulated nodes are all bound and reported running in 10.7 s instead of 15.9, with 13 % less CPU. A pod's creation queued seven times for the same lock, mostly to find that there was no webhook, no policy and no quota; it now takes it twice.
+- **Many pods given to a machine at once all run a third sooner**: 10,000 real pods, on 40 nodes that share one machine of 32 CPUs, in 88 s instead of 134 to 142. A node now starts sixteen pods at a time, in the order they came, instead of all of them side by side: the kernel makes their mounts one after the other, and each start went through the threads and the ended processes of all the others.
+  - A pod that waits for an image, a Secret or a volume gives its turn to the next one; so do starts that hang, after two seconds. What the node cannot do without does not wait, and a pod on its own starts as before.
+- **A pod's start hardly costs more on a full node than on an empty one**: 15.2 ms of CPU instead of 24.0 on a node of 200 pods, 14.2 instead of 20.9 with 100, and 14.3 instead of 15.0 on an empty one. For each container the runtime copies every mount of the node, the other pods' too, and the kernel does it for one container of the machine at a time. kib now runs it where it finds the system's mounts and the pod's only. What the container sees is the same.
+  - Many pods given to a machine at once gain the most: 2,000 real pods on 16 nodes that share one machine all run in 8.5 s instead of 10.6.
+  - Pods with a directory of the node or a claim, and those with a user namespace of their own, start as before. So do all of them with cgroup v1, or with a kernel before 5.2.
+- **A pod's end takes half the CPU of its node, and a third on a node of 200 pods**: 6.5 ms instead of 12.2, 8.2 instead of 25.1. It hardly grows with the node any more. At each end kib went through every cgroup, every mount and every log link of the node, and ran `crun delete` three times.
+- **A pod's start writes a quarter to a third less to the disk** (298 KB instead of 414 for a pod that does nothing). The runtime made in each container the directories its image lacks for `/proc`, `/etc/hosts`, the service account and the volumes; containers that need the same ones now share them, in `points/` of kib's directory.
+- **The API server writes some 70 % more a second** with a single server, and twice as much with three: 1,684 creations a second became 3,794, and half of them are done in 3.8 ms instead of 9.3. Its logs are now written over room made ahead, which spares the disk a second write each time. What is acknowledged is on disk as before: hundreds of power cuts were replayed on it, with one server and with three.
+  - On a disk that wears, know that many writes at once now put more bytes on it (409 MiB instead of 262 for the same load of 10,000 pods). Few writes at a time put fewer: 6 kB each instead of 20.
+  - 0.5.73 reads these logs: you can go back to it.
+- **The API server uses 25 % less CPU under load, restarts 42 % faster, and lists pods by node 61 % faster.** Store reads run in parallel under an `RwLock`, watchers wake only on their own resource/namespace prefix, request metrics are lock-free and allocation-free, list responses stream directly without intermediate copies, pods are indexed by node name, and snapshot reads/writes run in parallel.
+  - Across 5 interleaved A/B runs (`hack/perf.py`): `api_cpu_s` 9.98 -> 7.50 s (-24.8 %), `restart_ms` 287 -> 167 ms (-41.8 %), `start_ms` 19.7 -> 17.1 ms (-13.1 %), `list_node_p50_ms` 0.58 -> 0.23 ms (-61.0 %), `list_all_p99_ms` 24.4 -> 16.0 ms (-34.5 %), `pods_running_s` 2.08 -> 1.53 s (-26.7 %), `pod_create_p50_ms` 5.09 -> 3.48 ms (-31.6 %), `fanout_events_per_s` 1.32M -> 1.49M (+13.3 %), `gets_per_s` 175k -> 193k (+10.2 %).
+- **A Deployment of thousands of pods costs the API server half the CPU while its pods become Ready**: 0.48 s instead of 0.97 for 3,000 pods behind a Service, which are also made 20 % sooner (0.12 s instead of 0.15), with 77 MiB at the peak instead of 95.
+  - The endpoints of a Service of 256 pods or more are written at most every 50 ms while they change, no longer at each pod.
+  - Lists of 500 objects come 13 % sooner, and a server with a large log starts again 6 % sooner.
+- **A container whose image has no tag, or `latest`, no longer uses up Docker Hub's limit.** At each of its starts kib read the image's manifest, and Docker Hub counts what is read: 100 an hour for all the machines behind one address. It now looks at what the tag is, which is not counted, and reads only an image that changed.
 
 **Right**
 
-- **Pods start again on machines whose own interface is called `eth0`, with a Linux older than 6.15.** From 0.5.69 to 0.5.72, on kib's own network, they stayed at `ContainerCreating` there: "network: the interface: File exists". Many cloud machines are such, and so are the nodes of `kib cluster create --docker` on Debian 12 and 13 or Ubuntu 24.04. Nodes that use a CNI plugin were not concerned.
-- **A webhook that changed a running pod no longer takes it out of service.** When a mutating webhook changed anything in an update of a pod, a Deployment, a StatefulSet or a DaemonSet, its status was lost: annotating a running pod left it `Pending`, without an address and out of its Service. If you have a mutating webhook with rules for `UPDATE`, update kib.
-- What a mutating webhook or policy changes in an update of a Service, or in a scale, is kept; it was dropped. For a scale, webhooks and policies now receive the `Scale`, as in Kubernetes, and no longer the whole Deployment: check those of yours that match `deployments/scale`.
-- What a policy refuses is no longer sent to the validating webhooks: they are asked last.
-- `kubectl apply --server-side` makes a HorizontalPodAutoscaler of `autoscaling/v1` and an Event of `events.k8s.io/v1`; it answered "not found".
-- Objects of a CRD deleted together by a field, in another version than the stored one, go through admission; they went through none.
-- A pod with `runAsNonRoot: true` and `runAsUser: -1` ran as root. User and group numbers outside 0 to 2147483647 are now refused, as Kubernetes refuses them.
-- A workload whose pods are refused (by a level, by a quota) says so with a `FailedCreate` event: only the server's log did, and a Deployment's status. A DaemonSet, a StatefulSet and a Job now also try again by themselves: once the cause is gone, their pods start.
-- A dry run (`--dry-run=server`, `kubectl diff --server-side`) goes through all the real write goes through, and says what it would say:
-  - Admission webhooks are told it is a dry run. They were told it was a real write, and one with effects elsewhere could act on it. A webhook that does not say it has none (`sideEffects: None` or `NoneOnDryRun`) is not called: the dry run is refused, as in Kubernetes.
-  - An update or a patch goes through webhooks and admission policies; it went through neither.
-  - `kubectl apply --server-side --dry-run=server` of an object that is not there yet works; it answered "not found".
-  - A new object whose name is taken, whose namespace is missing or that a quota refuses is refused; the answer was that it could be made.
-  - A dry run of a pod's binding no longer puts the pod on the node.
-- With several control planes, the API server's warnings reach you whichever one you ask. Only the leader gave them.
-- `hostnameOverride`, `setHostnameAsFQDN`, `procMount: Unmasked` and environment variables read from a file (`fileKeyRef`) do what they say. They were taken without a word and did nothing.
-- A pod's service class (`Guaranteed`, `Burstable`, `BestEffort`) is worked out as Kubernetes does, init containers included.
-- An autoscaler on cpu or memory works with pods that say their requests as a whole.
-- A server that loses its power within seconds of its first start starts again. Its signing key could be left empty, and it then refused to start; such an empty key is made anew.
-- A pod whose containers ask for 100m and 50m of cpu counts for 150m. It counted for 151m, and did not fit on a node with exactly that left.
-- A node says which images it has (`status.images` of the Node), as under Kubernetes: the 50 largest, with their names and sizes. kib gave no list, and a node taken over from kubelet kept showing the one kubelet had left. A cluster's kube-scheduler can prefer again a node that already has a pod's image, and tools that read this list see the truth. The images a node already has appear within a minute or two of the update, those no pod uses at their next use.
+- **UDP Services answer from the address that was asked.** From a node itself to a Service, or from a pod to a node's address, the answer came from another address and was lost: a DNS query to a Service timed out there.
+- A Service that goes from `NodePort` to `ClusterIP` gives its node port up. It stayed open, and no other Service could have it.
+- **An event that comes again is counted, not written again.** A pod that waited for a Secret left two new events every five seconds, for as long as it waited, on the API server's disk: `kubectl describe` now shows one, `(x12 over 1m)`. A pod that never stops is heard 25 times, then once every five minutes, as with kubelet.
+- A pod whose container never started (its image or a Secret is missing) is still `Pending` after its node's kib starts again. It was said to be `Running`.
+- **An object given to another owner, or to none, no longer goes with its old one.** When an owner was deleted and its object's `ownerReferences` were changed right after, kib could still delete the object: always if they were emptied, about once in 11,000 times under load if they named another owner. It now looks at what is stored, and deletes only what has not changed since.
+- **`stringData` written to a Secret by an update reaches the pods**, with kib's own API server. `kubectl patch secret s -p '{"stringData": {"token": "t"}}'` answered "patched", but the text stayed beside `data`, readable as it was, and no pod saw it. It now lands in `data`, as at a creation. What was left so is put right at the Secret's next update.
+
+**More platforms**
+
+- **Linux `riscv64` and `armv7` static binaries and packages (`deb`, `rpm`, `apk`, `archlinux`)** are now built alongside `amd64` and `arm64`, and supported by `install.sh` and self-updates.
+- **Windows `amd64` and `arm64` binaries** (`kib server`, `apply`, `convert`, `tui`, `token`, `version`) are now built and published as `.zip` archives on every release and pre-release.
+- **macOS `arm64` and `amd64` binaries** are now published on `dev` pre-releases as well as stable releases.

@@ -12,7 +12,6 @@
 //!   <a-b-c-d>.<ns>.pod.cluster.local          A: that address
 //!   <d>.<c>.<b>.<a>.in-addr.arpa              PTR: a Service's or a named endpoint's name
 use crate::client::Api;
-use crate::node::follow;
 use crate::obj::s;
 use serde_json::Value;
 use std::collections::HashMap;
@@ -66,8 +65,60 @@ pub fn use_cluster_dns(api: Api, given: Option<String>) {
 struct State {
     /// The zone this server is the authority for.
     domain: &'static str,
-    services: HashMap<String, Arc<Value>>,
-    endpoints: HashMap<String, Arc<Value>>,
+    services: HashMap<Box<str>, Service>,
+    endpoints: HashMap<Box<str>, Endpoints>,
+}
+
+/// What is answered from of a Service, and of its Endpoints: each node keeps it of all.
+pub struct Service {
+    address: Option<Ipv4Addr>,
+    headless: bool,
+    /// An ExternalName Service's name.
+    external: Option<Box<str>>,
+    /// Name, protocol, number.
+    ports: Box<[(Box<str>, &'static str, u16)]>,
+}
+
+pub struct Endpoints {
+    /// The ready ones, with their hostname.
+    addresses: Box<[(Ipv4Addr, Option<Box<str>>)]>,
+    ports: Box<[(Box<str>, u16)]>,
+}
+
+pub enum Kept {
+    Service(Service),
+    Endpoints(Endpoints),
+}
+
+impl Kept {
+    pub fn of(v: &Value, endpoints: bool) -> Kept {
+        if endpoints { Kept::Endpoints(Endpoints::of(v)) } else { Kept::Service(Service::of(v)) }
+    }
+}
+
+impl Service {
+    fn of(v: &Value) -> Service {
+        let spec = &v["spec"];
+        Service {
+            address: s(&spec["clusterIP"]).parse().ok(),
+            headless: matches!(spec["clusterIP"].as_str(), Some("None") | Some("") | None),
+            external: (spec["type"] == "ExternalName").then(|| s(&spec["externalName"]).trim_end_matches('.').into()),
+            ports: spec["ports"].as_array().into_iter().flatten().map(|p| {
+                let proto = ["TCP", "UDP", "SCTP"].into_iter().find(|x| *x == p["protocol"].as_str().unwrap_or("TCP"));
+                (s(&p["name"]).into(), proto.unwrap_or(""), p["port"].as_u64().unwrap_or(0) as u16)
+            }).collect(),
+        }
+    }
+}
+
+impl Endpoints {
+    fn of(v: &Value) -> Endpoints {
+        let each = |field: &'static str| v["subsets"].as_array().into_iter().flatten().flat_map(move |ss| ss[field].as_array().into_iter().flatten());
+        Endpoints {
+            addresses: each("addresses").filter_map(|a| Some((s(&a["ip"]).parse().ok()?, a["hostname"].as_str().filter(|h| !h.is_empty()).map(Into::into)))).collect(),
+            ports: each("ports").filter_map(|p| Some((s(&p["name"]).into(), p["port"].as_u64()? as u16))).collect(),
+        }
+    }
 }
 
 impl Default for State {
@@ -91,35 +142,48 @@ impl Names {
 
     /// Watches them itself, on a node whose service proxy is not kib's.
     pub fn follow(self: Arc<Names>, api: &Api) {
-        use crate::svc::{key, Also};
         for (path, endpoints) in [("/api/v1/services", false), ("/api/v1/endpoints", true)] {
             let (api, names) = (api.clone(), self.clone());
-            std::thread::spawn(move || follow(&api, path, |items| {
-                names.listed(endpoints, &items.into_iter().map(|(_, v)| (key(&v), Arc::new(v))).collect())
-            }, |ty, _, v| names.changed(endpoints, ty, &key(&v), &Arc::new(v))));
+            std::thread::spawn(move || crate::svc::follow(&api, path, None, &|v| (crate::svc::key(v), Kept::of(v, endpoints)),
+                &mut |all| names.listed(endpoints, all), &mut |gone, (key, v)| names.changed(gone, key, v)));
+        }
+    }
+
+    /// All the Services, or all the Endpoints, in the place of those known.
+    pub fn listed(&self, endpoints: bool, all: Vec<(String, Kept)>) {
+        let mut now = State::default();
+        for (key, v) in all {
+            now.keep(key, v);
+        }
+        let mut g = self.st.lock().unwrap_or_else(|e| e.into_inner());
+        if endpoints {
+            g.endpoints = now.endpoints;
+        } else {
+            g.services = now.services;
+            redirect(&g, &self.gateway);
+        }
+    }
+
+    /// One that came, changed, or is gone.
+    pub fn changed(&self, gone: bool, key: String, v: Kept) {
+        let mut g = self.st.lock().unwrap_or_else(|e| e.into_inner());
+        let service = matches!(v, Kept::Service(_));
+        match gone {
+            false => g.keep(key, v),
+            true if service => drop(g.services.remove(key.as_str())),
+            true => drop(g.endpoints.remove(key.as_str())),
+        }
+        if service {
+            redirect(&g, &self.gateway);
         }
     }
 }
 
-impl crate::svc::Also for Names {
-    fn listed(&self, endpoints: bool, all: &HashMap<String, Arc<Value>>) {
-        let mut g = self.st.lock().unwrap_or_else(|e| e.into_inner());
-        *(if endpoints { &mut g.endpoints } else { &mut g.services }) = all.clone();
-        if !endpoints {
-            redirect(&g, &self.gateway);
-        }
-    }
-
-    fn changed(&self, endpoints: bool, ty: &str, key: &str, v: &Arc<Value>) {
-        let mut g = self.st.lock().unwrap_or_else(|e| e.into_inner());
-        let map = if endpoints { &mut g.endpoints } else { &mut g.services };
-        if ty == "DELETED" {
-            map.remove(key);
-        } else {
-            map.insert(key.to_string(), v.clone());
-        }
-        if !endpoints {
-            redirect(&g, &self.gateway);
+impl State {
+    fn keep(&mut self, key: String, v: Kept) {
+        match v {
+            Kept::Service(v) => drop(self.services.insert(key.into(), v)),
+            Kept::Endpoints(v) => drop(self.endpoints.insert(key.into(), v)),
         }
     }
 }
@@ -173,8 +237,8 @@ pub fn run(names: &Names) {
 
 /// The kube-dns Service's address to this server, for pods (from the bridge) and the node.
 fn redirect(g: &State, gateway: &str) {
-    let Some(ip) = g.services.get("kube-system/kube-dns").and_then(|v| v["spec"]["clusterIP"].as_str()).filter(|i| i.parse::<Ipv4Addr>().is_ok()) else { return };
-    if server().as_deref() == Some(ip) {
+    let Some(ip) = g.services.get("kube-system/kube-dns").and_then(|v| v.address).map(|ip| ip.to_string()) else { return };
+    if server().as_deref() == Some(&ip) {
         return;
     }
     let mut rules = String::from("*nat\n:KIB-DNS - [0:0]\n");
@@ -195,7 +259,7 @@ fn redirect(g: &State, gateway: &str) {
     }
     if ok {
         info!("cluster DNS: {ip} to {gateway}:53");
-        *SERVER.write().unwrap_or_else(|e| e.into_inner()) = Some(ip.to_string());
+        *SERVER.write().unwrap_or_else(|e| e.into_inner()) = Some(ip);
     }
 }
 
@@ -483,13 +547,7 @@ fn undashed(label: &str) -> Option<Ipv4Addr> {
 
 /// The ready addresses of a Service's Endpoints: (ip, hostname).
 fn addresses<'a>(g: &'a State, key: &str) -> impl Iterator<Item = (Ipv4Addr, Option<&'a str>)> {
-    g.endpoints.get(key).into_iter().flat_map(|e| e["subsets"].as_array().into_iter().flatten())
-        .flat_map(|ss| ss["addresses"].as_array().into_iter().flatten())
-        .filter_map(|a| Some((s(&a["ip"]).parse().ok()?, a["hostname"].as_str().filter(|h| !h.is_empty()))))
-}
-
-fn headless(svc: &Value) -> bool {
-    matches!(svc["spec"]["clusterIP"].as_str(), Some("None") | Some("") | None)
+    g.endpoints.get(key).into_iter().flat_map(|e| e.addresses.iter()).map(|(ip, h)| (*ip, h.as_deref()))
 }
 
 fn lookup(name: &str, g: &State) -> Option<Found> {
@@ -515,18 +573,18 @@ fn lookup(name: &str, g: &State) -> Option<Found> {
         _ if n >= 3 && l[n - 1] == "svc" => {
             let (svc, ns) = (l[n - 3], l[n - 2]);
             let key = format!("{ns}/{svc}");
-            let Some(sv) = g.services.get(&key) else { return Some(Found::NoName) };
+            let Some(sv) = g.services.get(key.as_str()) else { return Some(Found::NoName) };
             match &l[..n - 3] {
                 [] => {
-                    if sv["spec"]["type"] == "ExternalName" {
-                        Found::Name(vec![Rec::Cname(s(&sv["spec"]["externalName"]).trim_end_matches('.').to_string())])
-                    } else if headless(sv) {
+                    if let Some(name) = &sv.external {
+                        Found::Name(vec![Rec::Cname(name.to_string())])
+                    } else if sv.headless {
                         Found::Name(addresses(g, &key).map(|(ip, _)| Rec::A(ip)).collect())
                     } else {
-                        Found::Name(sv["spec"]["clusterIP"].as_str().and_then(|i| i.parse().ok()).map(Rec::A).into_iter().collect())
+                        Found::Name(sv.address.map(Rec::A).into_iter().collect())
                     }
                 }
-                [host] if headless(sv) => {
+                [host] if sv.headless => {
                     // By its hostname, or by its address with dashes, written as the address prints.
                     let by_ip = undashed(host).filter(|ip| dashed(&ip.to_string()) == *host);
                     let ips: Vec<Rec> = addresses(g, &key).filter(|(ip, h)| *h == Some(*host) || Some(*ip) == by_ip).map(|(ip, _)| Rec::A(ip)).collect();
@@ -534,21 +592,17 @@ fn lookup(name: &str, g: &State) -> Option<Found> {
                 }
                 [port, proto] if port.starts_with('_') && proto.starts_with('_') => {
                     let (port, proto) = (&port[1..], proto[1..].to_ascii_uppercase());
-                    let Some(p) = sv["spec"]["ports"].as_array().into_iter().flatten()
-                        .find(|p| s(&p["name"]).eq_ignore_ascii_case(port) && p["protocol"].as_str().unwrap_or("TCP") == proto) else { return Some(Found::NoName) };
-                    let number = p["port"].as_u64().unwrap_or(0) as u16;
+                    let Some((name, _, number)) = sv.ports.iter().find(|p| p.0.eq_ignore_ascii_case(port) && p.1 == proto) else { return Some(Found::NoName) };
                     let fq = format!("{svc}.{ns}.svc.{}", g.domain);
-                    if headless(sv) {
+                    if sv.headless {
                         // Each endpoint by its name, on the port of its Endpoints of that name.
-                        let target_port = g.endpoints.get(&key).and_then(|e| e["subsets"].as_array().into_iter().flatten()
-                            .flat_map(|ss| ss["ports"].as_array().into_iter().flatten()).find(|pp| s(&pp["name"]) == s(&p["name"]))
-                            .and_then(|pp| pp["port"].as_u64())).unwrap_or(number as u64) as u16;
+                        let target_port = g.endpoints.get(key.as_str()).and_then(|e| e.ports.iter().find(|p| p.0 == *name)).map_or(*number, |p| p.1);
                         Found::Name(addresses(g, &key).map(|(ip, h)| Rec::Srv { port: target_port, target: match h {
                             Some(h) => format!("{h}.{fq}"),
                             None => format!("{}.{fq}", dashed(&ip.to_string())),
                         } }).collect())
                     } else {
-                        Found::Name(vec![Rec::Srv { port: number, target: fq }])
+                        Found::Name(vec![Rec::Srv { port: *number, target: fq }])
                     }
                 }
                 _ => Found::NoName,
@@ -566,15 +620,15 @@ fn reverse(rev: &str, g: &State) -> Option<Found> {
     }
     o.reverse();
     let ip = o.join(".");
-    // An endpoint's address matches when the name spells it the way the address prints.
-    let addr = ip.parse::<Ipv4Addr>().ok().filter(|a| a.to_string() == ip);
+    // An address matches when the name spells it the way it prints.
+    let addr = ip.parse::<Ipv4Addr>().ok().filter(|a| a.to_string() == ip)?;
     for (k, v) in &g.services {
         let (ns, name) = k.split_once('/')?;
-        if v["spec"]["clusterIP"].as_str() == Some(&ip) {
+        if v.address == Some(addr) {
             return Some(Found::Name(vec![Rec::Ptr(format!("{name}.{ns}.svc.{}", g.domain))]));
         }
-        if headless(v) {
-            if let Some((_, h)) = addresses(g, k).find(|(a, _)| Some(*a) == addr) {
+        if v.headless {
+            if let Some((_, h)) = addresses(g, k).find(|(a, _)| *a == addr) {
                 return Some(Found::Name(vec![Rec::Ptr(match h {
                     Some(h) => format!("{h}.{name}.{ns}.svc.{}", g.domain),
                     None => format!("{}.{name}.{ns}.svc.{}", dashed(&ip), g.domain),
@@ -600,10 +654,10 @@ mod tests {
 
     fn state() -> State {
         let mut g = State::default();
-        g.services.insert("default/web".into(), json!({"metadata": {"name": "web", "namespace": "default"}, "spec": {"clusterIP": "10.96.0.20", "ports": [{"name": "http", "port": 80, "protocol": "TCP"}]}}).into());
-        g.services.insert("db/pg".into(), json!({"metadata": {"name": "pg", "namespace": "db"}, "spec": {"clusterIP": "None", "ports": [{"name": "sql", "port": 5432}]}}).into());
-        g.services.insert("default/ext".into(), json!({"spec": {"type": "ExternalName", "externalName": "example.com"}}).into());
-        g.endpoints.insert("db/pg".into(), json!({"subsets": [{"addresses": [{"ip": "10.90.1.5", "hostname": "pg-0"}, {"ip": "10.90.2.7"}], "ports": [{"name": "sql", "port": 5432}]}]}).into());
+        g.keep("default/web".into(), Kept::of(&json!({"metadata": {"name": "web", "namespace": "default"}, "spec": {"clusterIP": "10.96.0.20", "ports": [{"name": "http", "port": 80, "protocol": "TCP"}]}}), false));
+        g.keep("db/pg".into(), Kept::of(&json!({"metadata": {"name": "pg", "namespace": "db"}, "spec": {"clusterIP": "None", "ports": [{"name": "sql", "port": 5432}]}}), false));
+        g.keep("default/ext".into(), Kept::of(&json!({"spec": {"type": "ExternalName", "externalName": "example.com"}}), false));
+        g.keep("db/pg".into(), Kept::of(&json!({"subsets": [{"addresses": [{"ip": "10.90.1.5", "hostname": "pg-0"}, {"ip": "10.90.2.7"}], "ports": [{"name": "sql", "port": 5432}]}]}), true));
         g
     }
 
@@ -613,25 +667,27 @@ mod tests {
     /// Told by the services' watch: a whole list replaces what was known, a change adds or removes.
     #[test]
     fn what_the_services_watch_says_is_answered() {
-        use crate::svc::Also;
         let names = Names::new("10.90.0.1".into());
         let known = |name: &str| answer(&query(name, A), &names.st.lock().unwrap()).map(|r| (rcode(&r), ancount(&r)));
         let (web, pg) = ("web.default.svc.cluster.local", "pg.db.svc.cluster.local");
         assert_eq!(known(web), Some((3, 0)));
-        let g = state();
-        names.listed(false, &g.services);
-        names.listed(true, &g.endpoints);
+        let services = || { let g = state(); g.services.into_iter().map(|(k, v)| (k.into(), Kept::Service(v))).collect::<Vec<(String, Kept)>>() };
+        let the_web = || services().into_iter().find(|(k, _)| k == "default/web").unwrap().1;
+        names.listed(false, services());
+        names.listed(true, state().endpoints.into_iter().map(|(k, v)| (k.into(), Kept::Endpoints(v))).collect());
         assert_eq!((known(web), known(pg)), (Some((0, 1)), Some((0, 2))));
-        names.changed(false, "DELETED", "default/web", &g.services["default/web"]);
+        names.changed(true, "default/web".into(), the_web());
         assert_eq!(known(web), Some((3, 0)));
-        names.changed(false, "ADDED", "default/web", &g.services["default/web"]);
-        names.changed(true, "MODIFIED", "db/pg", &Arc::new(json!({"subsets": [{"addresses": [{"ip": "10.90.1.5"}]}]})));
+        names.changed(false, "default/web".into(), the_web());
+        names.changed(false, "db/pg".into(), Kept::of(&json!({"subsets": [{"addresses": [{"ip": "10.90.1.5"}]}]}), true));
         assert_eq!((known(web), known(pg)), (Some((0, 1)), Some((0, 1))));
+        names.changed(true, "db/pg".into(), Kept::of(&json!({}), true));
+        assert_eq!((known(web), known(pg)), (Some((0, 1)), Some((0, 0))));
         // In a cluster of another domain too, which a new list does not change.
         names.st.lock().unwrap().domain = "k8s.corp";
-        names.listed(false, &g.services);
+        names.listed(false, services());
         assert_eq!((known("web.default.svc.k8s.corp"), known(web)), (Some((0, 1)), None));
-        names.listed(false, &HashMap::new());
+        names.listed(false, Vec::new());
         assert_eq!(known("web.default.svc.k8s.corp"), Some((3, 0)));
     }
 
@@ -671,6 +727,24 @@ mod tests {
         encode_name(&mut name, "web.default.svc.k8s.corp.example");
         assert!(answer(&query("20.0.96.10.in-addr.arpa", PTR), &g).unwrap().ends_with(&name));
         assert!(answer(&query("_http._tcp.web.default.svc.k8s.corp.example", SRV), &g).unwrap().ends_with(&name));
+    }
+
+    /// The named port of its protocol, and the endpoints' own number of it for a headless Service.
+    #[test]
+    fn ports_by_name_and_protocol() {
+        let mut g = state();
+        let ports = json!([{"name": "dns", "port": 53, "protocol": "UDP"}, {"name": "dns-tcp", "port": 54}]);
+        g.keep("default/ns".into(), Kept::of(&json!({"spec": {"clusterIP": "10.96.0.9", "ports": ports}}), false));
+        g.keep("default/each".into(), Kept::of(&json!({"spec": {"clusterIP": "None", "ports": ports}}), false));
+        g.keep("default/each".into(), Kept::of(&json!({"subsets": [{"addresses": [{"ip": "10.90.1.8", "hostname": ""}], "ports": [{"name": "dns-tcp", "port": 5354}, {"name": "dns", "port": 5353, "protocol": "UDP"}]}]}), true));
+        let port = |name: &str| match lookup(&format!("{name}.default.svc.cluster.local"), &g) {
+            Some(Found::Name(r)) => r.iter().map(|r| match r { Rec::Srv { port, target } => (*port, target.clone()), _ => panic!() }).next(),
+            _ => None,
+        };
+        let at = |n: u16, host: &str| Some((n, format!("{host}.default.svc.cluster.local")));
+        assert_eq!((port("_dns._udp.ns"), port("_DNS-tcp._tcp.ns")), (at(53, "ns"), at(54, "ns")));
+        assert_eq!((port("_dns._tcp.ns"), port("_dns._sctp.ns"), port("_other._udp.ns")), (None, None, None));
+        assert_eq!((port("_dns._udp.each"), port("_dns-tcp._tcp.each")), (at(5353, "10-90-1-8.each"), at(5354, "10-90-1-8.each")));
     }
 
     /// The answers on the wire, byte for byte.

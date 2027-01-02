@@ -17,7 +17,9 @@ fn strings(v: &Value) -> Vec<String> {
 /// are expanded in the pod's only: the image's are the runtime's to read, and stay as they are.
 pub fn argv(spec: &Value) -> Vec<String> {
     let image = &spec["image"];
-    let vars: Vec<(String, String)> = spec["env"].as_object().into_iter().flatten().map(|(k, v)| (k.clone(), v.as_str().unwrap_or("").to_string())).collect();
+    // Copied only for a command that may name one: every Service of the namespace has some.
+    let named = ["command", "args"].iter().flat_map(|k| spec[*k].as_array().into_iter().flatten()).any(|a| a.as_str().is_some_and(|a| a.contains("$(")));
+    let vars: Vec<(String, String)> = spec["env"].as_object().into_iter().flatten().filter(|_| named).map(|(k, v)| (k.clone(), v.as_str().unwrap_or("").to_string())).collect();
     let pods = |v: &Value| -> Vec<String> { strings(v).iter().map(|a| crate::rt::expand_vars(a, &vars)).collect() };
     let own_command = spec["command"].is_array();
     let mut argv = if own_command { pods(&spec["command"]) } else { strings(&image["Entrypoint"]) };

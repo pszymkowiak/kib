@@ -133,8 +133,12 @@ impl Res {
         }
     }
 
-    pub fn gv(&self) -> String {
-        if self.group.is_empty() { self.version.to_string() } else { format!("{}/{}", self.group, self.version) }
+    pub fn gv(&self) -> std::borrow::Cow<'static, str> {
+        if self.group.is_empty() {
+            std::borrow::Cow::Borrowed(self.version)
+        } else {
+            std::borrow::Cow::Owned(format!("{}/{}", self.group, self.version))
+        }
     }
 }
 
@@ -198,6 +202,30 @@ pub fn groups() -> Vec<&'static str> {
 
 pub fn key(res: &str, ns: &str, name: &str) -> String {
     format!("{res}/{ns}/{name}")
+}
+
+/// Calls `f` with `"{res}/{ns}/{name}"` formatted on the stack when it fits, avoiding a heap allocation.
+pub fn with_key<R>(res: &str, ns: &str, name: &str, f: impl FnOnce(&str) -> R) -> R {
+    let need = res.len() + ns.len() + name.len() + 2;
+    if need <= 256 {
+        let mut buf = [0u8; 256];
+        let mut at = 0;
+        buf[at..at + res.len()].copy_from_slice(res.as_bytes());
+        at += res.len();
+        buf[at] = b'/';
+        at += 1;
+        buf[at..at + ns.len()].copy_from_slice(ns.as_bytes());
+        at += ns.len();
+        buf[at] = b'/';
+        at += 1;
+        buf[at..at + name.len()].copy_from_slice(name.as_bytes());
+        at += name.len();
+        let s = unsafe { std::str::from_utf8_unchecked(&buf[..at]) };
+        f(s)
+    } else {
+        let k = key(res, ns, name);
+        f(&k)
+    }
 }
 
 /// Namespace and name back out of a key.
@@ -1287,17 +1315,24 @@ pub fn admit(res: &Res, o: &mut Value) -> Result<(), String> {
         }
         "secrets" => {
             set_default(o, "type", json!("Opaque"));
-            // stringData is write-only: it lands in data, base64-encoded.
-            if let Some(sd) = o.get("stringData").and_then(Value::as_object).cloned() {
-                for (k, v) in sd {
-                    o["data"][k.as_str()] = json!(util::b64(s(&v).as_bytes()));
-                }
-                o.as_object_mut().map(|m| m.remove("stringData"));
-            }
+            string_data(o, &Value::Null);
         }
         _ => {}
     }
     Ok(())
+}
+
+/// A Secret's `stringData` is only written: it lands in `data`, in base64, over what is there.
+/// `cur` is the Secret before an update. Up to 0.5.73 an update stored `stringData` as it came: what
+/// is left of one says nothing of the keys that `data` has since.
+pub fn string_data(o: &mut Value, cur: &Value) {
+    let Some(Value::Object(sd)) = o.as_object_mut().and_then(|m| m.remove("stringData")) else { return };
+    for (k, v) in sd {
+        if cur["stringData"][&k] == v && !o["data"][&k].is_null() {
+            continue;
+        }
+        o["data"][k] = json!(util::b64(s(&v).as_bytes()));
+    }
 }
 
 /// An amount of a resource as it is written: `2` or `1500m` of cpu, `128Mi` of memory.
@@ -1347,10 +1382,9 @@ pub fn qos(spec: &Value) -> &'static str {
     ["BestEffort", "Burstable", "Guaranteed"][class as usize]
 }
 
-/// A Kubernetes quantity (`500m`, `256Mi`, `1e3`) in base units.
-pub fn quantity(v: &Value) -> Option<f64> {
-    let s = v.as_str().map(String::from).or(v.as_f64().map(|f| f.to_string()))?;
-    let s = s.trim();
+/// A Kubernetes quantity (`500m`, `256Mi`, `1e3`) in base units, from its string form.
+pub fn quantity_str(raw: &str) -> Option<f64> {
+    let s = raw.trim();
     let split = s.find(|c: char| !(c.is_ascii_digit() || c == '.' || c == '-' || c == '+')).unwrap_or(s.len());
     let unit = match &s[split..] {
         "" => 1.0,
@@ -1367,6 +1401,14 @@ pub fn quantity(v: &Value) -> Option<f64> {
         _ => return None,
     };
     Some(s[..split].parse::<f64>().ok()? * unit)
+}
+
+/// A Kubernetes quantity (`500m`, `256Mi`, `1e3`) in base units.
+pub fn quantity(v: &Value) -> Option<f64> {
+    if let Some(f) = v.as_f64() {
+        return Some(f);
+    }
+    quantity_str(v.as_str()?)
 }
 
 /// What a pod's containers ask of a resource (`kind`: requests or limits) together: those that

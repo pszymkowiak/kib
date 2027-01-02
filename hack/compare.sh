@@ -9,7 +9,7 @@
 #   hack/compare.sh run [DIST...]  every measure, all machines (or those) at once; fetch
 #                             the results. Needs fresh machines: at rest is measured first.
 #   hack/compare.sh curve [DIST...]  10 to 100,000 pods on 1,000 kwok nodes, on every machine
-#   hack/compare.sh report    docs/compare.md, the curve, the README's table
+#   hack/compare.sh report    docs/compare.md, the curve
 #   hack/compare.sh down      delete the resource group (and stop paying)
 #
 # Settings: KIB_CMP_GROUP (kib-compare), KIB_CMP_LOCATION (eastus),
@@ -86,24 +86,12 @@ curve() {
   wait
 }
 
-# docs/compare.md, the curve, and the README's table between its compare markers.
+# docs/compare.md and the curve.
 report() {
   mkdir -p docs
   python3 hack/compare/report.py "$OUT" "${DISTS[@]}" > docs/compare.md
   python3 hack/compare/curve.py "$OUT" docs/compare-curve "${DISTS[@]}"
-  python3 hack/compare/report.py --readme "$OUT" "${DISTS[@]}" > "$OUT/readme.md"
-  python3 - "$OUT/readme.md" <<'P'
-import re, sys
-t = open(sys.argv[1]).read()
-r = open("README.md").read()
-block = "<!-- compare -->\n" + t + "<!-- /compare -->"
-if "<!-- compare -->" in r:
-    r = re.sub(r"<!-- compare -->.*?<!-- /compare -->", lambda m: block, r, flags=re.S)
-else:
-    r += "\n## kib against packaged Kubernetes\n\n" + block + "\n"
-open("README.md", "w").write(r)
-P
-  echo "docs/compare.md and README.md written"
+  echo "docs/compare.md written"
 }
 
 case "${1:-}" in

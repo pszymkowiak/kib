@@ -21,6 +21,9 @@ KC=$PWD/kubeconfig
 export KUBECONFIG=$KC PATH=$PWD:/usr/local/bin:$PATH DEBIAN_FRONTEND=noninteractive
 [ -n "${2:-}" ] || { : > "$OUT"; : > "$LOG"; }
 K8S_MINOR=v1.37
+# KIB_CMP_PODS=N: a short run, for a machine lent for an hour (.github/workflows/benchmark.yml):
+# N real pods and what they cost, the applications, at rest again; no kwok nodes.
+PODS=${KIB_CMP_PODS:-}
 
 put() { echo "$1 $2" | tee -a "$OUT"; }
 now() { date +%s.%N; }
@@ -149,7 +152,7 @@ install_kib() {
   head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n' > /etc/kib/token
 }
 start_kib() {
-  systemd-run --unit kib -p LimitNOFILE=1048576 /usr/local/bin/kib serve --dir /var/lib/kib --listen 127.0.0.1:6443 \
+  systemd-run --unit kib -E KIB_AUTO_UPDATE=0 -p LimitNOFILE=1048576 /usr/local/bin/kib serve --dir /var/lib/kib --listen 127.0.0.1:6443 \
     --tls-cert /etc/kib/cert.pem --tls-key /etc/kib/key.pem --token-file /etc/kib/token --ca-file /etc/kib/ca.pem
   cat > "$KC" <<K
 apiVersion: v1
@@ -185,7 +188,8 @@ install_microk8s() {
   done
   microk8s stop
 }
-start_microk8s() { microk8s start && microk8s status --wait-ready > /dev/null && microk8s config > "$KC"; }
+# Started again right after its install stopped it, its containerd sometimes fails once.
+start_microk8s() { { microk8s start || { sleep 3; microk8s start; }; } && microk8s status --wait-ready > /dev/null && microk8s config > "$KC"; }
 
 install_kubeadm() {
   apt-get install -yq containerd > /dev/null
@@ -215,7 +219,7 @@ start_kind() { kind create cluster --wait 0s && kind get kubeconfig > "$KC"; }
 # max-pods 250 on the one node, the way each distribution takes kubelet settings.
 maxpods_kib() {
   systemctl stop kib && systemctl reset-failed kib 2> /dev/null
-  systemd-run --unit kib -p LimitNOFILE=1048576 /usr/local/bin/kib serve --dir /var/lib/kib --listen 127.0.0.1:6443 \
+  systemd-run --unit kib -E KIB_AUTO_UPDATE=0 -p LimitNOFILE=1048576 /usr/local/bin/kib serve --dir /var/lib/kib --listen 127.0.0.1:6443 \
     --tls-cert /etc/kib/cert.pem --tls-key /etc/kib/key.pem --token-file /etc/kib/token --ca-file /etc/kib/ca.pem --max-pods 250
 }
 # Each idempotent: `run.sh DIST density` may follow a run that set it already.
@@ -264,7 +268,7 @@ storage() {
 
 # ---- workloads ----
 
-real_pods() { ./bench -pods 80 -concurrency 16 -timeout 10m | tee -a "$OUT.bench"; }
+real_pods() { ./bench -pods "${PODS:-80}" -concurrency 16 -timeout 10m | tee -a "$OUT.bench" && ! grep -q '"timed_out":true' "$OUT.bench"; }
 
 KWOK_NODES=100
 kwok_up() {
@@ -437,15 +441,17 @@ density() {
   local a0 p0 have N r
   sed -i '/^density/d' "$OUT"; : > "$OUT.density"
   NODE=$(kubectl get nodes -l 'type!=kwok' -o jsonpath='{.items[0].metadata.name}')
-  step density_maxpods maxpods || return
+  # A short run's pods fit in what every distribution allows as installed (110).
+  [ -n "$PODS" ] || step density_maxpods maxpods || return
   sleep 30; sync; echo 3 > /proc/sys/vm/drop_caches; sleep 5
   a0=$(dist_pss Pss_Anon:); p0=$(dist_pids | wc -l)
   have=$(kubectl get pods -A --no-headers --field-selector spec.nodeName="$NODE" | wc -l)
-  N=$(( 245 - have )); put density_pods $N
+  N=${PODS:-$(( 245 - have ))}; put density_pods $N
   PEAK_NAME=density step density_run peak bash -o pipefail -c "./bench -pods $N -concurrency 32 -timeout 20m -cleanup=false | tee -a '$OUT.density'"
   sleep 30; sync; echo 3 > /proc/sys/vm/drop_caches; sleep 5
   r=$(kubectl get pods -n bench --no-headers | grep -c Running); put density_running "$r"
   put density_node_pods "$(kubectl get pods -A --no-headers --field-selector spec.nodeName="$NODE",status.phase=Running | wc -l)"
+  put density_anon_mib "$(dist_pss Pss_Anon:)"; put density_pss_mib "$(dist_pss Pss:)"
   if [ "$r" -gt 0 ]; then
     put density_anon_per_pod_mib "$(echo "($(dist_pss Pss_Anon:) - $a0) / $r" | bc -l | xargs printf '%.2f')"
     put density_procs_per_pod "$(echo "($(dist_pids | wc -l) - $p0) / $r" | bc -l | xargs printf '%.2f')"
@@ -511,6 +517,7 @@ sync; echo 3 > /proc/sys/vm/drop_caches
 BASE_PID=$(cat /proc/sys/kernel/ns_last_pid); BASE_DISK=$(disk_used); echo "$BASE_PID" > base.pid
 # How the figures are measured, for report.py (2: memory of the distribution's cgroups and processes).
 put method 2
+put cpu "$(awk -F': ' '/^model name/{print $2; exit}' /proc/cpuinfo)"
 put dist "$DIST"; put vm "$(nproc) vCPU, $(free -g | awk '/^Mem/{print $2}') GiB"
 
 step install "install_$DIST" || abort install
@@ -529,10 +536,12 @@ sleep 120
 step rest rest_measure rest
 
 step storage storage
-PEAK_NAME=real80 step real_pods_80 peak real_pods
+PEAK_NAME=real${PODS:-80} step "real_pods_${PODS:-80}" peak real_pods || [ -z "$PODS" ] || abort "real_pods_$PODS"
 fi
-step kwok_nodes kwok_up
-for n in 1000 10000; do PEAK_NAME=kwok$n step "kwok_pods_$n" peak kwok_pods $n; done
+if [ -z "$PODS" ]; then
+  step kwok_nodes kwok_up
+  for n in 1000 10000; do PEAK_NAME=kwok$n step "kwok_pods_$n" peak kwok_pods $n; done
+fi
 
 C_APPS=$(cpu_busy)
 step web apps

@@ -12,25 +12,25 @@
 **Kubernetes for your homelab and small clusters, in one static binary.** The same API
 (kubectl, Helm, operators all work), without the stack of components and the memory they eat.
 
-One static binary for Linux, x86-64 and arm64 (9 MB at 0.5.70, against 133 MB for kubelet,
+One static binary for Linux, x86-64 and arm64 (10 MB at 0.5.74, against 133 MB for kubelet,
 containerd and its shim) · Kubernetes v1.37.3 conformance: **462 of 462** tests
 passed · runs a whole cluster, or joins your kubeadm cluster in place of kubelet and containerd · Apache-2.0.
 
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/stats-dark.png">
-    <img src="docs/stats-light.png" width="800" alt="kib against the best of k3s, k0s, MicroK8s, kubeadm and kind, measure by measure: 100% Kubernetes conformance (462 of 462 tests); 97% less memory at rest; 98% less CPU at rest; 96% less time to a Ready node; 98% less time to schedule 10,000 pods; 94% fewer processes; 89% less disk; 73% less memory per pod; install takes 9.3 s for kib against 1.8 s for k3s">
+    <img src="docs/stats-light.png" width="800" alt="kib against the best of k3s, k0s, MicroK8s, kubeadm and kind, measure by measure: 100% Kubernetes conformance (462 of 462 tests); 98% less memory at rest; 97% less CPU at rest; 94% less time to Ready; 90% less time, 50 pods; 91% less CPU, 50 pods; 97% less memory, 50 pods; 84% less disk; install takes 4.15 s for kib, 1.94 s for k3s (download included)">
   </picture>
 </p>
 
 <sub>Each percentage is against the best of the five on that measure, rounded down, computed
-from [docs/compare.md](docs/compare.md) by `hack/compare/stats.py`.</sub>
+from [docs/compare-50-pods.md](docs/compare-50-pods.md) by `hack/compare/stats.py`.</sub>
 
 <p align="center">
-  <img src="docs/compare.gif" width="800" alt="Animated bar charts, one measure at a time: kib against k3s, k0s, MicroK8s, kubeadm and kind (start to a Ready node, memory and CPU at rest, 80 pods Running, 10,000 pods scheduled), then kib's node agent and inits against kubelet, containerd and its shims on a homelab (memory per pod). The figures are in docs/compare.md and docs/benchmarks.md.">
+  <img src="docs/compare.gif" width="800" alt="Animated bar charts, one measure at a time: kib against k3s, k0s, MicroK8s, kubeadm and kind (start to a Ready node, memory and CPU at rest, 50 pods Running, the CPU and the memory they take), then kib's node agent and inits against kubelet, containerd and its shims on a homelab (memory per pod). The figures are in docs/compare-50-pods.md and docs/benchmarks.md.">
 </p>
 
-<sub>Every bar is a measured figure, read from [docs/compare.md](docs/compare.md) and
+<sub>Every bar is a measured figure, read from [docs/compare-50-pods.md](docs/compare-50-pods.md) and
 [docs/benchmarks.md](docs/benchmarks.md) by `hack/compare/gif.py`; each scene's footer names
 its source, the kib version and the date.</sub>
 
@@ -47,9 +47,9 @@ Kubernetes is too heavy and too complex for a homelab. A kubeadm cluster is etcd
 kube-apiserver, kube-controller-manager, kube-scheduler and CoreDNS, plus on every node
 kubelet, kube-proxy and containerd, which keeps a shim and a pause process per pod. On a real
 homelab node of a kubeadm cluster, kubelet, containerd and their shims took **1,616 MiB for 38
-pods**. That cluster has since moved to kib, and its five nodes take **144 to 204 MiB for 34 to 46
-pods** each: **90 % less per pod**, kib's own process in every container included (kib 0.5.70,
-2026-12-25; [figures below](#numbers)).
+pods**. That cluster has since moved to kib, and its five nodes take **22 to 25 MiB for 29 to 47
+pods** each: **98 % less per pod**, kib's own process in every container included (kib 0.5.73,
+2027-01-01; [figures below](#numbers)).
 
 kib is all of it in one binary (one process with `kib serve`): API server, store (no etcd), scheduler, controllers, node
 agent, service proxy and cluster DNS. Pods are containers run by
@@ -75,7 +75,7 @@ most containers). The binary, from the [latest release](https://github.com/pszym
 (here for x86-64; on arm64, `linux-arm64`):
 
 ```sh
-VERSION=0.5.73
+VERSION=0.5.74
 curl -LO https://github.com/pszymkowiak/kib/releases/download/v$VERSION/kib-$VERSION-linux-amd64.tar.gz
 curl -LO https://github.com/pszymkowiak/kib/releases/download/v$VERSION/SHA256SUMS
 sha256sum -c --ignore-missing SHA256SUMS
@@ -174,7 +174,7 @@ there are and the pods left running: `sudo kib promote` on it, then on two of th
 
 | Compatibility | Result |
 |---|---|
-| Kubernetes v1.37.3 conformance suite (`hack/conformance.sh`: every `[Conformance]` test, 433 parallel and 29 serial, none skipped, RBAC enforced) | **462 / 462 passed (100 %)**, on every release from kib 0.5.28 to 0.5.70 (2026-12-17 to 25) |
+| Kubernetes v1.37.3 conformance suite (`hack/conformance.sh`: every `[Conformance]` test, 433 parallel and 29 serial, none skipped, RBAC enforced) | **462 / 462 passed (100 %)**, on every release from kib 0.5.28 to 0.5.74 (2026-12-17 to 2027-01-02) |
 | Ten widely used Helm charts (`hack/helm-bench.sh`: argo-cd, ingress-nginx, kube-prometheus-stack, cert-manager, external-secrets, keda, kyverno, cloudnative-pg, vault, headlamp), each installed and checked to work, cold and with images cached | **10 / 10 charts, 20 / 20 installs** |
 
 ## Numbers
@@ -184,49 +184,34 @@ Measured, never estimated; each table names what, where, when and with which kib
 ### Cold start: an HTTP request to a service scaled to zero
 
 No pod is running; a request comes in, a pod starts and answers it, as on Cloud Run. Knative
-Serving 1.24.2 with the same settings on kib 0.5.53 and on Kubernetes 1.37.0 (kind), one node
-each on the same machine, images already on the node. From the request to its answer, median
-of 15, measured on 2026-12-19
-([docs/benchmarks.md](docs/benchmarks.md#cold-start-with-knative)):
+Serving 1.24.2 with the same settings on kib 0.5.74 and on Kubernetes 1.37.0 (kind), one node
+each on the same machine of GitHub's, images already on the node. From the request to its answer,
+median of 15, measured on 2027-01-02 ([docs/benchmarks.md](docs/benchmarks.md#cold-start-with-knative)):
 
 | Cold HTTP request | Kubernetes | kib | |
 |---|---|---|---|
-| Small Go service | 629 ms | 114 ms | **−82 %** (5.5× faster) |
-| Node.js server | 639 ms | 129 ms | **−80 %** (5.0× faster) |
+| Small Go service | 652 ms | 59 ms | **−91 %** (11× faster) |
+| Node.js server | 669 ms | 122 ms | **−82 %** (5.5× faster) |
 
-Once the pod runs, both answer in 1 to 1.5 ms, Kubernetes 0.2 ms sooner.
-
-### Memory, against k3s and kind
-
-One node of each on the same machine, at the same time, in a container; the memory of all its
-processes, pods included, at rest and then with 60 pods that do nothing. Measured on 2026-12-22
-([docs/benchmarks.md](docs/benchmarks.md#memory-of-one-node-against-k3s-and-kind)); kubeadm is in
-the next table, on real nodes, and all of them on cloud machines [further down](#against-packaged-kubernetes):
-
-| Memory of one node | kib 0.5.65 | k3s v1.37.3 | kind, Kubernetes v1.37.0 | kib against k3s | kib against kind |
-|---|---|---|---|---|---|
-| At rest, with what it installs by default | 38 MiB | 1,078 MiB | 890 MiB | **−96 %** | **−95 %** |
-| With 60 pods more | 124 MiB | 1,574 MiB | 1,293 MiB | **−92 %** | **−90 %** |
-| Per pod added | 1.4 MiB | 8.3 MiB | 6.7 MiB | **−82 %** | **−78 %** |
+Once the pod runs, both answer in 1.3 to 1.6 ms, Kubernetes 0.1 to 0.3 ms sooner.
 
 ### In place of kubelet on a homelab
 
 The five nodes of a homelab, each running `kib node`, against a kubelet node of the same cluster
 before it moved (38 pods, 81 shims); Debian 13, kubeadm 1.35. Kubelet's figures are of
-2026-12-16; kib's of 2026-12-25, at 0.5.70, 2 hours after the update, which left the containers
-running with the init of the release that started them
+2026-12-16; kib's of 2027-01-01, at 0.5.73, 3 to 23 hours after each node updated itself
 ([docs/benchmarks.md](docs/benchmarks.md#in-place-of-kubelet-on-a-real-cluster)):
 
-| | kib, 46 pods | kib, 39 pods | kib, 36 pods | kib, 34 pods | kib, control plane, 39 pods | kubelet + containerd, 38 pods |
+| | kib, 47 pods | kib, 41 pods | kib, 40 pods | kib, 37 pods | kib, control plane, 29 pods | kubelet + containerd, 38 pods |
 |---|---|---|---|---|---|---|
-| Node agent | 24 MiB | 22 MiB | 27 MiB | 22 MiB | 29 MiB | 427 MiB (kubelet 188, containerd 239) |
-| In the containers: kib's init, containerd's shims | 135 MiB | 126 MiB | 156 MiB | 182 MiB | 115 MiB | 1,147 MiB (81 shims) |
-| Together, as measured | 159 MiB | 148 MiB | 183 MiB | 204 MiB | 144 MiB | 1,616 MiB |
-| Per pod | 3.5 MiB | 3.8 MiB | 5.1 MiB | 6.0 MiB | 3.7 MiB | 42 MiB |
-| **Memory saved per pod** | **−92 %** | **−91 %** | **−88 %** | **−86 %** | **−91 %** |  |
-| Agent CPU (average; kib's over its first 2 hours) | 1.4 % of a core | 2.5 % | 2.8 % | 3.6 % | 1.9 % | 69 % (kubelet 10 %, containerd 59 %, over 20 days) |
-| **CPU saved** | **−98 %** | **−96 %** | **−96 %** | **−95 %** | **−97 %** |  |
-| Binaries | 9 MB |  |  |  |  | 133 MB (kubelet, containerd, shim): **−93 %** |
+| Node agent | 22 MiB | 21 MiB | 20 MiB | 19 MiB | 22 MiB | 427 MiB (kubelet 188, containerd 239) |
+| In the containers: kib's init, containerd's shims | 3.6 MiB | 3.4 MiB | 3.2 MiB | 3.1 MiB | 2.3 MiB | 1,147 MiB (81 shims) |
+| Together, as measured | 25 MiB | 24 MiB | 24 MiB | 22 MiB | 24 MiB | 1,616 MiB |
+| Per pod | 0.5 MiB | 0.6 MiB | 0.6 MiB | 0.6 MiB | 0.8 MiB | 42 MiB |
+| **Memory saved per pod** | **−99 %** | **−99 %** | **−99 %** | **−99 %** | **−98 %** |  |
+| Agent CPU (average since it started) | 1.4 % of a core | 2.0 % | 1.1 % | 1.4 % | 1.7 % | 69 % (kubelet 10 %, containerd 59 %, over 20 days) |
+| **CPU saved** | **−98 %** | **−97 %** | **−98 %** | **−98 %** | **−98 %** |  |
+| Binaries | 9.9 MB |  |  |  |  | 133 MB (kubelet, containerd, shim): **−93 %** |
 
 A busybox pod (image already on the node), from `kubectl apply` to Running as kubectl sees
 it, polled every 50 ms from another node; measured on 2026-12-16, recorded at kib 0.5.21:
@@ -242,53 +227,39 @@ throughout (checked every second over three upgrades).
 
 ### Against packaged Kubernetes
 
-Each distribution alone on a fresh Azure VM, installed as its documentation says and measured
-by the same script (`hack/compare.sh`); the versions, the date and every figure are in
-[docs/compare.md](docs/compare.md).
+Each distribution alone on a machine GitHub lends, installed as its documentation says and
+measured by the same script: 50 real pods, then real applications, nothing simulated. The
+median of three runs, each on another machine; the versions, the date, the spread and how it is
+measured are in [docs/compare-50-pods.md](docs/compare-50-pods.md), and anyone can run it again
+([the workflow](.github/workflows/benchmark.yml)). Smaller is better:
 
 <!-- compare -->
-kib's figure as a percentage of each distribution's (smaller is better; 50% = half), on identical Azure VMs (4 vCPU, 15 GiB, Ubuntu 24.04); – where either figure was not measured. Every figure, how it is measured, and what failed: [docs/compare.md](docs/compare.md).
-
-| | k3s | k0s | microk8s | kubeadm | kind |
-|---|---:|---:|---:|---:|---:|
-| Install, download included (s) | 525% | 443% | <1% | 26% | 27% |
-| Disk used by the install (MiB) | 10% | 3% | 3% | <1% | 2% |
-| Start to a Ready node (s) | 4% | 2% | 2% | 2% | <1% |
-| Memory at rest, fresh: anonymous, of its processes (MiB) | 2% | 3% | 2% | 3% | 2% |
-| Memory at rest, fresh: PSS of its processes (MiB) | 2% | 2% | 2% | 2% | 2% |
-| CPU at rest, fresh (100% = one vCPU of 4) (%) | 1% | 2% | <1% | <1% | <1% |
-| Processes at rest, fresh | 6% | 6% | 4% | 4% | 3% |
-| Memory at rest after the measures: anonymous, of its processes (MiB) | 9% | 18% | 12% | 18% | 17% |
-| 80 real pods: all Running (s) | 5% | 9% | 11% | 6% | 14% |
-| 1,000 pods, 100 kwok nodes: created (s) | 8% | 5% | 12% | 19% | 17% |
-| 1,000 pods: all scheduled (s) | 2% | 2% | 2% | 2% | 2% |
-| 1,000 pods: all Running (kwok's pace) (s) | 27% | 22% | 25% | 26% | 26% |
-| 1,000 pods: CPU used, machine (CPU·s) | 6% | 3% | 5% | 8% | 7% |
-| 10,000 pods, 100 kwok nodes: created (s) | 15% | – | 20% | 25% | 23% |
-| 10,000 pods: all scheduled (s) | 2% | 2% | 2% | 2% | 2% |
-| 10,000 pods: all Running (kwok's pace) (s) | 26% | 26% | 26% | 26% | 26% |
-| 10,000 pods: CPU used, machine (CPU·s) | 7% | 5% | 7% | 10% | 10% |
-| 10,000 pods: anonymous memory growth of its processes, peak (MiB) | 38% | 41% | 33% | 46% | 44% |
-| Applications (below): CPU used, machine (CPU·s) | 27% | 25% | 24% | 31% | 27% |
-| Density: time until all Running (s) | 19% | 19% | 13% | 17% | 22% |
-| Density: anonymous memory of its processes, per pod (MiB) | 18% | 21% | 23% | 26% | 22% |
-| Density: its processes, per pod | 67% | 67% | 67% | 67% | 67% |
-| Density: CPU used, machine (CPU·s) | 17% | 18% | 13% | 20% | 21% |
-
-
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/compare-curve-dark.svg">
-  <img alt="Seconds until 10 to 100,000 pods are scheduled, per distribution; the figures are in docs/compare.md" src="docs/compare-curve-light.svg">
-</picture>
-
+| | kib | k3s | k0s | microk8s | kubeadm | kind |
+|---|---:|---:|---:|---:|---:|---:|
+| Install, download included (s) | 4.15 | 1.94 | 2.92 | 31.3 | 17.4 | 11.3 |
+| Disk used by the install (MiB) | 12 | 77 | 261 | 284 | 1,052 | 347 |
+| Start to a Ready node (s) | 0.57 | 11.0 | 21.3 | 25.2 | 20.7 | 38.1 |
+| Memory at rest, fresh: anonymous, of its processes (MiB) | 5 | 627 | 444 | 476 | 447 | 539 |
+| Memory at rest, fresh: PSS of its processes (MiB) | 13 | 1,055 | 944 | 795 | 861 | 1,093 |
+| CPU at rest, fresh (100% = one vCPU) (%) | 0.11 | 4.36 | 4.05 | 10.5 | 7.67 | 8.97 |
+| Processes at rest, fresh | 1 | 18 | 18 | 26 | 26 | 35 |
+| 50 real pods: all Running, their image pulled (s) | 0.60 | 6.03 | 10.3 | 7.88 | 8.19 | 7.18 |
+| 50 real pods: CPU used, machine (CPU·s) | 2.42 | 29.2 | 51.8 | 47.1 | 42.8 | 44.6 |
+| 50 more, the image there: all Running (s) | 0.38 | 4.43 | 6.62 | 7.39 | 5.76 | 8.38 |
+| Memory with 50 pods running: anonymous, of its processes (MiB) | 20 | 1,029 | 813 | 857 | 803 | 930 |
+| Memory with 50 pods running: PSS of its processes (MiB) | 29 | 1,472 | 1,358 | 1,206 | 1,265 | 1,506 |
+| Applications: CPU used, machine (CPU·s) | 8.77 | 30.9 | 41.4 | 51.5 | 40.6 | 41.1 |
+| Memory at rest after the measures: anonymous, of its processes (MiB) | 13 | 735 | 542 | 619 | 559 | 630 |
 <!-- /compare -->
 
 Read with these in mind:
-- kib was measured as one server, without the Raft replication of several control planes
+- kib is one server here, without the Raft replication of several control planes
   (measured apart: [docs/ha.md](docs/ha.md)).
-- The Kubernetes schedulers bind at most 50 pods a second as shipped (`--kube-api-qps=50`):
-  hence their 198 to 201 s for 10,000 pods.
+- Each has what it installs by default: CoreDNS, and for k3s metrics-server and Traefik too.
+  kib's DNS is in its binary, and it has no ingress controller.
 - kib's install includes `apt install crun`.
+- An earlier run on Azure went up to 100,000 pods, on simulated nodes:
+  [docs/compare.md](docs/compare.md) (kib 0.5.34).
 
 What it costs, managed Kubernetes against kib on the same VMs, priced December 2026
 ([docs/cost.md](docs/cost.md), computed from the earlier comparison run of 2026-12-12, kib 0.2.0): with many small pods (a 4 vCPU node holds 58 pods on EKS, 110
@@ -389,7 +360,7 @@ hack/cluster.sh up 3          # the same from the repository's scripts
 hack/conformance.sh           # the Kubernetes conformance suite, against hack/cluster.sh's
 hack/helm-bench.sh OUT        # ten Helm charts, installed and checked
 hack/compare.sh up|run|report # kib against k3s, k0s, MicroK8s, kubeadm and kind, on Azure
-python3 hack/compare/gif.py   # docs/compare.gif, from docs/compare.md and docs/benchmarks.md
+python3 hack/compare/gif.py   # docs/compare.gif, from docs/compare-50-pods.md and docs/benchmarks.md
 python3 hack/demo/record.py   # docs/demo.gif, a real terminal: kib installed, its first pods
 hack/demo/grow.sh 4           # one machine, then four, then three, with install.sh
 ```

@@ -95,8 +95,10 @@ pub fn creds(secrets: &[Value]) -> Vec<Cred> {
 enum No {
     /// It answered: not to these credentials, or it has no such thing.
     Refused(String),
-    /// It did not answer, or not for now (a server's trouble, a rate limit).
+    /// It has no answer for now (a server's trouble, a rate limit).
     Unreachable(String),
+    /// Nobody answers there.
+    Silent(String),
 }
 
 impl No {
@@ -109,7 +111,7 @@ impl No {
 impl From<No> for String {
     fn from(no: No) -> String {
         match no {
-            No::Refused(why) | No::Unreachable(why) => why,
+            No::Refused(why) | No::Unreachable(why) | No::Silent(why) => why,
         }
     }
 }
@@ -119,6 +121,10 @@ impl Registry {
     /// credentials, or Bearer with a pull token (asked with them, or anonymously). A token lasts
     /// a few minutes, less than a large image's pull: challenged again, another is asked.
     fn get(&mut self, path: &str, accept: &str) -> Result<(client::Response, client::Reader), No> {
+        self.ask("GET", path, accept)
+    }
+
+    fn ask(&mut self, method: &str, path: &str, accept: &str) -> Result<(client::Response, client::Reader), No> {
         let plain = self.host.starts_with("localhost") || self.host.starts_with("127.") || INSECURE.get().is_some_and(|l| l.iter().any(|h| *h == self.host));
         let url = format!("{}://{}/v2/{}/{path}", if plain { "http" } else { "https" }, self.host, self.repo);
         let mut answered = false;
@@ -127,8 +133,8 @@ impl Registry {
             if let Some(a) = &self.auth {
                 hs.push(("Authorization", a.as_str()));
             }
-            let (resp, body) = client::get(&url, &hs).map_err(|x| No::Unreachable(format!("{url}: {x}")))?;
-            debug!("registry {}: GET /v2/{}/{path}: HTTP {}", self.host, self.repo, resp.status);
+            let (resp, body) = client::fetch(method, &url, &hs).map_err(|x| No::Silent(format!("{url}: {x}")))?;
+            debug!("registry {}: {method} /v2/{}/{path}: HTTP {}", self.host, self.repo, resp.status);
             match resp.status {
                 200..=299 => return Ok((resp, body)),
                 401 if !answered => {
@@ -156,7 +162,7 @@ impl Registry {
         if let Some(b) = &basic {
             th.push(("Authorization", b.as_str()));
         }
-        let (r, b) = client::get(&realm, &th).map_err(|x| No::Unreachable(format!("registry token: {x}")))?;
+        let (r, b) = client::get(&realm, &th).map_err(|x| No::Silent(format!("registry token: {x}")))?;
         // The realm without its query: the scope is in the line above, never a secret.
         let with = if basic.is_some() { " (with the pod's pull secret)" } else { "" };
         debug!("registry {}: token from {}: HTTP {}{with}", self.host, field("realm"), r.status);
@@ -307,20 +313,22 @@ mod tests {
                     }
                 }
                 let path = first.split_whitespace().nth(1).unwrap_or("").to_string();
+                let look = first.starts_with("HEAD");
                 let mut send = |code: u16, more: &str, body: &[u8]| {
                     let _ = write!(c, "HTTP/1.1 {code} X\r\n{more}Content-Length: {}\r\nConnection: close\r\n\r\n", body.len());
-                    let _ = c.write_all(body);
+                    let _ = c.write_all(if look { b"" } else { body });
                 };
                 if path.starts_with("/token") {
                     left = uses;
                     send(200, "", format!("{{\"token\": \"t{}\"}}", given.fetch_add(1, SeqCst) + 1).as_bytes());
-                } else if let Some(code) = answer(&path) {
+                } else if let Some(code) = answer(&if look { format!("HEAD {path}") } else { path.clone() }) {
                     send(code, "", b"");
                 } else if left == 0 || auth != format!("Bearer t{}", given.load(SeqCst)) {
                     send(401, &format!("WWW-Authenticate: Bearer realm=\"http://{me}/token\",service=\"r\"\r\n"), b"");
                 } else if let Some((_, body)) = files.iter().find(|(p, _)| path == format!("/v2/app/{p}")) {
                     left -= 1;
-                    send(200, "", body);
+                    // Not told with a GET, as some registries do not.
+                    send(200, &if look { format!("Docker-Content-Digest: sha256:{}\r\n", util::hex(&Sha256::digest(body))) } else { String::new() }, body);
                 } else {
                     send(404, "", b"");
                 }
@@ -360,6 +368,41 @@ mod tests {
         let no = pull(&format!("{host}/app:v1"), &d, false, &[], &|| false).unwrap_err();
         assert!(no.contains("unauthorized (no pull secret"), "{no}");
         assert_eq!(tokens.load(SeqCst), 1);
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// Asked for its latest, an image that did not change is not read again: only looked at. One
+    /// that moved is read; so is one of a registry that does not answer to a look.
+    #[test]
+    fn an_image_that_did_not_change_is_only_looked_at() {
+        use std::sync::atomic::{AtomicU16, Ordering::SeqCst};
+        let d = std::env::temp_dir().join(format!("kib-looked-{}", util::hex(&util::random(6))));
+        static LOOK: AtomicU16 = AtomicU16::new(0);
+        let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = asked.clone();
+        let (host, _) = token_registry(small_image().0, 100, std::sync::Arc::new(move |p| {
+            log.lock().unwrap().push(p.replace("/v2/app/", "").split('/').next().unwrap().to_string());
+            Some(LOOK.load(SeqCst)).filter(|c| *c != 0 && p.starts_with("HEAD"))
+        }));
+        let image = format!("{host}/app:v1");
+        let pulled = |look: u16| {
+            LOOK.store(look, SeqCst);
+            asked.lock().unwrap().clear();
+            pull(&image, &d, true, &[], &|| false).unwrap();
+            // Each first asked without a token.
+            let mut l = asked.lock().unwrap().clone();
+            l.dedup();
+            l
+        };
+        assert_eq!(pulled(0), ["manifests", "blobs"], "not there yet: read at once");
+        assert_eq!(pulled(0), ["HEAD manifests"]);
+        for refused in [405, 404, 500] {
+            assert_eq!(pulled(refused), ["HEAD manifests", "manifests"], "HTTP {refused}");
+        }
+        // Another is here under that name: the tag moved.
+        fs::write(d.join(format!("{}.digest", safe_name(&image))), "sha256:other").unwrap();
+        assert_eq!(pulled(0), ["HEAD manifests", "manifests", "blobs"]);
+        assert_eq!(pulled(0), ["HEAD manifests"]);
         fs::remove_dir_all(&d).unwrap();
     }
 
@@ -785,9 +828,24 @@ pub fn pull(image: &str, cache: &Path, always: bool, creds: &[Cred], off: &dyn F
     let (host, repo, reference) = parse(image);
     let login = creds.iter().find(|c| c.host == host).map(|c| c.login.clone());
     let mut reg = Registry { host, repo, auth: None, login };
-    let first = match reg.get(&format!("manifests/{reference}"), MANIFESTS) {
+    let digest_file = out.with_extension("digest");
+    // One that is here already: what the tag is now is looked at, not read. Docker Hub counts what
+    // is read, a hundred times an hour for all who share an address, and this comes at each start
+    // of a container whose image has no tag, or `latest`.
+    let looked = fs::read_to_string(&digest_file).ok().filter(|_| out.exists()).map(|had| (reg.ask("HEAD", &format!("manifests/{reference}"), MANIFESTS), had));
+    let first = match looked {
+        Some((Ok((r, _)), had)) if r.header("docker-content-digest") == Some(had.as_str()) => {
+            debug!("image {image}: cached, {had} unchanged");
+            touch(&out);
+            return Ok(out);
+        }
+        Some((Err(No::Silent(x)), _)) => Err(No::Silent(x)),
+        // It moved; or this registry says nothing of it so.
+        _ => reg.get(&format!("manifests/{reference}"), MANIFESTS),
+    };
+    let first = match first {
         Ok(r) => r,
-        Err(No::Unreachable(x)) if out.exists() => {
+        Err(No::Unreachable(x) | No::Silent(x)) if out.exists() => {
             warn!("image {image}: registry unreachable ({x}); using the cached copy");
             touch(&out);
             return Ok(out);
@@ -796,7 +854,6 @@ pub fn pull(image: &str, cache: &Path, always: bool, creds: &[Cred], off: &dyn F
     };
     // The image's digest: the one it is asked by, else what the registry says the tag is.
     let said = if reference.contains(':') { Some(reference.as_str()) } else { first.0.header("docker-content-digest").filter(|d| !d.is_empty()) };
-    let digest_file = out.with_extension("digest");
     let cached = |top: &str| out.exists() && fs::read_to_string(&digest_file).is_ok_and(|d| d == top);
     let unchanged = |top: &str| {
         debug!("image {image}: cached, {top} unchanged");

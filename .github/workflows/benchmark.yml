@@ -1,0 +1,131 @@
+# kib against k3s, k0s, MicroK8s, kubeadm and kind, each alone on a machine GitHub lends, by the
+# same script as on Azure (hack/compare.sh) in its short form: 50 real pods, the applications, at
+# rest before and after. Several runs of each, since GitHub gives one processor or another; the
+# page of medians is the run's summary, and an artifact with the raw results. By hand, and once of
+# each for a pull request that changes how it is measured.
+name: benchmark
+
+on:
+  workflow_dispatch:
+    inputs:
+      runs:
+        description: "Runs of each distribution, as a JSON list"
+        default: "[1, 2, 3]"
+      dists:
+        description: "Distributions, as a JSON list"
+        default: '["kib", "k3s", "k0s", "microk8s", "kubeadm", "kind"]'
+      pods:
+        description: "Real pods (110 at most: what a node takes as installed)"
+        default: "50"
+  pull_request:
+    paths: [.github/workflows/benchmark.yml, hack/compare/run.sh, hack/compare/runs.py, hack/coldstart.py, 'hack/bench/**']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: benchmark-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  DISTS: ${{ join(fromJSON(inputs.dists || '["kib", "k3s", "k0s", "microk8s", "kubeadm", "kind"]'), ' ') }}
+  PODS: ${{ inputs.pods || '50' }}
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-go@v5
+        with: {go-version: stable, cache-dependency-path: hack/bench/go.sum}
+      # Built here without the key of the usage statistics: these clusters send none.
+      - run: |
+          sudo apt-get update -q && sudo apt-get install -yq musl-tools
+          cargo build --release --locked --target x86_64-unknown-linux-musl
+          mkdir out && cp target/x86_64-unknown-linux-musl/release/kib hack/compare/run.sh out/
+          cd hack/bench && CGO_ENABLED=0 go build -o ../../out/bench .
+      - uses: actions/upload-artifact@v4
+        with: {name: tools, path: out/}
+
+  measure:
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        dist: ${{ fromJSON(inputs.dists || '["kib", "k3s", "k0s", "microk8s", "kubeadm", "kind"]') }}
+        run: ${{ fromJSON(inputs.runs || '[1]') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/download-artifact@v4
+        with: {name: tools, path: tools}
+      # A runner comes with docker, podman and a swap file, which a fresh Ubuntu has not: kubeadm
+      # refuses both, and what is installed already would not count as a distribution's own. And
+      # with other package sources than Ubuntu's: Microsoft's has a kubeadm of its own, whose pods
+      # never start here (no CNI plugins).
+      - name: As a fresh Ubuntu
+        run: |
+          sudo systemctl stop docker.socket docker containerd || true
+          sudo apt-get purge -yq $(dpkg-query -W -f '${db:Status-Abbrev} ${Package}\n' | awk '$1 == "ii" && $2 ~ /^(docker|moby|containerd|podman|buildah|skopeo|crun|runc|kube)/ {print $2}') > /dev/null
+          sudo find /etc/apt/sources.list.d -type f ! -name 'ubuntu*' -delete
+          sudo rm -rf /etc/cni /var/lib/docker /var/lib/containerd /etc/containerd /etc/docker /usr/local/bin/kind /usr/local/bin/kubectl
+          sudo ip link delete docker0 || true
+          for t in filter nat; do sudo iptables -t $t -F; sudo iptables -t $t -X || true; done; sudo iptables -P FORWARD ACCEPT
+          sudo swapoff -a
+      - name: ${{ matrix.dist }}, installed and measured
+        working-directory: tools
+        run: |
+          chmod +x run.sh bench kib
+          sudo env KIB_CMP_PODS="$PODS" ./run.sh ${{ matrix.dist }}
+          # What failed is said on the page; here, in red.
+          ! grep -E '^aborted|^[a-z0-9_]+ failed$' results.txt
+      - if: always()
+        run: sudo chmod -R a+rX tools; tail -n 150 tools/run.log
+      - if: failure()
+        run: |
+          export KUBECONFIG=$PWD/tools/kubeconfig
+          timeout 20 sudo -E kubectl get nodes,pods -A -o wide | head -n 40
+          timeout 20 sudo -E kubectl get events -A --field-selector type=Warning | tail -n 25
+          sudo journalctl --no-pager -o cat -n 80 -u 'snap.microk8s.*' -u containerd -u 'k*'
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: results-${{ matrix.dist }}-${{ matrix.run }}
+          path: |
+            tools/results.txt*
+            tools/run.log
+
+  # A service scaled to zero, and its first request: kib and kind on the same machine.
+  coldstart:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: {name: tools, path: tools}
+      - run: |
+          set -o pipefail
+          chmod +x tools/kib
+          python3 hack/coldstart.py tools/kib | tee coldstart.md >> "$GITHUB_STEP_SUMMARY"
+          cat coldstart.md
+      - uses: actions/upload-artifact@v4
+        with: {name: coldstart, path: coldstart.md}
+
+  report:
+    needs: measure
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: {pattern: 'results-*', path: got}
+      - run: |
+          for d in got/results-*; do mv "$d" "got/${d#got/results-}"; done
+          python3 hack/compare/runs.py got "$PODS" $DISTS | tee benchmark.md >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with: {name: benchmark, path: benchmark.md}

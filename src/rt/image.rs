@@ -43,17 +43,34 @@ pub(super) fn now(pod: &Value, kind: Kind, i: usize, c: &Value) -> Value {
 /// Whether the pod still has this image for the `i`th container of a kind.
 pub(super) fn still(sb: &Sandbox, kind: Kind, i: usize, image: &str) -> bool {
     // Not in the order they were started, and never changed.
-    kind == Kind::Ephemeral || lock(&sb.pod)["spec"][list_of(kind)][i]["image"] == image
+    kind == Kind::Ephemeral || sb.pod()["spec"][list_of(kind)][i]["image"] == image
+}
+
+/// `still`, for who asks over and over: the pod is read again once another version of it came.
+pub(super) fn stays<'a>(sb: &'a Sandbox, kind: Kind, i: usize, image: &'a str) -> impl FnMut() -> bool + 'a {
+    let mut seen: Option<Arc<Kept>> = None;
+    move || {
+        let now = lock(&sb.pod).clone();
+        if !seen.as_ref().is_some_and(|p| Arc::ptr_eq(p, &now)) {
+            if !still(sb, kind, i, image) {
+                return false;
+            }
+            seen = Some(now);
+        }
+        true
+    }
 }
 
 /// Waits before a container is tried again from `image`, unless its pod stops, or has another
 /// image for it: false then, what it failed for being of the one before.
 pub(super) fn nap(sb: &Sandbox, kind: Kind, i: usize, image: &str, seconds: u64) -> bool {
+    sb.others_start();
+    let mut stays = stays(sb, kind, i, image);
     for _ in 0..seconds * 10 {
         if sb.stop.load(SeqCst) {
             break;
         }
-        if !still(sb, kind, i, image) {
+        if !stays() {
             return false;
         }
         std::thread::sleep(Duration::from_millis(100));
@@ -76,6 +93,9 @@ pub(super) fn fetch(rt: &Runtime, sb: &Sandbox, pod: &Value, c: &Value, here: bo
     // Wanted from now on: the pull another pod began goes on though that pod stops
     // while this one waits its turn.
     let want = rt.want(image);
+    if !here {
+        sb.others_start();
+    }
     let turn = (!here).then(|| rt.pull_gate.enter(critical(pod), &format!("pod {}: {name}: {image}", sb.key), gone));
     if matches!(turn, Some(None)) {
         return Err(GONE.into());
@@ -136,7 +156,7 @@ fn replace(rt: &Runtime, sb: &Sandbox, kind: Kind, i: usize, name: &str, pid: u3
     // Not once it ended by itself, or its pod stops.
     let runs = || !sb.stop.load(SeqCst) && lock(&sb.pids).get(name) == Some(&pid);
     let (pod, c) = loop {
-        let pod = lock(&sb.pod).clone();
+        let pod = sb.pod();
         let c = pod["spec"][list_of(kind)][i].clone();
         let image = s(&c["image"]);
         {
@@ -196,7 +216,7 @@ fn replace(rt: &Runtime, sb: &Sandbox, kind: Kind, i: usize, name: &str, pid: u3
 /// again whatever its policy; and whether its pod has another for it, so that the back-off, which
 /// is an image's, starts over.
 pub(super) fn ended(sb: &Sandbox, kind: Kind, i: usize, name: &str) -> (bool, bool) {
-    let pod = lock(&sb.pod).clone();
+    let pod = sb.pod();
     let marked = marked(&sb.dir.join("c").join(name));
     let mut l = lock(if kind == Kind::Main { &sb.main } else { &sb.init });
     let stopped = std::mem::take(&mut l[i].swap) == Swap::Stopping || marked;
