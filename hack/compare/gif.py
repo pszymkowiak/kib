@@ -3,32 +3,31 @@
 at the same pace for every distribution (so the smallest stops first), kib's in blue.
 
 Every figure is read from the measurements' own pages, never written here:
-  - docs/compare.md, its "## Figures" table (kib, k3s, k0s, MicroK8s, kubeadm, kind on
-    identical Azure VMs) and its "Versions:" line;
+  - docs/compare-50-pods.md, its "## Figures" table (kib, k3s, k0s, MicroK8s, kubeadm, kind, each
+    alone on a machine of GitHub's, medians) and its "Versions:" line;
   - docs/benchmarks.md, the table of "## In place of kubelet on a real cluster" (kib nodes
     against kubelet + containerd on a homelab).
-The footer of each scene names the page, the kib version and the date (the page's last
-commit, or the file's own date when it has changes not committed yet).
+The footer of each scene names the page, the kib version and the date it was measured.
 
 Needs only python3 and ffmpeg built with librsvg (Debian's is): the frames are SVG, ffmpeg
 rasterizes them and makes the GIF with a palette of its own.
    python3 hack/compare/gif.py                 writes docs/compare.gif
    python3 hack/compare/gif.py --frames DIR    also keeps the PNG frames in DIR, to look at"""
-import datetime, os, re, shutil, subprocess, sys, tempfile
+import os, re, shutil, subprocess, sys, tempfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-COMPARE = os.path.join(ROOT, "docs", "compare.md")
+COMPARE = os.path.join(ROOT, "docs", "compare-50-pods.md")
 BENCH = os.path.join(ROOT, "docs", "benchmarks.md")
 OUT = os.path.join(ROOT, "docs", "compare.gif")
 
-# The rows of docs/compare.md shown, by their label there, with the title of the scene.
+# The rows of docs/compare-50-pods.md shown, by their label there, with the title of the scene.
 ROWS = [
     ("Start to a Ready node", "Start to a Ready node"),
-    ("Memory at rest, fresh: anonymous, of its processes", "Memory at rest, the cluster's own processes"),
-    ("CPU at rest, fresh (100% = one vCPU of 4)", "CPU at rest (100% = one vCPU of 4)"),
-    ("80 real pods: all Running", "80 real pods, until all Running"),
-    ("10,000 pods: all scheduled", "10,000 pods (100 kwok nodes), until all scheduled"),
-    ("Density: anonymous memory of its processes, per pod", "Memory per pod, one node filled (max-pods 250)"),
+    ("Memory at rest, fresh: PSS of its processes", "Memory at rest, the cluster's own processes"),
+    ("CPU at rest, fresh (100% = one vCPU)", "CPU at rest (100% = one vCPU of 4)"),
+    ("50 real pods: all Running, their image pulled", "50 real pods, until all Running, image pulled"),
+    ("50 real pods: CPU used, machine", "50 real pods, CPU used"),
+    ("Memory with 50 pods running: PSS of its processes", "Memory with 50 pods running, the pods' included"),
 ]
 W, H, FPS = 800, 420, 10
 GROW, HOLD = 18, 27          # frames: the bars growing, then still
@@ -54,28 +53,16 @@ def number(cell):
     return (float(m.group(1).replace(",", "")), m.group(1)) if m else None
 
 
-def dated(path):
-    """The date of a page: its last commit, unless it changed since."""
-    rel = os.path.relpath(path, ROOT)
-    git = lambda *a: subprocess.run(["git", "-C", ROOT, *a], capture_output=True, text=True)
-    if git("diff", "--quiet", "HEAD", "--", rel).returncode == 0:
-        d = git("log", "-1", "--format=%ad", "--date=short", "--", rel).stdout.strip()
-        if d:
-            return d
-    return datetime.date.fromtimestamp(os.path.getmtime(path)).isoformat()
-
-
 def compare_scenes():
     text = open(COMPARE).read()
     head, rows = table_after(text, "## Figures")
     dists = head[1:]
     versions = re.search(r"^Versions: (.*)\.$", text, re.M).group(1)
-    # "kib 0.5.34 (API server ...)", or the older "kib v1.35.0-kib.0.2.0".
-    m = re.search(r"kib ([0-9][0-9.]*) \(", versions) or re.search(r"kib v[0-9.]+-kib\.([0-9.]+)", versions)
-    kib = m.group(1)
-    vm = re.search(r"Azure VM \(([^:]+): ([^)]*)\)", text)
-    foot = (f"docs/compare.md of {dated(COMPARE)}: kib {kib}, each distribution alone on an Azure "
-            f"{vm.group(1)} ({vm.group(2).split(', Premium')[0]}). Smaller is better.")
+    kib = re.search(r"kib ([0-9][0-9.]*[0-9])", versions).group(1)
+    vm = re.search(r"a machine GitHub lends \(([^)]*)\)", text).group(1)
+    day = re.search(r"Measured on (\d{4}-\d{2}-\d{2})", text).group(1)
+    foot = (f"docs/compare-50-pods.md of {day}: kib {kib}, each distribution alone on a machine of GitHub's "
+            f"({vm}), medians. Smaller is better.")
     # "Start to a Ready node (s)": the label, then the unit in the last parentheses.
     by_label = {}
     for r in rows:

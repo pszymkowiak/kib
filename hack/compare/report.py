@@ -1,8 +1,6 @@
 #!/usr/bin/env python3
-"""From the results of hack/compare.sh: docs/compare.md (every figure), and with --readme
-the README's table, kib as a percentage of each distribution.
-   report.py DIR DIST...            > docs/compare.md
-   report.py --readme DIR DIST...   the README section
+"""From the results of hack/compare.sh: docs/compare.md, every figure.
+   report.py DIR DIST...   > docs/compare.md
 
 A figure is shown only when the step that measures it is recorded ok and its value is a
 measurement (present, a number, not negative); anything else is shown as "failed" (the
@@ -11,9 +9,7 @@ or the step was not reached) or "not measured" (no value was recorded). Nothing 
 estimated or carried over from another run."""
 import json, os, re, sys
 
-readme = sys.argv[1] == "--readme"
-args = sys.argv[2:] if readme else sys.argv[1:]
-d, dists = args[0], args[1:]
+d, dists = sys.argv[1], sys.argv[2:]
 
 
 def read_kv(path):
@@ -217,17 +213,6 @@ def pct(k, o):
 
 # Counts that are not costs (pods Running) are left out of the percentages.
 COSTS = [(lab, f, unit) for lab, f, unit, _ in M if unit != "pods"]
-
-if readme:
-    rows = [[f"{lab}" + (f" ({unit})" if unit else "")] + [pct(f("kib"), f(x)) for x in others] for lab, f, unit in COSTS]
-    print(f"kib's figure as a percentage of each distribution's (smaller is better; 50% = half), on identical Azure VMs "
-          f"({vm}, Ubuntu 24.04); – where either figure was not measured. Every figure, how it is measured, and what failed: "
-          f"[docs/compare.md](docs/compare.md).\n")
-    print(table(others, rows))
-    print('\n<picture>\n  <source media="(prefers-color-scheme: dark)" srcset="docs/compare-curve-dark.svg">\n'
-          '  <img alt="Seconds until 10 to 100,000 pods are scheduled, per distribution; the figures are in docs/compare.md" src="docs/compare-curve-light.svg">\n</picture>\n')
-    sys.exit()
-
 
 def version(x):
     dv, sv = R[x].get("dist_version", ""), R[x].get("server_version", "")

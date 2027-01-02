@@ -21,12 +21,12 @@ nested KVM.
 
 An HTTP request to a service with no pod: Knative's activator holds it, the autoscaler scales
 the Deployment from 0 to 1, the pod (the application and Knative's queue-proxy) starts and the
-request is answered. Measured on 2026-12-19 with the code released as kib 0.5.53, which is the
-first version Knative works on.
+request is answered. Measured on 2027-01-02 with kib 0.5.74, by `hack/coldstart.py` in
+[this run](https://github.com/pszymkowiak/kib/actions/runs/53294754595) on one of GitHub's machines (4 vCPU, 15 GiB, Ubuntu 24.04).
 
 - **Clusters:** `kib cluster create --docker` (crun) and `kind` with Kubernetes 1.37.0
-  (containerd, runc), one node each, on one machine (Ryzen 9 7940HS, WSL2, Docker 29.10), with
-  nothing else deployed than Knative Serving 1.24.2 and Kourier 1.24.2.
+  (containerd, runc), one node each, on the same machine, with nothing else deployed than Knative
+  Serving 1.24.2 and Kourier 1.24.2.
 - **Services:** `ghcr.io/knative/helloworld-go`, and an HTTP server of one line on
   `node:22-alpine`; images already on the node. `window` 6 s, `scale-to-zero-grace-period` 5 s,
   so as to get back to zero sooner.
@@ -36,14 +36,20 @@ first version Knative works on.
 
 | | Kubernetes (min to max) | kib (min to max) | |
 |---|---|---|---|
-| Go, cold | 629 ms (590 to 670) | 114 ms (101 to 189) | **−82 %** |
-| Node.js, cold | 639 ms (622 to 677) | 129 ms (109 to 139) | **−80 %** |
-| Go, warm | 1.07 ms | 1.29 ms | +21 % |
-| Node.js, warm | 1.21 ms | 1.42 ms | +17 % |
+| Go, cold | 652 ms (636 to 683) | 59 ms (45 to 108) | **−91 %** |
+| Node.js, cold | 669 ms (647 to 717) | 122 ms (117 to 128) | **−82 %** |
+| Go, warm | 1.34 ms | 1.45 ms | +8 % |
+| Node.js, warm | 1.33 ms | 1.59 ms | +19 % |
+
+On 2026-12-19, with kib 0.5.53, the first Knative works on, and another machine (Ryzen 9 7940HS): 114 ms against 629 for the Go
+service, 129 against 639 for the Node.js one.
 
 Not measured: clusters under load, images to be pulled first, and Cloud Run itself.
 
 ## Memory of one node, against k3s and kind
+
+The five distributions are measured with a later kib, and 50 pods, in
+[compare-50-pods.md](compare-50-pods.md).
 
 Measured on 2026-12-22 with kib 0.5.65, on one machine (Ryzen 9 7940HS, WSL2, Docker 29.10):
 
