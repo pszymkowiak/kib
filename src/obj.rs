@@ -204,6 +204,30 @@ pub fn key(res: &str, ns: &str, name: &str) -> String {
     format!("{res}/{ns}/{name}")
 }
 
+/// Calls `f` with `"{res}/{ns}/{name}"` formatted on the stack when it fits, avoiding a heap allocation.
+pub fn with_key<R>(res: &str, ns: &str, name: &str, f: impl FnOnce(&str) -> R) -> R {
+    let need = res.len() + ns.len() + name.len() + 2;
+    if need <= 256 {
+        let mut buf = [0u8; 256];
+        let mut at = 0;
+        buf[at..at + res.len()].copy_from_slice(res.as_bytes());
+        at += res.len();
+        buf[at] = b'/';
+        at += 1;
+        buf[at..at + ns.len()].copy_from_slice(ns.as_bytes());
+        at += ns.len();
+        buf[at] = b'/';
+        at += 1;
+        buf[at..at + name.len()].copy_from_slice(name.as_bytes());
+        at += name.len();
+        let s = unsafe { std::str::from_utf8_unchecked(&buf[..at]) };
+        f(s)
+    } else {
+        let k = key(res, ns, name);
+        f(&k)
+    }
+}
+
 /// Namespace and name back out of a key.
 pub fn split_key(key: &str) -> (&str, &str) {
     let mut it = key.splitn(3, '/').skip(1);
@@ -1358,12 +1382,9 @@ pub fn qos(spec: &Value) -> &'static str {
     ["BestEffort", "Burstable", "Guaranteed"][class as usize]
 }
 
-/// A Kubernetes quantity (`500m`, `256Mi`, `1e3`) in base units.
-pub fn quantity(v: &Value) -> Option<f64> {
-    if let Some(f) = v.as_f64() {
-        return Some(f);
-    }
-    let s = v.as_str()?.trim();
+/// A Kubernetes quantity (`500m`, `256Mi`, `1e3`) in base units, from its string form.
+pub fn quantity_str(raw: &str) -> Option<f64> {
+    let s = raw.trim();
     let split = s.find(|c: char| !(c.is_ascii_digit() || c == '.' || c == '-' || c == '+')).unwrap_or(s.len());
     let unit = match &s[split..] {
         "" => 1.0,
@@ -1380,6 +1401,14 @@ pub fn quantity(v: &Value) -> Option<f64> {
         _ => return None,
     };
     Some(s[..split].parse::<f64>().ok()? * unit)
+}
+
+/// A Kubernetes quantity (`500m`, `256Mi`, `1e3`) in base units.
+pub fn quantity(v: &Value) -> Option<f64> {
+    if let Some(f) = v.as_f64() {
+        return Some(f);
+    }
+    quantity_str(v.as_str()?)
 }
 
 /// What a pod's containers ask of a resource (`kind`: requests or limits) together: those that

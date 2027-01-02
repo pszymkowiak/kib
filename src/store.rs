@@ -92,14 +92,7 @@ impl Obj {
 
     /// Where its version and its status are, for `status_at` and `with_status`; None when it lacks one.
     pub fn places(&self) -> Option<Places> {
-        let parts: Parts = serde_json::from_str(&self.raw).ok()?;
-        // Both borrowed from the text, so within it.
-        let at = |r: &RawValue| {
-            let from = r.get().as_ptr() as usize - self.raw.as_ptr() as usize;
-            from..from + r.get().len()
-        };
-        let places = Places { version: at(parts.metadata.version), status: at(parts.status) };
-        (places.version.end <= places.status.start).then_some(places)
+        scan_places(&self.raw)
     }
 
     pub fn status_at(&self, at: &Places) -> Value {
@@ -373,21 +366,6 @@ fn is_podsec_ns(key: &str, raw: &str) -> bool {
     key.starts_with("namespaces/") && raw.contains(PODSEC_PREFIX)
 }
 
-fn count_all(counts: &Counts, podsec_ns: &AtomicUsize, objs: &BTreeMap<Arc<str>, O>) {
-    let mut n = [0; LOOKED_FOR.len()];
-    let mut ps = 0usize;
-    for (k, o) in objs {
-        if let Some(i) = k.split('/').next().and_then(looked_for) {
-            n[i] += 1;
-        }
-        if is_podsec_ns(k, &o.raw) {
-            ps += 1;
-        }
-    }
-    counts.iter().zip(n).for_each(|(c, n)| c.store(n, Ordering::SeqCst));
-    podsec_ns.store(ps, Ordering::SeqCst);
-}
-
 fn index_pod(by_node: &mut HashMap<Box<str>, BTreeSet<Arc<str>>>, key: &Arc<str>, old_node: Option<&str>, new_node: Option<&str>) {
     if old_node == new_node {
         return;
@@ -421,11 +399,64 @@ fn build_pods_by_node(objs: &BTreeMap<Arc<str>, O>) -> HashMap<Box<str>, BTreeSe
     by_node
 }
 
+fn update_prefix_counts(counts: &mut HashMap<Box<str>, usize>, key: &str, add: bool) {
+    let b = key.as_bytes();
+    let Some(s1) = b.iter().position(|&c| c == b'/') else { return };
+    let mut bump = |p: &str| {
+        if add {
+            if let Some(n) = counts.get_mut(p) {
+                *n += 1;
+            } else {
+                counts.insert(Box::from(p), 1);
+            }
+        } else if let Some(n) = counts.get_mut(p) {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                counts.remove(p);
+            }
+        }
+    };
+    bump(&key[..=s1]);
+    if let Some(rel) = b[s1 + 1..].iter().position(|&c| c == b'/') {
+        bump(&key[..=s1 + 1 + rel]);
+    }
+}
+
+fn build_indices(counts: &Counts, podsec_ns: &AtomicUsize, objs: &BTreeMap<Arc<str>, O>) -> (HashMap<Box<str>, BTreeSet<Arc<str>>>, HashMap<Box<str>, usize>, u64) {
+    let mut seen = [0usize; LOOKED_FOR.len()];
+    let mut podsec = 0usize;
+    let mut by_node: HashMap<Box<str>, BTreeSet<Arc<str>>> = HashMap::new();
+    let mut prefix_counts: HashMap<Box<str>, usize> = HashMap::new();
+    let mut live_bytes = 0u64;
+    for (k, o) in objs {
+        live_bytes += o.raw.len() as u64;
+        if let Some(i) = k.split('/').next().and_then(looked_for) {
+            seen[i] += 1;
+        }
+        if k.starts_with("namespaces/") && is_podsec_ns(k, &o.raw) {
+            podsec += 1;
+        }
+        if k.starts_with("pods/") {
+            if let Some(node) = o.node.as_deref() {
+                by_node.entry(Box::from(node)).or_default().insert(k.clone());
+            }
+        }
+        update_prefix_counts(&mut prefix_counts, k, true);
+    }
+    for (slot, n) in counts.iter().zip(seen) {
+        slot.store(n, Ordering::SeqCst);
+    }
+    podsec_ns.store(podsec, Ordering::SeqCst);
+    (by_node, prefix_counts, live_bytes)
+}
+
 pub struct Inner {
     /// Keyed `resource/namespace/name`; the namespace is empty for cluster-scoped kinds.
     objs: BTreeMap<Arc<str>, O>,
     /// Secondary index of bound pods by `spec.nodeName`, keeping keys in `BTreeMap` order.
     pods_by_node: HashMap<Box<str>, BTreeSet<Arc<str>>>,
+    /// Exact object counts per `"<res>/"` and `"<res>/<ns>/"` prefix for O(1) list sizing and pagination.
+    prefix_counts: HashMap<Box<str>, usize>,
     events: VecDeque<Event>,
     /// When each event of the ring was made and the bytes of its objects; their sum.
     event_meta: VecDeque<(std::time::Instant, usize)>,
@@ -777,18 +808,118 @@ pub struct Places {
     status: Range<usize>,
 }
 
-#[derive(Deserialize)]
-struct Parts<'a> {
-    #[serde(borrow)]
-    metadata: Version<'a>,
-    #[serde(borrow)]
-    status: &'a RawValue,
-}
-
-#[derive(Deserialize)]
-struct Version<'a> {
-    #[serde(borrow, rename = "resourceVersion")]
-    version: &'a RawValue,
+/// Fast zero-allocation JSON scanner finding the byte ranges of `metadata.resourceVersion` and
+/// top-level `status` in an object's JSON text; returns `None` when either is absent or out of order.
+fn scan_places(raw: &str) -> Option<Places> {
+    let b = raw.as_bytes();
+    let skip_ws = |mut i: usize| {
+        while i < b.len() && matches!(b[i], b' ' | b'\t' | b'\n' | b'\r') {
+            i += 1;
+        }
+        i
+    };
+    let skip_str = |mut i: usize| -> Option<usize> {
+        if *b.get(i)? != b'"' {
+            return None;
+        }
+        i += 1;
+        while i < b.len() {
+            match b[i] {
+                b'\\' => i += 2,
+                b'"' => return Some(i + 1),
+                _ => i += 1,
+            }
+        }
+        None
+    };
+    let skip_val = |mut i: usize| -> Option<usize> {
+        i = skip_ws(i);
+        match *b.get(i)? {
+            b'"' => skip_str(i),
+            b'{' | b'[' => {
+                let mut depth = 0u32;
+                while i < b.len() {
+                    match b[i] {
+                        b'"' => i = skip_str(i)?,
+                        b'{' | b'[' => {
+                            depth += 1;
+                            i += 1;
+                        }
+                        b'}' | b']' => {
+                            depth -= 1;
+                            i += 1;
+                            if depth == 0 {
+                                return Some(i);
+                            }
+                        }
+                        _ => i += 1,
+                    }
+                }
+                None
+            }
+            _ => {
+                let start = i;
+                while i < b.len() && !matches!(b[i], b',' | b'}' | b']' | b' ' | b'\t' | b'\n' | b'\r') {
+                    i += 1;
+                }
+                (i > start).then_some(i)
+            }
+        }
+    };
+    let mut i = skip_ws(0);
+    if *b.get(i)? != b'{' {
+        return None;
+    }
+    i = skip_ws(i + 1);
+    let (mut version, mut status): (Option<Range<usize>>, Option<Range<usize>>) = (None, None);
+    while i < b.len() && b[i] != b'}' {
+        let k_end = skip_str(i)?;
+        let key = &raw[i + 1..k_end - 1];
+        i = skip_ws(k_end);
+        if *b.get(i)? != b':' {
+            return None;
+        }
+        let v_start = skip_ws(i + 1);
+        if key == "metadata" && *b.get(v_start)? == b'{' {
+            let mut j = skip_ws(v_start + 1);
+            while j < b.len() && b[j] != b'}' {
+                let mk_end = skip_str(j)?;
+                let mkey = &raw[j + 1..mk_end - 1];
+                j = skip_ws(mk_end);
+                if *b.get(j)? != b':' {
+                    return None;
+                }
+                let mv_start = skip_ws(j + 1);
+                let mv_end = skip_val(mv_start)?;
+                if mkey == "resourceVersion" {
+                    version = Some(mv_start..mv_end);
+                }
+                j = skip_ws(mv_end);
+                if b.get(j) == Some(&b',') {
+                    j = skip_ws(j + 1);
+                }
+            }
+            if *b.get(j)? != b'}' {
+                return None;
+            }
+            i = j + 1;
+        } else {
+            let v_end = skip_val(v_start)?;
+            if key == "status" {
+                status = Some(v_start..v_end);
+            }
+            i = v_end;
+        }
+        if version.is_some() && status.is_some() {
+            break;
+        }
+        i = skip_ws(i);
+        if b.get(i) == Some(&b',') {
+            i = skip_ws(i + 1);
+        }
+    }
+    let (version, status) = (version?, status?);
+    (version.end <= status.start).then_some(Places { version, status })
 }
 
 /// The stand-in for the version: random, so no object's own text can hold it; as a value, then as JSON text.
@@ -801,9 +932,24 @@ fn mark() -> &'static (String, String) {
     })
 }
 
+/// The JSON-quoted resourceVersion placeholder used by `ready_raw`.
+pub fn rv_placeholder() -> &'static str {
+    mark().1.as_str()
+}
+
+/// Builds a `Ready` directly from pre-serialized JSON text whose `resourceVersion` stand-in sits at `at`.
+pub fn ready_raw(raw: String, at: Option<Range<usize>>, node: Option<Box<str>>) -> Ready {
+    Ready { raw, at, node }
+}
+
 /// Serializes `obj` for `put_ready`: the costly part of a write, done without the lock.
 pub fn ready(key: &str, obj: Value) -> Ready {
     ready_of(key, obj).0
+}
+
+/// Serializes `obj` for `put_ready`, returning the value alongside it (the stand-in version still in it).
+pub fn ready_with_value(key: &str, obj: Value) -> (Ready, Value) {
+    ready_of(key, obj)
 }
 
 /// `ready`, and the object it was made of (the stand-in for its version still in it).
@@ -812,6 +958,45 @@ fn ready_of(key: &str, mut obj: Value) -> (Ready, Value) {
     let raw = obj.to_string();
     let at = raw.find(mark().1.as_str()).map(|at| at..at + mark().1.len());
     (Ready { node: node_of(key, &obj), at, raw }, obj)
+}
+
+/// Like `ready`, merging pre-serialized top-level JSON fields verbatim without building `Value`
+/// trees for large arrays (Endpoints `subsets`, EndpointSlice `endpoints`/`ports`).
+pub fn ready_with_raw(key: &str, mut obj: Value, raw_fields: &[(&str, &str)]) -> Ready {
+    obj["metadata"]["resourceVersion"] = Value::String(mark().0.clone());
+    let node = node_of(key, &obj);
+    let Some(map) = obj.as_object() else {
+        let raw = obj.to_string();
+        let at = raw.find(mark().1.as_str()).map(|at| at..at + mark().1.len());
+        return Ready { node, at, raw };
+    };
+    let mut keys: Vec<&str> = map.keys().map(String::as_str).filter(|k| !raw_fields.iter().any(|(rk, _)| rk == k)).collect();
+    keys.extend(raw_fields.iter().map(|(k, _)| *k));
+    keys.sort_unstable();
+    let est = raw_fields.iter().map(|(k, v)| k.len() + v.len() + 4).sum::<usize>() + 512;
+    let mut raw = String::with_capacity(est);
+    raw.push('{');
+    let mut at = None;
+    for (i, k) in keys.into_iter().enumerate() {
+        if i > 0 {
+            raw.push(',');
+        }
+        raw.push('"');
+        raw.push_str(k);
+        raw.push_str("\":");
+        if let Some((_, val)) = raw_fields.iter().find(|(rk, _)| *rk == k) {
+            raw.push_str(val);
+        } else if let Some(v) = map.get(k) {
+            let start = raw.len();
+            let s = v.to_string();
+            if k == "metadata" {
+                at = s.find(mark().1.as_str()).map(|p| start + p..start + p + mark().1.len());
+            }
+            raw.push_str(&s);
+        }
+    }
+    raw.push('}');
+    Ready { node, at, raw }
 }
 
 fn node_of(key: &str, v: &Value) -> Option<Box<str>> {
@@ -1180,6 +1365,68 @@ fn read_snap(path: &Path, objs: &mut BTreeMap<Arc<str>, O>, raft: &mut u64) -> R
     }
 }
 
+enum ReplayOp {
+    Put(u64, Arc<str>, O),
+    Del(u64, Arc<str>),
+    Raft(u64),
+    Start,
+}
+
+struct ReplayChunk {
+    ops: Vec<ReplayOp>,
+    good_end: usize,
+    stopped: bool,
+}
+
+fn parse_replay_chunk(base: usize, chunk: &[u8], after: u64) -> ReplayChunk {
+    let mut ops = Vec::with_capacity(chunk.len() / 512);
+    let mut pos = 0usize;
+    let mut stopped = false;
+    while pos < chunk.len() {
+        let Some(rel_nl) = chunk[pos..].iter().position(|&b| b == b'\n') else {
+            stopped = true;
+            break;
+        };
+        let abs_at = base + pos;
+        let raw_line = &chunk[pos..pos + rel_nl];
+        let Ok(l) = std::str::from_utf8(raw_line) else {
+            stopped = true;
+            break;
+        };
+        if !intact(l) {
+            stopped = true;
+            break;
+        }
+        if let Some((line_rv, k, o)) = fast_object_line(l) {
+            if line_rv > after {
+                match o {
+                    Some(raw) => ops.push(ReplayOp::Put(line_rv, Arc::from(k), Arc::new(Obj::new(raw.into(), node_of_raw(k, raw))))),
+                    None => ops.push(ReplayOp::Del(line_rv, Arc::from(k))),
+                }
+            }
+            pos += rel_nl + 1;
+            continue;
+        }
+        if l.starts_with("{\"at\":") || l.starts_with("{\"raft\":") {
+            if let Ok(line) = serde_json::from_str::<Line>(l) {
+                if line.at.is_none_or(|p| p == abs_at as u64) && line.k.is_none() {
+                    if line.at.is_some() {
+                        ops.push(ReplayOp::Start);
+                    }
+                    if let Some(r) = line.raft {
+                        ops.push(ReplayOp::Raft(r));
+                    }
+                    pos += rel_nl + 1;
+                    continue;
+                }
+            }
+        }
+        stopped = true;
+        break;
+    }
+    ReplayChunk { ops, good_end: base + pos, stopped }
+}
+
 /// Applies a log on top of the objects: the last version seen, and the length of the log's
 /// whole lines. Only its last line may be damaged, or where batches say their start what was not
 /// on disk yet (taken by a crash), and only in the last log (`last`); damage anywhere else is an
@@ -1190,6 +1437,53 @@ fn replay(path: &Path, after: u64, objs: &mut BTreeMap<Arc<str>, O>, last: bool,
     let mut good = 0u64;
     let mut at = 0usize;
     let mut starts = false;
+    // For large logs, verify hashes and build objects in parallel slices before applying in exact
+    // byte order; any non-fast or damaged line hands off cleanly to the sequential loop below.
+    let active = text.iter().rposition(|&b| b != 0).map_or(0, |i| i + 1);
+    let threads = crate::util::threads_for(active / 1024, 256);
+    if threads >= 2 {
+        let mut ranges: Vec<(usize, &[u8])> = Vec::with_capacity(threads);
+        let step = active / threads;
+        let mut start = 0usize;
+        for t in 0..threads {
+            if start >= active {
+                break;
+            }
+            let stop = if t + 1 == threads {
+                active
+            } else {
+                let guess = (start + step).min(active);
+                text[guess..active].iter().position(|&b| b == b'\n').map_or(active, |i| guess + i + 1)
+            };
+            ranges.push((start, &text[start..stop]));
+            start = stop;
+        }
+        let chunks: Vec<ReplayChunk> = std::thread::scope(|sc| {
+            let handles: Vec<_> = ranges.into_iter().map(|(base, slice)| sc.spawn(move || parse_replay_chunk(base, slice, after))).collect();
+            handles.into_iter().map(|h| h.join().expect("log replay worker panicked")).collect()
+        });
+        for c in chunks {
+            for op in c.ops {
+                match op {
+                    ReplayOp::Put(line_rv, k, o) => {
+                        rv = rv.max(line_rv);
+                        objs.insert(k, o);
+                    }
+                    ReplayOp::Del(line_rv, k) => {
+                        rv = rv.max(line_rv);
+                        objs.remove(&*k);
+                    }
+                    ReplayOp::Raft(r) => *raft = (*raft).max(r),
+                    ReplayOp::Start => starts = true,
+                }
+            }
+            at = c.good_end;
+            good = at as u64;
+            if c.stopped {
+                break;
+            }
+        }
+    }
     while at < text.len() {
         let end = text[at..].iter().position(|b| *b == b'\n').map(|i| at + i);
         let l = &text[at..end.unwrap_or(text.len())];
@@ -1378,15 +1672,13 @@ impl Store {
         }
         let log = Log::open(&dir.join(format!("log.{rv}")), log_sync())?;
         sync_dir(dir);
-        let live_bytes = objs.values().map(|o| o.raw.len() as u64).sum();
-        info!("store: {} objects ({} kB) at version {rv} in {}{}", objs.len(), live_bytes / 1024, dir.display(), if raft > 0 { format!(", raft applied up to {raft}") } else { String::new() });
         let counts = Arc::new(Counts::default());
         let podsec_ns = Arc::new(AtomicUsize::new(0));
-        count_all(&counts, &podsec_ns, &objs);
-        let pods_by_node = build_pods_by_node(&objs);
+        let (pods_by_node, prefix_counts, live_bytes) = build_indices(&counts, &podsec_ns, &objs);
+        info!("store: {} objects ({} kB) at version {rv} in {}{}", objs.len(), live_bytes / 1024, dir.display(), if raft > 0 { format!(", raft applied up to {raft}") } else { String::new() });
         let big = objs.len() >= 1000;
         let on_disk = Arc::new(AtomicU64::new(rv));
-        let inner = Inner { objs, pods_by_node, events: VecDeque::new(), event_meta: VecDeque::new(), event_bytes: 0, uncooled_bytes: 0, cooled_bytes: 0, restores: 0, rv, on_disk: on_disk.clone(), pending: Vec::new(), gone: Vec::new(), counts: counts.clone(), podsec_ns: podsec_ns.clone(), live_bytes, orphans: HashSet::new(), failed: None, raft_applied: raft, rotate: None };
+        let inner = Inner { objs, pods_by_node, prefix_counts, events: VecDeque::new(), event_meta: VecDeque::new(), event_bytes: 0, uncooled_bytes: 0, cooled_bytes: 0, restores: 0, rv, on_disk: on_disk.clone(), pending: Vec::new(), gone: Vec::new(), counts: counts.clone(), podsec_ns: podsec_ns.clone(), live_bytes, orphans: HashSet::new(), failed: None, raft_applied: raft, rotate: None };
         let st = Arc::new(Store { replicate: std::sync::OnceLock::new(), inner: RwLock::new(inner), watchers: Watchers::new(rv), work_seq: AtomicU64::new(0), work_asleep: AtomicBool::new(false), work_lock: Mutex::new(()), work: Condvar::new(), dir: dir.to_path_buf(),
             on_disk, disk_lock: Mutex::new(()), disk: Condvar::new(), counts, podsec_ns });
         if big {
@@ -1924,6 +2216,18 @@ impl Inner {
             .filter_map(|k| self.objs.get_key_value(k))
     }
 
+    /// Exact count of objects matching `prefix` when it is empty, `"<res>/"`, or `"<res>/<ns>/"`.
+    pub fn prefix_count(&self, prefix: &str) -> Option<usize> {
+        if prefix.is_empty() {
+            return Some(self.objs.len());
+        }
+        if !prefix.ends_with('/') {
+            return None;
+        }
+        let slashes = prefix.as_bytes().iter().filter(|&&b| b == b'/').count();
+        (slashes == 1 || slashes == 2).then(|| self.prefix_counts.get(prefix).copied().unwrap_or(0))
+    }
+
     pub fn any(&self, resource: &str) -> bool {
         looked_for(resource).is_none_or(|i| self.counts[i].load(Ordering::SeqCst) > 0)
     }
@@ -1934,6 +2238,7 @@ impl Inner {
 
     fn record(&mut self, kind: Kind, key: Arc<str>, obj: O, prev: Option<O>) {
         if kind != Kind::Modified {
+            update_prefix_counts(&mut self.prefix_counts, &key, kind == Kind::Added);
             if let Some(i) = key.split('/').next().and_then(looked_for) {
                 if kind == Kind::Added { self.counts[i].fetch_add(1, Ordering::SeqCst) } else { self.counts[i].fetch_sub(1, Ordering::SeqCst) };
             }
@@ -2153,9 +2458,10 @@ impl Store {
         fs::rename(&tmp, &snap).map_err(|e| e.to_string())?;
         sync_dir(&self.dir);
         let mut g = self.write_lock();
-        g.live_bytes = objs.values().map(|o| o.raw.len() as u64).sum();
-        count_all(&g.counts, &g.podsec_ns, &objs);
-        g.pods_by_node = build_pods_by_node(&objs);
+        let (pods_by_node, prefix_counts, live_bytes) = build_indices(&g.counts, &g.podsec_ns, &objs);
+        g.live_bytes = live_bytes;
+        g.pods_by_node = pods_by_node;
+        g.prefix_counts = prefix_counts;
         g.objs = objs;
         g.events.clear();
         g.event_meta.clear();
@@ -2983,5 +3289,104 @@ mod tests {
         let p1 = e.proto();
         let p2 = e.proto();
         assert!(Arc::ptr_eq(&p1, &p2));
+    }
+
+    #[test]
+    fn scan_places_handles_ordering_and_malformed_json() {
+        // Status before metadata cannot be spliced safely with version before status -> None.
+        assert!(scan_places(r#"{"status":{"phase":"Running"},"metadata":{"resourceVersion":"7"}}"#).is_none());
+        // Escaped quotes inside nested strings do not fool the scanner.
+        let raw = r#"{"metadata":{"annotations":{"a":"\"status\":{} \"resourceVersion\":\"0\""},"resourceVersion":"42"},"spec":{"status":{"x":1}},"status":{"phase":"Running"}}"#;
+        let p = scan_places(raw).unwrap();
+        assert_eq!(&raw[p.version], "\"42\"");
+        assert_eq!(&raw[p.status], r#"{"phase":"Running"}"#);
+        // Malformed empty values or trailing backslash return None without panicking.
+        for bad in [
+            r#"{"metadata":{"resourceVersion":"1"},"status":}"#,
+            r#"{"metadata":{"resourceVersion":"1"},"status":"unterminated\"#,
+            r#"{"metadata":{"resourceVersion":},"status":{}}"#,
+        ] {
+            assert!(scan_places(bad).is_none(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn prefix_counts_stay_exact_across_mutations_and_restore() {
+        let d = tmp();
+        let st = Store::open(&d, None).unwrap();
+        st.write(|g| {
+            g.put("pods/ns1/a", json!({"metadata": {"name": "a"}}));
+            g.put("pods/ns1/b", json!({"metadata": {"name": "b"}}));
+            g.put("pods/ns2/c", json!({"metadata": {"name": "c"}}));
+            g.put("nodes//n1", json!({"metadata": {"name": "n1"}}));
+            // Overwriting an existing key does not double-count.
+            g.put("pods/ns1/a", json!({"metadata": {"name": "a", "labels": {"x": "1"}}}));
+            assert_eq!(g.prefix_count(""), Some(4));
+            assert_eq!(g.prefix_count("pods/"), Some(3));
+            assert_eq!(g.prefix_count("pods/ns1/"), Some(2));
+            assert_eq!(g.prefix_count("pods/ns2/"), Some(1));
+            assert_eq!(g.prefix_count("nodes/"), Some(1));
+            assert_eq!(g.prefix_count("nodes//"), Some(1));
+            assert_eq!(g.prefix_count("services/"), Some(0));
+            assert_eq!(g.prefix_count("pods/ns1/a"), None);
+            g.del("pods/ns1/a");
+            g.del("pods/ns1/missing");
+            assert_eq!(g.prefix_count("pods/"), Some(2));
+            assert_eq!(g.prefix_count("pods/ns1/"), Some(1));
+        }).unwrap();
+        let snap = st.lock().snapshot_bytes();
+        st.write(|g| {
+            g.put("pods/ns3/d", json!({"metadata": {"name": "d"}}));
+            assert_eq!(g.prefix_count("pods/"), Some(3));
+            assert_eq!(g.prefix_count("pods/ns3/"), Some(1));
+        }).unwrap();
+        st.restore(&snap).unwrap();
+        let g = st.lock();
+        assert_eq!(g.prefix_count("pods/"), Some(2));
+        assert_eq!(g.prefix_count("pods/ns1/"), Some(1));
+        assert_eq!(g.prefix_count("pods/ns3/"), Some(0));
+        drop(g);
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn parallel_log_replay_handles_large_logs_and_damage() {
+        let d = tmp();
+        let path = d.join("log.0");
+        let mut log = Log::open(&path, LogSync::Fsync).unwrap();
+        let pad = "x".repeat(400);
+        // > 1 MiB of log lines across multiple batches so parallel replay triggers.
+        for batch_idx in 0..10u64 {
+            let mut b = Vec::new();
+            for j in 0..250u64 {
+                let rv = batch_idx * 250 + j + 1;
+                let k = format!("pods/default/p{}", rv % 1500);
+                let raw = format!(r#"{{"metadata":{{"name":"p{}","resourceVersion":"{rv}"}},"spec":{{"nodeName":"n{}","pad":"{pad}"}}}}"#, rv % 1500, rv % 5);
+                line(&mut b, rv, &k, Some(&raw)).unwrap();
+            }
+            if batch_idx == 9 {
+                line(&mut b, 2501, "pods/default/p1", None).unwrap();
+            }
+            log.put(&b, true).unwrap();
+        }
+        let end = log.len;
+        assert!(end > 1 << 20);
+        let mut objs = BTreeMap::new();
+        let mut raft = 0u64;
+        let (rv, good) = replay(&path, 0, &mut objs, true, &mut raft).unwrap();
+        assert_eq!((rv, good), (2501, end));
+        assert_eq!(objs.len(), 1499);
+        assert!(!objs.contains_key("pods/default/p1"));
+        assert_eq!(objs["pods/default/p2"].node.as_deref(), Some("n2"));
+        // Corrupting a byte inside a payload in the middle of the log must fail with damaged line.
+        let mut broken = fs::read(&path).unwrap();
+        let half = (end as usize) / 2;
+        let rel = broken[half..].windows(8).position(|w| w == b"\"pad\":\"x").unwrap();
+        broken[half + rel + 7] = b'!';
+        let broken_path = d.join("log.broken");
+        fs::write(&broken_path, &broken).unwrap();
+        let mut objs2 = BTreeMap::new();
+        assert!(replay(&broken_path, 0, &mut objs2, true, &mut 0).unwrap_err().to_string().contains("damaged line"));
+        fs::remove_dir_all(&d).unwrap();
     }
 }
