@@ -306,6 +306,9 @@ pub struct Ctl {
     dirty_rs: HashSet<String>,
     dirty_deploy: HashSet<String>,
     dirty_svc: HashSet<String>,
+    /// Last publish time and deferred deadline for large Services (>= 256 pods) in `Ctl::run`.
+    svc_pub: HashMap<String, Instant>,
+    svc_deferred: HashMap<String, Instant>,
     dirty_ns: HashSet<String>,
     /// Namespaces still emptying: looked at again on the tick.
     dirty_ns_later: HashSet<String>,
@@ -628,6 +631,38 @@ fn metadata_fast(raw: &str) -> Option<Value> {
     let mut found = None;
     let _ = serde::de::DeserializeSeed::deserialize(MetaOf(&mut found), &mut serde_json::Deserializer::from_str(raw));
     found
+}
+
+enum OwnerState {
+    Leave,
+    StripGone,
+    Delete,
+}
+
+/// Re-reads `k`'s stored `metadata.ownerReferences` under the store write lock `g` immediately
+/// before GC deletion: leaves the object untouched if `gone` is no longer listed (owner changed or
+/// disowned), strips `gone` if another owner is still alive, or allows deletion otherwise.
+fn check_stored_owners(g: &crate::store::Inner, k: &str, gone: &str) -> OwnerState {
+    let Some(o) = g.get(k) else {
+        return OwnerState::Leave;
+    };
+    if !o.raw.contains("\"ownerReferences\"") {
+        return OwnerState::Leave;
+    }
+    let meta = metadata_fast(&o.raw).unwrap_or(Value::Null);
+    let Some(owners) = meta["ownerReferences"].as_array() else {
+        return OwnerState::Leave;
+    };
+    if !owners.iter().any(|r| r["uid"] == gone) {
+        return OwnerState::Leave;
+    }
+    let ns = obj::split_key(k).0;
+    let other_alive = owners.iter().filter(|r| r["uid"] != gone).any(|r| {
+        let Some(res) = obj::all().find(|x| x.kind == s(&r["kind"]) && x.gv() == s(&r["apiVersion"])) else { return false };
+        let ok = key(res.store(), if res.namespaced { ns } else { "" }, s(&r["name"]));
+        g.get(&ok).and_then(|ow| metadata_fast(&ow.raw)).is_some_and(|m| m["uid"] == r["uid"] && m["deletionTimestamp"].is_null())
+    });
+    if other_alive { OwnerState::StripGone } else { OwnerState::Delete }
 }
 
 /// Early-exit JSON reader for `metadata.uid` on unowned Events without building a `Value` tree.
@@ -2181,30 +2216,43 @@ impl Ctl {
         let sub = st.subscribe("");
         Ctl { st, sub, next_node: 0, retry_unschedulable: false, crds: crd::Seen::default(), pods_by_ns: HashMap::new(), loose: HashMap::new(), nominated: HashSet::new(), quotas_by_ns: HashMap::new(), pdbs_by_ns: HashMap::new(), recheck: HashSet::new(), rs_by_ns: HashMap::new(), cursor: 0, pods: HashMap::new(), ahead: HashMap::new(), deps: HashMap::new(), owners_of: HashMap::new(), rs_by_uid: HashMap::new(), nodes: HashMap::new(),
             services: HashMap::new(), slice_names: HashMap::new(), own_slices: HashMap::new(), pending: VecDeque::new(), queued: HashSet::new(), unschedulable: HashSet::new(), dirty_rs: HashSet::new(),
-            dirty_deploy: HashSet::new(), dirty_svc: HashSet::new(), dirty_ns: HashSet::new(), dirty_ns_later: HashSet::new(), retry_ss: HashSet::new(), refused: HashMap::new(),
+            dirty_deploy: HashSet::new(), dirty_svc: HashSet::new(), svc_pub: HashMap::new(), svc_deferred: HashMap::new(), dirty_ns: HashSet::new(), dirty_ns_later: HashSet::new(), retry_ss: HashSet::new(), refused: HashMap::new(),
             cfg_users: HashMap::new(), cfg_index: HashMap::new(), dirty_cfg: HashSet::new(), gc: heal::Gc::default(), vols: heal::Storage::default(), unbound: claims::Unbound::default(), groups: HashMap::new(), job_backoff: HashMap::new() }
     }
 
     /// The next events of the store, at most 20,000, after waiting for some when there is
     /// nothing else to do; `None` when the events moved on without us.
+    #[cfg(test)]
     fn take(&mut self, wait: bool) -> Option<Vec<Event>> {
+        self.take_live(wait.then_some(Duration::from_millis(500))).0
+    }
+
+    fn take_live(&mut self, wait_for: Option<Duration>) -> (Option<Vec<Event>>, bool) {
         let seen = self.sub.seq();
         let mut g = self.st.lock();
         let mut durable = g.durable();
-        if wait && durable <= self.cursor && self.pending.is_empty() && self.dirty() == 0 {
-            drop(g);
-            self.sub.wait_timeout(seen, Duration::from_millis(500));
-            g = self.st.lock();
-            durable = g.durable();
+        let mut waited = false;
+        if let Some(limit) = wait_for {
+            if durable <= self.cursor && self.pending.is_empty() && self.dirty() == 0 {
+                drop(g);
+                if !limit.is_zero() {
+                    self.sub.wait_timeout(seen, limit);
+                    waited = true;
+                }
+                g = self.st.lock();
+                durable = g.durable();
+            }
         }
-        let evs = g.since_until(self.cursor, durable)?;
+        let Some(evs) = g.since_until(self.cursor, durable) else {
+            return (None, waited);
+        };
         let mut raw = Vec::new();
         for e in evs.take(20_000) {
             raw.push((e.rv, e.kind, e.key.clone(), e.obj.clone()));
             self.cursor = e.rv;
         }
         drop(g);
-        Some(raw.into_iter().map(|(rv, kind, k, o)| (rv, kind, k, o.to_obj())).collect())
+        (Some(raw.into_iter().map(|(rv, kind, k, o)| (rv, kind, k, o.to_obj())).collect()), waited)
     }
 
     /// Takes in a batch of events: read in parallel, observed in order.
@@ -2235,6 +2283,7 @@ impl Ctl {
         let mut tick = Instant::now();
         let mut retried = Instant::now();
         let mut busy = false;
+        let mut streak = 0u32;
         // The events taken in since this thread last gave back what it had free, and since the
         // last tick; the first list is as many.
         let (mut since, mut lately) = (BURST, 0);
@@ -2244,15 +2293,27 @@ impl Ctl {
             if busy {
                 std::thread::sleep(Duration::from_millis(5));
             }
-            let batch = self.take(true);
-            busy = batch.as_ref().map_or(false, |e| e.len() >= 64);
+            let wait_for = self.svc_deferred.values().copied().min()
+                .map(|at| at.saturating_duration_since(Instant::now()))
+                .unwrap_or(Duration::from_millis(500))
+                .min(Duration::from_millis(500));
+            let (batch, waited) = self.take_live(Some(wait_for));
+            let n_evs = batch.as_ref().map_or(0, Vec::len);
+            if waited || n_evs == 0 {
+                streak = 0;
+            } else {
+                streak = streak.saturating_add(1);
+            }
             lately += batch.as_ref().map_or(BURST, Vec::len);
             match batch {
                 None => self.resync(),
                 Some(evs) => self.digest(evs),
             }
             self.schedule();
-            self.reconcile();
+            self.reconcile_live();
+            // Batch continuous incoming streams (such as thousands of pods becoming Ready)
+            // without delaying whenever unscheduled pods are already queued.
+            busy = self.pending.is_empty() && (n_evs >= 64 || streak >= 2);
             if self.retry_unschedulable && retried.elapsed() >= Duration::from_secs(5) {
                 self.retry_unschedulable = false;
                 retried = Instant::now();
@@ -2313,6 +2374,8 @@ impl Ctl {
         self.rs_by_uid.clear();
         self.nodes.clear();
         self.services.clear();
+        self.svc_pub.clear();
+        self.svc_deferred.clear();
         self.slice_names.clear();
         self.own_slices.clear();
         self.pending.clear();
@@ -2615,6 +2678,8 @@ impl Ctl {
             "services" => {
                 let ns = obj::split_key(k).0;
                 if gone {
+                    self.svc_pub.remove(&**k);
+                    self.svc_deferred.remove(&**k);
                     if let Some(of_ns) = self.services.get_mut(ns) {
                         of_ns.remove(&**k);
                         if of_ns.is_empty() {
@@ -3251,9 +3316,8 @@ impl Ctl {
             info!("garbage collection: owner {uid} gone, its {} dependents {}", dependents.len(), if orphan { "orphaned" } else { "deleted (unless another owner holds them)" });
             debug!("garbage collection: dependents of {uid}: {dependents:?}");
         }
-        let mut doomed: Vec<Arc<str>> = Vec::new();
-        for k in dependents {
-            if orphan {
+        if orphan {
+            for k in dependents {
                 let st = self.st.clone();
                 let u = uid.clone();
                 st.write_async(|g| {
@@ -3264,54 +3328,12 @@ impl Ctl {
                         g.put(&k, o);
                     }
                 });
-            } else {
-                let single_owner = match self.pods.get(&k) {
-                    Some(p) => p.owners().len() <= 1,
-                    None => self.owners_of.get(&k).is_some_and(|o| o.len() <= 1),
-                };
-                if !single_owner && self.other_owner_alive(&k, &uid) {
-                    // Another owner still holds it: only the reference to this one goes.
-                    let st = self.st.clone();
-                    let u = uid.clone();
-                    st.write_async(|g| {
-                        if let Some(mut o) = g.value(&k) {
-                            if let Some(refs) = o["metadata"].get_mut("ownerReferences").and_then(Value::as_array_mut) {
-                                refs.retain(|r| r["uid"] != u.as_str());
-                            }
-                            g.put(&k, o);
-                        }
-                    });
-                } else {
-                    doomed.push(k);
-                }
             }
+        } else if !dependents.is_empty() {
+            // Re-read each dependent's stored ownerReferences under the store write lock right
+            // before deleting so objects whose owner just changed are never deleted.
+            self.remove_batch(&dependents, &DelOpts::default(), Some(&uid));
         }
-        if !doomed.is_empty() {
-            self.remove_batch(&doomed, &DelOpts::default());
-        }
-    }
-
-    /// Whether an object has an owner other than `gone` that exists and is not being deleted.
-    fn other_owner_alive(&self, k: &str, gone: &str) -> bool {
-        // Its owners alone are read of it: the owner of thousands of pods may be going.
-        #[derive(serde::Deserialize)]
-        struct Lite {
-            metadata: Meta,
-        }
-        #[derive(serde::Deserialize)]
-        #[serde(rename_all = "camelCase")]
-        struct Meta {
-            #[serde(default)]
-            owner_references: Vec<Value>,
-        }
-        let g = self.st.lock();
-        let owners = g.get(k).and_then(|o| serde_json::from_str::<Lite>(&o.raw).ok()).map_or(Vec::new(), |o| o.metadata.owner_references);
-        let ns = obj::split_key(k).0.to_string();
-        owners.iter().filter(|r| r["uid"] != gone).any(|r| {
-            let Some(res) = obj::all().find(|x| x.kind == s(&r["kind"]) && x.gv() == s(&r["apiVersion"])) else { return false };
-            let ok = key(res.store(), if res.namespaced { &ns } else { "" }, s(&r["name"]));
-            g.value(&ok).map_or(false, |owner| owner["metadata"]["uid"] == r["uid"] && owner["metadata"]["deletionTimestamp"].is_null())
-        })
     }
 
     /// A pod marked with a DisruptionTarget condition, then deleted, in one write: the
@@ -3340,44 +3362,61 @@ impl Ctl {
     }
 
     /// Deletes many objects in bounded write-lock slices, preparing graceful pod deletions in
-    /// parallel outside the lock and taking their updated index entries in directly.
-    fn remove_batch(&mut self, keys: &[Arc<str>], opts: &DelOpts) {
-        if keys.len() <= 1 {
+    /// bounded slices outside the lock and taking their updated index entries in directly.
+    /// When `gone_owner` is set (garbage collection), each object's stored `ownerReferences` are
+    /// re-read under the store write lock immediately before deleting it.
+    fn remove_batch(&mut self, keys: &[Arc<str>], opts: &DelOpts, gone_owner: Option<&str>) {
+        if gone_owner.is_none() && keys.len() <= 1 {
             if let Some(k) = keys.first() {
                 self.remove(k, opts);
             }
             return;
         }
         let st = self.st.clone();
-        // Fast path for batches of pods: prepare graceful deletions outside the write lock.
+        // Fast path for batches of pods: prepare graceful deletions in bounded 256-pod slices
+        // outside the write lock to avoid large temporary allocations.
         if keys.iter().all(|k| k.starts_with("pods/")) && !opts.dry && !opts.orphan && opts.uid.is_none() && opts.rv.is_none() {
             let now_unix = util::unix();
-            let snap: Vec<(Arc<str>, Option<(crate::store::O, bool)>)> = {
-                let g = st.lock();
-                keys.iter().map(|k| {
-                    let info = g.get(k).map(|o| {
-                        let known = o.node.as_deref().is_some_and(|n| api::has_node(&g, n));
-                        (o.clone(), known)
+            for chunk in keys.chunks(256) {
+                let snap: Vec<(Arc<str>, Option<(crate::store::O, bool)>)> = {
+                    let g = st.lock();
+                    chunk.iter().map(|k| {
+                        let info = g.get(k).map(|o| {
+                            let known = o.node.as_deref().is_some_and(|n| api::has_node(&g, n));
+                            (o.clone(), known)
+                        });
+                        (k.clone(), info)
+                    }).collect()
+                };
+                let prepped: Vec<_> = snap.into_iter().map(|(k, info)| {
+                    let Some((o, known)) = info else { return (k, None) };
+                    let p = api::prepare_graceful_pod_delete(&o, &k, known, opts, now_unix).map(|(ready, node, cur)| {
+                        let pod = Pod::of(&cur);
+                        (o, ready, node, pod)
                     });
-                    (k.clone(), info)
-                }).collect()
-            };
-            let prepped = par_map_into(snap, |(k, info)| {
-                let Some((o, known)) = info else { return (k, None) };
-                let p = api::prepare_graceful_pod_delete(&o, &k, known, opts, now_unix).map(|(ready, node, cur)| {
-                    let pod = Pod::of(&cur);
-                    (o, ready, node, pod)
-                });
-                (k, p)
-            });
-            let mut it = prepped.into_iter().peekable();
-            while it.peek().is_some() {
-                let slice: Vec<_> = it.by_ref().take(256).collect();
-                let mut applied: Vec<(Arc<str>, u64, Option<Pod>)> = Vec::with_capacity(slice.len());
+                    (k, p)
+                }).collect();
+                let mut applied: Vec<(Arc<str>, u64, Option<Pod>)> = Vec::with_capacity(prepped.len());
                 let mut fallback: Vec<(Arc<str>, Value, bool)> = Vec::new();
                 st.write_async(|g| {
                     let res = obj::res("pods");
-                    for (k, p) in slice {
+                    for (k, p) in prepped {
+                        if let Some(gone) = gone_owner {
+                            match check_stored_owners(g, &k, gone) {
+                                OwnerState::Leave => continue,
+                                OwnerState::StripGone => {
+                                    if let Some(mut o) = g.value(&k) {
+                                        if let Some(refs) = o["metadata"].get_mut("ownerReferences").and_then(Value::as_array_mut) {
+                                            refs.retain(|r| r["uid"] != gone);
+                                        }
+                                        let (stored, _) = g.put(&k, o);
+                                        fallback.push((k, stored.value(), true));
+                                    }
+                                    continue;
+                                }
+                                OwnerState::Delete => {}
+                            }
+                        }
                         if let Some((old, ready, node, pod)) = p {
                             let same = g.get(&k).is_some_and(|now| crate::store::same(now, &old));
                             let node_ok = node.as_deref().is_none_or(|n| api::has_node(g, n));
@@ -3412,6 +3451,24 @@ impl Ctl {
             let mut gone_pods: Vec<(Arc<str>, u64)> = Vec::new();
             st.write_async(|g| {
                 for k in chunk {
+                    if let Some(gone) = gone_owner {
+                        match check_stored_owners(g, k, gone) {
+                            OwnerState::Leave => continue,
+                            OwnerState::StripGone => {
+                                if let Some(mut o) = g.value(k) {
+                                    if let Some(refs) = o["metadata"].get_mut("ownerReferences").and_then(Value::as_array_mut) {
+                                        refs.retain(|r| r["uid"] != gone);
+                                    }
+                                    let (stored, _) = g.put(k, o);
+                                    if k.starts_with("pods/") {
+                                        updated.push((k.clone(), stored.value(), true));
+                                    }
+                                }
+                                continue;
+                            }
+                            OwnerState::Delete => {}
+                        }
+                    }
                     let res = obj::res(resource_of(k));
                     if let Ok(v) = api::delete(g, res, k, opts) {
                         if res.store() == "pods" {
@@ -3933,7 +3990,16 @@ impl Ctl {
         }
     }
 
+    #[cfg(test)]
     fn reconcile(&mut self) {
+        self.reconcile_inner(false);
+    }
+
+    fn reconcile_live(&mut self) {
+        self.reconcile_inner(true);
+    }
+
+    fn reconcile_inner(&mut self, pace_big_svcs: bool) {
         // First: a template given a new hash is rolled out by its controller in this round.
         let cfg: Vec<String> = self.dirty_cfg.drain().collect();
         for k in cfg {
@@ -3955,8 +4021,34 @@ impl Ctl {
         for k in ds {
             self.deployment(&k);
         }
+        if pace_big_svcs && !self.svc_deferred.is_empty() {
+            let now = Instant::now();
+            let due: Vec<String> = self.svc_deferred.iter().filter(|(_, &at)| at <= now).map(|(k, _)| k.clone()).collect();
+            for k in due {
+                self.svc_deferred.remove(&k);
+                self.dirty_svc.insert(k);
+            }
+        }
         let svcs: Vec<String> = self.dirty_svc.drain().collect();
         for k in svcs {
+            if pace_big_svcs {
+                const BIG_SVC_PODS: usize = 256;
+                const BIG_SVC_COALESCE: Duration = Duration::from_millis(50);
+                let big = self.service(&k).is_some_and(|s| s.pods.len() >= BIG_SVC_PODS);
+                if big {
+                    if let Some(&last) = self.svc_pub.get(&k) {
+                        if last.elapsed() < BIG_SVC_COALESCE {
+                            self.svc_deferred.entry(k).or_insert(last + BIG_SVC_COALESCE);
+                            continue;
+                        }
+                    }
+                    self.endpoints(&k);
+                    self.svc_pub.insert(k, Instant::now());
+                    continue;
+                }
+                self.svc_pub.remove(&k);
+                self.svc_deferred.remove(&k);
+            }
             self.endpoints(&k);
         }
         let ns: Vec<String> = self.dirty_ns.drain().collect();
@@ -4070,21 +4162,20 @@ impl Ctl {
             let t = &rs["spec"]["template"];
             let st = self.st.clone();
             let mut made = 0;
-            // Prepare pods outside the write lock when no quotas or pod security policies apply,
-            // then commit in slices of 256 so the lock never stalls concurrent API requests.
+            // Prepare pods outside the write lock in bounded 256-pod slices when no quotas or pod
+            // security policies apply, avoiding large temporary peaks and cross-thread allocations.
             let gen_prefix = format!("{name}-");
             let owner_ref = json!([{"apiVersion": api_version, "kind": kind, "name": name, "uid": uid, "controller": true, "blockOwnerDeletion": true}]);
             let template_pod = || json!({"metadata": {"generateName": gen_prefix, "labels": t["metadata"]["labels"], "annotations": t["metadata"]["annotations"],
                 "ownerReferences": owner_ref}, "spec": t["spec"]});
-            let batch: Vec<Value> = (0..n).map(|_| template_pod()).collect();
-            match api::prepare_controller_pods(&st, &ns, batch, Pod::of) {
-                Some(Ok(prepared)) => {
-                    let mut it = prepared.into_iter().peekable();
-                    while it.peek().is_some() {
-                        let slice: Vec<_> = it.by_ref().take(256).collect();
-                        let mut stored: Vec<(Arc<str>, u64, Pod)> = Vec::with_capacity(slice.len());
+            for from in (0..n).step_by(256) {
+                let count = (n - from).min(256);
+                let batch: Vec<Value> = (0..count).map(|_| template_pod()).collect();
+                match api::prepare_controller_pods(&st, &ns, batch, Pod::of) {
+                    Some(Ok(prepared)) => {
+                        let mut stored: Vec<(Arc<str>, u64, Pod)> = Vec::with_capacity(prepared.len());
                         st.write_async(|g| {
-                            for (pk, ready, pod) in slice {
+                            for (pk, ready, pod) in prepared {
                                 match api::put_prepared_pod(g, &ns, &pk, ready) {
                                     Ok((_, rv)) => stored.push((Arc::from(pk.as_str()), rv, pod)),
                                     Err((409, _)) => {} // random suffix collision: next pass creates the rest
@@ -4100,18 +4191,13 @@ impl Ctl {
                             self.mark_ahead(&ka, rv);
                             self.observe_pod(&ka, Some(pod));
                         }
-                        if create_error.is_some() {
-                            break;
-                        }
                     }
-                }
-                Some(Err((_, e))) => {
-                    create_error = Some(s(&e["message"]).to_string());
-                }
-                None => {
-                    for from in (0..n).step_by(256) {
+                    Some(Err((_, e))) => {
+                        create_error = Some(s(&e["message"]).to_string());
+                    }
+                    None => {
                         let slice: Vec<crate::store::O> = st.write_async(|g| {
-                            (from..n.min(from + 256)).map_while(|_| {
+                            (0..count).map_while(|_| {
                                 match api::create(g, obj::res("pods"), &ns, template_pod()) {
                                     Ok(o) => Some(o),
                                     Err((_, e)) => {
@@ -4125,10 +4211,10 @@ impl Ctl {
                         for v in par_map(&slice, |o| o.value()) {
                             self.observe_own(&Arc::from(obj::key_of(obj::res("pods"), &v)), &v, true);
                         }
-                        if create_error.is_some() {
-                            break;
-                        }
                     }
+                }
+                if create_error.is_some() {
+                    break;
                 }
             }
             debug!("{kind} {ns}/{name}: {made} pods created, {want} wanted");
@@ -4146,7 +4232,7 @@ impl Ctl {
             active.sort_by_key(|(_, bound, ready, created)| (*bound, *ready, -created));
             let extra: Vec<Arc<str>> = active.iter().take(active.len() - want).map(|(k, ..)| k.clone()).collect();
             debug!("{kind} {ns}/{name}: {} pods deleted, {} wanted", extra.len(), want);
-            self.remove_batch(&extra, &DelOpts::default());
+            self.remove_batch(&extra, &DelOpts::default(), None);
             owned = self.count_owned(&uid, &selector, min_ready);
         }
         let Owned { active: replicas, ready, available, .. } = owned;
@@ -6844,6 +6930,101 @@ mod tests {
         pump(&mut c);
         assert_eq!((size("logs-db-0"), condition()), (json!("1Gi"), Some(json!("ExpansionNotAllowed"))));
         assert_eq!(pvc("logs-db-0")["spec"]["storageClassName"], Value::Null);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn collect_rechecks_stored_owners_under_lock() {
+        let (st, dir) = bench_store();
+        let mut c = Ctl::new(st.clone());
+        c.resync();
+        // Create two ConfigMap owners (owner-a and owner-b) and dependents initially owned only by owner-a.
+        let (uid_a, uid_b) = st.write(|g| {
+            let a = api::create(g, obj::res("configmaps"), "default", json!({"metadata": {"name": "owner-a"}})).unwrap().value();
+            let b = api::create(g, obj::res("configmaps"), "default", json!({"metadata": {"name": "owner-b"}})).unwrap().value();
+            let ua = s(&a["metadata"]["uid"]).to_string();
+            let ub = s(&b["metadata"]["uid"]).to_string();
+            let ref_a = json!([{"apiVersion": "v1", "kind": "ConfigMap", "name": "owner-a", "uid": ua}]);
+            for name in ["adopted", "shared", "disowned", "doomed"] {
+                let p = json!({"metadata": {"name": name, "ownerReferences": ref_a}, "spec": {"containers": [{"name": "c", "image": "i"}]}});
+                api::create(g, obj::res("pods"), "default", p).unwrap();
+            }
+            for name in ["cm-adopted", "cm-doomed"] {
+                let cm = json!({"metadata": {"name": name, "ownerReferences": ref_a}});
+                api::create(g, obj::res("configmaps"), "default", cm).unwrap();
+            }
+            (ua, ub)
+        }).unwrap();
+        pump(&mut c);
+        // Ctl's cached index now records every dependent as having a single owner (`uid_a`).
+        // Before `collect(&uid_a)` runs (simulating a concurrent owner change not yet digested by Ctl),
+        // mutate the stored objects directly in the store:
+        let ref_a = json!({"apiVersion": "v1", "kind": "ConfigMap", "name": "owner-a", "uid": uid_a});
+        let ref_b = json!({"apiVersion": "v1", "kind": "ConfigMap", "name": "owner-b", "uid": uid_b});
+        st.write(|g| {
+            // `adopted` and `cm-adopted` changed owner from owner-a to live owner-b.
+            for k in ["pods/default/adopted", "configmaps/default/cm-adopted"] {
+                let mut v = g.value(k).unwrap();
+                v["metadata"]["ownerReferences"] = json!([ref_b]);
+                g.put(k, v);
+            }
+            // `shared` added live owner-b alongside owner-a.
+            let mut shared = g.value("pods/default/shared").unwrap();
+            shared["metadata"]["ownerReferences"] = json!([ref_a, ref_b]);
+            g.put("pods/default/shared", shared);
+            // `disowned` removed ownerReferences altogether.
+            let mut disowned = g.value("pods/default/disowned").unwrap();
+            disowned["metadata"].as_object_mut().unwrap().remove("ownerReferences");
+            g.put("pods/default/disowned", disowned);
+            // Delete owner-a itself.
+            g.del("configmaps/default/owner-a");
+        }).unwrap();
+        // Run collect directly while Ctl's index still has the stale single-owner entries for `uid_a`.
+        c.collect(&uid_a);
+        // Wait for async store writes to land.
+        st.write(|_| ()).unwrap();
+        // Objects that changed owner, gained a live owner, or were disowned MUST survive.
+        assert_eq!(st.get("pods/default/adopted").unwrap().value()["metadata"]["ownerReferences"], json!([ref_b]));
+        assert_eq!(st.get("configmaps/default/cm-adopted").unwrap().value()["metadata"]["ownerReferences"], json!([ref_b]));
+        assert_eq!(st.get("pods/default/shared").unwrap().value()["metadata"]["ownerReferences"], json!([ref_b]));
+        assert!(st.get("pods/default/disowned").is_some());
+        // Objects still solely owned by deleted owner-a MUST be deleted.
+        assert!(st.get("pods/default/doomed").is_none());
+        assert!(st.get("configmaps/default/cm-doomed").is_none());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn big_service_endpoints_coalesce_in_live_reconcile() {
+        let (st, dir) = bench_store();
+        let mut c = Ctl::new(st.clone());
+        c.resync();
+        st.write(|g| {
+            let svc = json!({"metadata": {"name": "big"}, "spec": {"selector": {"app": "big"}, "ports": [{"port": 80}]}});
+            api::create(g, obj::res("services"), "default", svc).unwrap();
+            for i in 0..260 {
+                let p = json!({"metadata": {"name": format!("p{i}"), "labels": {"app": "big"}},
+                    "spec": {"nodeName": "n0", "containers": [{"name": "c", "image": "i"}]},
+                    "status": {"phase": "Running", "podIP": format!("10.0.{}.{}", i / 200, i % 200 + 1),
+                        "conditions": [{"type": "Ready", "status": "True"}]}});
+                api::create(g, obj::res("pods"), "default", p).unwrap();
+            }
+        }).unwrap();
+        let evs = c.take(false).unwrap();
+        c.digest(evs);
+        // First live reconcile publishes immediately (0 ms delay).
+        c.reconcile_live();
+        assert!(c.svc_deferred.is_empty());
+        assert!(c.svc_pub.contains_key("services/default/big"));
+        // Second dirty mark within 50 ms is deferred instead of rewriting immediately.
+        c.dirty_svc.insert("services/default/big".into());
+        c.reconcile_live();
+        assert!(c.svc_deferred.contains_key("services/default/big"));
+        // Once the deadline arrives, the next live reconcile flushes it.
+        c.svc_pub.insert("services/default/big".into(), Instant::now() - Duration::from_millis(60));
+        c.svc_deferred.insert("services/default/big".into(), Instant::now() - Duration::from_millis(1));
+        c.reconcile_live();
+        assert!(c.svc_deferred.is_empty());
         let _ = std::fs::remove_dir_all(dir);
     }
 }
