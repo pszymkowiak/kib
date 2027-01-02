@@ -1357,6 +1357,68 @@ fn read_snap(path: &Path, objs: &mut BTreeMap<Arc<str>, O>, raft: &mut u64) -> R
     }
 }
 
+enum ReplayOp {
+    Put(u64, Arc<str>, O),
+    Del(u64, Arc<str>),
+    Raft(u64),
+    Start,
+}
+
+struct ReplayChunk {
+    ops: Vec<ReplayOp>,
+    good_end: usize,
+    stopped: bool,
+}
+
+fn parse_replay_chunk(base: usize, chunk: &[u8], after: u64) -> ReplayChunk {
+    let mut ops = Vec::with_capacity(chunk.len() / 512);
+    let mut pos = 0usize;
+    let mut stopped = false;
+    while pos < chunk.len() {
+        let Some(rel_nl) = chunk[pos..].iter().position(|&b| b == b'\n') else {
+            stopped = true;
+            break;
+        };
+        let abs_at = base + pos;
+        let raw_line = &chunk[pos..pos + rel_nl];
+        let Ok(l) = std::str::from_utf8(raw_line) else {
+            stopped = true;
+            break;
+        };
+        if !intact(l) {
+            stopped = true;
+            break;
+        }
+        if let Some((line_rv, k, o)) = fast_object_line(l) {
+            if line_rv > after {
+                match o {
+                    Some(raw) => ops.push(ReplayOp::Put(line_rv, Arc::from(k), Arc::new(Obj::new(raw.into(), node_of_raw(k, raw))))),
+                    None => ops.push(ReplayOp::Del(line_rv, Arc::from(k))),
+                }
+            }
+            pos += rel_nl + 1;
+            continue;
+        }
+        if l.starts_with("{\"at\":") || l.starts_with("{\"raft\":") {
+            if let Ok(line) = serde_json::from_str::<Line>(l) {
+                if line.at.is_none_or(|p| p == abs_at as u64) && line.k.is_none() {
+                    if line.at.is_some() {
+                        ops.push(ReplayOp::Start);
+                    }
+                    if let Some(r) = line.raft {
+                        ops.push(ReplayOp::Raft(r));
+                    }
+                    pos += rel_nl + 1;
+                    continue;
+                }
+            }
+        }
+        stopped = true;
+        break;
+    }
+    ReplayChunk { ops, good_end: base + pos, stopped }
+}
+
 /// Applies a log on top of the objects: the last version seen, and the length of the log's
 /// whole lines. Only its last line may be damaged, or where batches say their start what was not
 /// on disk yet (taken by a crash), and only in the last log (`last`); damage anywhere else is an
@@ -1367,6 +1429,53 @@ fn replay(path: &Path, after: u64, objs: &mut BTreeMap<Arc<str>, O>, last: bool,
     let mut good = 0u64;
     let mut at = 0usize;
     let mut starts = false;
+    // For large logs, verify hashes and build objects in parallel slices before applying in exact
+    // byte order; any non-fast or damaged line hands off cleanly to the sequential loop below.
+    let active = text.iter().rposition(|&b| b != 0).map_or(0, |i| i + 1);
+    let threads = crate::util::threads_for(active / 1024, 256);
+    if threads >= 2 {
+        let mut ranges: Vec<(usize, &[u8])> = Vec::with_capacity(threads);
+        let step = active / threads;
+        let mut start = 0usize;
+        for t in 0..threads {
+            if start >= active {
+                break;
+            }
+            let stop = if t + 1 == threads {
+                active
+            } else {
+                let guess = (start + step).min(active);
+                text[guess..active].iter().position(|&b| b == b'\n').map_or(active, |i| guess + i + 1)
+            };
+            ranges.push((start, &text[start..stop]));
+            start = stop;
+        }
+        let chunks: Vec<ReplayChunk> = std::thread::scope(|sc| {
+            let handles: Vec<_> = ranges.into_iter().map(|(base, slice)| sc.spawn(move || parse_replay_chunk(base, slice, after))).collect();
+            handles.into_iter().map(|h| h.join().expect("log replay worker panicked")).collect()
+        });
+        for c in chunks {
+            for op in c.ops {
+                match op {
+                    ReplayOp::Put(line_rv, k, o) => {
+                        rv = rv.max(line_rv);
+                        objs.insert(k, o);
+                    }
+                    ReplayOp::Del(line_rv, k) => {
+                        rv = rv.max(line_rv);
+                        objs.remove(&*k);
+                    }
+                    ReplayOp::Raft(r) => *raft = (*raft).max(r),
+                    ReplayOp::Start => starts = true,
+                }
+            }
+            at = c.good_end;
+            good = at as u64;
+            if c.stopped {
+                break;
+            }
+        }
+    }
     while at < text.len() {
         let end = text[at..].iter().position(|b| *b == b'\n').map(|i| at + i);
         let l = &text[at..end.unwrap_or(text.len())];
@@ -3179,6 +3288,47 @@ mod tests {
         assert_eq!(g.prefix_count("pods/ns1/"), Some(1));
         assert_eq!(g.prefix_count("pods/ns3/"), Some(0));
         drop(g);
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn parallel_log_replay_handles_large_logs_and_damage() {
+        let d = tmp();
+        let path = d.join("log.0");
+        let mut log = Log::open(&path, LogSync::Fsync).unwrap();
+        let pad = "x".repeat(400);
+        // > 1 MiB of log lines across multiple batches so parallel replay triggers.
+        for batch_idx in 0..10u64 {
+            let mut b = Vec::new();
+            for j in 0..250u64 {
+                let rv = batch_idx * 250 + j + 1;
+                let k = format!("pods/default/p{}", rv % 1500);
+                let raw = format!(r#"{{"metadata":{{"name":"p{}","resourceVersion":"{rv}"}},"spec":{{"nodeName":"n{}","pad":"{pad}"}}}}"#, rv % 1500, rv % 5);
+                line(&mut b, rv, &k, Some(&raw)).unwrap();
+            }
+            if batch_idx == 9 {
+                line(&mut b, 2501, "pods/default/p1", None).unwrap();
+            }
+            log.put(&b, true).unwrap();
+        }
+        let end = log.len;
+        assert!(end > 1 << 20);
+        let mut objs = BTreeMap::new();
+        let mut raft = 0u64;
+        let (rv, good) = replay(&path, 0, &mut objs, true, &mut raft).unwrap();
+        assert_eq!((rv, good), (2501, end));
+        assert_eq!(objs.len(), 1499);
+        assert!(!objs.contains_key("pods/default/p1"));
+        assert_eq!(objs["pods/default/p2"].node.as_deref(), Some("n2"));
+        // Corrupting a byte inside a payload in the middle of the log must fail with damaged line.
+        let mut broken = fs::read(&path).unwrap();
+        let half = (end as usize) / 2;
+        let rel = broken[half..].windows(8).position(|w| w == b"\"pad\":\"x").unwrap();
+        broken[half + rel + 7] = b'!';
+        let broken_path = d.join("log.broken");
+        fs::write(&broken_path, &broken).unwrap();
+        let mut objs2 = BTreeMap::new();
+        assert!(replay(&broken_path, 0, &mut objs2, true, &mut 0).unwrap_err().to_string().contains("damaged line"));
         fs::remove_dir_all(&d).unwrap();
     }
 }

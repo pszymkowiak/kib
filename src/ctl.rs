@@ -199,34 +199,18 @@ enum Seen {
 impl Seen {
     fn of(k: &str, o: &crate::store::Obj) -> Seen {
         if k.starts_with("pods/") {
-            return Seen::Pod(Pod::of(&pod_lite(&o.raw)));
+            return Seen::Pod(Pod::of_raw(&o.raw));
         }
         if k.starts_with("events/") && !o.raw.contains("\"ownerReferences\"") {
-            #[derive(serde::Deserialize)]
-            struct Lite {
-                #[serde(default)]
-                metadata: Meta,
-            }
-            #[derive(serde::Deserialize, Default)]
-            struct Meta {
-                #[serde(default)]
-                uid: String,
-            }
-            // (One the light shape cannot take is read whole, as anything else.)
-            if let Ok(l) = serde_json::from_str::<Lite>(&o.raw) {
-                return Seen::Bare(l.metadata.uid.into());
+            if let Some(uid) = event_uid_fast(&o.raw) {
+                return Seen::Bare(uid);
             }
         }
         // Endpoints and EndpointSlices: `observe` reads their metadata only (their labels,
         // owners and version), and a large Service's are large: their addresses are passed over.
         if k.starts_with("endpoints/") || k.starts_with("endpointslices/") {
-            #[derive(serde::Deserialize)]
-            struct Lite {
-                #[serde(default)]
-                metadata: Value,
-            }
-            if let Ok(l) = serde_json::from_str::<Lite>(&o.raw) {
-                return Seen::Other(Value::Object([("metadata".to_string(), l.metadata)].into_iter().collect()));
+            if let Some(meta) = metadata_fast(&o.raw) {
+                return Seen::Other(Value::Object([("metadata".to_string(), meta)].into_iter().collect()));
             }
         }
         Seen::Other(o.value())
@@ -615,84 +599,1127 @@ fn bootstrap(st: &Store, advertise: Option<(String, u16)>) {
     }
 }
 
-/// The fields of an object that are read (in a list, of each of its elements): the rest is passed
-/// over, for which nothing is allocated.
-enum Keep {
-    Whole,
-    Only(&'static [(&'static str, Keep)]),
-}
-
-/// What the controllers' pod index reads of a pod (`Pod::of`), and only that.
-const OF_A_POD: Keep = {
-    use Keep::*;
-    const CONTAINERS: Keep = Only(&[("resources", Whole), ("ports", Whole), ("restartPolicy", Whole)]);
-    Only(&[
-        ("metadata", Only(&[("uid", Whole), ("labels", Whole), ("ownerReferences", Whole), ("deletionTimestamp", Whole), ("creationTimestamp", Whole),
-            ("annotations", Only(&[("batch.kubernetes.io/job-completion-index", Whole)]))])),
-        ("spec", Only(&[("priority", Whole), ("preemptionPolicy", Whole), ("nodeName", Whole), ("hostname", Whole), ("subdomain", Whole), ("schedulingGroup", Whole),
-            ("resources", Whole), ("overhead", Whole), ("initContainers", CONTAINERS), ("containers", CONTAINERS)])),
-        ("status", Only(&[("phase", Whole), ("podIP", Whole), ("nominatedNodeName", Whole), ("conditions", Only(&[("type", Whole), ("status", Whole), ("lastTransitionTime", Whole)]))])),
-    ])
-};
-
-impl<'de> serde::de::DeserializeSeed<'de> for &Keep {
-    type Value = Value;
-    fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<Value, D::Error> {
-        match self {
-            Keep::Whole => serde::Deserialize::deserialize(d),
-            Keep::Only(_) => d.deserialize_any(self),
+/// Early-exit JSON reader for top-level `metadata` (skips trailing multi-MB `subsets` in Endpoints).
+fn metadata_fast(raw: &str) -> Option<Value> {
+    struct MetaOf<'a>(&'a mut Option<Value>);
+    impl<'de> serde::de::DeserializeSeed<'de> for MetaOf<'_> {
+        type Value = ();
+        fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<(), D::Error> {
+            d.deserialize_any(self)
         }
     }
+    impl<'de> serde::de::Visitor<'de> for MetaOf<'_> {
+        type Value = ();
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("an object")
+        }
+        fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+            while let Some(k) = map.next_key_seed(obj::Text)? {
+                if k == "metadata" {
+                    *self.0 = Some(map.next_value::<Value>()?);
+                    return Ok(());
+                }
+                map.next_value::<serde::de::IgnoredAny>()?;
+            }
+            *self.0 = Some(Value::Null);
+            Ok(())
+        }
+    }
+    let mut found = None;
+    let _ = serde::de::DeserializeSeed::deserialize(MetaOf(&mut found), &mut serde_json::Deserializer::from_str(raw));
+    found
 }
 
-impl<'de> serde::de::Visitor<'de> for &Keep {
-    type Value = Value;
-    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        f.write_str("JSON")
+/// Early-exit JSON reader for `metadata.uid` on unowned Events without building a `Value` tree.
+fn event_uid_fast(raw: &str) -> Option<Box<str>> {
+    struct MetaUid<'a>(&'a mut Option<Box<str>>);
+    impl<'de> serde::de::DeserializeSeed<'de> for MetaUid<'_> {
+        type Value = ();
+        fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<(), D::Error> {
+            d.deserialize_any(self)
+        }
     }
-    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Value, A::Error> {
-        let Keep::Only(fields) = self else { return Ok(Value::Null) };
-        let mut kept = serde_json::Map::new();
-        while let Some(name) = map.next_key_seed(obj::Text)? {
-            match fields.iter().find(|(f, _)| *f == name) {
-                Some((f, keep)) => drop(kept.insert(f.to_string(), map.next_value_seed(keep)?)),
-                None => drop(map.next_value::<serde::de::IgnoredAny>()?),
+    impl<'de> serde::de::Visitor<'de> for MetaUid<'_> {
+        type Value = ();
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("metadata object")
+        }
+        fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+            while let Some(k) = map.next_key_seed(obj::Text)? {
+                if k == "uid" {
+                    if let Some(u) = map.next_value_seed(OptStr)? {
+                        *self.0 = Some(u.as_ref().into());
+                        return Ok(());
+                    }
+                    return Ok(());
+                }
+                map.next_value::<serde::de::IgnoredAny>()?;
+            }
+            *self.0 = Some(Box::from(""));
+            Ok(())
+        }
+    }
+    struct Top<'a>(&'a mut Option<Box<str>>);
+    impl<'de> serde::de::DeserializeSeed<'de> for Top<'_> {
+        type Value = ();
+        fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<(), D::Error> {
+            d.deserialize_any(self)
+        }
+    }
+    impl<'de> serde::de::Visitor<'de> for Top<'_> {
+        type Value = ();
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("event object")
+        }
+        fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+            while let Some(k) = map.next_key_seed(obj::Text)? {
+                if k == "metadata" {
+                    let _ = map.next_value_seed(MetaUid(self.0));
+                    return Ok(());
+                }
+                map.next_value::<serde::de::IgnoredAny>()?;
+            }
+            *self.0 = Some(Box::from(""));
+            Ok(())
+        }
+    }
+    let mut found = None;
+    let _ = serde::de::DeserializeSeed::deserialize(Top(&mut found), &mut serde_json::Deserializer::from_str(raw));
+    found
+}
+
+/// Lenient JSON scalar seeds that silently ignore unexpected types (matching `serde_json::Value`
+/// accessors such as `.as_str()`, `.as_i64()`, `.as_u64()`, `obj::quantity`, and `!is_null()`).
+struct OptStr;
+impl<'de> serde::de::DeserializeSeed<'de> for OptStr {
+    type Value = Option<std::borrow::Cow<'de, str>>;
+    fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+        d.deserialize_any(self)
+    }
+}
+impl<'de> serde::de::Visitor<'de> for OptStr {
+    type Value = Option<std::borrow::Cow<'de, str>>;
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { f.write_str("any") }
+    fn visit_borrowed_str<E>(self, v: &'de str) -> Result<Self::Value, E> { Ok(Some(std::borrow::Cow::Borrowed(v))) }
+    fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> { Ok(Some(std::borrow::Cow::Owned(v.to_string()))) }
+    fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> { Ok(None) }
+    fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> { Ok(None) }
+    fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> { Ok(None) }
+    fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> { Ok(None) }
+    fn visit_unit<E>(self) -> Result<Self::Value, E> { Ok(None) }
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+        Ok(None)
+    }
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        while map.next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?.is_some() {}
+        Ok(None)
+    }
+}
+
+struct OptI64;
+impl<'de> serde::de::DeserializeSeed<'de> for OptI64 {
+    type Value = Option<i64>;
+    fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> { d.deserialize_any(self) }
+}
+impl<'de> serde::de::Visitor<'de> for OptI64 {
+    type Value = Option<i64>;
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { f.write_str("any") }
+    fn visit_i64<E>(self, v: i64) -> Result<Self::Value, E> { Ok(Some(v)) }
+    fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E> { Ok(i64::try_from(v).ok()) }
+    fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> { Ok(None) }
+    fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> { Ok(None) }
+    fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> { Ok(None) }
+    fn visit_unit<E>(self) -> Result<Self::Value, E> { Ok(None) }
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+        Ok(None)
+    }
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        while map.next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?.is_some() {}
+        Ok(None)
+    }
+}
+
+struct OptU64;
+impl<'de> serde::de::DeserializeSeed<'de> for OptU64 {
+    type Value = Option<u64>;
+    fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> { d.deserialize_any(self) }
+}
+impl<'de> serde::de::Visitor<'de> for OptU64 {
+    type Value = Option<u64>;
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { f.write_str("any") }
+    fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E> { Ok(Some(v)) }
+    fn visit_i64<E>(self, v: i64) -> Result<Self::Value, E> { Ok(u64::try_from(v).ok()) }
+    fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> { Ok(None) }
+    fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> { Ok(None) }
+    fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> { Ok(None) }
+    fn visit_unit<E>(self) -> Result<Self::Value, E> { Ok(None) }
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+        Ok(None)
+    }
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        while map.next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?.is_some() {}
+        Ok(None)
+    }
+}
+
+struct OptBool;
+impl<'de> serde::de::DeserializeSeed<'de> for OptBool {
+    type Value = Option<bool>;
+    fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> { d.deserialize_any(self) }
+}
+impl<'de> serde::de::Visitor<'de> for OptBool {
+    type Value = Option<bool>;
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { f.write_str("any") }
+    fn visit_bool<E>(self, v: bool) -> Result<Self::Value, E> { Ok(Some(v)) }
+    fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> { Ok(None) }
+    fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> { Ok(None) }
+    fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> { Ok(None) }
+    fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> { Ok(None) }
+    fn visit_unit<E>(self) -> Result<Self::Value, E> { Ok(None) }
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+        Ok(None)
+    }
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        while map.next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?.is_some() {}
+        Ok(None)
+    }
+}
+
+struct OptQty;
+impl<'de> serde::de::DeserializeSeed<'de> for OptQty {
+    type Value = Option<f64>;
+    fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> { d.deserialize_any(self) }
+}
+impl<'de> serde::de::Visitor<'de> for OptQty {
+    type Value = Option<f64>;
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { f.write_str("any") }
+    fn visit_f64<E>(self, v: f64) -> Result<Self::Value, E> { Ok(Some(v)) }
+    fn visit_i64<E>(self, v: i64) -> Result<Self::Value, E> { Ok(Some(v as f64)) }
+    fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E> { Ok(Some(v as f64)) }
+    fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> { Ok(obj::quantity_str(v)) }
+    fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> { Ok(None) }
+    fn visit_unit<E>(self) -> Result<Self::Value, E> { Ok(None) }
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+        Ok(None)
+    }
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        while map.next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?.is_some() {}
+        Ok(None)
+    }
+}
+
+struct IsNonNull;
+impl<'de> serde::de::DeserializeSeed<'de> for IsNonNull {
+    type Value = bool;
+    fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<bool, D::Error> { d.deserialize_any(self) }
+}
+impl<'de> serde::de::Visitor<'de> for IsNonNull {
+    type Value = bool;
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { f.write_str("any") }
+    fn visit_unit<E>(self) -> Result<bool, E> { Ok(false) }
+    fn visit_bool<E>(self, _: bool) -> Result<bool, E> { Ok(true) }
+    fn visit_i64<E>(self, _: i64) -> Result<bool, E> { Ok(true) }
+    fn visit_u64<E>(self, _: u64) -> Result<bool, E> { Ok(true) }
+    fn visit_f64<E>(self, _: f64) -> Result<bool, E> { Ok(true) }
+    fn visit_str<E>(self, _: &str) -> Result<bool, E> { Ok(true) }
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<bool, A::Error> {
+        while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+        Ok(true)
+    }
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<bool, A::Error> {
+        while map.next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?.is_some() {}
+        Ok(true)
+    }
+}
+
+impl Pod {
+    /// Parses a stored pod's JSON directly into an indexed `Pod` in a single streaming pass with
+    /// zero intermediate `serde_json::Value` trees.
+    fn of_raw(raw: &str) -> Pod {
+        #[derive(Default)]
+        struct ResMap {
+            cpu: Option<f64>,
+            mem: Option<f64>,
+            ext: Vec<(Box<str>, Option<f64>)>,
+        }
+        #[derive(Default)]
+        struct ResPair {
+            req: ResMap,
+            lim: ResMap,
+        }
+        struct RawPod {
+            uid: Box<str>,
+            node: Option<Box<str>>,
+            ip: Option<Box<str>>,
+            labels: Box<str>,
+            owner: Option<Box<str>>,
+            owners: Vec<Box<str>>,
+            ports: Vec<(Box<str>, u16, Box<str>)>,
+            host_ports: Vec<(Box<str>, u16, Box<str>)>,
+            index: Option<u32>,
+            hostname: Option<Box<str>>,
+            subdomain: Option<Box<str>>,
+            nominated: Option<Box<str>>,
+            group: Option<Box<str>>,
+            created: i64,
+            ready_at: i64,
+            priority: i64,
+            phase: Phase,
+            ready: bool,
+            deleting: bool,
+            succeeded: bool,
+            preempts: bool,
+            // Pod-level resources and RuntimeClass overhead (cpu, mem only).
+            pod_req_cpu: Option<f64>,
+            pod_req_mem: Option<f64>,
+            pod_lim_cpu: Option<f64>,
+            pod_lim_mem: Option<f64>,
+            over_cpu: Option<f64>,
+            over_mem: Option<f64>,
+            // Regular containers' accumulated cpu/mem requests.
+            c_cpu_any: bool,
+            c_cpu_sum: f64,
+            c_mem_any: bool,
+            c_mem_sum: f64,
+            // Init containers' accumulated sidecar/peak cpu/mem requests.
+            i_cpu_any: bool,
+            i_cpu_sidecars: f64,
+            i_cpu_peak: f64,
+            i_mem_any: bool,
+            i_mem_sidecars: f64,
+            i_mem_peak: f64,
+            // Extended resources (empty = 0 allocs on normal pods).
+            c_ext: Vec<(Vec<(Box<str>, Option<f64>)>, Vec<(Box<str>, Option<f64>)>)>,
+            init_ext: Vec<(bool, Vec<(Box<str>, Option<f64>)>, Vec<(Box<str>, Option<f64>)>)>,
+        }
+        impl Default for RawPod {
+            fn default() -> Self {
+                RawPod {
+                    uid: Box::from(""),
+                    node: None,
+                    ip: None,
+                    labels: Box::from(""),
+                    owner: None,
+                    owners: Vec::new(),
+                    ports: Vec::new(),
+                    host_ports: Vec::new(),
+                    index: None,
+                    hostname: None,
+                    subdomain: None,
+                    nominated: None,
+                    group: None,
+                    created: util::epoch(""),
+                    ready_at: 0,
+                    priority: 0,
+                    phase: Phase::Pending,
+                    ready: false,
+                    deleting: false,
+                    succeeded: false,
+                    preempts: true,
+                    pod_req_cpu: None,
+                    pod_req_mem: None,
+                    pod_lim_cpu: None,
+                    pod_lim_mem: None,
+                    over_cpu: None,
+                    over_mem: None,
+                    c_cpu_any: false,
+                    c_cpu_sum: 0.0,
+                    c_mem_any: false,
+                    c_mem_sum: 0.0,
+                    i_cpu_any: false,
+                    i_cpu_sidecars: 0.0,
+                    i_cpu_peak: 0.0,
+                    i_mem_any: false,
+                    i_mem_sidecars: 0.0,
+                    i_mem_peak: 0.0,
+                    c_ext: Vec::new(),
+                    init_ext: Vec::new(),
+                }
             }
         }
-        Ok(Value::Object(kept))
-    }
-    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut list: A) -> Result<Value, A::Error> {
-        let mut kept = Vec::new();
-        while let Some(v) = list.next_element_seed(self)? {
-            kept.push(v);
-        }
-        Ok(Value::Array(kept))
-    }
-    // Not what has fields: as it is.
-    fn visit_unit<E>(self) -> Result<Value, E> {
-        Ok(Value::Null)
-    }
-    fn visit_bool<E>(self, v: bool) -> Result<Value, E> {
-        Ok(v.into())
-    }
-    fn visit_i64<E>(self, v: i64) -> Result<Value, E> {
-        Ok(v.into())
-    }
-    fn visit_u64<E>(self, v: u64) -> Result<Value, E> {
-        Ok(v.into())
-    }
-    fn visit_f64<E>(self, v: f64) -> Result<Value, E> {
-        Ok(v.into())
-    }
-    fn visit_str<E>(self, v: &str) -> Result<Value, E> {
-        Ok(v.into())
-    }
-}
 
-/// A pod without what the index does not read, straight from its text: a few times cheaper than the
-/// whole tree, for the events of every pod.
-fn pod_lite(raw: &str) -> Value {
-    serde::de::DeserializeSeed::deserialize(&OF_A_POD, &mut serde_json::Deserializer::from_str(raw)).unwrap_or(Value::Null)
+        struct LabelsSeed;
+        impl<'de> serde::de::DeserializeSeed<'de> for LabelsSeed {
+            type Value = Box<str>;
+            fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<Box<str>, D::Error> { d.deserialize_any(self) }
+        }
+        impl<'de> serde::de::Visitor<'de> for LabelsSeed {
+            type Value = Box<str>;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { f.write_str("labels") }
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Box<str>, A::Error> {
+                let mut buf = String::new();
+                let mut prev = (0usize, 0usize);
+                let mut has_prev = false;
+                let mut sorted = true;
+                let mut pairs: Vec<(String, String)> = Vec::new();
+                while let Some(k) = map.next_key_seed(obj::Text)? {
+                    let v = map.next_value_seed(OptStr)?.unwrap_or(std::borrow::Cow::Borrowed(""));
+                    if sorted {
+                        if has_prev && k.as_ref() <= &buf[prev.0..prev.1] {
+                            sorted = false;
+                            let mut it = buf.split('\0');
+                            while let (Some(ek), Some(ev)) = (it.next(), it.next()) {
+                                pairs.push((ek.to_string(), ev.to_string()));
+                            }
+                            buf.clear();
+                            pairs.push((k.into_owned(), v.into_owned()));
+                        } else {
+                            let s = buf.len();
+                            buf.push_str(&k);
+                            prev = (s, buf.len());
+                            buf.push('\0');
+                            buf.push_str(&v);
+                            buf.push('\0');
+                            has_prev = true;
+                        }
+                    } else {
+                        pairs.push((k.into_owned(), v.into_owned()));
+                    }
+                }
+                if !sorted {
+                    let mut ordered = std::collections::BTreeMap::new();
+                    for (k, v) in pairs {
+                        ordered.insert(k, v);
+                    }
+                    for (k, v) in ordered {
+                        buf.push_str(&k);
+                        buf.push('\0');
+                        buf.push_str(&v);
+                        buf.push('\0');
+                    }
+                }
+                Ok(buf.into_boxed_str())
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<Box<str>, E> { Ok(Box::from("")) }
+            fn visit_i64<E>(self, _: i64) -> Result<Box<str>, E> { Ok(Box::from("")) }
+            fn visit_u64<E>(self, _: u64) -> Result<Box<str>, E> { Ok(Box::from("")) }
+            fn visit_f64<E>(self, _: f64) -> Result<Box<str>, E> { Ok(Box::from("")) }
+            fn visit_str<E>(self, _: &str) -> Result<Box<str>, E> { Ok(Box::from("")) }
+            fn visit_unit<E>(self) -> Result<Box<str>, E> { Ok(Box::from("")) }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Box<str>, A::Error> {
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(Box::from(""))
+            }
+        }
+
+        struct OwnerOne<'a>(&'a mut Option<Box<str>>, &'a mut Vec<Box<str>>);
+        impl<'de> serde::de::DeserializeSeed<'de> for OwnerOne<'_> {
+            type Value = ();
+            fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<(), D::Error> { d.deserialize_any(self) }
+        }
+        impl<'de> serde::de::Visitor<'de> for OwnerOne<'_> {
+            type Value = ();
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { f.write_str("ownerRef") }
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+                let mut controller = false;
+                let mut uid: Option<Box<str>> = None;
+                while let Some(k) = map.next_key_seed(obj::Text)? {
+                    match &*k {
+                        "controller" => controller = map.next_value_seed(OptBool)? == Some(true),
+                        "uid" => uid = map.next_value_seed(OptStr)?.map(|s| s.as_ref().into()),
+                        _ => drop(map.next_value::<serde::de::IgnoredAny>()?),
+                    }
+                }
+                if controller && self.0.is_none() {
+                    *self.0 = Some(uid.clone().unwrap_or_else(|| Box::from("")));
+                }
+                if let Some(u) = uid.filter(|u| !u.is_empty()) {
+                    self.1.push(u);
+                }
+                Ok(())
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<(), E> { Ok(()) }
+            fn visit_i64<E>(self, _: i64) -> Result<(), E> { Ok(()) }
+            fn visit_u64<E>(self, _: u64) -> Result<(), E> { Ok(()) }
+            fn visit_f64<E>(self, _: f64) -> Result<(), E> { Ok(()) }
+            fn visit_str<E>(self, _: &str) -> Result<(), E> { Ok(()) }
+            fn visit_unit<E>(self) -> Result<(), E> { Ok(()) }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(())
+            }
+        }
+
+        struct OwnersSeed<'a>(&'a mut Option<Box<str>>, &'a mut Vec<Box<str>>);
+        impl<'de> serde::de::DeserializeSeed<'de> for OwnersSeed<'_> {
+            type Value = ();
+            fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<(), D::Error> { d.deserialize_any(self) }
+        }
+        impl<'de> serde::de::Visitor<'de> for OwnersSeed<'_> {
+            type Value = ();
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { f.write_str("ownerReferences") }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+                while seq.next_element_seed(OwnerOne(self.0, self.1))?.is_some() {}
+                Ok(())
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<(), E> { Ok(()) }
+            fn visit_i64<E>(self, _: i64) -> Result<(), E> { Ok(()) }
+            fn visit_u64<E>(self, _: u64) -> Result<(), E> { Ok(()) }
+            fn visit_f64<E>(self, _: f64) -> Result<(), E> { Ok(()) }
+            fn visit_str<E>(self, _: &str) -> Result<(), E> { Ok(()) }
+            fn visit_unit<E>(self) -> Result<(), E> { Ok(()) }
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+                while map.next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?.is_some() {}
+                Ok(())
+            }
+        }
+
+        struct AnnSeed<'a>(&'a mut Option<u32>);
+        impl<'de> serde::de::DeserializeSeed<'de> for AnnSeed<'_> {
+            type Value = ();
+            fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<(), D::Error> { d.deserialize_any(self) }
+        }
+        impl<'de> serde::de::Visitor<'de> for AnnSeed<'_> {
+            type Value = ();
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { f.write_str("annotations") }
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+                while let Some(k) = map.next_key_seed(obj::Text)? {
+                    if k == "batch.kubernetes.io/job-completion-index" {
+                        *self.0 = map.next_value_seed(OptStr)?.and_then(|s| s.parse().ok());
+                    } else {
+                        map.next_value::<serde::de::IgnoredAny>()?;
+                    }
+                }
+                Ok(())
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<(), E> { Ok(()) }
+            fn visit_i64<E>(self, _: i64) -> Result<(), E> { Ok(()) }
+            fn visit_u64<E>(self, _: u64) -> Result<(), E> { Ok(()) }
+            fn visit_f64<E>(self, _: f64) -> Result<(), E> { Ok(()) }
+            fn visit_str<E>(self, _: &str) -> Result<(), E> { Ok(()) }
+            fn visit_unit<E>(self) -> Result<(), E> { Ok(()) }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(())
+            }
+        }
+
+        struct MetaSeed<'a>(&'a mut RawPod);
+        impl<'de> serde::de::DeserializeSeed<'de> for MetaSeed<'_> {
+            type Value = ();
+            fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<(), D::Error> { d.deserialize_any(self) }
+        }
+        impl<'de> serde::de::Visitor<'de> for MetaSeed<'_> {
+            type Value = ();
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { f.write_str("metadata") }
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+                while let Some(k) = map.next_key_seed(obj::Text)? {
+                    match &*k {
+                        "uid" => {
+                            if let Some(u) = map.next_value_seed(OptStr)? {
+                                self.0.uid = u.as_ref().into();
+                            }
+                        }
+                        "labels" => self.0.labels = map.next_value_seed(LabelsSeed)?,
+                        "ownerReferences" => map.next_value_seed(OwnersSeed(&mut self.0.owner, &mut self.0.owners))?,
+                        "deletionTimestamp" => self.0.deleting = map.next_value_seed(IsNonNull)?,
+                        "creationTimestamp" => {
+                            if let Some(t) = map.next_value_seed(OptStr)? {
+                                self.0.created = util::epoch(&t);
+                            }
+                        }
+                        "annotations" => map.next_value_seed(AnnSeed(&mut self.0.index))?,
+                        _ => drop(map.next_value::<serde::de::IgnoredAny>()?),
+                    }
+                }
+                Ok(())
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<(), E> { Ok(()) }
+            fn visit_i64<E>(self, _: i64) -> Result<(), E> { Ok(()) }
+            fn visit_u64<E>(self, _: u64) -> Result<(), E> { Ok(()) }
+            fn visit_f64<E>(self, _: f64) -> Result<(), E> { Ok(()) }
+            fn visit_str<E>(self, _: &str) -> Result<(), E> { Ok(()) }
+            fn visit_unit<E>(self) -> Result<(), E> { Ok(()) }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(())
+            }
+        }
+
+        struct ResMapSeed {
+            want_ext: bool,
+        }
+        impl<'de> serde::de::DeserializeSeed<'de> for ResMapSeed {
+            type Value = ResMap;
+            fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<ResMap, D::Error> { d.deserialize_any(self) }
+        }
+        impl<'de> serde::de::Visitor<'de> for ResMapSeed {
+            type Value = ResMap;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { f.write_str("resMap") }
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<ResMap, A::Error> {
+                let mut out = ResMap::default();
+                while let Some(k) = map.next_key_seed(obj::Text)? {
+                    match &*k {
+                        "cpu" => out.cpu = map.next_value_seed(OptQty)?,
+                        "memory" => out.mem = map.next_value_seed(OptQty)?,
+                        _ if self.want_ext && is_extended(&k) => {
+                            let q = map.next_value_seed(OptQty)?;
+                            if let Some((_, slot)) = out.ext.iter_mut().find(|(x, _)| &**x == &*k) {
+                                *slot = q;
+                            } else {
+                                out.ext.push((k.as_ref().into(), q));
+                            }
+                        }
+                        _ => drop(map.next_value::<serde::de::IgnoredAny>()?),
+                    }
+                }
+                if out.ext.len() > 1 {
+                    out.ext.sort_by(|a, b| a.0.cmp(&b.0));
+                }
+                Ok(out)
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<ResMap, E> { Ok(ResMap::default()) }
+            fn visit_i64<E>(self, _: i64) -> Result<ResMap, E> { Ok(ResMap::default()) }
+            fn visit_u64<E>(self, _: u64) -> Result<ResMap, E> { Ok(ResMap::default()) }
+            fn visit_f64<E>(self, _: f64) -> Result<ResMap, E> { Ok(ResMap::default()) }
+            fn visit_str<E>(self, _: &str) -> Result<ResMap, E> { Ok(ResMap::default()) }
+            fn visit_unit<E>(self) -> Result<ResMap, E> { Ok(ResMap::default()) }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<ResMap, A::Error> {
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(ResMap::default())
+            }
+        }
+
+        struct ResPairSeed {
+            want_ext: bool,
+        }
+        impl<'de> serde::de::DeserializeSeed<'de> for ResPairSeed {
+            type Value = ResPair;
+            fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<ResPair, D::Error> { d.deserialize_any(self) }
+        }
+        impl<'de> serde::de::Visitor<'de> for ResPairSeed {
+            type Value = ResPair;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { f.write_str("resources") }
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<ResPair, A::Error> {
+                let mut out = ResPair::default();
+                while let Some(k) = map.next_key_seed(obj::Text)? {
+                    match &*k {
+                        "requests" => out.req = map.next_value_seed(ResMapSeed { want_ext: self.want_ext })?,
+                        "limits" => out.lim = map.next_value_seed(ResMapSeed { want_ext: self.want_ext })?,
+                        _ => drop(map.next_value::<serde::de::IgnoredAny>()?),
+                    }
+                }
+                Ok(out)
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<ResPair, E> { Ok(ResPair::default()) }
+            fn visit_i64<E>(self, _: i64) -> Result<ResPair, E> { Ok(ResPair::default()) }
+            fn visit_u64<E>(self, _: u64) -> Result<ResPair, E> { Ok(ResPair::default()) }
+            fn visit_f64<E>(self, _: f64) -> Result<ResPair, E> { Ok(ResPair::default()) }
+            fn visit_str<E>(self, _: &str) -> Result<ResPair, E> { Ok(ResPair::default()) }
+            fn visit_unit<E>(self) -> Result<ResPair, E> { Ok(ResPair::default()) }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<ResPair, A::Error> {
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(ResPair::default())
+            }
+        }
+
+        struct PortOne<'a>(&'a mut Vec<(Box<str>, u16, Box<str>)>, &'a mut Vec<(Box<str>, u16, Box<str>)>);
+        impl<'de> serde::de::DeserializeSeed<'de> for PortOne<'_> {
+            type Value = ();
+            fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<(), D::Error> { d.deserialize_any(self) }
+        }
+        impl<'de> serde::de::Visitor<'de> for PortOne<'_> {
+            type Value = ();
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { f.write_str("port") }
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+                let mut name: Option<Box<str>> = None;
+                let mut protocol: Option<Box<str>> = None;
+                let mut host_ip: Option<Box<str>> = None;
+                let mut cport: Option<u64> = None;
+                let mut hport: Option<u64> = None;
+                while let Some(k) = map.next_key_seed(obj::Text)? {
+                    match &*k {
+                        "name" => name = map.next_value_seed(OptStr)?.map(|s| s.as_ref().into()),
+                        "protocol" => protocol = map.next_value_seed(OptStr)?.map(|s| s.as_ref().into()),
+                        "hostIP" => host_ip = map.next_value_seed(OptStr)?.map(|s| s.as_ref().into()),
+                        "containerPort" => cport = map.next_value_seed(OptU64)?,
+                        "hostPort" => hport = map.next_value_seed(OptU64)?,
+                        _ => drop(map.next_value::<serde::de::IgnoredAny>()?),
+                    }
+                }
+                if let Some(cp) = cport {
+                    let proto = protocol.clone().unwrap_or_else(|| Box::from("TCP"));
+                    self.0.push((name.unwrap_or_else(|| Box::from("")), cp as u16, proto));
+                }
+                if let Some(hp) = hport.filter(|h| *h > 0) {
+                    let proto = protocol.unwrap_or_else(|| Box::from("TCP"));
+                    self.1.push((proto, hp as u16, host_ip.unwrap_or_else(|| Box::from(""))));
+                }
+                Ok(())
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<(), E> { Ok(()) }
+            fn visit_i64<E>(self, _: i64) -> Result<(), E> { Ok(()) }
+            fn visit_u64<E>(self, _: u64) -> Result<(), E> { Ok(()) }
+            fn visit_f64<E>(self, _: f64) -> Result<(), E> { Ok(()) }
+            fn visit_str<E>(self, _: &str) -> Result<(), E> { Ok(()) }
+            fn visit_unit<E>(self) -> Result<(), E> { Ok(()) }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(())
+            }
+        }
+
+        struct PortsSeed<'a>(&'a mut Vec<(Box<str>, u16, Box<str>)>, &'a mut Vec<(Box<str>, u16, Box<str>)>);
+        impl<'de> serde::de::DeserializeSeed<'de> for PortsSeed<'_> {
+            type Value = ();
+            fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<(), D::Error> { d.deserialize_any(self) }
+        }
+        impl<'de> serde::de::Visitor<'de> for PortsSeed<'_> {
+            type Value = ();
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { f.write_str("ports") }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+                while seq.next_element_seed(PortOne(self.0, self.1))?.is_some() {}
+                Ok(())
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<(), E> { Ok(()) }
+            fn visit_i64<E>(self, _: i64) -> Result<(), E> { Ok(()) }
+            fn visit_u64<E>(self, _: u64) -> Result<(), E> { Ok(()) }
+            fn visit_f64<E>(self, _: f64) -> Result<(), E> { Ok(()) }
+            fn visit_str<E>(self, _: &str) -> Result<(), E> { Ok(()) }
+            fn visit_unit<E>(self) -> Result<(), E> { Ok(()) }
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+                while map.next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?.is_some() {}
+                Ok(())
+            }
+        }
+
+        struct ContainerOne<'a> {
+            pod: &'a mut RawPod,
+            init: bool,
+        }
+        impl<'de> serde::de::DeserializeSeed<'de> for ContainerOne<'_> {
+            type Value = ();
+            fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<(), D::Error> { d.deserialize_any(self) }
+        }
+        impl<'de> serde::de::Visitor<'de> for ContainerOne<'_> {
+            type Value = ();
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { f.write_str("container") }
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+                let mut res = ResPair::default();
+                let mut sidecar = false;
+                while let Some(k) = map.next_key_seed(obj::Text)? {
+                    match &*k {
+                        "resources" => res = map.next_value_seed(ResPairSeed { want_ext: true })?,
+                        "ports" if !self.init => map.next_value_seed(PortsSeed(&mut self.pod.ports, &mut self.pod.host_ports))?,
+                        "restartPolicy" if self.init => {
+                            sidecar = map.next_value_seed(OptStr)?.as_deref() == Some("Always");
+                        }
+                        _ => drop(map.next_value::<serde::de::IgnoredAny>()?),
+                    }
+                }
+                let cpu = res.req.cpu.or(res.lim.cpu);
+                let mem = res.req.mem.or(res.lim.mem);
+                if self.init {
+                    if let Some(q) = cpu {
+                        self.pod.i_cpu_any = true;
+                        if sidecar {
+                            self.pod.i_cpu_sidecars += q;
+                            self.pod.i_cpu_peak = self.pod.i_cpu_peak.max(self.pod.i_cpu_sidecars);
+                        } else {
+                            self.pod.i_cpu_peak = self.pod.i_cpu_peak.max(self.pod.i_cpu_sidecars + q);
+                        }
+                    } else if sidecar {
+                        self.pod.i_cpu_peak = self.pod.i_cpu_peak.max(self.pod.i_cpu_sidecars);
+                    } else {
+                        self.pod.i_cpu_peak = self.pod.i_cpu_peak.max(self.pod.i_cpu_sidecars);
+                    }
+                    if let Some(q) = mem {
+                        self.pod.i_mem_any = true;
+                        if sidecar {
+                            self.pod.i_mem_sidecars += q;
+                            self.pod.i_mem_peak = self.pod.i_mem_peak.max(self.pod.i_mem_sidecars);
+                        } else {
+                            self.pod.i_mem_peak = self.pod.i_mem_peak.max(self.pod.i_mem_sidecars + q);
+                        }
+                    }
+                    if !res.req.ext.is_empty() || !res.lim.ext.is_empty() {
+                        self.pod.init_ext.push((sidecar, res.req.ext, res.lim.ext));
+                    }
+                } else {
+                    if let Some(q) = cpu {
+                        self.pod.c_cpu_any = true;
+                        self.pod.c_cpu_sum += q;
+                    }
+                    if let Some(q) = mem {
+                        self.pod.c_mem_any = true;
+                        self.pod.c_mem_sum += q;
+                    }
+                    if !res.req.ext.is_empty() || !res.lim.ext.is_empty() {
+                        self.pod.c_ext.push((res.req.ext, res.lim.ext));
+                    }
+                }
+                Ok(())
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<(), E> { Ok(()) }
+            fn visit_i64<E>(self, _: i64) -> Result<(), E> { Ok(()) }
+            fn visit_u64<E>(self, _: u64) -> Result<(), E> { Ok(()) }
+            fn visit_f64<E>(self, _: f64) -> Result<(), E> { Ok(()) }
+            fn visit_str<E>(self, _: &str) -> Result<(), E> { Ok(()) }
+            fn visit_unit<E>(self) -> Result<(), E> { Ok(()) }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(())
+            }
+        }
+
+        struct ContainersSeed<'a> {
+            pod: &'a mut RawPod,
+            init: bool,
+        }
+        impl<'de> serde::de::DeserializeSeed<'de> for ContainersSeed<'_> {
+            type Value = ();
+            fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<(), D::Error> { d.deserialize_any(self) }
+        }
+        impl<'de> serde::de::Visitor<'de> for ContainersSeed<'_> {
+            type Value = ();
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { f.write_str("containers") }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+                while seq.next_element_seed(ContainerOne { pod: self.pod, init: self.init })?.is_some() {}
+                Ok(())
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<(), E> { Ok(()) }
+            fn visit_i64<E>(self, _: i64) -> Result<(), E> { Ok(()) }
+            fn visit_u64<E>(self, _: u64) -> Result<(), E> { Ok(()) }
+            fn visit_f64<E>(self, _: f64) -> Result<(), E> { Ok(()) }
+            fn visit_str<E>(self, _: &str) -> Result<(), E> { Ok(()) }
+            fn visit_unit<E>(self) -> Result<(), E> { Ok(()) }
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+                while map.next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?.is_some() {}
+                Ok(())
+            }
+        }
+
+        struct SchedGroupSeed<'a>(&'a mut Option<Box<str>>);
+        impl<'de> serde::de::DeserializeSeed<'de> for SchedGroupSeed<'_> {
+            type Value = ();
+            fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<(), D::Error> { d.deserialize_any(self) }
+        }
+        impl<'de> serde::de::Visitor<'de> for SchedGroupSeed<'_> {
+            type Value = ();
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { f.write_str("schedulingGroup") }
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+                while let Some(k) = map.next_key_seed(obj::Text)? {
+                    if k == "podGroupName" {
+                        *self.0 = map.next_value_seed(OptStr)?.filter(|s| !s.is_empty()).map(|s| s.as_ref().into());
+                    } else {
+                        map.next_value::<serde::de::IgnoredAny>()?;
+                    }
+                }
+                Ok(())
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<(), E> { Ok(()) }
+            fn visit_i64<E>(self, _: i64) -> Result<(), E> { Ok(()) }
+            fn visit_u64<E>(self, _: u64) -> Result<(), E> { Ok(()) }
+            fn visit_f64<E>(self, _: f64) -> Result<(), E> { Ok(()) }
+            fn visit_str<E>(self, _: &str) -> Result<(), E> { Ok(()) }
+            fn visit_unit<E>(self) -> Result<(), E> { Ok(()) }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(())
+            }
+        }
+
+        struct SpecSeed<'a>(&'a mut RawPod);
+        impl<'de> serde::de::DeserializeSeed<'de> for SpecSeed<'_> {
+            type Value = ();
+            fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<(), D::Error> { d.deserialize_any(self) }
+        }
+        impl<'de> serde::de::Visitor<'de> for SpecSeed<'_> {
+            type Value = ();
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { f.write_str("spec") }
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+                while let Some(k) = map.next_key_seed(obj::Text)? {
+                    match &*k {
+                        "priority" => self.0.priority = map.next_value_seed(OptI64)?.unwrap_or(0),
+                        "preemptionPolicy" => {
+                            self.0.preempts = map.next_value_seed(OptStr)?.as_deref() != Some("Never");
+                        }
+                        "nodeName" => {
+                            self.0.node = map.next_value_seed(OptStr)?.filter(|s| !s.is_empty()).map(|s| s.as_ref().into());
+                        }
+                        "hostname" => {
+                            self.0.hostname = map.next_value_seed(OptStr)?.filter(|s| !s.is_empty()).map(|s| s.as_ref().into());
+                        }
+                        "subdomain" => {
+                            self.0.subdomain = map.next_value_seed(OptStr)?.filter(|s| !s.is_empty()).map(|s| s.as_ref().into());
+                        }
+                        "schedulingGroup" => map.next_value_seed(SchedGroupSeed(&mut self.0.group))?,
+                        "resources" => {
+                            let r = map.next_value_seed(ResPairSeed { want_ext: false })?;
+                            self.0.pod_req_cpu = r.req.cpu;
+                            self.0.pod_req_mem = r.req.mem;
+                            self.0.pod_lim_cpu = r.lim.cpu;
+                            self.0.pod_lim_mem = r.lim.mem;
+                        }
+                        "overhead" => {
+                            let o = map.next_value_seed(ResMapSeed { want_ext: false })?;
+                            self.0.over_cpu = o.cpu;
+                            self.0.over_mem = o.mem;
+                        }
+                        "containers" => map.next_value_seed(ContainersSeed { pod: self.0, init: false })?,
+                        "initContainers" => map.next_value_seed(ContainersSeed { pod: self.0, init: true })?,
+                        _ => drop(map.next_value::<serde::de::IgnoredAny>()?),
+                    }
+                }
+                Ok(())
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<(), E> { Ok(()) }
+            fn visit_i64<E>(self, _: i64) -> Result<(), E> { Ok(()) }
+            fn visit_u64<E>(self, _: u64) -> Result<(), E> { Ok(()) }
+            fn visit_f64<E>(self, _: f64) -> Result<(), E> { Ok(()) }
+            fn visit_str<E>(self, _: &str) -> Result<(), E> { Ok(()) }
+            fn visit_unit<E>(self) -> Result<(), E> { Ok(()) }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(())
+            }
+        }
+
+        struct CondOne<'a>(&'a mut bool, &'a mut i64);
+        impl<'de> serde::de::DeserializeSeed<'de> for CondOne<'_> {
+            type Value = ();
+            fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<(), D::Error> { d.deserialize_any(self) }
+        }
+        impl<'de> serde::de::Visitor<'de> for CondOne<'_> {
+            type Value = ();
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { f.write_str("condition") }
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+                let mut is_ready_type = false;
+                let mut is_true = false;
+                let mut trans: i64 = 0;
+                while let Some(k) = map.next_key_seed(obj::Text)? {
+                    match &*k {
+                        "type" => is_ready_type = map.next_value_seed(OptStr)?.as_deref() == Some("Ready"),
+                        "status" => is_true = map.next_value_seed(OptStr)?.as_deref() == Some("True"),
+                        "lastTransitionTime" => {
+                            if let Some(t) = map.next_value_seed(OptStr)? {
+                                trans = util::epoch(&t);
+                            }
+                        }
+                        _ => drop(map.next_value::<serde::de::IgnoredAny>()?),
+                    }
+                }
+                if is_ready_type && is_true && !*self.0 {
+                    *self.0 = true;
+                    *self.1 = trans;
+                }
+                Ok(())
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<(), E> { Ok(()) }
+            fn visit_i64<E>(self, _: i64) -> Result<(), E> { Ok(()) }
+            fn visit_u64<E>(self, _: u64) -> Result<(), E> { Ok(()) }
+            fn visit_f64<E>(self, _: f64) -> Result<(), E> { Ok(()) }
+            fn visit_str<E>(self, _: &str) -> Result<(), E> { Ok(()) }
+            fn visit_unit<E>(self) -> Result<(), E> { Ok(()) }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(())
+            }
+        }
+
+        struct CondsSeed<'a>(&'a mut bool, &'a mut i64);
+        impl<'de> serde::de::DeserializeSeed<'de> for CondsSeed<'_> {
+            type Value = ();
+            fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<(), D::Error> { d.deserialize_any(self) }
+        }
+        impl<'de> serde::de::Visitor<'de> for CondsSeed<'_> {
+            type Value = ();
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { f.write_str("conditions") }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+                while !*self.0 && seq.next_element_seed(CondOne(self.0, self.1))?.is_some() {}
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(())
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<(), E> { Ok(()) }
+            fn visit_i64<E>(self, _: i64) -> Result<(), E> { Ok(()) }
+            fn visit_u64<E>(self, _: u64) -> Result<(), E> { Ok(()) }
+            fn visit_f64<E>(self, _: f64) -> Result<(), E> { Ok(()) }
+            fn visit_str<E>(self, _: &str) -> Result<(), E> { Ok(()) }
+            fn visit_unit<E>(self) -> Result<(), E> { Ok(()) }
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+                while map.next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?.is_some() {}
+                Ok(())
+            }
+        }
+
+        struct StatusSeed<'a>(&'a mut RawPod);
+        impl<'de> serde::de::DeserializeSeed<'de> for StatusSeed<'_> {
+            type Value = ();
+            fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<(), D::Error> { d.deserialize_any(self) }
+        }
+        impl<'de> serde::de::Visitor<'de> for StatusSeed<'_> {
+            type Value = ();
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { f.write_str("status") }
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+                while let Some(k) = map.next_key_seed(obj::Text)? {
+                    match &*k {
+                        "phase" => {
+                            if let Some(p) = map.next_value_seed(OptStr)? {
+                                self.0.succeeded = &*p == "Succeeded";
+                                self.0.phase = match &*p {
+                                    "Succeeded" | "Failed" => Phase::Done,
+                                    "Running" => Phase::Running,
+                                    _ => Phase::Pending,
+                                };
+                            }
+                        }
+                        "podIP" => {
+                            self.0.ip = map.next_value_seed(OptStr)?.filter(|s| !s.is_empty()).map(|s| s.as_ref().into());
+                        }
+                        "nominatedNodeName" => {
+                            self.0.nominated = map.next_value_seed(OptStr)?.filter(|s| !s.is_empty()).map(|s| s.as_ref().into());
+                        }
+                        "conditions" => map.next_value_seed(CondsSeed(&mut self.0.ready, &mut self.0.ready_at))?,
+                        _ => drop(map.next_value::<serde::de::IgnoredAny>()?),
+                    }
+                }
+                Ok(())
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<(), E> { Ok(()) }
+            fn visit_i64<E>(self, _: i64) -> Result<(), E> { Ok(()) }
+            fn visit_u64<E>(self, _: u64) -> Result<(), E> { Ok(()) }
+            fn visit_f64<E>(self, _: f64) -> Result<(), E> { Ok(()) }
+            fn visit_str<E>(self, _: &str) -> Result<(), E> { Ok(()) }
+            fn visit_unit<E>(self) -> Result<(), E> { Ok(()) }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(())
+            }
+        }
+
+        struct PodSeed<'a>(&'a mut RawPod);
+        impl<'de> serde::de::DeserializeSeed<'de> for PodSeed<'_> {
+            type Value = ();
+            fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<(), D::Error> { d.deserialize_any(self) }
+        }
+        impl<'de> serde::de::Visitor<'de> for PodSeed<'_> {
+            type Value = ();
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { f.write_str("pod") }
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+                while let Some(k) = map.next_key_seed(obj::Text)? {
+                    match &*k {
+                        "metadata" => map.next_value_seed(MetaSeed(self.0))?,
+                        "spec" => map.next_value_seed(SpecSeed(self.0))?,
+                        "status" => map.next_value_seed(StatusSeed(self.0))?,
+                        _ => drop(map.next_value::<serde::de::IgnoredAny>()?),
+                    }
+                }
+                Ok(())
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<(), E> { Ok(()) }
+            fn visit_i64<E>(self, _: i64) -> Result<(), E> { Ok(()) }
+            fn visit_u64<E>(self, _: u64) -> Result<(), E> { Ok(()) }
+            fn visit_f64<E>(self, _: f64) -> Result<(), E> { Ok(()) }
+            fn visit_str<E>(self, _: &str) -> Result<(), E> { Ok(()) }
+            fn visit_unit<E>(self) -> Result<(), E> { Ok(()) }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(())
+            }
+        }
+
+        let mut p = RawPod::default();
+        if serde::de::DeserializeSeed::deserialize(PodSeed(&mut p), &mut serde_json::Deserializer::from_str(raw)).is_err() {
+            p = RawPod::default();
+        }
+        let ask = |own_req: Option<f64>, own_lim: Option<f64>, c_any: bool, c_sum: f64, i_any: bool, i_side: f64, i_peak: f64, over: Option<f64>| -> f64 {
+            let cont = (c_any || i_any).then(|| (i_side + c_sum).max(i_peak));
+            let asks = own_req.or(cont).or(own_lim);
+            match over {
+                Some(o) => asks.unwrap_or(0.0) + o,
+                None => asks.unwrap_or(0.0),
+            }
+        };
+        let cpu_f = ask(p.pod_req_cpu, p.pod_lim_cpu, p.c_cpu_any, p.c_cpu_sum, p.i_cpu_any, p.i_cpu_sidecars, p.i_cpu_peak, p.over_cpu);
+        let mem_f = ask(p.pod_req_mem, p.pod_lim_mem, p.c_mem_any, p.c_mem_sum, p.i_mem_any, p.i_mem_sidecars, p.i_mem_peak, p.over_mem);
+        let cpu = (cpu_f * 1000.0 - 1e-6).ceil() as u64;
+        let mem = mem_f as u64;
+
+        let ext: Box<[(Box<str>, u64)]> = if p.c_ext.is_empty() && p.init_ext.is_empty() {
+            Box::default()
+        } else {
+            let mut keys: Vec<Box<str>> = Vec::new();
+            for (req, lim) in &p.c_ext {
+                for (k, _) in req.iter().chain(lim.iter()) {
+                    if !keys.iter().any(|x| x == k) {
+                        keys.push(k.clone());
+                    }
+                }
+            }
+            for (_, req, lim) in &p.init_ext {
+                for (k, _) in req.iter().chain(lim.iter()) {
+                    if !keys.iter().any(|x| x == k) {
+                        keys.push(k.clone());
+                    }
+                }
+            }
+            let lookup = |list: &[(Box<str>, Option<f64>)], key: &str| list.iter().find(|(k, _)| &**k == key).and_then(|(_, v)| *v);
+            keys.into_iter().map(|k| {
+                let (mut any, mut sidecars, mut peak) = (false, 0.0, 0.0f64);
+                for (sidecar, req, lim) in &p.init_ext {
+                    let q = lookup(req, &k).or_else(|| lookup(lim, &k));
+                    any |= q.is_some();
+                    let q = q.unwrap_or(0.0);
+                    if *sidecar {
+                        sidecars += q;
+                        peak = peak.max(sidecars);
+                    } else {
+                        peak = peak.max(sidecars + q);
+                    }
+                }
+                let mut sum = sidecars;
+                for (req, lim) in &p.c_ext {
+                    if let Some(q) = lookup(req, &k).or_else(|| lookup(lim, &k)) {
+                        any = true;
+                        sum += q;
+                    }
+                }
+                let v = any.then(|| sum.max(peak)).unwrap_or(0.0);
+                (k, (v * 1000.0) as u64)
+            }).collect()
+        };
+
+        let owners = p.owners.into_boxed_slice();
+        let ports = p.ports.into_boxed_slice();
+        let host_ports = p.host_ports.into_boxed_slice();
+        let has_extra = p.owner.is_some() || !owners.is_empty() || !ports.is_empty() || p.index.is_some()
+            || p.hostname.is_some() || p.subdomain.is_some() || !host_ports.is_empty() || !ext.is_empty()
+            || p.nominated.is_some() || p.group.is_some();
+        let extra = has_extra.then(|| Box::new(PodExtra {
+            owner: p.owner,
+            owners,
+            ports,
+            index: p.index,
+            hostname: p.hostname,
+            subdomain: p.subdomain,
+            host_ports,
+            ext,
+            nominated: p.nominated,
+            group: p.group,
+        }));
+        Pod {
+            uid: p.uid,
+            node: p.node,
+            ip: p.ip,
+            labels: p.labels,
+            extra,
+            cpu,
+            mem,
+            created: p.created,
+            ready_at: p.ready_at,
+            priority: p.priority,
+            phase: p.phase,
+            ready: p.ready,
+            deleting: p.deleting,
+            succeeded: p.succeeded,
+            preempts: p.preempts,
+        }
+    }
 }
 
 /// Whether `pod` fits on node `n`, which has `extra` (pods, cpu, mem) more than it counts:
@@ -4447,9 +5474,8 @@ mod tests {
             "ownerReferences": [{"uid": "o", "controller": true, "kind": "ReplicaSet", "name": "rs"}]},
             "spec": {"nodeName": "n1", "containers": [{"name": "c", "image": "i", "resources": {"requests": {"cpu": "250m"}}}]},
             "status": {"phase": "Running", "podIP": "10.0.0.2", "conditions": [{"type": "Ready", "status": "True", "lastTransitionTime": "x"}]}});
-        let (full, lite) = (Pod::of(&pod), Pod::of(&pod_lite(&pod.to_string())));
+        let (full, lite) = (Pod::of(&pod), Pod::of_raw(&pod.to_string()));
         assert_eq!(full, lite);
-        assert_eq!(owner_uids(&pod), owner_uids(&pod_lite(&pod.to_string())));
         // All it may have, and what it should not: of another type, null, with escapes.
         let mut all = pod.clone();
         for (at, v) in [("/metadata/annotations", json!({"batch.kubernetes.io/job-completion-index": "3", "other": {"a": [1]}})), ("/metadata/deletionTimestamp", json!("2026-12-13T09:58:20Z")),
@@ -4458,19 +5484,27 @@ mod tests {
             ("/metadata/ownerReferences", Value::Null), ("/status/conditions", json!([null, 1.5, true, [{"type": "Ready"}], {"type": "Ready", "status": "True", "lastTransitionTime": "2026-12-12T10:00:00Z"}])), ("/spec/containers", json!("none")), ("/status", json!(null))] {
             let (parent, name) = at.rsplit_once('/').unwrap();
             all.pointer_mut(parent).unwrap()[name] = v;
-            assert_eq!(Pod::of(&all), Pod::of(&pod_lite(&all.to_string())), "{at}");
+            assert_eq!(Pod::of(&all), Pod::of_raw(&all.to_string()), "{at}");
         }
         let mut grouped = pod.clone();
         grouped["spec"]["schedulingGroup"] = json!({"podGroupName": "g"});
-        assert_eq!((Pod::of(&grouped).group(), Pod::of(&pod_lite(&grouped.to_string())).group(), lite.group()), (Some("g"), Some("g"), None));
+        assert_eq!((Pod::of(&grouped).group(), Pod::of_raw(&grouped.to_string()).group(), lite.group()), (Some("g"), Some("g"), None));
         // A plain pod without optional metadata/scheduling fields allocates no PodExtra.
-        let bare = Pod::of(&json!({"metadata": {"name": "b", "uid": "ub", "labels": {"app": "web"}}, "spec": {"nodeName": "n1"}, "status": {"phase": "Running", "podIP": "10.0.0.3"}}));
+        let bare = Pod::of_raw(&json!({"metadata": {"name": "b", "uid": "ub", "labels": {"app": "web"}}, "spec": {"nodeName": "n1"}, "status": {"phase": "Running", "podIP": "10.0.0.3"}}).to_string());
         assert!(bare.extra.is_none() && bare.label("app") == Some("web") && std::mem::size_of::<Pod>() <= 128);
+        // Unsorted raw JSON labels match sorted BTreeMap order from Pod::of.
+        let unsorted = r#"{"metadata":{"uid":"u","labels":{"z":"1","a":"2","m":"3"}}}"#;
+        assert_eq!(Pod::of(&serde_json::from_str(unsorted).unwrap()), Pod::of_raw(unsorted));
         // A null map (a template without annotations, copied) keeps the pod's owner.
         let mut nulls = pod.clone();
         nulls["metadata"]["annotations"] = Value::Null;
         nulls["metadata"]["labels"] = Value::Null;
-        assert_eq!(owner_uids(&pod), owner_uids(&pod_lite(&nulls.to_string())));
+        assert_eq!(Pod::of(&nulls), Pod::of_raw(&nulls.to_string()));
+        // Early-exit metadata/event readers match full JSON parsing.
+        let ep = json!({"apiVersion": "v1", "kind": "Endpoints", "metadata": {"name": "s", "namespace": "default", "resourceVersion": "5"}, "subsets": [{"addresses": [{"ip": "10.0.0.1"}]}]});
+        assert_eq!(metadata_fast(&ep.to_string()), Some(ep["metadata"].clone()));
+        let ev = json!({"apiVersion": "v1", "kind": "Event", "metadata": {"name": "e", "uid": "ev-uid"}, "type": "Normal"});
+        assert_eq!(event_uid_fast(&ev.to_string()).as_deref(), Some("ev-uid"));
     }
 
     /// What a pod asks beside its containers: its init containers (a sidecar's added, another's as
@@ -4486,15 +5520,16 @@ mod tests {
             (json!({"containers": [c("100m")], "initContainers": [c("900m")]}), 900),
             (json!({"containers": [c("100m")], "overhead": {"cpu": "100m", "memory": "8Mi"}}), 200),
             (json!({"containers": [c("100m")], "resources": {"requests": {"cpu": "2"}}}), 2000),
+            (json!({"containers": [with(c("100m"), "resources", json!({"limits": {"nvidia.com/gpu": "2", "cpu": "500m"}}))], "initContainers": [with(c("100m"), "resources", json!({"requests": {"nvidia.com/gpu": "1"}}))]}), 500),
         ] {
             let pod = json!({"metadata": {"name": "p", "uid": "u", "creationTimestamp": "2026-12-12T09:58:20Z"}, "spec": spec, "status": {"phase": "Pending"}});
-            let (full, lite) = (Pod::of(&pod), Pod::of(&pod_lite(&pod.to_string())));
+            let (full, lite) = (Pod::of(&pod), Pod::of_raw(&pod.to_string()));
             assert_eq!((full.cpu, lite.cpu), (cpu, cpu), "{pod}");
             assert_eq!(full, lite);
         }
-        // One that has none, as it is stored, is still read by the light shape (which has no name).
+        // One with null initContainers parses cleanly identically to Pod::of.
         let stored = json!({"metadata": {"name": "p"}, "spec": {"containers": [c("100m")], "initContainers": null}});
-        assert_eq!(pod_lite(&stored.to_string())["metadata"].get("name"), None);
+        assert_eq!(Pod::of(&stored), Pod::of_raw(&stored.to_string()));
     }
 
     #[test]

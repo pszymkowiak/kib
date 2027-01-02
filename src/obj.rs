@@ -1382,12 +1382,9 @@ pub fn qos(spec: &Value) -> &'static str {
     ["BestEffort", "Burstable", "Guaranteed"][class as usize]
 }
 
-/// A Kubernetes quantity (`500m`, `256Mi`, `1e3`) in base units.
-pub fn quantity(v: &Value) -> Option<f64> {
-    if let Some(f) = v.as_f64() {
-        return Some(f);
-    }
-    let s = v.as_str()?.trim();
+/// A Kubernetes quantity (`500m`, `256Mi`, `1e3`) in base units, from its string form.
+pub fn quantity_str(raw: &str) -> Option<f64> {
+    let s = raw.trim();
     let split = s.find(|c: char| !(c.is_ascii_digit() || c == '.' || c == '-' || c == '+')).unwrap_or(s.len());
     let unit = match &s[split..] {
         "" => 1.0,
@@ -1404,6 +1401,14 @@ pub fn quantity(v: &Value) -> Option<f64> {
         _ => return None,
     };
     Some(s[..split].parse::<f64>().ok()? * unit)
+}
+
+/// A Kubernetes quantity (`500m`, `256Mi`, `1e3`) in base units.
+pub fn quantity(v: &Value) -> Option<f64> {
+    if let Some(f) = v.as_f64() {
+        return Some(f);
+    }
+    quantity_str(v.as_str()?)
 }
 
 /// What a pod's containers ask of a resource (`kind`: requests or limits) together: those that
